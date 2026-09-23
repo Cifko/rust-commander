@@ -491,7 +491,7 @@ impl AppState {
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
 
-- [ ] T1 (F1): Scaffold the crate `commander` (lib + bin, edition 2021). Add eframe/egui/egui_extras/chrono/trash/thiserror/anyhow and dev-dep tempfile. `main.rs` opens a window titled "Commander" with two empty side-by-side panels and an empty bottom strip. Deps: none.
+- [x] T1 (F1): Scaffold the crate `commander` (lib + bin, edition 2021). Add eframe/egui/egui_extras/chrono/trash/thiserror/anyhow and dev-dep tempfile. `main.rs` opens a window titled "Commander" with two empty side-by-side panels and an empty bottom strip. Deps: none.
 - [ ] T2 (F1): `fs/entry.rs` + `fs/listing.rs`: `Entry`, `split_name_ext`, `read_dir` (with the `..` rule and the hidden flag), `sort_entries`, `list_drives`. Unit tests for F1.2-F1.4. Deps: T1.
 - [ ] T3 (F1): `format.rs`: `format_size`, `format_date`, `format_status`, with unit tests for F1.5, F1.6 and F1.14 (including the exact examples). Deps: T1.
 - [ ] T4 (F1): `panel.rs` navigation: `open`, `move_cursor`, home/end, `enter`, `go_up` (cursor on the left dir), `change_dir`, `refresh` (F1.16 cursor rules), `focus_name`, and error handling that keeps the old directory (F1.11). Tests in `tests/panel.rs`. Deps: T2.
