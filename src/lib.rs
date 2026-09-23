@@ -1,0 +1,10 @@
+//! `commander` library crate.
+//!
+//! This crate holds all of the GUI-free logic for the dual-panel file manager
+//! (filesystem listing, formatting, panel state, operations, job queue,
+//! commands and app state) plus the `egui`-based UI built on top of it, so
+//! that everything except `main.rs` can be exercised without opening a
+//! window.
+//!
+//! Modules are added task by task as the design in `docs/DESIGN.md` section 5
+//! is implemented; this file is intentionally close to empty until then.
