@@ -1,0 +1,37 @@
+# Project workflow
+
+This project is built by a pipeline of role agents (see `.claude/agents/`):
+
+| Agent        | Job                                               | Can edit code? |
+|--------------|---------------------------------------------------|----------------|
+| `designer`   | SPEC.md + reference artifacts -> docs/DESIGN.md   | No             |
+| `programmer` | Implements one task at a time                     | Yes            |
+| `reviewer`   | Reviews the diff against the design and spec      | No (read-only) |
+| `tester`     | Writes/runs tests against acceptance criteria     | Tests only     |
+
+Run it with `/build` (uses `SPEC.md`) or `/build path/to/spec.md`.
+
+## Ground rules
+- **Clean-room reimplementation.** We have the reference app's compiled binary only, no source.
+  Agents work from SPEC.md and the artifacts (screenshots, notes, sample files) in `reference/` -
+  never by decompiling, disassembling, or extracting the binary's code/assets. We are recreating
+  observed *behavior*, not the binary. Do not copy its branding, icons, or exact UI pixel-for-pixel
+  unless SPEC.md says fidelity requires it.
+- `SPEC.md` is the source of truth for *what*; `docs/DESIGN.md` is the source of truth for *how*.
+  Agents do not share memory, so anything they must agree on goes in those files.
+- `reference/` (screenshots, notes, sample files) is **read-only** input. Never modify it, and
+  never write build output inside it.
+- One task at a time, in the order given in `docs/DESIGN.md`.
+- Never mark a task done until it is reviewed (APPROVE) and tested (PASS).
+
+## Project conventions
+- Language: **Rust** (stable toolchain, edition 2021 unless the design says otherwise).
+- Layout: Cargo workspace if there is more than one crate; otherwise a single crate.
+- Build: `cargo build`
+- Test: `cargo test` (unit tests next to the code, integration tests in `tests/`)
+- Lint: `cargo clippy --all-targets -- -D warnings`
+- Format: `cargo fmt` (must be clean: `cargo fmt --check`)
+- Errors: `anyhow` in binaries, `thiserror` in libraries; no `unwrap()`/`expect()` on fallible
+  runtime paths outside tests. Avoid `unsafe` unless the design calls for it.
+- Add dependencies sparingly and prefer well-maintained crates; note each new one in the report.
+- A task is only "done" when build, tests, clippy and fmt all pass.

@@ -1,0 +1,41 @@
+# Project spec
+
+## Goal
+Rust re-implementation of Total Commander, but only with basic functionality.
+
+## Reference application (no source available)
+<!-- We only have the compiled Windows app, not its source. This is a clean-room reimplementation:
+     agents work from YOUR description and captured artifacts, never from decompiling or copying
+     the app's code or assets. Recreate behavior, not the binary. -->
+- **Name / version:** Total Commander
+- **Where it comes from:** https://www.ghisler.com/
+- **Artifacts folder:** `reference/` - put here, per feature:
+  - Screenshots of the relevant screens/dialogs (name them e.g. `reference/f1-main-window.png`)
+  - Sample input files it reads and sample output files it produces, if any
+  - Exported settings/config files, if any
+  - `reference/notes.md` - your own written walkthrough: what you click, in what order, what
+    happens, what edge cases/error messages you've seen. This is the most important artifact -
+    screenshots show *what*, notes explain *why/when*.
+
+## Features to implement
+<!-- Be specific. For each feature, describe the observable behavior (inputs -> outputs, UI flow),
+     not implementation - we don't know the implementation. Point to the screenshot(s)/notes that
+     document it. -->
+1. list directories/files, user should be able to use arrows to go up and down on active dir/file. I should be able to press tab to switch left/right side panel
+2. user should be able to create directory in the active folder. The should be confirmation dialog.
+3. user should be able to copy selected files/directories to the active folder on the other side. The should be confirmation dialog.
+4. user should be able to move selected files/directories to the active folder on the other side. The should be confirmation dialog.
+5. user should be able to delete selected files/directories. The should be confirmation dialog.
+
+## Differences from the reference
+The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
+The copy should use always show progress in the app itself but in a non blocking way.
+
+## Out of scope
+No plugins support, no ftp, sftp, samba etc... Only local drives.
+
+## Later (not this pass)
+Samba (network) access. FTP, SFTP, FTPS.
+
+## Fidelity
+The UI can be more up-to-date, but still have the same functionality as described and expected in this type of software.
