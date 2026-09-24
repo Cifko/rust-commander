@@ -9,6 +9,9 @@
 //! Modules are added task by task as the design in `docs/DESIGN.md` section 5
 //! is implemented; this file is intentionally close to empty until then.
 
+pub mod app;
+pub mod command;
 pub mod format;
 pub mod fs;
 pub mod panel;
+pub mod ui;

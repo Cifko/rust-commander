@@ -1,0 +1,143 @@
+//! `AppState`: the egui-free application state (two panels, which one is
+//! active, and the current modal dialog, if any) plus `dispatch`, which
+//! turns a [`Command`] into the corresponding change (F1.8-F1.10, F1.12).
+//!
+//! This module intentionally has no `egui` dependency, so it can be
+//! unit-tested without a window (DESIGN.md section 5, T6). `jobs: JobQueue`
+//! and the `Dialog::Transfer`/`Dialog::ConfirmDelete` variants are added in
+//! later tasks once `ops/mod.rs::OpKind` (T13) and `jobs.rs::JobQueue` (T12)
+//! exist; until then `Command::MkDir`/`Copy`/`Move`/`Delete` are no-op stubs
+//! in `dispatch`.
+
+use crate::command::Command;
+use crate::panel::PanelState;
+
+/// Which panel is active. The active panel receives navigation/marking
+/// commands and draws the cursor (F1.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A modal, in-app dialog. Only `MkDir` and `Error` are constructible as of
+/// T6; `Transfer` (F3/F4) and `ConfirmDelete` (F5) are added in T10/T11+
+/// alongside `ops::OpKind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    MkDir { text: String, error: Option<String> },
+    Error { message: String },
+}
+
+/// The whole application's state: both panels, which one is active, and the
+/// current dialog (at most one at a time - all dialogs in this app are
+/// modal).
+pub struct AppState {
+    pub left: PanelState,
+    pub right: PanelState,
+    pub active: Side,
+    pub dialog: Option<Dialog>,
+    pub page_rows: usize,
+}
+
+/// A reasonable default page size for PageUp/PageDown before `ui/panel_view.rs`
+/// (T7) measures the real visible row count from the panel's height.
+const DEFAULT_PAGE_ROWS: usize = 20;
+
+impl AppState {
+    /// Builds the initial app state from two already-opened panels (F1.1):
+    /// left active, no dialog open.
+    pub fn new(left: PanelState, right: PanelState) -> Self {
+        Self {
+            left,
+            right,
+            active: Side::Left,
+            dialog: None,
+            page_rows: DEFAULT_PAGE_ROWS,
+        }
+    }
+
+    /// The currently active panel.
+    pub fn active_panel(&self) -> &PanelState {
+        match self.active {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
+
+    /// The currently active panel, mutably.
+    pub fn active_panel_mut(&mut self) -> &mut PanelState {
+        match self.active {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+
+    /// Applies one command to the active panel (or, for `SwitchPanel`, to
+    /// `self.active`). Ignored entirely while a dialog is open, per the
+    /// "Keyboard" rule in DESIGN.md section 5 (while a dialog is open only
+    /// the dialog gets input).
+    pub fn dispatch(&mut self, cmd: Command) {
+        if self.dialog.is_some() {
+            return;
+        }
+
+        match cmd {
+            Command::CursorUp => self.active_panel_mut().move_cursor(-1),
+            Command::CursorDown => self.active_panel_mut().move_cursor(1),
+            Command::PageUp => {
+                let page = self.page_rows as isize;
+                self.active_panel_mut().move_cursor(-page);
+            }
+            Command::PageDown => {
+                let page = self.page_rows as isize;
+                self.active_panel_mut().move_cursor(page);
+            }
+            Command::Home => self.active_panel_mut().cursor_home(),
+            Command::End => self.active_panel_mut().cursor_end(),
+            Command::SwitchPanel => {
+                // F1.9: switching panels never touches either panel's
+                // cursor, only which one is active.
+                self.active = match self.active {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                };
+            }
+            Command::Enter => {
+                if let Err(e) = self.active_panel_mut().enter() {
+                    self.dialog = Some(Dialog::Error {
+                        message: e.to_string(),
+                    });
+                }
+            }
+            Command::GoUp => {
+                if let Err(e) = self.active_panel_mut().go_up() {
+                    self.dialog = Some(Dialog::Error {
+                        message: e.to_string(),
+                    });
+                }
+            }
+            Command::ToggleMark => self.active_panel_mut().toggle_mark(),
+            Command::ToggleMarkAndDown => {
+                let panel = self.active_panel_mut();
+                panel.toggle_mark();
+                panel.move_cursor(1);
+            }
+            // Wired up in later tasks: MkDir/T11, Copy/T16, Move/T18,
+            // Delete/T20. No-op stubs here per the T6 task description.
+            Command::MkDir | Command::Copy | Command::Move | Command::Delete => {}
+        }
+    }
+
+    /// OK / Yes on the current dialog. A no-op if none is open. Real dialog
+    /// confirmation (creating a directory, submitting a job, ...) is wired
+    /// up in T10/T11+; for now this just clears whatever dialog exists.
+    pub fn confirm_dialog(&mut self) {
+        self.dialog = None;
+    }
+
+    /// Cancel / No / Esc on the current dialog. A no-op if none is open.
+    pub fn cancel_dialog(&mut self) {
+        self.dialog = None;
+    }
+}
