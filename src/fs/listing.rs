@@ -157,8 +157,11 @@ fn is_hidden(_metadata: &fs::Metadata) -> bool {
 /// Tells a directory symlink/junction from a file symlink for a *dangling*
 /// link, using the `FILE_ATTRIBUTE_DIRECTORY` bit from the link's own
 /// (unfollowed) attributes, since the target can't be resolved.
+///
+/// `pub(crate)` so `ops::scan` (T13) can reuse it for the same dangling-link
+/// classification instead of duplicating the attribute check.
 #[cfg(windows)]
-fn dir_kind_from_attributes(metadata: &fs::Metadata) -> EntryKind {
+pub(crate) fn dir_kind_from_attributes(metadata: &fs::Metadata) -> EntryKind {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -169,6 +172,6 @@ fn dir_kind_from_attributes(metadata: &fs::Metadata) -> EntryKind {
 }
 
 #[cfg(not(windows))]
-fn dir_kind_from_attributes(_metadata: &fs::Metadata) -> EntryKind {
+pub(crate) fn dir_kind_from_attributes(_metadata: &fs::Metadata) -> EntryKind {
     EntryKind::File
 }
