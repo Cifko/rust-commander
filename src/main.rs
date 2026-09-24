@@ -19,6 +19,26 @@ fn main() -> anyhow::Result<()> {
         "Commander",
         native_options,
         Box::new(|cc| {
+            // This is a file manager, not a text viewer or editor, so no
+            // label anywhere (panel rows, the status line, path headers,
+            // dialogs) should ever show an I-beam cursor or support
+            // drag-to-select; left on, a selectable label's own click/drag
+            // sense also competes with - and can silently steal - a panel
+            // row's own `Sense::CLICK` (`ui/panel_view.rs`'s
+            // `TableBuilder::sense(Sense::CLICK)`) for the exact same
+            // pointer-down/drag, since egui hit-tests the more specific
+            // (later-added, innermost) widget first: that's what made
+            // clicking a row's *text* unreliable while clicking elsewhere in
+            // the row (a gap with no selectable label under it) worked fine.
+            // Applied here, before `CommanderApp` is even constructed
+            // (rather than inside `CommanderApp::ui` on the first frame, as
+            // the post-T20 bug-fix round originally had it), so even frame 1
+            // never has selectable labels - `cc.egui_ctx` is the only place
+            // this style can be reached before eframe builds the root `Ui`
+            // for that first frame.
+            cc.egui_ctx
+                .all_styles_mut(|s| s.interaction.selectable_labels = false);
+
             // The `JobQueue`'s worker thread calls this after every event it
             // sends (T12's `jobs.rs`), so an otherwise-idle `egui::Context`
             // wakes up promptly and the next frame picks the event up via

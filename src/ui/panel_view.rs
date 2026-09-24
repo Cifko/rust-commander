@@ -16,8 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, FontId, RichText, TextStyle, Ui};
-use egui_extras::{Column, TableBuilder};
+use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
+use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use crate::app::Side;
 use crate::format::{format_date, format_size, format_status};
@@ -113,98 +113,166 @@ pub fn show(
     // account for that spacing, not just the row height alone.
     let row_spacing = ui.spacing().item_spacing.y;
     let status_h = status_line_height(ui);
-    let table_body_height = (ui.available_height() - status_h - HEADER_HEIGHT).max(row_height);
-    let page_rows = compute_page_rows(table_body_height, row_height, row_spacing);
 
     let ctrl_held = ui.input(|i| i.modifiers.ctrl);
     let mut click = None;
+    let mut page_rows = 1;
 
-    // Only reserve layout width for the scrollbar when the rows actually
-    // don't fit (F1.7: "if there is a scrollbar the column size should
-    // shift") - `TableBuilder::available_width` always subtracts the
-    // scrollbar width while `vscroll` is enabled, regardless of whether a
-    // scrollbar ends up being drawn.
-    let needs_scroll = needs_vscroll(
-        panel.entries.len(),
-        row_height,
-        row_spacing,
-        table_body_height,
-    );
+    // Pin the status line to the very bottom of the panel's remaining
+    // height (below the path header), with the table filling everything
+    // above it, rather than the table and status line simply stacking
+    // top-down (which left the status line sitting right under the last
+    // row - with empty space below it - whenever the panel had few enough
+    // entries not to fill the panel, unlike the reference's status line,
+    // which is always flush with the panel's bottom edge - section 2.1).
+    // `Size::remainder()` for the table and `Size::exact(status_h)` for the
+    // status line make the strip itself subtract `status_h` from the
+    // available height, the same amount the old
+    // `ui.available_height() - status_h - HEADER_HEIGHT` computation did by
+    // hand - `table_body_height` below only needs to further subtract
+    // `HEADER_HEIGHT` (and, see its own comment, `row_spacing`) from *its*
+    // cell's height, since the strip has already set that cell's height to
+    // "everything except the status line". Unlike the old top-down
+    // stacking, this also pins the status line to the bottom instead of
+    // merely shrinking the table to make room for it wherever it happens to
+    // end up.
+    StripBuilder::new(ui)
+        .size(Size::remainder())
+        .size(Size::exact(status_h))
+        .vertical(|mut strip| {
+            strip.cell(|ui| {
+                // `builder.header(HEADER_HEIGHT, ..)` below allocates the
+                // header row via an internal `ui.allocate_rect`, which
+                // (like every widget) leaves one `item_spacing.y` gap after
+                // it before the table body starts - so the body's actual
+                // height is `available_height - HEADER_HEIGHT -
+                // row_spacing`, not just `- HEADER_HEIGHT`. Omitting
+                // `row_spacing` here undercounted the header by that one
+                // gap, so `compute_page_rows` (and so the status line,
+                // pinned by the strip above to sit right below the table)
+                // ended up about `row_spacing` (3px) too low once the
+                // listing needed to scroll.
+                let table_body_height =
+                    (ui.available_height() - HEADER_HEIGHT - row_spacing).max(row_height);
+                page_rows = compute_page_rows(table_body_height, row_height, row_spacing);
 
-    let mut builder = TableBuilder::new(ui)
-        // Distinct per side, so the left and right panels' tables (and their
-        // internal `ScrollArea`, which derives its own id from the table's -
-        // see the `show` doc comment) never collide, even though both
-        // panels build the exact same widgets in the exact same order.
-        .id_salt(match side {
-            Side::Left => "panel_left_table",
-            Side::Right => "panel_right_table",
-        })
-        .striped(true)
-        // `Sense::CLICK` (unlike `Sense::click()`) doesn't add
-        // `Sense::FOCUSABLE`, so table rows never become egui focus-
-        // traversal targets for Tab/arrow keys.
-        .sense(egui::Sense::CLICK)
-        .vscroll(needs_scroll)
-        .column(Column::remainder().at_least(40.0).clip(true))
-        .column(Column::exact(ext_w))
-        .column(Column::exact(size_w))
-        .column(Column::exact(date_w))
-        .max_scroll_height(table_body_height)
-        .min_scrolled_height(row_height.min(table_body_height));
-    if !panel.entries.is_empty() && scroll_to_cursor {
-        // Keep the cursor row scrolled into view (F1.8), with the minimal
-        // scroll needed rather than forcing it to the center every frame -
-        // but only when the cursor/directory actually changed this frame,
-        // so a manual mouse-wheel scroll isn't undone next frame.
-        builder = builder.scroll_to_row(panel.cursor, None);
-    }
+                // Only reserve layout width for the scrollbar when the rows
+                // actually don't fit (F1.7: "if there is a scrollbar the
+                // column size should shift") - `TableBuilder::
+                // available_width` always subtracts the scrollbar width
+                // while `vscroll` is enabled, regardless of whether a
+                // scrollbar ends up being drawn.
+                let needs_scroll = needs_vscroll(
+                    panel.entries.len(),
+                    row_height,
+                    row_spacing,
+                    table_body_height,
+                );
 
-    let table = builder.header(HEADER_HEIGHT, |mut header| {
-        header.col(|ui| {
-            ui.strong("Name");
+                let mut builder = TableBuilder::new(ui)
+                    // Distinct per side, so the left and right panels'
+                    // tables (and their internal `ScrollArea`, which
+                    // derives its own id from the table's - see the `show`
+                    // doc comment) never collide, even though both panels
+                    // build the exact same widgets in the exact same order.
+                    .id_salt(match side {
+                        Side::Left => "panel_left_table",
+                        Side::Right => "panel_right_table",
+                    })
+                    .striped(true)
+                    // `Sense::CLICK` (unlike `Sense::click()`) doesn't add
+                    // `Sense::FOCUSABLE`, so table rows never become egui
+                    // focus-traversal targets for Tab/arrow keys.
+                    .sense(egui::Sense::CLICK)
+                    .vscroll(needs_scroll)
+                    .column(Column::remainder().at_least(40.0).clip(true))
+                    .column(Column::exact(ext_w))
+                    .column(Column::exact(size_w))
+                    .column(Column::exact(date_w))
+                    .max_scroll_height(table_body_height)
+                    .min_scrolled_height(row_height.min(table_body_height));
+                if !panel.entries.is_empty() && scroll_to_cursor {
+                    // Keep the cursor row scrolled into view (F1.8), with
+                    // the minimal scroll needed rather than forcing it to
+                    // the center every frame - but only when the cursor/
+                    // directory actually changed this frame, so a manual
+                    // mouse-wheel scroll isn't undone next frame.
+                    builder = builder.scroll_to_row(panel.cursor, None);
+                }
+
+                let table = builder.header(HEADER_HEIGHT, |mut header| {
+                    header.col(|ui| {
+                        ui.strong("Name");
+                    });
+                    header.col(|ui| {
+                        centered(ui, |ui| {
+                            ui.strong("Ext");
+                        })
+                    });
+                    header.col(|ui| {
+                        centered(ui, |ui| {
+                            ui.strong("Size");
+                        })
+                    });
+                    header.col(|ui| {
+                        centered(ui, |ui| {
+                            ui.strong("Date");
+                        })
+                    });
+                });
+
+                table.body(|body| {
+                    body.rows(row_height, panel.entries.len(), |mut row| {
+                        let idx = row.index();
+                        let Some(entry) = panel.entries.get(idx) else {
+                            return;
+                        };
+                        let marked = panel.is_marked(idx);
+                        row.set_selected(active && idx == panel.cursor);
+
+                        row.col(|ui| cell_label(ui, &row_name_text(entry), marked));
+                        row.col(|ui| centered(ui, |ui| cell_label(ui, entry.ext(), marked)));
+                        row.col(|ui| {
+                            centered(ui, |ui| cell_label(ui, &row_size_text(entry), marked))
+                        });
+                        row.col(|ui| {
+                            centered(ui, |ui| cell_label(ui, &row_date_text(entry), marked))
+                        });
+
+                        let resp = row.response();
+                        if let Some(outcome) =
+                            click_outcome(idx, resp.double_clicked(), resp.clicked(), ctrl_held)
+                        {
+                            click = Some(outcome);
+                        }
+                    });
+                });
+            });
+            strip.cell(|ui| {
+                // F1.14's status line, horizontally centered within the
+                // panel's width.
+                centered(ui, |ui| {
+                    ui.label(format_status(&panel.summary()));
+                });
+            });
         });
-        header.col(|ui| {
-            ui.strong("Ext");
-        });
-        header.col(|ui| {
-            ui.strong("Size");
-        });
-        header.col(|ui| {
-            ui.strong("Date");
-        });
-    });
-
-    table.body(|body| {
-        body.rows(row_height, panel.entries.len(), |mut row| {
-            let idx = row.index();
-            let Some(entry) = panel.entries.get(idx) else {
-                return;
-            };
-            let marked = panel.is_marked(idx);
-            row.set_selected(active && idx == panel.cursor);
-
-            row.col(|ui| cell_label(ui, &row_name_text(entry), marked));
-            row.col(|ui| cell_label(ui, entry.ext(), marked));
-            row.col(|ui| cell_label(ui, &row_size_text(entry), marked));
-            row.col(|ui| cell_label(ui, &row_date_text(entry), marked));
-
-            let resp = row.response();
-            if let Some(outcome) =
-                click_outcome(idx, resp.double_clicked(), resp.clicked(), ctrl_held)
-            {
-                click = Some(outcome);
-            }
-        });
-    });
-
-    ui.label(format_status(&panel.summary()));
 
     PanelOutput {
         page_rows,
         click,
         drive_selected,
     }
+}
+
+/// Runs `add_contents` in a `Ui` whose layout horizontally centers its
+/// children (F1.7's Ext/Size/Date column header and cell text, and F1.14's
+/// status line - everything except the Name column, which stays left-
+/// aligned since it holds file/directory names of varying length).
+/// `Layout::top_down(Align::Center)` only changes horizontal placement (the
+/// cross axis for a top-down layout); it does not otherwise affect a single
+/// line of text's vertical position within the row/cell height.
+fn centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.with_layout(Layout::top_down(Align::Center), add_contents);
 }
 
 /// Draws the path header line, highlighted with the accent colour when this
@@ -746,6 +814,67 @@ mod tests {
         );
     }
 
+    /// Regression test for the "missing center alignment on Ext/Size/Date
+    /// columns and status bar" bug fix: [`centered`] is the one helper every
+    /// one of those call sites routes through (header cells, row cells and
+    /// the status line - see the diff adding it), so a single direct,
+    /// pure-layout check of the helper itself, plus the code-reading audit
+    /// in the module's own tests confirming every one of those call sites
+    /// (and no others - Name deliberately stays left-aligned) wraps its
+    /// content in `centered`, covers this bug without needing to reach into
+    /// `TableBuilder`'s internal cell `Ui`s (which don't expose their
+    /// content's `Response` back out through `show`). Drives `centered`
+    /// through a real, headless `egui::Context` rather than asserting on
+    /// `Layout::top_down(Align::Center)` in isolation, so this fails if a
+    /// future egui upgrade changes what that layout actually does to a
+    /// child's horizontal placement.
+    #[test]
+    fn centered_centers_its_content_horizontally_within_the_given_width() {
+        let ctx = egui::Context::default();
+        let width: f32 = 200.0;
+
+        // Control: the same label, same width, but *not* routed through
+        // `centered` - i.e. `Ui`'s own default (left-aligned/top-down)
+        // layout, the behavior the bug report described.
+        let mut left_aligned_center_x: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
+                let area_left = ui.max_rect().left();
+                let resp = ui.label("Ext");
+                left_aligned_center_x = resp.rect.center().x - area_left;
+            });
+        });
+        output.textures_delta.clear();
+
+        // The same label and width, this time through `centered`.
+        let mut centered_center_x: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
+                let area_left = ui.max_rect().left();
+                centered(ui, |ui| {
+                    let resp = ui.label("Ext");
+                    centered_center_x = resp.rect.center().x - area_left;
+                });
+            });
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            (centered_center_x - width / 2.0).abs() < 5.0,
+            "a short label routed through `centered` in a {width}-wide area \
+             should land at roughly the horizontal center ({}), not {centered_center_x}",
+            width / 2.0
+        );
+        assert!(
+            centered_center_x - left_aligned_center_x > 20.0,
+            "`centered` should place its content meaningfully to the right \
+             of the same content's default left-aligned position \
+             (centered: {centered_center_x}, left-aligned: {left_aligned_center_x}) \
+             - otherwise this test can't actually tell `centered` apart from \
+             a no-op"
+        );
+    }
+
     /// Checks the actual boundary the `.truncate()` fix depends on: it must
     /// only ever *clip* a label that doesn't fit, not also shrink or alter
     /// one that already fits - which would be a regression for the (by far
@@ -825,5 +954,130 @@ mod tests {
              width overflowed instead of being clipped: \
              {boundary_result} > {boundary_width}"
         );
+    }
+
+    /// Regression test for the "status bar not pinned to bottom" bug fix:
+    /// drives the real `show` through a real, headless `egui::Context` with
+    /// a fixed, generous height and truly zero entries (`panel.entries`
+    /// cleared, rather than just the "only `..`" near-empty case - the
+    /// StripBuilder fix must hold even for a genuinely empty directory
+    /// listing, e.g. an empty removable drive), and checks that the `Ui`
+    /// `show` was given still ends up consumed to (approximately) its full
+    /// given height. Before the fix, the table and status line simply
+    /// stacked top-down, so with next to no rows the whole panel's content
+    /// (and so `ui.min_rect()`) would fall far short of the given height,
+    /// leaving the status line stranded right under the (nearly empty)
+    /// table instead of flush with the panel's bottom edge; this is what
+    /// the `StripBuilder::new(ui).size(Size::remainder())
+    /// .size(Size::exact(status_h))` strip in `show` fixes, since a strip
+    /// always claims its full given height regardless of how much its cells
+    /// actually use.
+    #[test]
+    fn show_fills_its_given_height_with_zero_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.entries.clear();
+        assert!(panel.entries.is_empty(), "sanity: truly zero entries");
+
+        let ctx = egui::Context::default();
+        let given_height: f32 = 500.0;
+        let mut consumed_height: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
+                let _ = show(ui, &panel, Side::Left, true, false);
+                consumed_height = ui.min_rect().height();
+            });
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            (consumed_height - given_height).abs() < 1.0,
+            "a panel with zero entries should still fill the entire height \
+             it was given (so its status line stays pinned to the bottom, \
+             not stranded right under an empty table): consumed \
+             {consumed_height} of {given_height}"
+        );
+    }
+
+    /// The same "always fills its given height" guarantee, this time at the
+    /// scroll-needed/not-needed boundary itself: exactly as many entries as
+    /// fit on one page (no scrollbar, `needs_vscroll` false) versus one more
+    /// than that (a scrollbar just barely becomes needed, `needs_vscroll`
+    /// true) - the two cases `needs_vscroll_exact_boundary_fits_without_
+    /// scrollbar` already covers numerically, but this drives the real
+    /// widget through both of them (rather than the pure formula in
+    /// isolation) to catch any regression specific to how `show` wires
+    /// `StripBuilder`/`TableBuilder` together at that boundary. The page
+    /// size used for the boundary is measured from a real first pass's
+    /// `PanelOutput::page_rows` (at the same height/row metrics `show`
+    /// itself computes), rather than a hard-coded row count, so this isn't
+    /// tied to the exact font metrics of whatever machine/egui version runs
+    /// it.
+    #[test]
+    fn show_fills_its_given_height_right_at_the_scroll_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..300 {
+            std::fs::write(dir.path().join(format!("f{i}.txt")), b"x").expect("write");
+        }
+        let given_height: f32 = 400.0;
+        let ctx = egui::Context::default();
+
+        // First pass, with far more entries than can possibly fit, just to
+        // measure how many rows actually fit per page at this height.
+        let page_rows = {
+            let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+            let mut page_rows = 0usize;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
+                    let out = show(ui, &panel, Side::Left, true, false);
+                    page_rows = out.page_rows;
+                });
+            });
+            output.textures_delta.clear();
+            page_rows
+        };
+        assert!(
+            (1..300).contains(&page_rows),
+            "sanity: {given_height} should fit some, but not all, of 300 rows \
+             (measured page_rows = {page_rows})"
+        );
+
+        // `page_rows` total entries (including the panel's own `..` row)
+        // exactly fill one page - `needs_vscroll` should be false.
+        let exact_fit_dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..page_rows.saturating_sub(1) {
+            std::fs::write(exact_fit_dir.path().join(format!("f{i}.txt")), b"x").expect("write");
+        }
+        let exact_fit_panel = PanelState::open(exact_fit_dir.path().to_path_buf()).expect("open");
+        assert_eq!(exact_fit_panel.entries.len(), page_rows);
+
+        // One more entry than that - just barely needs a scrollbar.
+        let overflow_dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..page_rows {
+            std::fs::write(overflow_dir.path().join(format!("f{i}.txt")), b"x").expect("write");
+        }
+        let overflow_panel = PanelState::open(overflow_dir.path().to_path_buf()).expect("open");
+        assert_eq!(overflow_panel.entries.len(), page_rows + 1);
+
+        for (label, panel) in [
+            ("exact fit (no scroll needed)", &exact_fit_panel),
+            ("one over (scroll just barely needed)", &overflow_panel),
+        ] {
+            let mut consumed_height: f32 = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
+                    let _ = show(ui, panel, Side::Left, true, false);
+                    consumed_height = ui.min_rect().height();
+                });
+            });
+            output.textures_delta.clear();
+
+            assert!(
+                (consumed_height - given_height).abs() < 1.0,
+                "{label}: a panel right at the scroll boundary should still \
+                 fill the entire height it was given: consumed \
+                 {consumed_height} of {given_height}"
+            );
+        }
     }
 }

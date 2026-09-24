@@ -117,9 +117,26 @@ fn show_mkdir(
     active_path: &std::path::Path,
     just_opened: bool,
 ) -> Option<DialogOutcome> {
+    mkdir_with_focus_snapshot(ctx, text, error, active_path, just_opened).0
+}
+
+/// Same as [`show_mkdir`], but also returns the field's build-time focus
+/// snapshot from [`text_input_modal_with_focus_snapshot`] - see that
+/// function's doc comment. `pub(crate)` only so `ui/mod.rs`'s
+/// `f7_mkdir_dialog_focuses_immediately_on_a_repeat_open` regression test
+/// can call it directly (mirroring `show_mkdir`'s own parameters exactly, so
+/// it builds the same widget tree `dialogs::show` would have); `show_mkdir`
+/// itself just discards the bool.
+pub(crate) fn mkdir_with_focus_snapshot(
+    ctx: &egui::Context,
+    text: &mut String,
+    error: Option<&str>,
+    active_path: &std::path::Path,
+    just_opened: bool,
+) -> (Option<DialogOutcome>, bool) {
     let ok_enabled = mkdir_ok_enabled(text);
     let prompt = format!("New directory in {}:", active_path.display());
-    text_input_modal(
+    text_input_modal_with_focus_snapshot(
         ctx,
         TextModalParams {
             id: egui::Id::new("mkdir_dialog"),
@@ -191,19 +208,78 @@ struct TextModalParams<'a> {
 /// On the frame `just_opened` is true, the field is focused and its whole
 /// contents are selected (F2.1/F3.1: "prefilled ... and all of it
 /// selected" / "fully selected and focused"), by requesting focus and
-/// writing a select-all `egui::text_edit::TextEditState` *before*
-/// `TextEdit::show` runs, so that same first frame already renders the
-/// field focused and selected rather than the default (unfocused, nothing
-/// selected) for one frame before catching up. This one function is what
-/// lets any future text-input dialog (F3.1/F4.1's `Dialog::Transfer`,
-/// T16/T18) reuse the same modal/field/error/select-all mechanics without
-/// rebuilding them.
+/// writing a select-all `egui::text_edit::TextEditState` **both before and
+/// after** `TextEdit::show` runs below.
+///
+/// A single request either only-before or only-after each covers one of two
+/// cases but regresses the other - this function does both so both are
+/// covered at once:
+///
+/// - **First-ever open** of a given dialog id: `egui` always shows a
+///   brand-new `egui::Area`/`egui::Modal` id's very first frame as a
+///   disabled, invisible "sizing pass" (see `egui::containers::area`'s
+///   `Prepared::sizing_pass`/`begin()` - `AreaState::load` finds nothing for
+///   this modal's id the first time it's ever shown, so `sizing_pass = true`
+///   and the content `Ui` is built with `enabled = false`), so egui can
+///   learn its size before ever showing/positioning it for real. If focus is
+///   requested *before* the field is built, `egui::Context::create_widget`
+///   (called by `TextEdit::show` while registering the field) sees
+///   `w.enabled == false` this frame and immediately surrenders whatever
+///   focus was just requested, as part of its normal "a disabled/
+///   non-interactive widget can't hold focus" bookkeeping - so a pre-build
+///   request alone never actually sticks on a first-ever open. The
+///   post-build request (via the returned `Response`, after
+///   `TextEdit::show` has already registered the field) sidesteps this:
+///   nothing else touches this field's focus for the rest of this pass, so
+///   it survives into the *next* frame - the first frame the modal is
+///   actually enabled and visible (egui requests a repaint to get past a
+///   sizing pass promptly, so this is imperceptible) - already focused.
+/// - **Repeat open** of a dialog id `egui` has already shown once before:
+///   its size is cached (`AreaState`), so this open's very first frame
+///   skips the sizing pass and is enabled/visible immediately - there is no
+///   second, "actually visible" frame for a post-build-only request to have
+///   already taken effect by; the field would render this one visible frame
+///   unfocused (and the selection unset), correcting itself only on frame 2.
+///   A pre-build request (issued before the field is built, while the frame
+///   is not disabled) sticks immediately and renders focused/selected from
+///   this first visible frame onward.
+///
+/// Both together mean: on a first-ever open, the pre-build request is
+/// surrendered as above but the post-build one still lands and survives to
+/// the next (first visible) frame; on a repeat open, the pre-build request
+/// sticks immediately and the post-build one re-confirms the same state a
+/// moment later - so every open of every dialog ends up focused and
+/// selected no later than its first actually-visible frame. This one
+/// function is what lets any future text-input dialog (F3.1/F4.1's
+/// `Dialog::Transfer`, T16/T18) reuse the same modal/field/error/select-all
+/// mechanics without rebuilding them.
 fn text_input_modal(
     ctx: &egui::Context,
     params: TextModalParams,
     text: &mut String,
     error: Option<&str>,
 ) -> Option<DialogOutcome> {
+    text_input_modal_with_focus_snapshot(ctx, params, text, error).0
+}
+
+/// Same as [`text_input_modal`], but also returns whether the field's own
+/// `Response` already reported `has_focus()` at the moment `TextEdit::show`
+/// built it - i.e. *before* the post-build `request_focus` call below runs.
+/// This is what the field's own rendering this frame (cursor/selection
+/// highlight) was actually based on, unlike `ctx.memory(|m|
+/// m.has_focus(field_id))` checked once the whole frame is done, which is
+/// `true` either way by then and so can't tell a fixed repeat-open apart
+/// from a regressed one. `pub(crate)` only so `ui/mod.rs`'s
+/// `f7_mkdir_dialog_focuses_immediately_on_a_repeat_open` regression test
+/// can assert against it (via [`mkdir_with_focus_snapshot`], which doesn't
+/// need to expose the private [`TextModalParams`] this function takes);
+/// `text_input_modal` itself just discards the bool.
+fn text_input_modal_with_focus_snapshot(
+    ctx: &egui::Context,
+    params: TextModalParams,
+    text: &mut String,
+    error: Option<&str>,
+) -> (Option<DialogOutcome>, bool) {
     let TextModalParams {
         id,
         title,
@@ -212,6 +288,15 @@ fn text_input_modal(
         just_opened,
     } = params;
     let mut outcome = None;
+    let mut focused_at_build = false;
+    let field_id = id.with("text_field");
+    if just_opened {
+        // See this function's doc comment for why this (also) happens
+        // *before* `TextEdit::show` builds the field, not only after -
+        // this is the repeat-open half of that fix.
+        ctx.memory_mut(|m| m.request_focus(field_id));
+        store_select_all(ctx, field_id, text);
+    }
     egui::Modal::new(id).show(ctx, |ui| {
         ui.set_min_width(320.0);
         ui.heading(title);
@@ -220,27 +305,15 @@ fn text_input_modal(
             ui.label(prompt);
         }
 
-        let field_id = id.with("text_field");
+        let response = egui::TextEdit::singleline(text).id(field_id).show(ui);
+        focused_at_build = response.response.has_focus();
         if just_opened {
-            // Set up focus and the select-all cursor range *before*
-            // `TextEdit::show` runs below, so the very first frame this
-            // dialog is open already renders the field focused with its
-            // contents selected - `TextEdit::show` reads both the focus
-            // request and the stored `TextEditState` (keyed by `field_id`,
-            // the same id passed to `.id()` below) while building that
-            // frame's output, so setting them afterwards (via the returned
-            // `TextEditOutput`) would only take effect starting the frame
-            // after this one.
-            ctx.memory_mut(|memory| memory.request_focus(field_id));
-            let mut state = egui::text_edit::TextEditState::load(ctx, field_id).unwrap_or_default();
-            let select_all = egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(text.chars().count()),
-            );
-            state.cursor.set_char_range(Some(select_all));
-            state.store(ctx, field_id);
+            // See this function's doc comment for why this (also) happens
+            // *after* `TextEdit::show` - this is the first-ever-open half
+            // of that fix.
+            response.response.request_focus();
+            store_select_all(ctx, field_id, text);
         }
-        egui::TextEdit::singleline(text).id(field_id).show(ui);
 
         if let Some(message) = error {
             ui.add_space(4.0);
@@ -260,7 +333,22 @@ fn text_input_modal(
             }
         });
     });
-    outcome
+    (outcome, focused_at_build)
+}
+
+/// Writes a select-all `egui::text_edit::TextEditState` for the field
+/// `field_id`, covering the whole of `text` (F2.1/F3.1: "fully selected").
+/// Shared by both the pre-build and post-build calls in
+/// [`text_input_modal`] (see its doc comment for why both exist) so the
+/// select-all range is only computed in one place.
+fn store_select_all(ctx: &egui::Context, field_id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, field_id).unwrap_or_default();
+    let select_all = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(0),
+        egui::text::CCursor::new(text.chars().count()),
+    );
+    state.cursor.set_char_range(Some(select_all));
+    state.store(ctx, field_id);
 }
 
 /// The F5 delete confirm dialog (T20): title "Delete", `message` (already
@@ -302,12 +390,25 @@ fn show_confirm_delete(
 /// `Dialog::ConfirmDelete`, T20).
 ///
 /// Yes is the default button (F5.1): on the frame `just_opened` is true, it
-/// is given keyboard focus (the same `request_focus`-before-the-widget-runs
-/// approach [`text_input_modal`] uses for its own field, so the very first
-/// frame already renders it focused, with a focus ring, instead of one
-/// unfocused frame first) and, on every frame this modal is shown, Tab is
-/// blocked from moving focus elsewhere (`egui::Context::begin_pass` decides
-/// whether Tab should move focus before this function ever runs, so, as in
+/// is given keyboard focus *both before and after* it is built - the same
+/// before-and-after `request_focus` approach [`text_input_modal`] uses for
+/// its own field (see that function's doc comment for the full explanation
+/// of why either one alone isn't enough). In short: a brand-new modal id's
+/// first-ever-open frame is an egui-internal disabled "sizing pass", and a
+/// `request_focus` issued *before* the widget registers itself is silently
+/// reverted by egui that same frame - so the post-build request (via Yes's
+/// own `Response`) is what makes a first-ever open end up focused, by the
+/// very next frame (the first one the modal is actually shown on), before
+/// the user can see it. But a *repeat* open of the same modal id skips that
+/// sizing pass (`egui` has already cached its size) and is visible
+/// immediately on this very frame - with only a post-build request, that
+/// first visible frame would render Yes unfocused, correcting itself only
+/// on the frame after. The pre-build request (via `ui.next_auto_id()`,
+/// peeking the id Yes's own `id = ui.next_auto_id()` will use, before it's
+/// built) covers exactly that case, since a frame that isn't disabled has
+/// nothing left to revert it. On every frame this modal is shown, Tab is blocked from
+/// moving focus elsewhere (`egui::Context::begin_pass` decides whether Tab
+/// should move focus before this function ever runs, so, as in
 /// `ui/mod.rs::handle_keyboard`, that pending move has to be explicitly
 /// cleared here rather than merely not acted on). This is what stops a user
 /// tabbing onto "No" and having Enter - which `ui/mod.rs::handle_keyboard`
@@ -320,6 +421,31 @@ pub fn confirm_modal(
     message: &str,
     just_opened: bool,
 ) -> Option<DialogOutcome> {
+    confirm_modal_with_yes_id(ctx, id, title, message, just_opened).0
+}
+
+/// Same as [`confirm_modal`], but also returns the Yes button's `egui::Id`
+/// (captured from its own `Response`, the same way `outcome` is already
+/// captured via a `let mut` set inside the modal's closure) and whether that
+/// `Response` already reported `has_focus()` at the moment it was built -
+/// i.e. *before* the post-build `request_focus` call below runs, which is
+/// what Yes's own rendering (its focus ring) this frame was actually based
+/// on, unlike `ctx.memory(|m| m.has_focus(yes_id))` checked once the whole
+/// frame is done (see [`text_input_modal_with_focus_snapshot`]'s doc comment
+/// for why that distinction matters for a repeat open specifically).
+/// `confirm_modal` itself just discards both; this is `pub(crate)` only so
+/// `ui/mod.rs`'s dialog focus regression tests can assert against them
+/// directly - `has_focus(yes_id)` so focus is checked against Yes
+/// specifically rather than merely "something is focused" (which would
+/// also, wrongly, pass if focus landed on No or Cancel by mistake), and the
+/// build-time snapshot for the repeat-open case.
+pub(crate) fn confirm_modal_with_yes_id(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    message: &str,
+    just_opened: bool,
+) -> (Option<DialogOutcome>, egui::Id, bool) {
     // Cancels whatever focus-move `begin_pass` decided from this frame's Tab
     // key event, before any of this modal's widgets are built below - see
     // this function's doc comment and `ui/mod.rs::handle_keyboard`'s own use
@@ -327,6 +453,8 @@ pub fn confirm_modal(
     ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
 
     let mut outcome = None;
+    let mut yes_id = id;
+    let mut focused_at_build = false;
     egui::Modal::new(id).show(ctx, |ui| {
         ui.set_min_width(320.0);
         ui.heading(title);
@@ -335,18 +463,26 @@ pub fn confirm_modal(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if just_opened {
-                // `Button` has no explicit `.id()` setter, but its id is
-                // always `ui.next_auto_id()` at the point it's added (see
-                // `egui`'s own `Button::atom_ui`) - deterministic here since
-                // Yes is always the first widget built in this `horizontal`,
-                // in the same order, every frame. Requesting focus for that
-                // id *before* the button is added, exactly as
-                // `text_input_modal` does for its field, makes this same
-                // first frame already render it focused.
-                let yes_id = ui.next_auto_id();
-                ctx.memory_mut(|memory| memory.request_focus(yes_id));
+                // See this function's doc comment for why this (also)
+                // happens *before* the button is built - this is the
+                // repeat-open half of that fix. `ui.next_auto_id()` only
+                // peeks the id the *next* widget built in this `Ui` will get
+                // (`egui::widgets::Button`'s own `id = ui.next_auto_id()`),
+                // without consuming it, so this is exactly the id "Yes"
+                // gets a few lines down.
+                let peeked_yes_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
             }
-            if ui.button("Yes").clicked() {
+            let yes_response = ui.button("Yes");
+            yes_id = yes_response.id;
+            focused_at_build = yes_response.has_focus();
+            if just_opened {
+                // See this function's doc comment for why this (also)
+                // happens *after* the button is built - this is the
+                // first-ever-open half of that fix.
+                yes_response.request_focus();
+            }
+            if yes_response.clicked() {
                 outcome = Some(DialogOutcome::Confirm);
             }
             if ui.button("No").clicked() {
@@ -357,5 +493,5 @@ pub fn confirm_modal(
             }
         });
     });
-    outcome
+    (outcome, yes_id, focused_at_build)
 }

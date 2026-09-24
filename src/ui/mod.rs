@@ -66,6 +66,14 @@ impl eframe::App for CommanderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        // Bugs 1/2 of the post-T20 bug-fix round: the app-wide
+        // `selectable_labels = false` style change (see `main.rs`'s
+        // `eframe::run_native` closure for why and where) is applied once,
+        // in `main.rs`, before `CommanderApp` is even constructed - not
+        // here, since by the time `CommanderApp::ui` first runs, eframe has
+        // already built the root `Ui` for frame 1, so applying it here would
+        // leave that very first frame with selectable labels still on.
+
         if self.startup_frames > 0 {
             self.startup_frames -= 1;
             ctx.request_repaint();
@@ -320,5 +328,555 @@ fn pressed_key(event: &egui::Event) -> Option<(egui::Key, egui::Modifiers)> {
             ..
         } => Some((*key, *modifiers)),
         _ => None,
+    }
+}
+
+/// Regression test for bugs 1/2 of the post-T20 bug-fix round: reproduces,
+/// with a real (headless) `egui::Context`, the exact mechanism described in
+/// `CommanderApp::style_initialized`'s doc comment - a click landing on a
+/// selectable `egui::Label`'s own text competes with, and can steal, a
+/// click meant for the `Sense::CLICK` region it's inside of (a stand-in for
+/// `ui/panel_view.rs`'s table row, which is built the same way: a
+/// `Sense::CLICK` region containing `Label`s) - confirming both that this
+/// is the real cause of "clicking row text doesn't register as a row
+/// click", and that disabling `selectable_labels` (this round's fix) makes
+/// the click land on the row again. Widget interaction is hit-tested using
+/// the *previous* pass's rects (see `egui::Context::read_response`'s own
+/// doc comment), so this drives two passes: one to lay out the row/label
+/// and learn their rects, and a second that delivers a synthetic
+/// press-and-release at the label's text and checks whether the row (not
+/// the label) reports the click.
+#[cfg(test)]
+mod row_click_through_label_tests {
+    use super::*;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// Builds a `Sense::CLICK` region (standing in for a table row) with a
+    /// text label inside it (standing in for a cell's `cell_label`), the
+    /// same nesting `ui/panel_view.rs::show`'s rows use. Returns the row's
+    /// own response plus the label's rect, so the caller can click
+    /// precisely on the label's text on the next pass.
+    fn build_row(ui: &mut egui::Ui) -> (egui::Response, egui::Rect) {
+        let mut label_rect = egui::Rect::NOTHING;
+        let row = ui
+            .scope_builder(egui::UiBuilder::new().sense(egui::Sense::CLICK), |ui| {
+                label_rect = ui.label("hello world").rect;
+            })
+            .response;
+        (row, label_rect)
+    }
+
+    /// Runs the two-pass click described in the module doc comment and
+    /// returns whether the *row* (the outer `Sense::CLICK` scope) reported
+    /// `clicked()` for a press-and-release landing on the label's text,
+    /// with `selectable` controlling `style.interaction.selectable_labels`
+    /// for both passes.
+    fn row_sees_click_through_its_label(selectable: bool) -> bool {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = selectable);
+
+        // Pass 1: pure layout, no pointer input yet - just to learn the
+        // label's rect.
+        let mut label_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(windowed_input(), |ui| {
+            let (_, rect) = build_row(ui);
+            label_rect = rect;
+        });
+        out.textures_delta.clear();
+        assert!(
+            label_rect.is_positive(),
+            "sanity: the label got a real rect"
+        );
+
+        // Pass 2: a synthetic click squarely on the label's text, checking
+        // the *row's* response, not the label's.
+        let mut row_clicked = false;
+        let mut out = ctx.run_ui(click_input(label_rect.center()), |ui| {
+            let (row, _) = build_row(ui);
+            row_clicked = row.clicked();
+        });
+        out.textures_delta.clear();
+        row_clicked
+    }
+
+    #[test]
+    fn selectable_label_text_can_steal_a_click_from_its_row() {
+        // This documents the actual, observed egui behavior bug 1 is about:
+        // with the default style (`selectable_labels: true`), a click that
+        // lands on a label's own text does *not* reliably register as a
+        // click on the row it's inside of, because the label's own
+        // click-and-drag sense (added for text selection) competes with the
+        // row's `Sense::CLICK` for the same pointer-down.
+        assert!(
+            !row_sees_click_through_its_label(true),
+            "a selectable label swallowing a click meant for its row is \
+             the bug being reproduced here - if this starts failing, egui's \
+             hit-testing behavior has changed and this whole regression \
+             test (and the bug 1/2 fix rationale) should be revisited"
+        );
+    }
+
+    #[test]
+    fn disabling_selectable_labels_lets_the_row_see_the_click() {
+        // The actual fix (`CommanderApp::style_initialized`): with
+        // `selectable_labels: false`, a `Label` only ever senses hover, so
+        // it can no longer compete with its row's `Sense::CLICK` - the same
+        // click now reaches the row.
+        assert!(
+            row_sees_click_through_its_label(false),
+            "disabling selectable_labels should let a click on a row's \
+             text register as a click on the row"
+        );
+    }
+
+    /// `main.rs` sets `selectable_labels = false` exactly once, on
+    /// `cc.egui_ctx` before `CommanderApp` is even constructed - not once
+    /// per frame inside `CommanderApp::ui`. This checks that a one-time
+    /// `all_styles_mut` call like that one actually stays in effect across
+    /// several later frames of ordinary widget-building (rather than, say,
+    /// some per-frame egui bookkeeping quietly reverting an interaction
+    /// style set outside of a frame), so a regression where the fix only
+    /// happens to hold for whichever single frame it was last checked on
+    /// would be caught here even though this crate has no way to unit-test
+    /// `main` itself.
+    #[test]
+    fn selectable_labels_false_set_once_stays_false_across_many_later_frames() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        for frame in 0..5 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| {
+                // Ordinary widget building each frame, like a real app
+                // would do - not just an idle frame - so this also covers
+                // "building widgets doesn't quietly reset interaction
+                // styles".
+                let _ = build_row(ui);
+            });
+            out.textures_delta.clear();
+
+            assert!(
+                !ctx.style_of(egui::Theme::Dark)
+                    .interaction
+                    .selectable_labels,
+                "selectable_labels should still be false on frame {frame}, \
+                 not just on the frame it was set on"
+            );
+            assert!(
+                !ctx.style_of(egui::Theme::Light)
+                    .interaction
+                    .selectable_labels,
+                "selectable_labels should still be false (light theme too) \
+                 on frame {frame}"
+            );
+        }
+    }
+}
+
+/// Regression tests for the F7/F5/F6 "focus + select all on open" bug
+/// (bug 5 of the post-T20 bug-fix round): drives `handle_keyboard` and
+/// `dialogs::show` (the real functions `CommanderApp::ui` calls, not a
+/// simplified stand-in) through a real, headless `egui::Context`, exactly
+/// the way `CommanderApp::ui` does frame by frame, including feeding it a
+/// real key-press event via `egui::Context::run_ui`'s `RawInput` (rather
+/// than calling `AppState::dispatch` directly) - that distinction matters
+/// here, because the bug only reproduces when `egui`'s own per-pass
+/// machinery runs (see the module doc comment on
+/// `ui::dialogs::text_input_modal` for the full root-cause explanation): a
+/// brand-new `egui::Modal`/`egui::Area` id's very first frame is rendered
+/// disabled (`egui`'s "sizing pass", used to measure a not-yet-shown
+/// window/modal's size before ever positioning it for real), and
+/// `egui::Context::create_widget` silently surrenders any focus requested
+/// on a disabled widget - so a naive `ctx.memory_mut(|m|
+/// m.request_focus(field_id))` issued *before* the field widget is built
+/// (as T10 originally did) never actually sticks, on exactly the one frame
+/// (`just_opened`) it was meant to take effect. This is invisible to a
+/// simpler test that only checks memory state right after calling
+/// `dialogs::show` once with `just_opened: true` and no surrounding
+/// `egui::Context::run_ui` pass, since the surrender only happens as part
+/// of `egui`'s real widget-registration bookkeeping.
+#[cfg(test)]
+mod dialog_focus_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog};
+    use crate::panel::PanelState;
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// F7 (a keyboard-triggered dialog open, computed directly in
+    /// `dispatch`, T11) must end up with its text field focused and fully
+    /// selected - not necessarily on the exact frame it opens (egui's
+    /// sizing-pass frame is disabled and invisible, so the user never sees
+    /// it), but by the very next frame, which is the first one the dialog
+    /// is actually shown on.
+    #[test]
+    fn f7_mkdir_dialog_ends_up_focused_and_selected_after_the_open_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-empty prefill (a real file under the cursor) makes the
+        // "fully selected" assertion meaningful - an empty field's
+        // selection range is trivially (0, 0) either way.
+        std::fs::write(dir.path().join("readme"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.move_cursor(1); // off `..`, onto `readme`, so F2.1's
+                                   // prefill rule actually fills the field with something to select.
+
+        let ctx = egui::Context::default();
+        let active_path = state.active_panel().path.clone();
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+
+        // Frame 0: idle, matching the app's normal startup frames - no
+        // dialog, nothing focused.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 1: F7 is pressed. `handle_keyboard` consumes it and
+        // dispatches `Command::MkDir`, which opens `Dialog::MkDir`
+        // *during* this same frame (`AppState::dispatch`, T11) - so this is
+        // also the frame `dialogs::show` is called with `just_opened:
+        // true`, exactly mirroring `ui/mod.rs`'s `dialog_was_open`
+        // bookkeeping (`state.dialog` was `None` going into this frame).
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F7));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+            }
+        });
+        out.textures_delta.clear();
+        assert!(state.dialog.is_some(), "F7 should have opened a dialog");
+
+        // Frame 2: the dialog is still open, but is no longer "just
+        // opened" (matching `ui/mod.rs`'s one-frame-back `dialog_was_open`
+        // tracking) - this is the first frame egui's sizing pass is done,
+        // so the dialog is actually enabled/visible for the first time.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+            }
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            ctx.memory(|m| m.has_focus(field_id)),
+            "the mkdir dialog's text field should be focused by the frame \
+             it first becomes visible"
+        );
+        let saved_state = egui::text_edit::TextEditState::load(&ctx, field_id)
+            .expect("the field's TextEditState should have been stored");
+        let selected_range = saved_state
+            .cursor
+            .char_range()
+            .expect("a selection range should be stored");
+        let expected_len = "readme".chars().count();
+        assert_eq!(
+            selected_range.as_sorted_char_range(),
+            egui::text::CharIndex(0)..egui::text::CharIndex(expected_len),
+            "the whole prefilled name should be selected"
+        );
+    }
+
+    /// Finding 2 of the post-approval fix-up round: a *repeat* open of the
+    /// same dialog id (unlike the first-ever-open case above) skips egui's
+    /// disabled sizing pass entirely, so its `just_opened: true` frame is
+    /// already enabled/visible - there is no later "first visible frame" to
+    /// wait for. `ui/dialogs.rs::text_input_modal` now requests focus (and
+    /// writes the select-all state) both before *and* after building the
+    /// field specifically so this frame already ends up focused, not just
+    /// the frame after. Reproduced by actually opening, closing and
+    /// reopening the mkdir dialog (rather than only ever opening it once,
+    /// as `f7_mkdir_dialog_ends_up_focused_and_selected_after_the_open_frame`
+    /// does), so `egui`'s `AreaState` for "mkdir_dialog" is genuinely
+    /// cached by the second open, the same way it would be after a real
+    /// user closes and reopens the dialog.
+    ///
+    /// Asserts against the field's build-time focus snapshot (via
+    /// `dialogs::mkdir_with_focus_snapshot`), not
+    /// `ctx.memory(|m| m.has_focus(field_id))` checked after the frame
+    /// completes: `TextEdit`'s post-build-only `request_focus` call still
+    /// makes memory report focused by the *end* of a repeat-open's first
+    /// frame either way (nothing un-focuses it afterwards), so that
+    /// end-of-frame check alone can't tell a fixed repeat-open apart from a
+    /// regressed one - only whether the field's own `Response` already saw
+    /// itself focused *while it was being built* (i.e. what its own
+    /// rendering that frame, like a cursor/selection highlight, was
+    /// actually based on) can.
+    #[test]
+    fn f7_mkdir_dialog_focuses_immediately_on_a_repeat_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readme"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.move_cursor(1); // off `..`, onto `readme`
+
+        let ctx = egui::Context::default();
+        let active_path = state.active_panel().path.clone();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // First open/close cycle: exists only to warm up "mkdir_dialog"'s
+        // cached `AreaState`, the same two frames
+        // `f7_mkdir_dialog_ends_up_focused_and_selected_after_the_open_frame`
+        // already covers on their own - nothing is asserted here.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F7));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+            }
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+            }
+        });
+        out.textures_delta.clear();
+        state.cancel_dialog();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Second open: "mkdir_dialog"'s size is already cached from above,
+        // so this `just_opened: true` frame skips the sizing pass and is
+        // enabled/visible immediately - the exact repeat-open scenario
+        // finding 2 is about.
+        let mut focused_at_build = false;
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F7));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(Dialog::MkDir { text, error }) = state.dialog.as_mut() {
+                let (_, focused) = dialogs::mkdir_with_focus_snapshot(
+                    &ctx,
+                    text,
+                    error.as_deref(),
+                    &active_path,
+                    true,
+                );
+                focused_at_build = focused;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(
+            state.dialog.is_some(),
+            "F7 should have reopened the mkdir dialog"
+        );
+
+        assert!(
+            focused_at_build,
+            "on a repeat open, the mkdir dialog's text field should already \
+             be focused on the very frame it opens - i.e. as of the moment \
+             it was built, not only by the time the frame ends (there's no \
+             sizing-pass frame to wait out this time)"
+        );
+    }
+
+    /// The same guarantee for F8/Delete's confirm dialog (T20): Yes must end
+    /// up keyboard-focused by the first frame the dialog is actually shown,
+    /// so Enter (which `ui/mod.rs::handle_keyboard` always maps to
+    /// "confirm" while a dialog is open) visibly does what the focus ring
+    /// shows, not just what the always-Enter-means-Yes structural rule
+    /// alone would already guarantee. Checks focus against Yes's *specific*
+    /// `egui::Id` (via `dialogs::confirm_modal_with_yes_id`, finding 4 of the
+    /// post-approval fix-up round), not merely `ctx.memory(|m|
+    /// m.focused()).is_some()` - the latter would still pass even if focus
+    /// had wrongly landed on No or Cancel instead.
+    #[test]
+    fn f8_delete_dialog_focuses_yes_after_the_open_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.move_cursor(1); // off `..`, onto `a.txt`
+
+        let ctx = egui::Context::default();
+        let active_path = state.active_panel().path.clone();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F8));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+            }
+        });
+        out.textures_delta.clear();
+        assert!(state.dialog.is_some(), "F8 should have opened a dialog");
+
+        let (yes_id, _) = confirm_delete_yes_focus(&ctx, &state, false);
+
+        assert!(
+            ctx.memory(|m| m.has_focus(yes_id)),
+            "the delete dialog's Yes button specifically should be focused \
+             by the frame it first becomes visible"
+        );
+    }
+
+    /// Finding 2's repeat-open scenario (see
+    /// `f7_mkdir_dialog_focuses_immediately_on_a_repeat_open`'s doc comment
+    /// for the full explanation), applied to `confirm_modal`/`ConfirmDelete`
+    /// as well: a repeat open of the same confirm dialog id skips egui's
+    /// sizing pass, so Yes must already be focused on the very
+    /// `just_opened: true` frame it reopens on, not one frame later.
+    #[test]
+    fn f8_delete_dialog_focuses_yes_immediately_on_a_repeat_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.move_cursor(1); // off `..`, onto `a.txt`
+
+        let ctx = egui::Context::default();
+        let active_path = state.active_panel().path.clone();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // First open/close cycle, only to warm up "confirm_delete_dialog"'s
+        // cached `AreaState` - nothing is asserted here.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F8));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+            }
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+            }
+        });
+        out.textures_delta.clear();
+        state.cancel_dialog();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Second open: "confirm_delete_dialog"'s size is already cached
+        // from above, so this `just_opened: true` frame skips the sizing
+        // pass and is enabled/visible immediately. The build-time focus
+        // snapshot has to be captured from *this exact* frame (via
+        // `confirm_modal_with_yes_id` in place of the generic
+        // `dialogs::show`) rather than a later, separate frame: by the next
+        // frame, memory would already report Yes as focused regardless of
+        // whether the pre-build request fix is present, since nothing
+        // un-focuses it in between - only this frame's own build-time state
+        // can tell a fixed repeat-open apart from a regressed one (see
+        // `confirm_delete_yes_focus`'s doc comment).
+        let mut focused_at_build = false;
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F8));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            if let Some(Dialog::ConfirmDelete { message, .. }) = state.dialog.as_ref() {
+                let (_, _, focused) = dialogs::confirm_modal_with_yes_id(
+                    &ctx,
+                    egui::Id::new("confirm_delete_dialog"),
+                    "Delete",
+                    message,
+                    true,
+                );
+                focused_at_build = focused;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(
+            state.dialog.is_some(),
+            "F8 should have reopened the delete confirm dialog"
+        );
+
+        assert!(
+            focused_at_build,
+            "on a repeat open, the delete dialog's Yes button should \
+             already be focused as of the moment it was built, not only by \
+             the time the frame ends"
+        );
+    }
+
+    /// Re-renders the currently-open `Dialog::ConfirmDelete` via
+    /// `dialogs::confirm_modal_with_yes_id` (rather than the generic
+    /// `dialogs::show`, which discards the id and the build-time focus
+    /// snapshot) to learn Yes's `egui::Id`, and whether Yes's own `Response`
+    /// already reported `has_focus()` at the moment it was built - see that
+    /// function's doc comment for why the latter matters specifically for
+    /// the repeat-open case (finding 2), on top of `egui::Id` specificity
+    /// (finding 4). Mirrors `ui/dialogs.rs::show_confirm_delete`'s own call
+    /// exactly (same dialog id, title and message), so this is the same
+    /// widget tree `dialogs::show` would have built.
+    fn confirm_delete_yes_focus(
+        ctx: &egui::Context,
+        state: &AppState,
+        just_opened: bool,
+    ) -> (egui::Id, bool) {
+        let Some(Dialog::ConfirmDelete { message, .. }) = state.dialog.as_ref() else {
+            panic!("expected an open Dialog::ConfirmDelete");
+        };
+        let mut result = None;
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            let (_, id, focused_at_build) = dialogs::confirm_modal_with_yes_id(
+                ctx,
+                egui::Id::new("confirm_delete_dialog"),
+                "Delete",
+                message,
+                just_opened,
+            );
+            result = Some((id, focused_at_build));
+        });
+        out.textures_delta.clear();
+        result.expect("confirm_modal_with_yes_id always returns an id")
     }
 }
