@@ -1,10 +1,12 @@
 //! Shared types for file-system-mutating operations (create/copy/move/
 //! delete): [`OpError`], [`OpKind`], [`Destination`], [`resolve_destination`]
 //! and [`validate`] (T13, F3.3/F3.4/F4.2). `scan` (T13, F3.7/Q12) builds the
-//! recursive copy/move plan on top of a resolved [`Destination`].
+//! recursive copy/move plan on top of a resolved [`Destination`]; `copy`
+//! (T14, F3.7-F3.10) executes it.
 
 use std::path::{Component, Path, PathBuf, Prefix};
 
+pub mod copy;
 pub mod mkdir;
 pub mod scan;
 
