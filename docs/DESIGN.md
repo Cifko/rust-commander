@@ -510,7 +510,7 @@ Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fm
 - [x] T17 (F4): `ops/mv.rs` executor: rename first, with a cross-device fallback to the copy executor and then source removal only after a full successful copy. Conflicts/cancel as F4.5. Tests in `tests/move.rs` for F4.3, F4.4 (via the forced-fallback switch), F4.6. Deps: T14.
 - [x] T18 (F4): Wire F6 -> `Dialog::Transfer{Move}` (F4.1 text/prefill) -> submit a move job. `tests/app.rs` cases for F4.1, F4.2, F4.7. Deps: T16, T17.
 - [x] T19 (F5): `ops/delete.rs`: `Trasher` trait, `SystemTrash` (trash crate), delete executor with per-item progress/errors/cancel. Tests with a fake trasher (F5.3, F5.4). Deps: T12.
-- [ ] T20 (F5): Wire F8/Delete -> `Dialog::ConfirmDelete` (F5.1 wording, Yes default) -> submit a delete job. `main.rs` passes `SystemTrash`. `tests/app.rs` cases for F5.1, F5.2, F5.5 using the fake trasher. Deps: T15, T19.
+- [x] T20 (F5): Wire F8/Delete -> `Dialog::ConfirmDelete` (F5.1 wording, Yes default) -> submit a delete job. `main.rs` passes `SystemTrash`. `tests/app.rs` cases for F5.1, F5.2, F5.5 using the fake trasher. Deps: T15, T19.
 
 ## 7. Open questions (resolved)
 
