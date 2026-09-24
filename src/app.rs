@@ -9,6 +9,8 @@
 //! exist; until then `Command::MkDir`/`Copy`/`Move`/`Delete` are no-op stubs
 //! in `dispatch`.
 
+use std::path::PathBuf;
+
 use crate::command::Command;
 use crate::panel::PanelState;
 
@@ -176,6 +178,29 @@ impl AppState {
         }
         self.click_row(side, row);
         if let Err(e) = self.active_panel_mut().enter() {
+            self.dialog = Some(Dialog::Error {
+                message: e.to_string(),
+            });
+        }
+    }
+
+    /// Drive-combo selection on `side`'s panel (F1.15, `ui/panel_view.rs`'s
+    /// `PanelOutput::drive_selected`): activates that panel (like a row
+    /// click, Q3) and navigates it to `root` via `PanelState::change_dir`,
+    /// the same method regular directory navigation (`enter`/`go_up`)
+    /// already uses. A failed navigation (for example, a removable drive
+    /// that was ejected between listing the combo and picking it) shows
+    /// `Dialog::Error`, consistent with how `dispatch`'s `Enter`/`GoUp` and
+    /// `double_click_row` already report F1.11 errors. Ignored while a
+    /// dialog is open, like all other mouse input (`click_row`,
+    /// `ctrl_click_row`, `double_click_row`).
+    pub fn select_drive(&mut self, side: Side, root: PathBuf) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.active = side;
+        let panel = self.panel_mut(side);
+        if let Err(e) = panel.change_dir(root) {
             self.dialog = Some(Dialog::Error {
                 message: e.to_string(),
             });

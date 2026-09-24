@@ -14,12 +14,14 @@
 //! matching the egui-free-where-possible approach already used in
 //! `panel.rs`/`app.rs`.
 
+use std::path::{Path, PathBuf};
+
 use egui::{Color32, FontId, RichText, TextStyle, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::Side;
 use crate::format::{format_date, format_size, format_status};
-use crate::fs::{Entry, EntryKind};
+use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
@@ -56,10 +58,15 @@ pub enum PanelClick {
 /// The result of one [`show`] call: the page size implied by the height
 /// actually available for rows this frame (used to keep
 /// `AppState::page_rows` in sync with the real window size for
-/// PageUp/PageDown, F1.8), and at most one click/double-click event.
+/// PageUp/PageDown, F1.8), at most one click/double-click event, and the
+/// drive root the user picked from the path header's drive combo (F1.15), if
+/// any - reported the same way as `click` rather than applied directly,
+/// since this module never mutates `PanelState`/`AppState` itself (see the
+/// module doc comment).
 pub struct PanelOutput {
     pub page_rows: usize,
     pub click: Option<PanelClick>,
+    pub drive_selected: Option<PathBuf>,
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -85,7 +92,7 @@ pub fn show(
     active: bool,
     scroll_to_cursor: bool,
 ) -> PanelOutput {
-    path_header(ui, panel, active);
+    let drive_selected = path_header(ui, panel, side, active);
 
     // Solid (not floating) scroll bars take real layout space, so the Name
     // column shrinks to make room for the scrollbar instead of content
@@ -193,23 +200,120 @@ pub fn show(
 
     ui.label(format_status(&panel.summary()));
 
-    PanelOutput { page_rows, click }
+    PanelOutput {
+        page_rows,
+        click,
+        drive_selected,
+    }
 }
 
 /// Draws the path header line, highlighted with the accent colour when this
-/// panel is active and muted otherwise (F1.9, section 5 "Colours").
-fn path_header(ui: &mut Ui, panel: &PanelState, active: bool) {
+/// panel is active and muted otherwise (F1.9, section 5 "Colours"), plus a
+/// drive-selector combo box (F1.15) showing the current drive letter next to
+/// the full path text. Returns the drive root the user picked this frame, if
+/// any; `ui/mod.rs` applies it by calling `AppState::select_drive`, the same
+/// "report, don't mutate" pattern `click_outcome` uses for row clicks. The
+/// combo's drive list ([`list_drives`], which probes every letter `A:` to
+/// `Z:` with `Path::exists` and can stall for seconds on a disconnected
+/// network drive, Q7) is computed once when the popup opens and cached in
+/// `ui`'s per-frame data store for as long as it stays open, rather than on
+/// every frame the popup is shown.
+fn path_header(ui: &mut Ui, panel: &PanelState, side: Side, active: bool) -> Option<PathBuf> {
     let color = if active {
         ui.visuals().selection.stroke.color
     } else {
         ui.visuals().weak_text_color()
     };
-    ui.label(
-        RichText::new(panel.path.display().to_string())
-            .color(color)
-            .strong(),
-    );
+    let current_drive = drive_root(&panel.path);
+    let mut drive_selected = None;
+    // Keys used to cache the drive list across frames while the combo popup
+    // stays open (see the comment where `drives` is computed below).
+    let (cache_key, was_open_key) = match side {
+        Side::Left => (
+            egui::Id::new("panel_left_drive_cache"),
+            egui::Id::new("panel_left_drive_was_open"),
+        ),
+        Side::Right => (
+            egui::Id::new("panel_right_drive_cache"),
+            egui::Id::new("panel_right_drive_was_open"),
+        ),
+    };
+    let was_open = ui
+        .data(|d| d.get_temp::<bool>(was_open_key))
+        .unwrap_or(false);
+    ui.horizontal(|ui| {
+        let response = egui::ComboBox::from_id_salt(match side {
+            Side::Left => "panel_left_drive_combo",
+            Side::Right => "panel_right_drive_combo",
+        })
+        .selected_text(drive_combo_label(current_drive.as_deref()))
+        .show_ui(ui, |ui| {
+            // Only re-probe every drive letter's `.exists()` (list_drives,
+            // which can stall on a disconnected network drive, Q7) on the
+            // frame the popup actually opens, not on every frame it merely
+            // stays open (which would otherwise re-run on every mouse
+            // movement over the popup).
+            let drives = if was_open {
+                ui.data(|d| d.get_temp::<Vec<PathBuf>>(cache_key))
+                    .unwrap_or_default()
+            } else {
+                let fresh = list_drives();
+                ui.data_mut(|d| d.insert_temp(cache_key, fresh.clone()));
+                fresh
+            };
+            for drive in drives {
+                let is_selected = current_drive.as_deref() == Some(drive.as_path());
+                let text = drive_combo_label(Some(&drive));
+                // Report the click whenever it would change the panel's
+                // folder, including a click on the panel's *current* drive
+                // (F1.15: "Choosing one moves that panel to the drive
+                // root"), which the old `!is_selected` guard wrongly
+                // dropped, e.g. clicking `C:` from `C:\Code\new-project`
+                // must still navigate to `C:\`.
+                if ui.selectable_label(is_selected, text).clicked() && panel.path != drive {
+                    drive_selected = Some(drive);
+                }
+            }
+        });
+        let is_open_now = response.inner.is_some();
+        ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
+        ui.label(
+            RichText::new(panel.path.display().to_string())
+                .color(color)
+                .strong(),
+        );
+    });
     ui.separator();
+    drive_selected
+}
+
+/// The drive root a path is on (e.g. `C:\` for `C:\Code\new-project`, or
+/// `\\server\share\` for a UNC path), used both to mark the current drive in
+/// the combo box and to compare against [`crate::fs::list_drives`]'s entries,
+/// which are built the same way (`fs/listing.rs::list_drives`).
+/// `Path::ancestors` walks from `path` up to its root inclusive (its very
+/// last ancestor is the root, e.g. `C:\`, for an absolute path, but the
+/// empty path `""` for a relative one, *not* `None` either way), so this
+/// filters for an ancestor that actually `has_root()`;
+/// `PanelState` never holds a relative path in practice, but a caller that
+/// somehow did would get `None` here rather than a nonsensical empty-string
+/// drive.
+pub fn drive_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .last()
+        .filter(|p| p.has_root())
+        .map(Path::to_path_buf)
+}
+
+/// The drive combo box's label for one drive root: just the letter and colon
+/// (`C:` for `C:\`), so it doesn't visually clash with the full path text
+/// shown right next to it. Falls back to `"?"` for the rare case of a
+/// relative current path ([`drive_root`] returning `None`).
+fn drive_combo_label(drive: Option<&Path>) -> String {
+    match drive.and_then(|d| d.to_str()) {
+        Some(text) => text.trim_end_matches(['\\', '/']).to_string(),
+        None => "?".to_string(),
+    }
 }
 
 /// Renders one cell's text, in red when the row is marked (F1.12, section 5
@@ -491,5 +595,37 @@ mod tests {
     fn click_outcome_no_interaction_is_none() {
         assert_eq!(click_outcome(3, false, false, false), None);
         assert_eq!(click_outcome(3, false, false, true), None);
+    }
+
+    #[test]
+    fn drive_root_examples() {
+        assert_eq!(
+            drive_root(Path::new(r"C:\Code\new-project")),
+            Some(PathBuf::from(r"C:\"))
+        );
+        assert_eq!(drive_root(Path::new(r"D:\")), Some(PathBuf::from(r"D:\")));
+    }
+
+    #[test]
+    fn drive_root_is_none_for_a_relative_path() {
+        // `Path::ancestors().last()` never returns `None` (a relative path's
+        // last ancestor is `Some("")`), so this must be reached through the
+        // `has_root()` filter, not a bare `None` from `.last()`.
+        assert_eq!(drive_root(Path::new(r"foo\bar")), None);
+        assert_eq!(drive_root(Path::new("relative")), None);
+    }
+
+    #[test]
+    fn drive_root_of_a_unc_path_is_the_share_root() {
+        assert_eq!(
+            drive_root(Path::new(r"\\server\share\x")),
+            Some(PathBuf::from(r"\\server\share\"))
+        );
+    }
+
+    #[test]
+    fn drive_combo_label_examples() {
+        assert_eq!(drive_combo_label(Some(Path::new(r"C:\"))), "C:");
+        assert_eq!(drive_combo_label(None), "?");
     }
 }

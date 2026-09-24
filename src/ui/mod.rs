@@ -3,6 +3,7 @@
 //! `impl eframe::App for CommanderApp`, which ties both to
 //! [`crate::app::AppState`] every frame (T7).
 
+pub mod dialogs;
 pub mod keys;
 pub mod panel_view;
 
@@ -132,6 +133,30 @@ impl eframe::App for CommanderApp {
 
         apply_click(&mut self.state, Side::Left, left_out.click);
         apply_click(&mut self.state, Side::Right, right_out.click);
+        if let Some(drive) = left_out.drive_selected {
+            self.state.select_drive(Side::Left, drive);
+        }
+        if let Some(drive) = right_out.drive_selected {
+            self.state.select_drive(Side::Right, drive);
+        }
+
+        // Rendered last, so the dialog paints on top of the panels above
+        // (`egui::Modal`'s foreground ordering already guarantees this
+        // regardless of call order, but keeping it last here matches the
+        // draw order visually too). Computed via `dialog.as_ref().and_then(..)`
+        // rather than a `while let`/`if let` that borrows `self.state.dialog`
+        // for the whole block, so the borrow ends before `confirm_dialog`/
+        // `cancel_dialog` need to mutate it below.
+        let dialog_outcome = self
+            .state
+            .dialog
+            .as_ref()
+            .and_then(|dialog| dialogs::show(&ctx, dialog));
+        match dialog_outcome {
+            Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
+            Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
+            None => {}
+        }
     }
 }
 
@@ -151,9 +176,9 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// section 5's "Keyboard" rule: while no dialog is open, the navigation/
 /// marking/operation keys are consumed and mapped to `Command`s, in the
 /// order the key presses occurred, *before* any widget is built. While a
-/// dialog is open, only Enter (OK/Yes) and Esc (Cancel) are consumed; there
-/// is no real dialog UI to build yet (that's T10/T11+), but the guard
-/// already has the right shape for when there is.
+/// dialog is open, only Enter (OK/Yes) and Esc (Cancel) are consumed here;
+/// the dialog's own widgets (`ui/dialogs.rs::show`) get the rest of this
+/// frame's input when they are built below.
 ///
 /// This walks `ctx`'s raw key events in order (rather than one
 /// `input.consume_key` call per key from a fixed list), removing only the

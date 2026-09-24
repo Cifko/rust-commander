@@ -581,6 +581,104 @@ fn mouse_methods_are_ignored_while_a_dialog_is_open() {
     assert!(!state.left.is_marked(1));
 }
 
+// ---- T8: drive combo (F1.15) ----
+
+#[test]
+fn select_drive_activates_the_panel_and_navigates_to_the_root() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left);
+    assert_ne!(
+        left_dir.path(),
+        right_dir.path(),
+        "the target must differ from the right panel's current path for this test to prove anything"
+    );
+    // Move the right panel's cursor off 0 before navigating, so that the
+    // "cursor resets to 0 on navigation" assertion below would actually fail
+    // if select_drive stopped resetting it.
+    state.right.cursor = 1;
+
+    let target = left_dir.path().to_path_buf();
+    state.select_drive(Side::Right, target.clone());
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "choosing a drive activates that panel"
+    );
+    assert_eq!(state.right.path, target);
+    assert_eq!(state.right.cursor, 0);
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn select_drive_does_not_touch_the_other_panel() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    assert_ne!(
+        left_dir.path(),
+        right_dir.path(),
+        "the target must differ from the right panel's current path for this test to prove anything"
+    );
+    let left_path_before = state.left.path.clone();
+    let left_cursor_before = state.left.cursor;
+    state.right.cursor = 1;
+
+    state.select_drive(Side::Right, left_dir.path().to_path_buf());
+
+    assert_eq!(state.right.path, left_dir.path());
+    assert_eq!(
+        state.right.cursor, 0,
+        "navigating the right panel resets its cursor"
+    );
+    assert_eq!(
+        state.left.path, left_path_before,
+        "selecting a drive on the other side must not touch this panel"
+    );
+    assert_eq!(state.left.cursor, left_cursor_before);
+}
+
+#[test]
+fn select_drive_with_a_nonexistent_root_leaves_the_panel_unchanged_and_shows_an_error() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+
+    let missing = path_before.join("this-does-not-exist-anywhere");
+    state.select_drive(Side::Left, missing);
+
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "a failed navigation must show an error dialog"
+    );
+    assert_eq!(
+        state.left.path, path_before,
+        "the panel must stay on its previous directory (F1.11)"
+    );
+    assert_eq!(state.left.cursor, cursor_before);
+}
+
+#[test]
+fn select_drive_is_a_noop_while_a_dialog_is_open() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let left_path_before = state.left.path.clone();
+    let right_path_before = state.right.path.clone();
+    let active_before = state.active;
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+
+    // Try to move the right panel to a different, perfectly valid directory
+    // (the left panel's), to make sure a leaking call would actually be
+    // observable.
+    state.select_drive(Side::Right, left_dir.path().to_path_buf());
+
+    assert_eq!(state.active, active_before);
+    assert_eq!(state.left.path, left_path_before);
+    assert_eq!(
+        state.right.path, right_path_before,
+        "select_drive must be ignored entirely while a dialog is open"
+    );
+}
+
 #[test]
 fn confirm_and_cancel_dialog_clear_it() {
     let (_left_dir, _right_dir, mut state) = two_panel_state();
