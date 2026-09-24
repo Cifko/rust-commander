@@ -8,6 +8,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command as ProcessCommand;
+use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, AppState, Dialog, Side,
@@ -276,25 +277,23 @@ fn toggle_mark_and_down_marks_then_moves_the_cursor() {
 }
 
 #[test]
-fn move_and_delete_commands_are_still_no_op_stubs() {
+fn delete_command_is_still_a_no_op_stub() {
     // `Command::MkDir` is wired up as of T11 (F2), `Command::Copy` as of T16
-    // (F3.1) - see their own test sections below for their behavior.
-    // `Move`/`Delete` remain no-op stubs (T18/T20). Moved off row 0 (`..`)
-    // first, so there's a real target (F1.13) and these commands are proven
-    // to still no-op even though one exists, not just because there was
-    // nothing to act on.
+    // (F3.1) and `Command::Move` as of T18 (F4.1) - see their own test
+    // sections below for their behavior. `Delete` remains a no-op stub
+    // (T20). Moved off row 0 (`..`) first, so there's a real target (F1.13)
+    // and this command is proven to still no-op even though one exists, not
+    // just because there was nothing to act on.
     let (_left_dir, _right_dir, mut state) = two_panel_state();
     state.dispatch(Command::CursorDown);
     let left_cursor = state.left.cursor;
     let right_cursor = state.right.cursor;
 
-    for cmd in [Command::Move, Command::Delete] {
-        state.dispatch(cmd);
-    }
+    state.dispatch(Command::Delete);
 
     assert_eq!(state.left.cursor, left_cursor);
     assert_eq!(state.right.cursor, right_cursor);
-    assert!(state.dialog.is_none(), "Move/Delete are still no-op stubs");
+    assert!(state.dialog.is_none(), "Delete is still a no-op stub");
 }
 
 #[test]
@@ -1752,5 +1751,641 @@ fn copy_confirm_with_the_right_panel_active_resolves_a_relative_target_against_t
         "confirming the valid relative target submits exactly one job"
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Copy);
+    assert_eq!(state.ops.queued[0].1.item_count, 2);
+}
+
+// ---- T18: F6 -> Dialog::Transfer{Move} wiring (F4.1, F4.2, F4.7) ----
+
+/// Polls `state.jobs` and applies every event via `state.on_job_events`
+/// until a finished-job summary shows up in `state.ops.finished`, or
+/// `timeout` elapses (in which case this panics with a clear message).
+/// `commander::jobs::JobQueue` runs the actual job on its own worker thread,
+/// so this is the real end-to-end path (F4.3-F4.7), not a stubbed-out run.
+fn wait_for_job_to_finish(state: &mut AppState, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        let events = state.jobs.poll();
+        let had_events = !events.is_empty();
+        state.on_job_events(events);
+        if state.ops.finished.is_some() {
+            return;
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for the job to finish"
+        );
+        if !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn move_command_with_no_target_is_a_noop() {
+    // F1.13/F4.1: cursor starts on row 0 (`..`, since these are non-root
+    // temp directories) with nothing marked, so there is no target and F6
+    // does nothing at all.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.left.entries[state.left.cursor].name, "..");
+
+    state.dispatch(Command::Move);
+
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn move_command_on_an_empty_panel_is_a_noop() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.entries.clear();
+    state.left.cursor = 0;
+
+    state.dispatch(Command::Move);
+
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn move_command_prefills_a_single_file_target_with_the_other_panels_path_and_the_file_name() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+
+    let expected_text = right_dir
+        .path()
+        .join("a.txt")
+        .to_string_lossy()
+        .into_owned();
+    match &state.dialog {
+        Some(Dialog::Transfer {
+            kind,
+            sources,
+            text,
+            error,
+        }) => {
+            assert_eq!(*kind, OpKind::Move);
+            assert_eq!(sources, &vec![state.left.path.join("a.txt")]);
+            assert_eq!(
+                text, &expected_text,
+                "F4.1's prefill rule is identical to F3.1's"
+            );
+            assert!(error.is_none());
+            assert_eq!(
+                transfer_prompt(*kind, sources),
+                "Rename/Move \"a.txt\" to",
+                "F4.1: one item -> `Rename/Move \"<name>\" to`"
+            );
+            assert_eq!(transfer_title(*kind), "Move");
+            assert!(transfer_ok_enabled(text), "a real path is a usable target");
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+#[test]
+fn move_command_prefills_a_single_directory_target_with_the_other_panels_path_and_a_trailing_backslash(
+) {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("subdir")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "subdir")
+        .expect("subdir listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+
+    let mut expected_text = right_dir.path().to_string_lossy().into_owned();
+    if !expected_text.ends_with('\\') {
+        expected_text.push('\\');
+    }
+    match &state.dialog {
+        Some(Dialog::Transfer {
+            kind,
+            sources,
+            text,
+            error,
+        }) => {
+            assert_eq!(*kind, OpKind::Move);
+            assert_eq!(sources, &vec![left_dir.path().join("subdir")]);
+            assert_eq!(
+                text, &expected_text,
+                "a single directory target does not get its name appended, unlike a single file"
+            );
+            assert!(error.is_none());
+            assert_eq!(
+                transfer_prompt(*kind, sources),
+                "Rename/Move \"subdir\" to",
+                "F4.1's one-item wording applies to a single directory too"
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+#[test]
+fn move_command_prefills_several_marked_items_with_the_other_panels_path_and_a_trailing_backslash()
+{
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let a_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+
+    state.dispatch(Command::Move);
+
+    let mut expected_text = right_dir.path().to_string_lossy().into_owned();
+    if !expected_text.ends_with('\\') {
+        expected_text.push('\\');
+    }
+    match &state.dialog {
+        Some(Dialog::Transfer {
+            kind,
+            sources,
+            text,
+            error,
+        }) => {
+            assert_eq!(*kind, OpKind::Move);
+            let mut expected_sources =
+                vec![left_dir.path().join("a.txt"), left_dir.path().join("b.txt")];
+            let mut actual_sources = sources.clone();
+            expected_sources.sort();
+            actual_sources.sort();
+            assert_eq!(actual_sources, expected_sources);
+            assert_eq!(
+                text, &expected_text,
+                "several marked items are prefilled the same as a single directory"
+            );
+            assert!(error.is_none());
+            assert_eq!(
+                transfer_prompt(*kind, sources),
+                "Move 2 item(s) to",
+                "F4.1: several items -> `Move <N> item(s) to`"
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+#[test]
+fn move_dialog_cancel_creates_nothing() {
+    // F4.2: Esc or Cancel closes the dialog without changes.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Move);
+    assert!(state.dialog.is_some());
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(
+        left_dir.path().join("a.txt").exists(),
+        "cancelling must leave the source untouched"
+    );
+    assert!(
+        !right_dir.path().join("a.txt").exists(),
+        "cancelling must not move anything"
+    );
+    assert!(
+        state.ops.queued.is_empty(),
+        "cancelling must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+}
+
+#[test]
+fn move_confirm_with_a_valid_target_closes_the_dialog_and_submits_a_move_job() {
+    // F4.1/F4.7-adjacent: a target that resolves and validates closes the
+    // dialog and hands the operation to `AppState::submit_job` at once, with
+    // `OpKind::Move` (not `OpKind::Copy`) recorded so `ui/ops_strip.rs` shows
+    // "Moving"/"Move N item(s)" (T15's `JobMeta`) - `ops.queued` already
+    // reflects this synchronously, before the worker thread has even had a
+    // chance to pick it up.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Move);
+    let expected_source = left_dir.path().join("a.txt");
+    match &state.dialog {
+        Some(Dialog::Transfer { sources, text, .. }) => {
+            assert_eq!(sources, &vec![expected_source.clone()]);
+            assert!(
+                text.starts_with(&right_dir.path().to_string_lossy().into_owned()),
+                "sanity: prefill targets the other panel"
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none(), "a valid target closes the dialog");
+    assert_eq!(
+        state.ops.queued.len(),
+        1,
+        "confirming a valid Move target submits exactly one job"
+    );
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
+    assert_eq!(state.ops.queued[0].1.item_count, 1);
+}
+
+#[test]
+fn move_confirm_onto_itself_keeps_the_dialog_open_with_move_wording_and_submits_no_job() {
+    // F4.2: rejected with an error message before any work starts, and the
+    // dialog stays open, using "move" wording (not "copy"'s). Puts the right
+    // panel on the exact same directory as the (active) left panel, so
+    // F4.1's single-file prefill (`<other path>\<file name>`) resolves right
+    // back onto the source file's own current path.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.right =
+        PanelState::open(left_dir.path().to_path_buf()).expect("open right on left's path");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+    assert!(state.dialog.is_some());
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(
+                text,
+                &left_dir.path().join("a.txt").to_string_lossy().into_owned(),
+                "the user's typed/prefilled text is kept as-is"
+            );
+            assert_eq!(error.as_deref(), Some("Cannot move a file onto itself"));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(
+        state.ops.queued.is_empty(),
+        "an invalid target must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+    assert!(
+        left_dir.path().join("a.txt").exists(),
+        "nothing must have been touched"
+    );
+}
+
+#[test]
+fn move_confirm_onto_its_own_path_via_rename_is_rejected() {
+    // F4.2: "Moving an item onto its own path is rejected with `Cannot move
+    // a file onto itself`" - here the target field is edited to the exact
+    // same path the source already has (a no-op rename attempt through the
+    // target field, resolving via `Destination::As` rather than
+    // `IntoDir`, unlike the test above). This is already covered at the
+    // `ops::validate` unit-test level (T13:
+    // `move_onto_own_path_via_rename_is_rejected`); this confirms the
+    // `AppState`-level wiring surfaces the same rejection rather than
+    // silently no-op-succeeding.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+    assert!(state.dialog.is_some());
+
+    let same_path = left_dir.path().join("a.txt").to_string_lossy().into_owned();
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = same_path.clone();
+    }
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, &same_path);
+            assert_eq!(error.as_deref(), Some("Cannot move a file onto itself"));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(
+        state.ops.queued.is_empty(),
+        "an invalid target must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+    assert!(
+        left_dir.path().join("a.txt").exists(),
+        "nothing must have been touched"
+    );
+}
+
+#[test]
+fn move_confirm_with_missing_target_directory_for_several_sources_keeps_the_dialog_open_with_an_error(
+) {
+    // F4.2 (shared with F3.3): "`T` does not exist and there are several
+    // sources -> `Target directory does not exist`", rejected before any
+    // work starts, with the dialog staying open.
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    let a_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+
+    state.dispatch(Command::Move);
+    assert!(state.dialog.is_some());
+
+    let missing_target = right_dir
+        .path()
+        .join("does-not-exist")
+        .to_string_lossy()
+        .into_owned();
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = missing_target;
+    }
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer { error, .. }) => {
+            assert_eq!(error.as_deref(), Some("Target directory does not exist"));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(
+        state.ops.queued.is_empty(),
+        "an invalid target must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+    assert!(
+        !right_dir.path().join("does-not-exist").exists(),
+        "nothing must be created before the error is shown"
+    );
+}
+
+#[test]
+fn move_confirm_a_directory_into_its_own_subdirectory_keeps_the_dialog_open_with_an_error() {
+    // F4.2: "Moving a directory into itself is rejected", using
+    // "Cannot move a directory into itself" (not copy's wording). Marks
+    // `dir1` (which contains `dir1\sub`) as the sole source and targets
+    // `dir1\sub` directly, so `resolve_destination` resolves it as an
+    // existing directory (`IntoDir`) before `validate` rejects it.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let dir1 = left_dir.path().join("dir1");
+    let sub = dir1.join("sub");
+    std::fs::create_dir_all(&sub).expect("mkdir -p dir1/sub");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "dir1")
+        .expect("dir1 listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+    assert!(state.dialog.is_some());
+
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = sub.to_string_lossy().into_owned();
+    }
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, &sub.to_string_lossy().into_owned());
+            assert_eq!(
+                error.as_deref(),
+                Some("Cannot move a directory into itself")
+            );
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(
+        state.ops.queued.is_empty(),
+        "an invalid target must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+}
+
+#[test]
+fn move_confirm_with_a_valid_target_actually_moves_the_file_and_both_panels_refresh() {
+    // F4.7: after the job, both panels refresh - the moved item vanishes
+    // from the source panel and appears in the destination panel. Runs the
+    // real `commander::jobs::JobQueue` worker thread end to end (via
+    // `ops::mv::move_job`, T17's real function - not the test-only
+    // `move_job_with_fallback_forced`), rather than stubbing the job out, so
+    // this also confirms `Command::Move`/`confirm_dialog` are wired to a
+    // function that actually moves bytes, not just that they submit
+    // *something*.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Move);
+    match &state.dialog {
+        Some(Dialog::Transfer { kind, .. }) => assert_eq!(*kind, OpKind::Move),
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("a.txt").exists(),
+        "F4.7: the moved item vanishes from the source panel"
+    );
+    assert!(
+        right_dir.path().join("a.txt").exists(),
+        "F4.7: the moved item appears in the destination panel"
+    );
+    assert!(
+        state.left.entries.iter().all(|e| e.name != "a.txt"),
+        "F1.16/F4.7: the source (left) panel refreshes and no longer lists a.txt"
+    );
+    assert!(
+        state.right.entries.iter().any(|e| e.name == "a.txt"),
+        "F1.16/F4.7: the destination (right) panel refreshes and now lists a.txt"
+    );
+    assert!(
+        state.ops.running.is_none(),
+        "the job must have finished, not still be running"
+    );
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(
+        finished.kind,
+        OpKind::Move,
+        "the strip's finished summary carries OpKind::Move, not Copy, for \"Moving\"/\"Move \
+         finished\" wording"
+    );
+    assert!(
+        finished.outcome.errors.is_empty(),
+        "a clean move must report no errors: {:?}",
+        finished.outcome.errors
+    );
+    assert!(
+        finished
+            .outcome
+            .completed
+            .contains(&left_dir.path().join("a.txt")),
+        "the source path is recorded as completed"
+    );
+}
+
+#[test]
+fn move_confirm_does_nothing_while_the_target_text_is_empty_or_blank() {
+    // F4.2 (shared with F2.4/F3.4's "OK disabled"/no-op rule): confirming
+    // with a blank target must not submit a job or close the dialog. Mirrors
+    // `copy_confirm_does_nothing_while_the_target_text_is_empty_or_blank`
+    // above but through `Command::Move`/`OpKind::Move`, since
+    // `confirm_dialog`'s `transfer_ok_enabled` early-return runs before the
+    // `kind` match and a regression there could in principle affect one
+    // `OpKind` and not the other.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Move);
+
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = "   ".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_some(),
+        "an empty/whitespace-only target leaves OK/Enter a no-op, mirroring F2.4"
+    );
+    assert!(state.ops.queued.is_empty());
+}
+
+#[test]
+fn move_confirm_with_the_right_panel_active_resolves_a_relative_target_against_the_right_panels_path(
+) {
+    // F4.2 (shared with F3.3's "made absolute relative to the active panel
+    // path"): mirrors
+    // `copy_confirm_with_the_right_panel_active_resolves_a_relative_target_against_the_right_panels_path`
+    // above but for `Command::Move`, so a regression that always resolved
+    // the target against the left panel's path (instead of the *active*
+    // one) would not slip past just because every other Move test above
+    // leaves the left panel active.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(right_dir.path().join("sub")).expect("mkdir right/sub");
+    assert!(
+        !left_dir.path().join("sub").exists(),
+        "sanity: `sub` must not exist under the left (inactive) panel's path"
+    );
+    state.active = Side::Right;
+    let x_idx = state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "x.txt")
+        .expect("x.txt listed");
+    let y_idx = state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "y.txt")
+        .expect("y.txt listed");
+    state.right.toggle_mark_at(x_idx);
+    state.right.toggle_mark_at(y_idx);
+
+    state.dispatch(Command::Move);
+    match &state.dialog {
+        Some(Dialog::Transfer { kind, sources, .. }) => {
+            assert_eq!(*kind, OpKind::Move);
+            let mut expected_sources = vec![
+                right_dir.path().join("x.txt"),
+                right_dir.path().join("y.txt"),
+            ];
+            let mut actual_sources = sources.clone();
+            expected_sources.sort();
+            actual_sources.sort();
+            assert_eq!(
+                actual_sources, expected_sources,
+                "sanity: sources come from the active (right) panel"
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = "sub\\".to_string();
+    }
+
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_none(),
+        "a relative target resolved against the active (right) panel's path is valid, \
+         so the dialog closes with no error"
+    );
+    assert_eq!(
+        state.ops.queued.len(),
+        1,
+        "confirming the valid relative target submits exactly one job"
+    );
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
     assert_eq!(state.ops.queued[0].1.item_count, 2);
 }

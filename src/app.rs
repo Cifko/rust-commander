@@ -5,10 +5,10 @@
 //!
 //! This module intentionally has no `egui` dependency, so it can be
 //! unit-tested without a window (DESIGN.md section 5, T6). `Command::MkDir`
-//! is wired to `Dialog::MkDir` (T11, F2) and `Command::Copy` is wired to
-//! `Dialog::Transfer` (T16, F3.1-F3.4). `Dialog::ConfirmDelete` is added in
-//! a later task (T20); `Command::Move`/`Command::Delete` are still no-op
-//! stubs in `dispatch`.
+//! is wired to `Dialog::MkDir` (T11, F2), and `Command::Copy`/`Command::Move`
+//! are both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2).
+//! `Dialog::ConfirmDelete` is added in a later task (T20); `Command::Delete`
+//! is still a no-op stub in `dispatch`.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use crate::fs::EntryKind;
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::ops::copy::copy_job;
 use crate::ops::mkdir::create_directory;
+use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
 
@@ -313,9 +314,28 @@ impl AppState {
                     });
                 }
             }
-            // Wired up in later tasks: Move/T18, Delete/T20. No-op stubs
-            // here per the T6 task description.
-            Command::Move | Command::Delete => {}
+            // F4.1: opens the same `Dialog::Transfer` machinery as
+            // `Command::Copy` above (F1.13's "F6 with no target does
+            // nothing"; the same `transfer_prefill` rule per F4.1's "prefilled
+            // the same way as F3.1") - only `kind` differs, which
+            // `confirm_dialog` uses to submit a move job instead of a copy
+            // job.
+            Command::Move => {
+                let sources = self.active_panel().targets();
+                if !sources.is_empty() {
+                    let other_path = self.inactive_panel().path.clone();
+                    let text = transfer_prefill(&other_path, &sources);
+                    self.dialog = Some(Dialog::Transfer {
+                        kind: OpKind::Move,
+                        sources,
+                        text,
+                        error: None,
+                    });
+                }
+            }
+            // Wired up in a later task: Delete/T20. A no-op stub here per the
+            // T6 task description.
+            Command::Delete => {}
         }
     }
 
@@ -453,15 +473,16 @@ impl AppState {
                     }
                 }
             }
-            // F3.3/F3.4/F3.5: resolves the current target text against
-            // `sources`, then validates the result before any work starts.
-            // Either failure sets `error` and leaves the dialog open with
-            // whatever the user typed (same "stay open" pattern as
-            // `Dialog::MkDir` above) rather than closing it - re-read
-            // DESIGN.md F3.4's "the dialog stays open". Success closes the
-            // dialog and hands the resolved `Destination` straight to
-            // `submit_job`/`copy_job` (T14/T15): the job then runs entirely
-            // on the worker thread, never blocking this call.
+            // F3.3/F3.4/F3.5 (shared with F4.2 for moves): resolves the
+            // current target text against `sources`, then validates the
+            // result before any work starts. Either failure sets `error` and
+            // leaves the dialog open with whatever the user typed (same
+            // "stay open" pattern as `Dialog::MkDir` above) rather than
+            // closing it - re-read DESIGN.md F3.4's "the dialog stays open".
+            // Success closes the dialog and hands the resolved `Destination`
+            // to `submit_job` via `copy_job` or `move_job` depending on
+            // `kind` (T14/T15/T17/T18): the job then runs entirely on the
+            // worker thread, never blocking this call.
             Some(Dialog::Transfer {
                 kind,
                 sources,
@@ -482,12 +503,10 @@ impl AppState {
                         let item_count = sources.len();
                         let run = match kind {
                             OpKind::Copy => copy_job(sources, dest),
-                            // Not reachable yet: `dispatch` only ever builds
-                            // `Dialog::Transfer` with `OpKind::Copy` until
-                            // T18 wires `Command::Move` up the same way.
-                            OpKind::Move => unreachable!(
-                                "Dialog::Transfer is only built with OpKind::Copy until T18"
-                            ),
+                            // T18/F4.7: `ops::mv::move_job`, not the
+                            // test-only `move_job_with_fallback_forced` -
+                            // this is the real UI wiring.
+                            OpKind::Move => move_job(sources, dest),
                             OpKind::Delete => {
                                 unreachable!("Dialog::Transfer is never built with OpKind::Delete")
                             }
