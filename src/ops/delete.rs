@@ -51,6 +51,7 @@
 //! extends this" follow-up that doc predicted, explaining why it turned out
 //! not to be necessary.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use crate::jobs::{JobContext, JobOutcome, JobRun, Progress};
@@ -89,8 +90,27 @@ pub trait Trasher: Send + 'static {
 pub struct SystemTrash;
 
 impl Trasher for SystemTrash {
+    /// Delegates to `trash::delete`, wrapped in `catch_unwind` (T20's review
+    /// hardening): the `trash` crate's Windows backend is known to `.unwrap()`
+    /// a `CoCreateInstance()` result internally, which can in principle panic
+    /// (e.g. COM not initialized on this thread, or some other unexpected
+    /// shell-API failure). Without this, that panic would propagate out of
+    /// `execute_delete`'s per-item loop, straight through `delete_job`'s
+    /// `JobRun` closure, to `jobs::run_job`'s own `catch_unwind` - which
+    /// would turn the *whole job* into one generic "internal error: job
+    /// panicked" `JobOutcome`, losing F5.4's per-item error granularity (the
+    /// other, unrelated items in the same delete would wrongly show as
+    /// failed/incomplete too, even though only one item's `trash()` call
+    /// actually misbehaved). Catching it here instead keeps the panic scoped
+    /// to the one item that caused it, exactly like a normal `Err` return.
     fn trash(&self, path: &Path) -> Result<(), String> {
-        trash::delete(path).map_err(|e| e.to_string())
+        match panic::catch_unwind(AssertUnwindSafe(|| trash::delete(path))) {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "internal error: recycling \"{}\" panicked",
+                path.display()
+            )),
+        }
     }
 }
 

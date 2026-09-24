@@ -24,9 +24,8 @@
 //! error line, and OK/Cancel - F2.1/F2.4/F2.6, and F3.1/F4.1's
 //! `Dialog::Transfer`) and [`confirm_modal`] (a titled Yes/No/Cancel modal -
 //! F5.1's `Dialog::ConfirmDelete`, T20). `Dialog::MkDir` (T11) and
-//! `Dialog::Transfer` (T16) are both wired to the former; `confirm_modal`
-//! has no caller yet (`ConfirmDelete` doesn't exist until T20) but is `pub`
-//! and kept here so T20 doesn't have to rebuild the same modal shape.
+//! `Dialog::Transfer` (T16) are both wired to the former; `Dialog::ConfirmDelete`
+//! (T20) is wired to the latter.
 
 use std::path::PathBuf;
 
@@ -80,6 +79,7 @@ pub fn show(
             text,
             error,
         } => show_transfer(ctx, *kind, sources, text, error.as_deref(), just_opened),
+        Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
     }
 }
 
@@ -263,20 +263,69 @@ fn text_input_modal(
     outcome
 }
 
+/// The F5 delete confirm dialog (T20): title "Delete", `message` (already
+/// computed once by `AppState::dispatch`'s `Command::Delete` arm from the
+/// cursor/marked entry's `EntryKind` - see `Dialog::ConfirmDelete`'s doc
+/// comment - never recomputed from the filesystem here), and
+/// [`confirm_modal`]'s Yes/No/Cancel buttons - Yes submits the delete job
+/// (`AppState::confirm_dialog`'s `Dialog::ConfirmDelete` arm), No/Cancel/Esc
+/// close the dialog with nothing deleted (F5.2, via
+/// `AppState::cancel_dialog`, which `ui/mod.rs` calls for any
+/// [`DialogOutcome::Cancel`], the same as every other dialog). Yes being the
+/// default button with Enter = Yes (F5.1) is enforced two ways: structurally,
+/// `ui/mod.rs::handle_keyboard` consumes Enter for *any* open dialog and
+/// calls `AppState::confirm_dialog` directly, without reading which widget
+/// has egui focus; and visually/functionally, [`confirm_modal`] focuses Yes
+/// the frame this dialog opens and keeps Tab from moving focus off it for as
+/// long as it stays open, so a user can never Tab onto "No" and have Enter
+/// still mean "Yes" behind their back.
+fn show_confirm_delete(
+    ctx: &egui::Context,
+    message: &str,
+    just_opened: bool,
+) -> Option<DialogOutcome> {
+    confirm_modal(
+        ctx,
+        egui::Id::new("confirm_delete_dialog"),
+        "Delete",
+        message,
+        just_opened,
+    )
+}
+
 /// A reusable Yes/No/Cancel confirmation modal: `title`, a `message`, and
 /// three buttons - Yes reports [`DialogOutcome::Confirm`], No and Cancel
 /// both report [`DialogOutcome::Cancel`] (Q10: "No and Cancel act the
 /// same"; `AppState::cancel_dialog` is where that equivalence is actually
 /// decided, this function just doesn't give the caller a way to tell them
-/// apart). F5.1's title/message rules and F5.2's Esc/No/Cancel handling are
-/// `Dialog::ConfirmDelete`'s job (T20); this function only builds the modal
-/// shape so T20 doesn't have to.
+/// apart). Used by [`show_confirm_delete`] above (F5.1's
+/// `Dialog::ConfirmDelete`, T20).
+///
+/// Yes is the default button (F5.1): on the frame `just_opened` is true, it
+/// is given keyboard focus (the same `request_focus`-before-the-widget-runs
+/// approach [`text_input_modal`] uses for its own field, so the very first
+/// frame already renders it focused, with a focus ring, instead of one
+/// unfocused frame first) and, on every frame this modal is shown, Tab is
+/// blocked from moving focus elsewhere (`egui::Context::begin_pass` decides
+/// whether Tab should move focus before this function ever runs, so, as in
+/// `ui/mod.rs::handle_keyboard`, that pending move has to be explicitly
+/// cleared here rather than merely not acted on). This is what stops a user
+/// tabbing onto "No" and having Enter - which `ui/mod.rs::handle_keyboard`
+/// always maps to "confirm" - proceed with the delete anyway: focus simply
+/// never leaves Yes while this dialog is open.
 pub fn confirm_modal(
     ctx: &egui::Context,
     id: egui::Id,
     title: &str,
     message: &str,
+    just_opened: bool,
 ) -> Option<DialogOutcome> {
+    // Cancels whatever focus-move `begin_pass` decided from this frame's Tab
+    // key event, before any of this modal's widgets are built below - see
+    // this function's doc comment and `ui/mod.rs::handle_keyboard`'s own use
+    // of the same call for the panels.
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+
     let mut outcome = None;
     egui::Modal::new(id).show(ctx, |ui| {
         ui.set_min_width(320.0);
@@ -285,6 +334,18 @@ pub fn confirm_modal(
         ui.label(message);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
+            if just_opened {
+                // `Button` has no explicit `.id()` setter, but its id is
+                // always `ui.next_auto_id()` at the point it's added (see
+                // `egui`'s own `Button::atom_ui`) - deterministic here since
+                // Yes is always the first widget built in this `horizontal`,
+                // in the same order, every frame. Requesting focus for that
+                // id *before* the button is added, exactly as
+                // `text_input_modal` does for its field, makes this same
+                // first frame already render it focused.
+                let yes_id = ui.next_auto_id();
+                ctx.memory_mut(|memory| memory.request_focus(yes_id));
+            }
             if ui.button("Yes").clicked() {
                 outcome = Some(DialogOutcome::Confirm);
             }

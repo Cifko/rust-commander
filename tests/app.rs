@@ -5,15 +5,18 @@
 
 use std::fs::File;
 #[cfg(windows)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::Command as ProcessCommand;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, AppState, Dialog, Side,
 };
 use commander::command::Command;
+use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 
@@ -276,25 +279,9 @@ fn toggle_mark_and_down_marks_then_moves_the_cursor() {
     );
 }
 
-#[test]
-fn delete_command_is_still_a_no_op_stub() {
-    // `Command::MkDir` is wired up as of T11 (F2), `Command::Copy` as of T16
-    // (F3.1) and `Command::Move` as of T18 (F4.1) - see their own test
-    // sections below for their behavior. `Delete` remains a no-op stub
-    // (T20). Moved off row 0 (`..`) first, so there's a real target (F1.13)
-    // and this command is proven to still no-op even though one exists, not
-    // just because there was nothing to act on.
-    let (_left_dir, _right_dir, mut state) = two_panel_state();
-    state.dispatch(Command::CursorDown);
-    let left_cursor = state.left.cursor;
-    let right_cursor = state.right.cursor;
-
-    state.dispatch(Command::Delete);
-
-    assert_eq!(state.left.cursor, left_cursor);
-    assert_eq!(state.right.cursor, right_cursor);
-    assert!(state.dialog.is_none(), "Delete is still a no-op stub");
-}
+// `Command::MkDir` is wired up as of T11 (F2), `Command::Copy` as of T16
+// (F3.1), `Command::Move` as of T18 (F4.1) and `Command::Delete` as of T20
+// (F5.1) - see their own test sections for their behavior.
 
 #[test]
 fn dispatch_is_ignored_while_a_dialog_is_open() {
@@ -2388,4 +2375,510 @@ fn move_confirm_with_the_right_panel_active_resolves_a_relative_target_against_t
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
     assert_eq!(state.ops.queued[0].1.item_count, 2);
+}
+
+// ---- T20: F8/Delete -> Dialog::ConfirmDelete wiring (F5.1, F5.2, F5.5) ----
+
+/// A [`Trasher`] used only by this file's F5 tests: records every path
+/// passed to `trash()` (in a shared `Arc<Mutex<Vec<PathBuf>>>>`, so the test
+/// can read them back after `delete_job` - which takes ownership of the
+/// `Box<dyn Trasher>` - has run on the worker thread) and then genuinely
+/// removes it from disk (a file via `remove_file`, a directory recursively
+/// via `remove_dir_all`), so a panel's real `refresh()` afterwards actually
+/// reflects the deletion (F5.5) - all without ever touching the real Windows
+/// Recycle Bin, per DESIGN.md's "Delete" rule ("Tests must never send
+/// anything to the real Recycle Bin"). `commander::ops::delete::SystemTrash`
+/// is never named anywhere in this file for that same reason.
+///
+/// This mirrors `tests/delete.rs`'s own `FakeTrasher`, but that one lives in
+/// a separate integration-test binary (`tests/*.rs` files don't share code
+/// with each other without a `tests/support/mod.rs`-style helper module,
+/// which doesn't exist here), and only records paths - it never touches the
+/// filesystem, since T19's tests only need to prove `trash()` was called
+/// correctly, not that a panel listing changed. A local, lighter copy here
+/// (that *does* touch a real tempdir, since that's exactly what this file's
+/// F5.5 test needs to prove) is the cleanest fit for this file's existing
+/// "drive `AppState` against real tempfile directories" style, rather than
+/// reaching for a shared test-support crate for one small struct.
+struct FakeTrasher {
+    calls: FakeTrasherCalls,
+    /// Paths this fake should fail for instead of actually removing (F5.4,
+    /// used by [`fake_trasher_factory_failing_for`] below) - mirrors
+    /// `tests/delete.rs`'s own `FakeTrasher::fail_for` field, kept empty
+    /// (never failing) by [`fake_trasher_factory`] so every existing test
+    /// using that factory is unaffected.
+    fail_for: Vec<PathBuf>,
+}
+
+impl Trasher for FakeTrasher {
+    fn trash(&self, path: &std::path::Path) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(path.to_path_buf());
+        if self.fail_for.contains(&path.to_path_buf()) {
+            // F5.4: a per-item failure leaves the item on disk, exactly like
+            // a real locked-file `trash()` failure would.
+            return Err(format!("simulated failure for {}", path.display()));
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+        } else {
+            std::fs::remove_file(path).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The paths [`FakeTrasher`] has recorded so far, shared between the
+/// `state.trasher_factory` closure [`fake_trasher_factory`] builds (which
+/// clones this into each `FakeTrasher` it constructs) and the test that
+/// reads it back afterwards.
+type FakeTrasherCalls = Arc<Mutex<Vec<PathBuf>>>;
+
+/// Builds a `state.trasher_factory`-compatible closure backed by
+/// [`FakeTrasher`], plus a shared handle to read back every path it was
+/// asked to trash - the one thing each test actually needs to plug in and
+/// then assert against, without repeating `FakeTrasher`'s own construction
+/// at every call site.
+fn fake_trasher_factory() -> (FakeTrasherCalls, Box<dyn Fn() -> Box<dyn Trasher>>) {
+    fake_trasher_factory_failing_for(Vec::new())
+}
+
+/// Like [`fake_trasher_factory`], but the resulting [`FakeTrasher`] fails
+/// (per F5.4, leaving the item on disk) for every path in `fail_for`
+/// instead of removing it - used to prove that a real submitted delete job,
+/// wired all the way through `AppState::confirm_dialog` (T20), still
+/// finishes with the other items deleted and the failure recorded (F5.4
+/// exercised through the same path as F5.5, not just at T19's lower
+/// `ops::delete` level, which `tests/delete.rs` already covers).
+fn fake_trasher_factory_failing_for(
+    fail_for: Vec<PathBuf>,
+) -> (FakeTrasherCalls, Box<dyn Fn() -> Box<dyn Trasher>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_for_factory = calls.clone();
+    let factory: Box<dyn Fn() -> Box<dyn Trasher>> = Box::new(move || {
+        Box::new(FakeTrasher {
+            calls: calls_for_factory.clone(),
+            fail_for: fail_for.clone(),
+        }) as Box<dyn Trasher>
+    });
+    (calls, factory)
+}
+
+#[test]
+fn delete_command_with_no_target_is_a_noop() {
+    // F1.13/F5.1: cursor starts on row 0 (`..`), so there is no target and
+    // F8/Delete does nothing at all.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.left.entries[state.left.cursor].name, "..");
+
+    state.dispatch(Command::Delete);
+
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn delete_command_on_an_empty_panel_is_a_noop() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.entries.clear();
+    state.left.cursor = 0;
+
+    state.dispatch(Command::Delete);
+
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn delete_command_opens_confirm_dialog_with_the_right_sources_and_wording_for_a_single_file() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Delete);
+
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete { sources, message }) => {
+            assert_eq!(sources, &vec![left_dir.path().join("a.txt")]);
+            assert_eq!(
+                message,
+                "Do you really want to move the selected file a.txt to the recycle bin?"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+}
+
+#[test]
+fn delete_command_opens_confirm_dialog_with_directory_wording_for_a_single_directory() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("subdir")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "subdir")
+        .expect("subdir listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Delete);
+
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete { sources, message }) => {
+            assert_eq!(sources, &vec![left_dir.path().join("subdir")]);
+            assert_eq!(
+                message,
+                "Do you really want to move the selected directory subdir to the recycle bin?"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+}
+
+#[test]
+fn delete_command_opens_confirm_dialog_with_several_items_wording_for_marked_items() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let a_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+
+    state.dispatch(Command::Delete);
+
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete { sources, message }) => {
+            let mut expected = vec![left_dir.path().join("a.txt"), left_dir.path().join("b.txt")];
+            let mut actual = sources.clone();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                message,
+                "Do you really want to move the 2 selected items to the recycle bin?"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+}
+
+#[test]
+fn delete_dialog_cancel_or_esc_closes_without_deleting_anything() {
+    // F5.2: No, Cancel or Esc closes the dialog and nothing is deleted -
+    // `ui/dialogs.rs`'s `confirm_modal` already maps both No and Cancel to
+    // `DialogOutcome::Cancel` (Q10: "No and Cancel act the same"), and
+    // `ui/mod.rs` maps Esc to the same `AppState::cancel_dialog()` call this
+    // test drives directly, so one call covers all three.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let (calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Delete);
+    assert!(state.dialog.is_some());
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(
+        left_dir.path().join("a.txt").exists(),
+        "cancelling must not delete anything"
+    );
+    assert!(
+        state.ops.queued.is_empty(),
+        "cancelling must not submit a job"
+    );
+    assert!(state.ops.running.is_none());
+    assert!(
+        calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+        "the trasher must never have been called"
+    );
+}
+
+#[test]
+fn delete_confirm_with_a_single_file_deletes_it_and_both_panels_refresh() {
+    // F5.5: after the job, both panels refresh; the deleted item is gone
+    // from the source panel's listing. Runs the real
+    // `commander::jobs::JobQueue` worker thread end to end (via
+    // `ops::delete::delete_job`, T19's real function), through the fake
+    // trasher injected via `state.trasher_factory` - never the real Recycle
+    // Bin.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let (calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Delete);
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete { .. }) => {}
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+
+    // Written after the panels were listed, so only a real refresh (F5.5)
+    // picks it up - proves *both* panels actually refresh, not just that the
+    // deleted item vanishes from the left one.
+    std::fs::write(right_dir.path().join("new.txt"), b"z").expect("write new.txt");
+
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Delete);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("a.txt").exists(),
+        "F5.5/F5.3: the item is genuinely gone from disk"
+    );
+    assert!(
+        state.left.entries.iter().all(|e| e.name != "a.txt"),
+        "F1.16/F5.5: the source panel refreshes and no longer lists a.txt"
+    );
+    assert!(
+        state.right.entries.iter().any(|e| e.name == "new.txt"),
+        "F5.5: the other panel also refreshes"
+    );
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(finished.kind, OpKind::Delete);
+    assert!(
+        finished.outcome.errors.is_empty(),
+        "a clean delete must report no errors: {:?}",
+        finished.outcome.errors
+    );
+    assert!(finished
+        .outcome
+        .completed
+        .contains(&left_dir.path().join("a.txt")));
+    assert_eq!(
+        *calls.lock().unwrap_or_else(|p| p.into_inner()),
+        vec![left_dir.path().join("a.txt")],
+        "the fake trasher must have been called with exactly this source"
+    );
+}
+
+#[test]
+fn delete_confirm_with_a_directory_recursively_deletes_it_via_one_trasher_call() {
+    // F5.3: "Each target (a file, or a directory with all its contents) goes
+    // to the Windows Recycle Bin" - via a single `Trasher::trash` call for
+    // the directory itself (T19), which this fake simulates with
+    // `remove_dir_all`.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("subdir")).expect("mkdir");
+    std::fs::write(left_dir.path().join("subdir").join("inside.txt"), b"x")
+        .expect("write inside.txt");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "subdir")
+        .expect("subdir listed");
+    state.left.cursor = idx;
+
+    let (calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+
+    state.dispatch(Command::Delete);
+    state.confirm_dialog();
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("subdir").exists(),
+        "the directory and its contents are gone"
+    );
+    assert!(state.left.entries.iter().all(|e| e.name != "subdir"));
+    assert_eq!(
+        *calls.lock().unwrap_or_else(|p| p.into_inner()),
+        vec![left_dir.path().join("subdir")],
+        "exactly one trasher call for the directory itself, not its contents"
+    );
+}
+
+#[test]
+fn delete_confirm_with_one_item_failing_still_deletes_the_others_and_records_the_failure() {
+    // F5.4 exercised through the same T20 wiring F5.5 uses (not just at
+    // T19's lower `ops::delete` level, which `tests/delete.rs` already
+    // covers on its own): a delete job submitted via
+    // `AppState::confirm_dialog` where one of several marked items' `trash()`
+    // call fails must still finish, with the other items actually deleted
+    // and both panels refreshed to match, and the failure recorded in
+    // `state.ops.finished`.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let a_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    let c_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "c.txt")
+        .expect("c.txt listed");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(c_idx);
+
+    let (calls, factory) = fake_trasher_factory_failing_for(vec![left_dir.path().join("b.txt")]);
+    state.trasher_factory = factory;
+
+    state.dispatch(Command::Delete);
+    assert!(state.dialog.is_some());
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("a.txt").exists(),
+        "a.txt must still be deleted despite b.txt's failure"
+    );
+    assert!(
+        !left_dir.path().join("c.txt").exists(),
+        "c.txt must still be deleted despite b.txt's failure"
+    );
+    assert!(
+        left_dir.path().join("b.txt").exists(),
+        "b.txt's trash() call failed, so it must remain on disk"
+    );
+
+    // F5.5: the panel refreshes to match - the two deleted items are gone
+    // from the listing, but the one that failed is still there.
+    assert!(state.left.entries.iter().all(|e| e.name != "a.txt"));
+    assert!(state.left.entries.iter().all(|e| e.name != "c.txt"));
+    assert!(state.left.entries.iter().any(|e| e.name == "b.txt"));
+
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(finished.kind, OpKind::Delete);
+    assert!(!finished.outcome.cancelled);
+    let mut completed = finished.outcome.completed.clone();
+    completed.sort();
+    assert_eq!(
+        completed,
+        vec![left_dir.path().join("a.txt"), left_dir.path().join("c.txt")],
+        "F5.4: the other items still complete despite one failing"
+    );
+    assert_eq!(
+        finished.outcome.errors.len(),
+        1,
+        "exactly one per-item failure must be recorded: {:?}",
+        finished.outcome.errors
+    );
+    let (err_path, err_message) = &finished.outcome.errors[0];
+    assert_eq!(err_path, &left_dir.path().join("b.txt"));
+    assert!(
+        err_message.contains("b.txt"),
+        "the per-item error should be reported like F3.10, i.e. identify the \
+         failing item: {err_message:?}"
+    );
+
+    let mut recorded = calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        vec![
+            left_dir.path().join("a.txt"),
+            left_dir.path().join("b.txt"),
+            left_dir.path().join("c.txt"),
+        ],
+        "every marked item, including the one that fails, is still attempted"
+    );
+}
+
+#[test]
+fn delete_confirm_with_the_default_trasher_factory_records_a_per_item_refusal_error() {
+    // The reviewed safety fix (`AppState::new`'s `trasher_factory` defaults
+    // to `NoTrasher`, never `SystemTrash`): this proves that refusal isn't
+    // just a property of the bare factory function in isolation (see
+    // `default_trasher_factory_refuses_instead_of_using_system_trash` in
+    // `src/app.rs`'s own unit tests), but that a real delete job submitted
+    // through `AppState::confirm_dialog` - without overriding
+    // `state.trasher_factory` with a fake, exactly what a test author who
+    // forgot to do so would end up with - fails loudly with a per-item
+    // `JobOutcome` error instead of silently touching the real Recycle Bin,
+    // and leaves the file on disk.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Delete);
+    assert!(state.dialog.is_some());
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        left_dir.path().join("a.txt").exists(),
+        "the default trasher_factory must refuse, never actually deleting anything"
+    );
+    assert!(
+        state.left.entries.iter().any(|e| e.name == "a.txt"),
+        "a.txt must still be listed after the refused job's F5.5 refresh"
+    );
+
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded even though every item failed");
+    assert_eq!(finished.kind, OpKind::Delete);
+    assert!(!finished.outcome.cancelled);
+    assert!(
+        finished.outcome.completed.is_empty(),
+        "nothing should have completed: {:?}",
+        finished.outcome.completed
+    );
+    assert_eq!(finished.outcome.errors.len(), 1);
+    let (err_path, err_message) = &finished.outcome.errors[0];
+    assert_eq!(err_path, &left_dir.path().join("a.txt"));
+    assert_eq!(
+        err_message, "no trasher configured",
+        "must surface NoTrasher's own refusal message as the per-item error"
+    );
 }

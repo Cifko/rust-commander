@@ -5,10 +5,9 @@
 //!
 //! This module intentionally has no `egui` dependency, so it can be
 //! unit-tested without a window (DESIGN.md section 5, T6). `Command::MkDir`
-//! is wired to `Dialog::MkDir` (T11, F2), and `Command::Copy`/`Command::Move`
-//! are both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2).
-//! `Dialog::ConfirmDelete` is added in a later task (T20); `Command::Delete`
-//! is still a no-op stub in `dispatch`.
+//! is wired to `Dialog::MkDir` (T11, F2), `Command::Copy`/`Command::Move` are
+//! both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2), and
+//! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +16,7 @@ use crate::command::Command;
 use crate::fs::EntryKind;
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::ops::copy::copy_job;
+use crate::ops::delete::{delete_job, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, OpKind};
@@ -30,8 +30,7 @@ pub enum Side {
     Right,
 }
 
-/// A modal, in-app dialog. `ConfirmDelete` (F5) is added in a later task
-/// (T20).
+/// A modal, in-app dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     MkDir {
@@ -50,6 +49,24 @@ pub enum Dialog {
         sources: Vec<PathBuf>,
         text: String,
         error: Option<String>,
+    },
+    /// F5.1's Yes/No/Cancel delete confirmation (T20): `sources` are the
+    /// operation's targets (F1.13), fixed for the life of the dialog and
+    /// used, on confirm, as `delete_job`'s sources. `message` is
+    /// [`confirm_delete_message`]'s already-computed wording (F5.1's file/
+    /// directory/several text), decided once by `AppState::dispatch`'s
+    /// `Command::Delete` arm from the cursor/marked entry's already-known
+    /// `EntryKind` - not recomputed every frame from the filesystem by
+    /// `ui/dialogs.rs`, so a slow path can't stall the dialog's repaint and
+    /// the wording can't flip mid-dialog if something changes on disk while
+    /// it's open. Unlike `Dialog::Transfer`, there is no editable field and
+    /// no error state - a delete's only failure mode (a per-item Recycle Bin
+    /// error, F5.4) happens after the dialog has already closed, inside the
+    /// job itself, and is reported through the operations strip like any
+    /// other job error, not by keeping this dialog open.
+    ConfirmDelete {
+        sources: Vec<PathBuf>,
+        message: String,
     },
     Error {
         message: String,
@@ -168,6 +185,43 @@ pub struct AppState {
     pub jobs: JobQueue,
     pub ops: OpsStripState,
     pub page_rows: usize,
+    /// Builds a fresh `Box<dyn Trasher>` for each delete job (`delete_job`
+    /// consumes ownership of one, so a factory - not a single stored value -
+    /// is what lets more than one delete job ever be submitted). Defaults to
+    /// [`NoTrasher`] (a zero-sized, stateless unit struct whose `trash()`
+    /// always returns `Err`) in both [`AppState::new`]/
+    /// [`AppState::new_with_repaint`] - **not** `SystemTrash`, per DESIGN.md's
+    /// "Delete" rule ("`SystemTrash` is only used by `main.rs`" and "Tests
+    /// must never send anything to the real Recycle Bin"). `main.rs` is the
+    /// one place that overwrites this field with the real `SystemTrash`
+    /// after construction. This makes the safety property hold even if a
+    /// future test forgets to override the field before confirming a
+    /// `Dialog::ConfirmDelete`: the delete job it submits would still run,
+    /// but every item in it would fail with `NoTrasher`'s error (a loud,
+    /// visible per-item job error), never touch the real Recycle Bin. Tests
+    /// that actually want F5's delete to succeed (T20's own `tests/app.rs`
+    /// cases) overwrite this field directly with a fake trasher before
+    /// dispatching `Command::Delete`, the same way other tests set
+    /// `state.dialog` directly.
+    pub trasher_factory: Box<dyn Fn() -> Box<dyn Trasher>>,
+}
+
+/// The safe default `Trasher` behind `AppState::trasher_factory` (see that
+/// field's doc comment): a zero-sized, stateless unit struct whose `trash()`
+/// always refuses. Unlike `ops::delete::SystemTrash`, this never touches the
+/// filesystem or the real Recycle Bin, so a delete job submitted against a
+/// forgotten-to-override `trasher_factory` (in some future test, say) fails
+/// loudly per item instead of silently deleting real files - DESIGN.md's
+/// "Tests must never send anything to the real Recycle Bin" rule, enforced
+/// structurally rather than by every test author remembering to override the
+/// factory.
+#[derive(Debug, Default, Clone, Copy)]
+struct NoTrasher;
+
+impl Trasher for NoTrasher {
+    fn trash(&self, _path: &Path) -> Result<(), String> {
+        Err("no trasher configured".to_string())
+    }
 }
 
 /// A reasonable default page size for PageUp/PageDown before `ui/panel_view.rs`
@@ -194,7 +248,11 @@ impl AppState {
     /// events always wake the UI, from the very first job that could
     /// possibly be submitted - no "replace the queue's callback on the
     /// first frame" step (and the invariant that nothing can submit a job
-    /// before then) to keep relying on.
+    /// before then) to keep relying on. `trasher_factory` defaults to
+    /// [`NoTrasher`], never `SystemTrash` - see [`AppState`]'s
+    /// `trasher_factory` field doc for why, and for which tests must
+    /// overwrite it before dispatching `Command::Delete` to actually
+    /// exercise F5's delete.
     pub fn new_with_repaint(
         left: PanelState,
         right: PanelState,
@@ -208,6 +266,7 @@ impl AppState {
             jobs: JobQueue::new(repaint),
             ops: OpsStripState::default(),
             page_rows: DEFAULT_PAGE_ROWS,
+            trasher_factory: Box::new(|| Box::new(NoTrasher)),
         }
     }
 
@@ -333,9 +392,30 @@ impl AppState {
                     });
                 }
             }
-            // Wired up in a later task: Delete/T20. A no-op stub here per the
-            // T6 task description.
-            Command::Delete => {}
+            // F5.1: opens the delete confirm dialog for the active panel's
+            // targets (F1.13 - "F8/Delete with no target does nothing" is
+            // exactly `targets()` returning empty here, same shape as
+            // `Command::Copy`/`Command::Move` above). `sources` is fixed at
+            // dialog-open time; `confirm_dialog`'s `Dialog::ConfirmDelete`
+            // arm reads it back on Yes to build the delete job. `message` is
+            // computed once, here, from the panel's already-known `EntryKind`
+            // for a single target (never by asking the filesystem, and never
+            // recomputed later by `ui/dialogs.rs`) - see
+            // [`confirm_delete_message`]'s doc comment.
+            Command::Delete => {
+                let panel = self.active_panel();
+                let sources = panel.targets();
+                if !sources.is_empty() {
+                    let is_directory = sources.len() == 1
+                        && panel
+                            .entries
+                            .iter()
+                            .find(|entry| panel.path.join(&entry.name) == sources[0])
+                            .is_some_and(|entry| entry.kind == EntryKind::Dir);
+                    let message = confirm_delete_message(&sources, is_directory);
+                    self.dialog = Some(Dialog::ConfirmDelete { sources, message });
+                }
+            }
         }
     }
 
@@ -519,6 +599,24 @@ impl AppState {
                         }
                     }
                 }
+            }
+            // F5.1/F5.3: Yes closes the dialog and submits a delete job at
+            // once, the same "close + submit synchronously" pattern as
+            // `Dialog::Transfer` above - there is nothing to resolve/validate
+            // first (unlike copy/move, a delete's destination is always the
+            // Recycle Bin), so this always succeeds; a `trash()` failure for
+            // one item is a per-item job error (F5.4), reported through the
+            // operations strip once the job runs, not here. A fresh
+            // `Box<dyn Trasher>` is built via `self.trasher_factory` for this
+            // one job, per `delete_job`'s own signature (it takes ownership
+            // of one).
+            Some(Dialog::ConfirmDelete { sources, .. }) => {
+                let sources = sources.clone();
+                self.dialog = None;
+                let item_count = sources.len();
+                let trasher = (self.trasher_factory)();
+                let run = delete_job(sources, trasher);
+                self.submit_job(OpKind::Delete, item_count, run);
             }
             Some(Dialog::Error { .. }) => self.dialog = None,
             None => {}
@@ -775,6 +873,39 @@ pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
     }
 }
 
+/// `Dialog::ConfirmDelete`'s message text (F5.1): one **file** ->
+/// `Do you really want to move the selected file <name> to the recycle
+/// bin?`; one **directory** -> the same wording with "directory" instead of
+/// "file"; several sources (regardless of file/directory mix) ->
+/// `Do you really want to move the <N> selected items to the recycle bin?`.
+/// `is_directory` (ignored unless `sources` has exactly one item) is decided
+/// by the caller (`AppState::dispatch`'s `Command::Delete` arm) from the
+/// cursor/marked entry's already-known `fs::EntryKind` - never by asking the
+/// filesystem here - so this can be called once, at dialog-open time, and its
+/// result stored on `Dialog::ConfirmDelete` rather than recomputed from disk
+/// on every frame the dialog is shown.
+pub fn confirm_delete_message(sources: &[PathBuf], is_directory: bool) -> String {
+    match sources {
+        [only] => {
+            let name = only
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_directory {
+                format!(
+                    "Do you really want to move the selected directory {name} to the recycle bin?"
+                )
+            } else {
+                format!("Do you really want to move the selected file {name} to the recycle bin?")
+            }
+        }
+        many => format!(
+            "Do you really want to move the {} selected items to the recycle bin?",
+            many.len()
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,6 +917,22 @@ mod tests {
         assert!(!mkdir_ok_enabled("\t\n"));
         assert!(mkdir_ok_enabled("newdir"));
         assert!(mkdir_ok_enabled("  newdir  "));
+    }
+
+    // ---- Review fix-up: `AppState::new`'s default `trasher_factory` must
+    // never be able to touch the real Recycle Bin (see this module's
+    // `trasher_factory` field doc) --------------------------------------
+
+    #[test]
+    fn default_trasher_factory_refuses_instead_of_using_system_trash() {
+        let (_left_dir, _right_dir, state) = two_panel_state();
+        let trasher = (state.trasher_factory)();
+        let result = trasher.trash(std::path::Path::new("does-not-matter"));
+        assert!(
+            result.is_err(),
+            "AppState::new's default trasher_factory must refuse rather than \
+             silently succeed (only main.rs may install the real SystemTrash)"
+        );
     }
 
     // ---- T15: job queue / operations strip state ---------------------

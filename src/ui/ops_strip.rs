@@ -68,8 +68,10 @@ pub fn show(ui: &mut egui::Ui, ops: &OpsStripState, now: Instant) -> Option<OpsS
                         .unwrap_or_default();
                     ui.label(name);
                     ui.label(format!(
-                        "{} / {} files",
-                        progress.files_done, progress.files_total
+                        "{} / {} {}",
+                        progress.files_done,
+                        progress.files_total,
+                        progress_unit_label(running.meta.kind)
                     ));
                     let frac = progress_fraction(progress.bytes_done, progress.bytes_total);
                     ui.add(egui::ProgressBar::new(frac).show_percentage());
@@ -151,6 +153,18 @@ pub fn show(ui: &mut egui::Ui, ops: &OpsStripState, now: Instant) -> Option<OpsS
     action
 }
 
+/// The unit noun for the running job's `files_done / files_total` counter
+/// (F3.6's "files done / files total" for copy/move; F5.3's "items done /
+/// total" for delete - a delete's `Progress` counts top-level targets, which
+/// may be a mix of files and directories, so "items" reads better than
+/// "files" there).
+pub fn progress_unit_label(kind: OpKind) -> &'static str {
+    match kind {
+        OpKind::Copy | OpKind::Move => "files",
+        OpKind::Delete => "items",
+    }
+}
+
 /// The strip's operation label for a running job (F3.6: "the operation
 /// (`Copying`)").
 pub fn operation_verb(kind: OpKind) -> &'static str {
@@ -229,6 +243,13 @@ mod tests {
         assert_eq!(operation_verb(OpKind::Copy), "Copying");
         assert_eq!(operation_verb(OpKind::Move), "Moving");
         assert_eq!(operation_verb(OpKind::Delete), "Deleting");
+    }
+
+    #[test]
+    fn progress_unit_label_examples() {
+        assert_eq!(progress_unit_label(OpKind::Copy), "files");
+        assert_eq!(progress_unit_label(OpKind::Move), "files");
+        assert_eq!(progress_unit_label(OpKind::Delete), "items");
     }
 
     #[test]

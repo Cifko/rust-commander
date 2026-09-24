@@ -26,8 +26,18 @@ fn main() -> anyhow::Result<()> {
             // `AppState::new_with_repaint`, rather than starting with a
             // no-op callback and swapping in a real one later.
             let ctx = cc.egui_ctx.clone();
-            let state =
+            let mut state =
                 AppState::new_with_repaint(left, right, Box::new(move || ctx.request_repaint()));
+            // F5.3/T20: the real app always recycles through the Windows
+            // Recycle Bin, never a fake. `AppState::new_with_repaint`
+            // deliberately does *not* default `trasher_factory` to
+            // `SystemTrash` (it defaults to a refusing `NoTrasher` instead,
+            // so a test that forgets to override it fails loudly rather than
+            // touching the real Recycle Bin - see `AppState`'s
+            // `trasher_factory` field doc) - this is the one call site that
+            // must set it, per DESIGN.md's "Delete" rule ("`SystemTrash` is
+            // only used by `main.rs`").
+            state.trasher_factory = Box::new(|| Box::new(commander::ops::delete::SystemTrash));
             Ok(Box::new(CommanderApp::new(state)))
         }),
     )
