@@ -13,5 +13,6 @@ pub mod app;
 pub mod command;
 pub mod format;
 pub mod fs;
+pub mod ops;
 pub mod panel;
 pub mod ui;

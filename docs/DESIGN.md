@@ -409,7 +409,7 @@ pub fn resolve_destination(base: &Path, target_text: &str, sources: &[PathBuf])
 pub fn validate(kind: OpKind, sources: &[PathBuf], dest: &Destination) -> Result<(), OpError>; // F3.4/F4.2
 
 // ops/mkdir.rs
-pub fn create_directory(parent: &Path, name: &str) -> Result<PathBuf, OpError>; // returns first created component
+pub fn create_directory(parent: &Path, name: &str) -> Result<PathBuf, OpError>; // returns parent.join(first component of name)
 
 // ops/delete.rs
 pub trait Trasher: Send + 'static { fn trash(&self, path: &Path) -> Result<(), String>; }
