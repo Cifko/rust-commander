@@ -8,3 +8,5 @@
 //!
 //! Modules are added task by task as the design in `docs/DESIGN.md` section 5
 //! is implemented; this file is intentionally close to empty until then.
+
+pub mod fs;
