@@ -493,7 +493,7 @@ Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fm
 
 - [x] T1 (F1): Scaffold the crate `commander` (lib + bin, edition 2021). Add eframe/egui/egui_extras/chrono/trash/thiserror/anyhow and dev-dep tempfile. `main.rs` opens a window titled "Commander" with two empty side-by-side panels and an empty bottom strip. Deps: none.
 - [x] T2 (F1): `fs/entry.rs` + `fs/listing.rs`: `Entry`, `split_name_ext`, `read_dir` (with the `..` rule and the hidden flag), `sort_entries`, `list_drives`. Unit tests for F1.2-F1.4. Deps: T1.
-- [ ] T3 (F1): `format.rs`: `format_size`, `format_date`, `format_status`, with unit tests for F1.5, F1.6 and F1.14 (including the exact examples). Deps: T1.
+- [x] T3 (F1): `format.rs`: `format_size`, `format_date`, `format_status`, with unit tests for F1.5, F1.6 and F1.14 (including the exact examples). Deps: T1.
 - [ ] T4 (F1): `panel.rs` navigation: `open`, `move_cursor`, home/end, `enter`, `go_up` (cursor on the left dir), `change_dir`, `refresh` (F1.16 cursor rules), `focus_name`, and error handling that keeps the old directory (F1.11). Tests in `tests/panel.rs`. Deps: T2.
 - [ ] T5 (F1): `panel.rs` marking: `toggle_mark`, `is_marked`, `targets` (F1.13), `summary` (F1.14). Marks cleared on directory change and pruned on refresh. Tests. Deps: T3, T4.
 - [ ] T6 (F1): `command.rs` (`Command`), `ui/keys.rs` (`map_key`), and `app.rs` `AppState` with `dispatch` for navigation/marking commands and Tab switching (F1.8-F1.10, F1.12). egui-free unit tests for dispatch. The operation commands are no-op stubs for now; the `jobs` field may be added in T12. Deps: T5.
