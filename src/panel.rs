@@ -1,23 +1,20 @@
-//! `PanelState`: one panel's current directory, listing and cursor, plus the
-//! navigation operations that change them (F1.8, F1.10, F1.11, F1.16).
-//!
-//! Marking (`toggle_mark`, `is_marked`, `targets`, `summary`) is added in T5;
-//! the `marked` field exists now only because it is part of the struct's
-//! shape from `docs/DESIGN.md` section 5, and is left empty by every method
-//! in this file.
+//! `PanelState`: one panel's current directory, listing, cursor and marks,
+//! plus the navigation (F1.8, F1.10, F1.11, F1.16) and marking (F1.12-F1.14)
+//! operations that change them.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::format::PanelSummary;
 use crate::fs::{read_dir, Entry, EntryKind, ListError};
 
-/// One panel's directory, listing and cursor.
+/// One panel's directory, listing, cursor and marks.
 pub struct PanelState {
     pub path: PathBuf,
     pub entries: Vec<Entry>,
     pub cursor: usize,
-    /// Marked item names (T5). Always empty until T5 implements marking.
-    #[allow(dead_code)]
+    /// Marked item names, stored by name (not index) since indices shift on
+    /// refresh/resort.
     marked: BTreeSet<String>,
 }
 
@@ -122,7 +119,10 @@ impl PanelState {
 
     /// Re-reads the current directory (F1.16). The cursor stays on the same
     /// name if it still exists, otherwise on the same index clamped to the
-    /// new list's length. On failure (F1.11) `self` is left untouched.
+    /// new list's length. Marks on names that no longer exist are dropped;
+    /// marks on names that are still present survive (unlike `change_dir`,
+    /// which clears all marks because it moves to a different directory). On
+    /// failure (F1.11) `self` is left untouched.
     pub fn refresh(&mut self) -> Result<(), ListError> {
         let entries = read_dir(&self.path)?;
         let old_name = self.entries.get(self.cursor).map(|e| e.name.clone());
@@ -132,6 +132,9 @@ impl PanelState {
         self.cursor = old_name
             .and_then(|name| self.entries.iter().position(|e| e.name == name))
             .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
+
+        let existing: BTreeSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        self.marked.retain(|name| existing.contains(name.as_str()));
         Ok(())
     }
 
@@ -142,5 +145,75 @@ impl PanelState {
         if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
             self.cursor = idx;
         }
+    }
+
+    /// Toggles the mark on the cursor row, without moving the cursor
+    /// (F1.12). `..` (`EntryKind::Parent`) can never be marked, so this is a
+    /// no-op when the cursor is on it. Space and Insert (T6) both build on
+    /// this primitive; Insert additionally moves the cursor down afterwards.
+    pub fn toggle_mark(&mut self) {
+        let Some(entry) = self.entries.get(self.cursor) else {
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            return;
+        }
+        if !self.marked.remove(&entry.name) {
+            self.marked.insert(entry.name.clone());
+        }
+    }
+
+    /// Reports whether the row at `idx` is marked.
+    pub fn is_marked(&self, idx: usize) -> bool {
+        self.entries
+            .get(idx)
+            .is_some_and(|e| self.marked.contains(&e.name))
+    }
+
+    /// Operation targets (F1.13): every marked item's full path if the panel
+    /// has at least one mark, otherwise the cursor item, unless the cursor is
+    /// on `..` or the panel is empty, in which case there is no target.
+    pub fn targets(&self) -> Vec<PathBuf> {
+        if !self.marked.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|e| self.marked.contains(&e.name))
+                .map(|e| self.path.join(&e.name))
+                .collect();
+        }
+        match self.entries.get(self.cursor) {
+            Some(entry) if entry.kind != EntryKind::Parent => vec![self.path.join(&entry.name)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Computes the marked/total byte and item counts behind the status line
+    /// (F1.14); `format::format_status` turns this into the display string.
+    /// `..` is never counted, and only files contribute bytes (a marked
+    /// directory adds 0 bytes, per Q9).
+    pub fn summary(&self) -> PanelSummary {
+        let mut summary = PanelSummary::default();
+        for entry in &self.entries {
+            let is_marked = self.marked.contains(&entry.name);
+            match entry.kind {
+                EntryKind::Parent => continue,
+                EntryKind::File => {
+                    summary.total_files += 1;
+                    summary.total_bytes += entry.size;
+                    if is_marked {
+                        summary.marked_files += 1;
+                        summary.marked_bytes += entry.size;
+                    }
+                }
+                EntryKind::Dir => {
+                    summary.total_dirs += 1;
+                    if is_marked {
+                        summary.marked_dirs += 1;
+                    }
+                }
+            }
+        }
+        summary
     }
 }

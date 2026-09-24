@@ -1,10 +1,11 @@
 //! Integration tests for `panel::PanelState` against real temp directories,
-//! per docs/DESIGN.md T4 (F1.8, F1.10, F1.11, F1.16).
+//! per docs/DESIGN.md T4 (F1.8, F1.10, F1.11, F1.16) and T5 (F1.12-F1.14).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use commander::format::{format_status, PanelSummary};
 use commander::fs::EntryKind;
 use commander::panel::PanelState;
 
@@ -508,4 +509,411 @@ fn f1_11_go_up_when_parent_is_real_access_denied_keeps_old_state() {
     assert_eq!(panel.path, path_before);
     assert_eq!(panel.entries, entries_before);
     assert_eq!(panel.cursor, cursor_before);
+}
+
+// ---- T5: marking (F1.12-F1.14) ----
+
+/// F1.12: `toggle_mark` marks the cursor row (a file) and does not move the
+/// cursor. Toggling again unmarks it.
+#[test]
+fn toggle_mark_marks_file_without_moving_cursor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let cursor_before = panel.cursor;
+
+    panel.toggle_mark();
+    assert_eq!(
+        panel.cursor, cursor_before,
+        "toggle_mark must not move cursor"
+    );
+    assert!(panel.is_marked(panel.cursor));
+
+    panel.toggle_mark();
+    assert_eq!(panel.cursor, cursor_before);
+    assert!(!panel.is_marked(panel.cursor));
+}
+
+/// F1.12: `toggle_mark` also works on a directory row, and does not move the
+/// cursor.
+#[test]
+fn toggle_mark_marks_directory_without_moving_cursor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("sub");
+    let cursor_before = panel.cursor;
+
+    panel.toggle_mark();
+    assert_eq!(panel.cursor, cursor_before);
+    assert!(panel.is_marked(panel.cursor));
+}
+
+/// F1.12: `..` can never be marked; toggling on it is a no-op.
+#[test]
+fn toggle_mark_on_parent_row_is_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let mut panel = PanelState::open(sub).expect("open sub");
+    assert_eq!(panel.entries[panel.cursor].kind, EntryKind::Parent);
+
+    panel.toggle_mark();
+    assert!(!panel.is_marked(panel.cursor));
+    assert!(
+        panel.targets().is_empty(),
+        "no marks and cursor on `..` -> no target"
+    );
+}
+
+/// `is_marked` reflects only the marked row, not others.
+#[test]
+fn is_marked_reflects_only_the_marked_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let a_idx = panel.cursor;
+    panel.toggle_mark();
+
+    panel.focus_name("b.txt");
+    let b_idx = panel.cursor;
+
+    assert!(panel.is_marked(a_idx));
+    assert!(!panel.is_marked(b_idx));
+}
+
+/// F1.13: with no marks, the target is the cursor item.
+#[test]
+fn targets_with_no_marks_is_cursor_item() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+
+    assert_eq!(panel.targets(), vec![root.join("a.txt")]);
+}
+
+/// F1.13: with no marks, the target is the cursor item, even when that item
+/// is a directory.
+#[test]
+fn targets_with_no_marks_is_cursor_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("sub");
+
+    assert_eq!(panel.targets(), vec![root.join("sub")]);
+}
+
+/// F1.13: with marks, targets are all marked items (full paths), regardless
+/// of where the cursor currently sits.
+#[test]
+fn targets_with_marks_is_all_marked_items() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    panel.focus_name("c.txt");
+    panel.toggle_mark();
+    // Cursor now on c.txt, but b.txt is unmarked and shouldn't be a target.
+    panel.focus_name("b.txt");
+
+    let mut targets = panel.targets();
+    targets.sort();
+    let mut expected = vec![root.join("a.txt"), root.join("c.txt")];
+    expected.sort();
+    assert_eq!(targets, expected);
+}
+
+/// F1.13: an empty panel (no rows at all) has no target.
+#[test]
+fn targets_on_empty_panel_is_empty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries.clear();
+    panel.cursor = 0;
+
+    assert!(panel.targets().is_empty());
+}
+
+/// F1.13: no marks and the cursor on `..` -> no target.
+#[test]
+fn targets_with_no_marks_and_cursor_on_parent_is_empty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let panel = PanelState::open(sub).expect("open sub");
+    assert_eq!(panel.cursor, 0);
+    assert_eq!(panel.entries[0].kind, EntryKind::Parent);
+    assert!(panel.targets().is_empty());
+}
+
+/// F1.14: `summary()` produces the exact counts behind DESIGN.md's first
+/// F1.14 example (two files, none marked, two dirs) - cross-checked against
+/// `format_status`, which is already tested against that string in
+/// `tests`/`src/format.rs`.
+#[test]
+fn summary_matches_f1_14_example_no_marks_with_dirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), vec![0u8; 2_334]).expect("write a.txt");
+    std::fs::write(root.join("b.txt"), vec![0u8; 1_971]).expect("write b.txt");
+    std::fs::create_dir(root.join("dir1")).expect("create dir1");
+    std::fs::create_dir(root.join("dir2")).expect("create dir2");
+
+    let panel = PanelState::open(root.to_path_buf()).expect("open");
+    let summary = panel.summary();
+
+    assert_eq!(
+        summary,
+        PanelSummary {
+            marked_bytes: 0,
+            total_bytes: 4_305,
+            marked_files: 0,
+            total_files: 2,
+            marked_dirs: 0,
+            total_dirs: 2,
+        }
+    );
+    assert_eq!(
+        format_status(&summary),
+        "0 k / 4 k in 0 / 2 file(s), 0 / 2 dir(s)"
+    );
+}
+
+/// F1.14: `summary()` produces the exact counts behind DESIGN.md's second
+/// F1.14 example (three files, one marked, no dirs -> dir(s) part omitted).
+#[test]
+fn summary_matches_f1_14_example_marked_file_no_dirs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), vec![0u8; 141_117]).expect("write a.txt");
+    std::fs::write(root.join("b.txt"), vec![0u8; 140_568]).expect("write b.txt");
+    std::fs::write(root.join("c.txt"), vec![0u8; 93_413]).expect("write c.txt");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("b.txt");
+    panel.toggle_mark();
+
+    let summary = panel.summary();
+    assert_eq!(
+        summary,
+        PanelSummary {
+            marked_bytes: 140_568,
+            total_bytes: 375_098,
+            marked_files: 1,
+            total_files: 3,
+            marked_dirs: 0,
+            total_dirs: 0,
+        }
+    );
+    assert_eq!(format_status(&summary), "137 k / 366 k in 1 / 3 file(s)");
+}
+
+/// F1.14: a marked directory contributes 0 bytes to the marked total, but
+/// still counts toward `marked_dirs` (Q9).
+#[test]
+fn summary_marked_directory_adds_zero_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), vec![0u8; 500]).expect("write a.txt");
+    let sub = root.join("bigdir");
+    std::fs::create_dir(&sub).expect("create bigdir");
+    // Give the marked directory actual content, to make sure summary() does
+    // *not* recurse into it (Q9: directories always show <DIR>, no
+    // recursive size calc).
+    std::fs::write(sub.join("inside.bin"), vec![0u8; 999_999]).expect("write inside.bin");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("bigdir");
+    panel.toggle_mark();
+
+    let summary = panel.summary();
+    assert_eq!(summary.marked_bytes, 0);
+    assert_eq!(summary.marked_dirs, 1);
+    assert_eq!(summary.total_dirs, 1);
+    assert_eq!(summary.total_files, 1);
+    assert_eq!(summary.total_bytes, 500);
+}
+
+/// F1.14: `summary()` correctly accumulates a mix of marked files and marked
+/// directories together in the same directory (not just one kind at a time
+/// as in the other summary tests).
+#[test]
+fn summary_with_marked_files_and_marked_dirs_together() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), vec![0u8; 100]).expect("write a.txt");
+    std::fs::write(root.join("b.txt"), vec![0u8; 250]).expect("write b.txt");
+    std::fs::create_dir(root.join("dir1")).expect("create dir1");
+    std::fs::create_dir(root.join("dir2")).expect("create dir2");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    panel.focus_name("dir1");
+    panel.toggle_mark();
+
+    let summary = panel.summary();
+    assert_eq!(
+        summary,
+        PanelSummary {
+            marked_bytes: 100,
+            total_bytes: 350,
+            marked_files: 1,
+            total_files: 2,
+            marked_dirs: 1,
+            total_dirs: 2,
+        },
+        "marked file and marked dir together must each contribute to their \
+         own counts, and the marked dir must add 0 bytes"
+    );
+}
+
+/// F1.13: when marks exist, they win regardless of where the cursor sits -
+/// including when the cursor is on a different, unmarked item (here, a
+/// directory, while the marks are on files).
+#[test]
+fn targets_with_marks_ignores_cursor_on_unrelated_unmarked_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create a.txt");
+    File::create(root.join("b.txt")).expect("create b.txt");
+    std::fs::create_dir(root.join("unrelated_dir")).expect("create unrelated_dir");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    // Move the cursor to a wholly unmarked, unrelated directory row.
+    panel.focus_name("unrelated_dir");
+    assert!(!panel.is_marked(panel.cursor));
+
+    assert_eq!(
+        panel.targets(),
+        vec![root.join("a.txt")],
+        "targets must be the marked item, not the unmarked row the cursor is on"
+    );
+}
+
+/// "Marks cleared on directory change": `change_dir` clears marks.
+#[test]
+fn marks_cleared_on_change_dir() {
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let dir_b = tempfile::tempdir().expect("tempdir b");
+    File::create(dir_a.path().join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(dir_a.path().to_path_buf()).expect("open a");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    assert!(panel.is_marked(panel.cursor));
+
+    panel.change_dir(dir_b.path().to_path_buf()).expect("cd b");
+
+    // Directly assert there are no marked rows left, by checking every row.
+    for idx in 0..panel.entries.len() {
+        assert!(!panel.is_marked(idx));
+    }
+}
+
+/// "Marks cleared on directory change": `enter` on a subdirectory clears
+/// marks made in the directory just left.
+#[test]
+fn marks_cleared_on_enter_into_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    assert!(panel.is_marked(panel.cursor));
+
+    panel.focus_name("sub");
+    panel.enter().expect("enter sub");
+
+    for idx in 0..panel.entries.len() {
+        assert!(!panel.is_marked(idx));
+    }
+}
+
+/// "Marks cleared on directory change": `go_up` clears marks made in the
+/// directory just left.
+#[test]
+fn marks_cleared_on_go_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    File::create(sub.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(sub).expect("open sub");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    assert!(panel.is_marked(panel.cursor));
+
+    panel.go_up().expect("go_up");
+
+    for idx in 0..panel.entries.len() {
+        assert!(!panel.is_marked(idx));
+    }
+}
+
+/// "Marks pruned (not cleared) on refresh": a mark on a name that still
+/// exists survives a refresh of the same directory, while a mark on a name
+/// that vanished is dropped.
+#[test]
+fn marks_pruned_not_cleared_on_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("keep.txt")).expect("create keep.txt");
+    File::create(root.join("gone.txt")).expect("create gone.txt");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("keep.txt");
+    panel.toggle_mark();
+    panel.focus_name("gone.txt");
+    panel.toggle_mark();
+    assert!(panel.is_marked(panel.cursor));
+
+    // Remove the externally-deleted file, then refresh the *same* directory.
+    std::fs::remove_file(root.join("gone.txt")).expect("remove gone.txt");
+    panel.refresh().expect("refresh");
+
+    assert!(
+        !panel.entries.iter().any(|e| e.name == "gone.txt"),
+        "gone.txt should no longer be listed"
+    );
+    panel.focus_name("keep.txt");
+    assert!(
+        panel.is_marked(panel.cursor),
+        "mark on keep.txt must survive refresh of the same directory"
+    );
+
+    // The dropped mark must not silently reappear via targets(): only
+    // keep.txt should be a target now.
+    assert_eq!(panel.targets(), vec![root.join("keep.txt")]);
 }
