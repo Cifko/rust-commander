@@ -286,15 +286,20 @@ impl JobQueue {
     /// Cancels job `id`. If it hasn't started yet, it's removed from the
     /// queue and never runs at all (and its now-useless bookkeeping in
     /// `cancel_flags`/`conflict_senders` is removed right away, rather than
-    /// waiting for a `run_job` that will never happen). If it's the
-    /// currently running job, its [`JobContext::is_cancelled`] flag flips to
-    /// `true`, which the job's own code must observe to actually stop
-    /// (F3.9); if that job is currently blocked in
-    /// [`JobContext::ask_conflict`] instead of polling `is_cancelled`, it's
-    /// also woken immediately with `ConflictChoice::Cancel` so "Cancel at a
-    /// conflict prompt" (F3.9) works. Cancelling a job that has already
-    /// finished (or an unknown id) does nothing.
-    pub fn cancel(&self, id: JobId) {
+    /// waiting for a `run_job` that will never happen) - since it never
+    /// runs, no `Started`/`Finished` event is ever sent for it, so this
+    /// returns `true` to let the caller (`AppState::cancel_job`) know it
+    /// must clean up its own bookkeeping for `id` itself (F3.12's queued
+    /// list). If it's the currently running job, its
+    /// [`JobContext::is_cancelled`] flag flips to `true`, which the job's
+    /// own code must observe to actually stop (F3.9); if that job is
+    /// currently blocked in [`JobContext::ask_conflict`] instead of polling
+    /// `is_cancelled`, it's also woken immediately with
+    /// `ConflictChoice::Cancel` so "Cancel at a conflict prompt" (F3.9)
+    /// works - a normal `Finished` event still follows, so this returns
+    /// `false`. Cancelling a job that has already finished (or an unknown
+    /// id) does nothing and also returns `false`.
+    pub fn cancel(&self, id: JobId) -> bool {
         let removed_from_queue = {
             let mut queue = lock(&self.inner.queue);
             let before = queue.len();
@@ -305,7 +310,7 @@ impl JobQueue {
         if removed_from_queue {
             lock(&self.inner.cancel_flags).remove(&id);
             lock(&self.inner.conflict_senders).remove(&id);
-            return;
+            return true;
         }
 
         if let Some(flag) = lock(&self.inner.cancel_flags).get(&id) {
@@ -318,6 +323,7 @@ impl JobQueue {
         if let Some(tx) = lock(&self.inner.conflict_senders).get(&id) {
             let _ = tx.send(ConflictChoice::Cancel);
         }
+        false
     }
 
     /// Delivers `choice` to a job blocked in [`JobContext::ask_conflict`]

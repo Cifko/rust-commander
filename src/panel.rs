@@ -170,6 +170,16 @@ impl PanelState {
         }
     }
 
+    /// Clears the mark on `name`, if it is currently marked (F3.11/F1.16:
+    /// `AppState::on_job_events`, T15, uses this to unmark sources a job
+    /// completed successfully - a copy's source stays listed afterwards, so
+    /// unlike a moved/deleted item, `refresh`'s own "prune marks on names
+    /// that no longer exist" rule doesn't clear it on its own). A no-op if
+    /// `name` isn't marked (or was never present).
+    pub fn clear_mark(&mut self, name: &str) {
+        self.marked.remove(name);
+    }
+
     /// Reports whether the row at `idx` is marked.
     pub fn is_marked(&self, idx: usize) -> bool {
         self.entries

@@ -5,9 +5,11 @@
 
 pub mod dialogs;
 pub mod keys;
+pub mod ops_strip;
 pub mod panel_view;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -45,6 +47,10 @@ pub struct CommanderApp {
 }
 
 impl CommanderApp {
+    /// `state` must already have been built with a real repaint callback
+    /// (`AppState::new_with_repaint`, from `main.rs`, using the
+    /// `eframe::CreationContext`'s `egui_ctx`) - `CommanderApp` itself has
+    /// no `egui::Context` of its own to wire one up with later.
     pub fn new(state: AppState) -> Self {
         Self {
             state,
@@ -67,10 +73,56 @@ impl eframe::App for CommanderApp {
 
         handle_keyboard(&ctx, &mut self.state);
 
-        // Placeholder for the operations strip (T15). Shown first, so it
-        // reserves its space (by shrinking the root `Ui`'s cursor) before the
-        // `CentralPanel` below measures what's left.
-        egui::Panel::bottom("ops_strip").show(ui, |_ui| {});
+        // Drain whatever job events arrived since the last frame (T15) and
+        // fold them into `state.ops`/the panels (F3.6/F3.8/F3.10/F3.11)
+        // before anything below renders this frame, the same "consume input,
+        // then build widgets" ordering `handle_keyboard` already uses.
+        let job_events = self.state.jobs.poll();
+        if !job_events.is_empty() {
+            self.state.on_job_events(job_events);
+        }
+
+        // The operations strip (F3.6: "hidden when no jobs exist"). Shown
+        // first (when visible), so it reserves its space (by shrinking the
+        // root `Ui`'s cursor) before the `CentralPanel` below measures what's
+        // left - unlike the T7-era placeholder this replaces, it now takes no
+        // space at all while hidden.
+        let now = Instant::now();
+        if self.state.ops.is_visible(now) {
+            let mut ops_action = None;
+            egui::Panel::bottom("ops_strip").show(ui, |ui| {
+                ops_action = ops_strip::show(ui, &self.state.ops, now);
+            });
+            match ops_action {
+                Some(ops_strip::OpsStripAction::Cancel(id)) => self.state.cancel_job(id),
+                Some(ops_strip::OpsStripAction::AnswerConflict(id, choice)) => {
+                    self.state.answer_conflict(id, choice)
+                }
+                Some(ops_strip::OpsStripAction::DismissFinished) => {
+                    self.state.dismiss_finished_summary()
+                }
+                None => {}
+            }
+        } else if self.state.ops.finished.is_some() {
+            // A clean finish summary that has auto-hidden (F3.10) but is
+            // still sitting in `state.ops` - drop it now that it's no longer
+            // shown, so a later event doesn't make it flash back into view.
+            self.state.dismiss_finished_summary();
+        }
+        // F3.10's ~3s auto-hide needs a repaint to actually happen around
+        // that time even if nothing else prompts one (mirrors
+        // `startup_frames`'s reasoning for the table-layout convergence
+        // frames above): schedule one for whenever the current finished
+        // summary (if any) is due to expire on its own.
+        if let Some(remaining) = self
+            .state
+            .ops
+            .finished
+            .as_ref()
+            .and_then(|f| f.time_until_expiry(now))
+        {
+            ctx.request_repaint_after(remaining);
+        }
 
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;

@@ -1,19 +1,23 @@
 //! `AppState`: the egui-free application state (two panels, which one is
-//! active, and the current modal dialog, if any) plus `dispatch`, which
-//! turns a [`Command`] into the corresponding change (F1.8-F1.10, F1.12).
+//! active, the current modal dialog, if any, and the job queue/operations
+//! strip state) plus `dispatch`, which turns a [`Command`] into the
+//! corresponding change (F1.8-F1.10, F1.12).
 //!
 //! This module intentionally has no `egui` dependency, so it can be
-//! unit-tested without a window (DESIGN.md section 5, T6). `jobs: JobQueue`
-//! and the `Dialog::Transfer`/`Dialog::ConfirmDelete` variants are added in
-//! later tasks once `ops/mod.rs::OpKind` (T13) and `jobs.rs::JobQueue` (T12)
-//! exist. `Command::MkDir` is wired to `Dialog::MkDir` (T11, F2);
+//! unit-tested without a window (DESIGN.md section 5, T6). The
+//! `Dialog::Transfer`/`Dialog::ConfirmDelete` variants are added in later
+//! tasks once `ops/mod.rs::OpKind` (T13, done) is actually wired up to them
+//! (T16/T18/T20). `Command::MkDir` is wired to `Dialog::MkDir` (T11, F2);
 //! `Copy`/`Move`/`Delete` are still no-op stubs in `dispatch`.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::command::Command;
 use crate::fs::EntryKind;
+use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::ops::mkdir::create_directory;
+use crate::ops::OpKind;
 use crate::panel::PanelState;
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -33,14 +37,117 @@ pub enum Dialog {
     Error { message: String },
 }
 
-/// The whole application's state: both panels, which one is active, and the
+/// What kind of job is running/queued and how many source items it has
+/// (F3.6: "Queued: Copy N item(s)"). Tracked here, alongside each
+/// [`JobId`], rather than inside `jobs::JobQueue`/[`JobEvent`] themselves,
+/// since `jobs.rs` deliberately stays a generic job runner with no
+/// `OpKind` of its own (see its module doc) - [`AppState::submit_job`] is
+/// the one place this is recorded, for T16/T18/T20 to call once they
+/// actually submit copy/move/delete jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobMeta {
+    pub kind: OpKind,
+    pub item_count: usize,
+}
+
+/// The job currently running (F3.6), with the latest progress reported for
+/// it, if any has arrived yet - there is a short window between `Started`
+/// and the first `Progress` event where this is still `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningJob {
+    pub id: JobId,
+    pub meta: JobMeta,
+    pub progress: Option<Progress>,
+}
+
+/// A conflict prompt (F3.8) currently shown in the operations strip,
+/// waiting for one of `ui/ops_strip.rs`'s buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConflict {
+    pub id: JobId,
+    pub dest: PathBuf,
+}
+
+/// F3.10: a clean (no-error) finish/cancel auto-hides from the strip after
+/// about this long.
+pub const FINISHED_SUMMARY_AUTO_HIDE: Duration = Duration::from_secs(3);
+
+/// The most recently finished job's summary (F3.10): shown in the strip
+/// until dismissed (`outcome.errors` non-empty - `ui/ops_strip.rs`'s
+/// "Dismiss" button, via [`AppState::dismiss_finished_summary`]) or until
+/// about [`FINISHED_SUMMARY_AUTO_HIDE`] after `finished_at` has passed (a
+/// clean finish/cancel).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedSummary {
+    pub kind: OpKind,
+    pub outcome: JobOutcome,
+    pub finished_at: Instant,
+}
+
+impl FinishedSummary {
+    /// Whether this summary should still be shown at `now` (F3.10): an
+    /// errored finish never expires on its own (only
+    /// [`AppState::dismiss_finished_summary`] clears it); a clean
+    /// finish/cancel expires [`FINISHED_SUMMARY_AUTO_HIDE`] after
+    /// `finished_at`.
+    pub fn is_expired(&self, now: Instant) -> bool {
+        if !self.outcome.errors.is_empty() {
+            return false;
+        }
+        now.saturating_duration_since(self.finished_at) >= FINISHED_SUMMARY_AUTO_HIDE
+    }
+
+    /// How long from `now` until this summary should auto-hide on its own,
+    /// or `None` if it never will (it has errors, so only an explicit
+    /// dismiss clears it) or it already has. `ui/mod.rs` uses this to call
+    /// `egui::Context::request_repaint_after` so the strip actually
+    /// disappears around the 3s mark instead of only on the next
+    /// unrelated repaint (T7's startup-frame pattern for the same reason).
+    pub fn time_until_expiry(&self, now: Instant) -> Option<Duration> {
+        if !self.outcome.errors.is_empty() {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.finished_at);
+        FINISHED_SUMMARY_AUTO_HIDE.checked_sub(elapsed)
+    }
+}
+
+/// Everything `ui/ops_strip.rs` needs to render the bottom operations strip
+/// (F3.6/F3.8/F3.10) - bundled into one field on `AppState` (mirroring how
+/// [`Dialog`] bundles one dialog's own state), since all of it changes
+/// together, driven entirely by [`AppState::on_job_events`].
+#[derive(Debug, Default)]
+pub struct OpsStripState {
+    pub running: Option<RunningJob>,
+    /// Jobs submitted but not yet started, in FIFO order (F3.12).
+    pub queued: Vec<(JobId, JobMeta)>,
+    pub conflict: Option<PendingConflict>,
+    pub finished: Option<FinishedSummary>,
+}
+
+impl OpsStripState {
+    /// Whether the strip has anything to show this frame (F3.6: "hidden
+    /// when no jobs exist"). `now` only matters for a finished summary that
+    /// has already auto-hidden (F3.10) - a running/queued job, or a pending
+    /// conflict, always keeps the strip visible regardless of `now`.
+    pub fn is_visible(&self, now: Instant) -> bool {
+        self.running.is_some()
+            || !self.queued.is_empty()
+            || self.conflict.is_some()
+            || self.finished.as_ref().is_some_and(|f| !f.is_expired(now))
+    }
+}
+
+/// The whole application's state: both panels, which one is active, the
 /// current dialog (at most one at a time - all dialogs in this app are
-/// modal).
+/// modal), and the job queue/operations strip state.
 pub struct AppState {
     pub left: PanelState,
     pub right: PanelState,
     pub active: Side,
     pub dialog: Option<Dialog>,
+    pub jobs: JobQueue,
+    pub ops: OpsStripState,
     pub page_rows: usize,
 }
 
@@ -50,13 +157,37 @@ const DEFAULT_PAGE_ROWS: usize = 20;
 
 impl AppState {
     /// Builds the initial app state from two already-opened panels (F1.1):
-    /// left active, no dialog open.
+    /// left active, no dialog open, no jobs. `jobs` is built with a no-op
+    /// repaint callback, which keeps this constructor usable by every
+    /// egui-free test (this module's own, `tests/app.rs`, ...) without a
+    /// live `egui::Context` to hand it. `main.rs` (via `ui/mod.rs`) uses
+    /// [`AppState::new_with_repaint`] instead, so the real app is never left
+    /// running with a no-op callback.
     pub fn new(left: PanelState, right: PanelState) -> Self {
+        Self::new_with_repaint(left, right, Box::new(|| {}))
+    }
+
+    /// Same as [`AppState::new`], but with `jobs`'s `JobQueue` built with
+    /// `repaint` from the start, instead of a no-op placeholder swapped out
+    /// later. `main.rs` calls this with `ctx.request_repaint()` (via
+    /// `eframe::CreationContext::egui_ctx`, available before
+    /// `CommanderApp::new` ever runs) so a job's progress/conflict/finished
+    /// events always wake the UI, from the very first job that could
+    /// possibly be submitted - no "replace the queue's callback on the
+    /// first frame" step (and the invariant that nothing can submit a job
+    /// before then) to keep relying on.
+    pub fn new_with_repaint(
+        left: PanelState,
+        right: PanelState,
+        repaint: Box<dyn Fn() + Send>,
+    ) -> Self {
         Self {
             left,
             right,
             active: Side::Left,
             dialog: None,
+            jobs: JobQueue::new(repaint),
+            ops: OpsStripState::default(),
             page_rows: DEFAULT_PAGE_ROWS,
         }
     }
@@ -286,6 +417,163 @@ impl AppState {
     pub fn cancel_dialog(&mut self) {
         self.dialog = None;
     }
+
+    /// Submits `run` as a new job of kind `kind` with `item_count` source
+    /// items (used for F3.6's "Queued: Copy N item(s)" text), recording its
+    /// metadata so `on_job_events`/`ui/ops_strip.rs` can render it once it
+    /// starts. This is the one entry point T16/T18/T20 use instead of
+    /// calling `self.jobs.submit` directly, since `jobs::JobQueue`
+    /// deliberately doesn't know about `OpKind` itself (see `jobs.rs`'s
+    /// module doc) - something has to bridge that gap for the strip to
+    /// render "Copying"/"Queued: Copy N item(s)", and this is that bridge.
+    pub fn submit_job(&mut self, kind: OpKind, item_count: usize, run: JobRun) -> JobId {
+        let id = self.jobs.submit(run);
+        self.ops.queued.push((id, JobMeta { kind, item_count }));
+        id
+    }
+
+    /// Cancels job `id` (F3.6's Cancel button, and F3.8's "Cancel job" at a
+    /// conflict prompt): delegates to `jobs::JobQueue::cancel`, which both
+    /// flips the job's cancel flag and, if it's currently blocked on a
+    /// conflict answer, wakes it with `ConflictChoice::Cancel` - so this one
+    /// call covers both strip buttons.
+    ///
+    /// Also clears `ops.conflict` if it currently belongs to `id`: answering
+    /// a conflict via "Cancel job" would otherwise leave the stale prompt
+    /// showing in the strip until a *later* `Conflict`/`Finished` event
+    /// happened to reset it (same reasoning as `answer_conflict` below).
+    ///
+    /// `jobs::JobQueue::cancel` returns `true` only when `id` was still
+    /// queued (never started), in which case no `Started`/`Finished` event
+    /// will ever arrive for it - so its entry is removed from `ops.queued`
+    /// here directly. Checking that return value (rather than just removing
+    /// `id` from `ops.queued` unconditionally) avoids a race with a
+    /// `Started` event for the same id already sitting in the channel: if
+    /// the job had *already* started by the time `cancel` ran, `cancel`
+    /// returns `false` and `ops.queued` is left alone for `on_job_event`'s
+    /// `Started` handling to deal with as usual.
+    pub fn cancel_job(&mut self, id: JobId) {
+        if self.ops.conflict.as_ref().is_some_and(|c| c.id == id) {
+            self.ops.conflict = None;
+        }
+        if self.jobs.cancel(id) {
+            self.ops.queued.retain(|(qid, _)| *qid != id);
+        }
+    }
+
+    /// Answers a pending conflict prompt (F3.8: Overwrite / Skip / Overwrite
+    /// all / Skip all). "Cancel job" goes through `cancel_job` instead (see
+    /// its doc comment for why).
+    ///
+    /// Also clears `ops.conflict` if it currently belongs to `id`, so the
+    /// strip's "<dest> already exists" prompt and its buttons disappear as
+    /// soon as the user answers, rather than staying visible (stale) for
+    /// the rest of the job until a later `Conflict`/`Finished` event resets
+    /// it. The job itself keeps running (or shows a fresh conflict prompt of
+    /// its own later) - only this now-answered prompt goes away.
+    pub fn answer_conflict(&mut self, id: JobId, choice: ConflictChoice) {
+        if self.ops.conflict.as_ref().is_some_and(|c| c.id == id) {
+            self.ops.conflict = None;
+        }
+        self.jobs.answer_conflict(id, choice);
+    }
+
+    /// Dismisses the currently shown finished-job summary (F3.10: the
+    /// errored variant "stays until dismissed"). A no-op if none is
+    /// showing.
+    pub fn dismiss_finished_summary(&mut self) {
+        self.ops.finished = None;
+    }
+
+    /// Applies every [`JobEvent`] from one `jobs.poll()` batch, in order,
+    /// updating `self.ops` for `ui/ops_strip.rs` to render (F3.6/F3.8/
+    /// F3.10). On `JobEvent::Finished`, both panels refresh (F3.11/F1.16)
+    /// and the marks on the sources this job actually completed
+    /// successfully are cleared - a source that failed or was skipped stays
+    /// marked, so it's easy to see and retry.
+    pub fn on_job_events(&mut self, events: Vec<JobEvent>) {
+        for event in events {
+            self.on_job_event(event);
+        }
+    }
+
+    fn on_job_event(&mut self, event: JobEvent) {
+        match event {
+            JobEvent::Started(id) => {
+                let meta = self
+                    .ops
+                    .queued
+                    .iter()
+                    .position(|(qid, _)| *qid == id)
+                    .map(|pos| self.ops.queued.remove(pos).1)
+                    .unwrap_or(JobMeta {
+                        // Falls back to a zero-item Copy placeholder rather
+                        // than dropping the event, for a job started without
+                        // going through `submit_job` (e.g. a test, or a
+                        // caller that used `self.jobs.submit` directly) -
+                        // the strip still shows *something* running instead
+                        // of silently showing nothing.
+                        kind: OpKind::Copy,
+                        item_count: 0,
+                    });
+                self.ops.running = Some(RunningJob {
+                    id,
+                    meta,
+                    progress: None,
+                });
+            }
+            JobEvent::Progress(id, progress) => {
+                if let Some(running) = &mut self.ops.running {
+                    if running.id == id {
+                        running.progress = Some(progress);
+                    }
+                }
+            }
+            JobEvent::Conflict(id, dest) => {
+                self.ops.conflict = Some(PendingConflict { id, dest });
+            }
+            JobEvent::Finished(id, outcome) => {
+                self.ops.conflict = None;
+                let kind = match &self.ops.running {
+                    Some(running) if running.id == id => running.meta.kind,
+                    _ => OpKind::Copy,
+                };
+                if self.ops.running.as_ref().is_some_and(|r| r.id == id) {
+                    self.ops.running = None;
+                }
+
+                // F3.11: both panels refresh when a job ends, regardless of
+                // outcome (success, error or cancel).
+                let _ = self.left.refresh();
+                let _ = self.right.refresh();
+
+                // F1.16 (via F3.11): only sources this job actually
+                // completed have their marks cleared. `refresh` above
+                // already drops marks on names that no longer exist (a
+                // moved/deleted source), but a *copy*'s source stays listed
+                // in its own panel, so it needs to be unmarked explicitly
+                // here. Matched by parent directory (not just name) so a
+                // same-named item marked in the *other* panel isn't
+                // accidentally unmarked too.
+                for path in &outcome.completed {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if path.parent() == Some(self.left.path.as_path()) {
+                            self.left.clear_mark(name);
+                        }
+                        if path.parent() == Some(self.right.path.as_path()) {
+                            self.right.clear_mark(name);
+                        }
+                    }
+                }
+
+                self.ops.finished = Some(FinishedSummary {
+                    kind,
+                    outcome,
+                    finished_at: Instant::now(),
+                });
+            }
+        }
+    }
 }
 
 /// Whether `Dialog::MkDir`'s OK button/Enter should be active for the
@@ -310,5 +598,735 @@ mod tests {
         assert!(!mkdir_ok_enabled("\t\n"));
         assert!(mkdir_ok_enabled("newdir"));
         assert!(mkdir_ok_enabled("  newdir  "));
+    }
+
+    // ---- T15: job queue / operations strip state ---------------------
+
+    fn two_panel_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        (left_dir, right_dir, AppState::new(left, right))
+    }
+
+    fn empty_outcome() -> JobOutcome {
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        }
+    }
+
+    fn noop_run() -> JobRun {
+        Box::new(|_ctx| empty_outcome())
+    }
+
+    #[test]
+    fn submit_job_records_meta_and_queues_the_job() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Copy, 3, noop_run());
+        assert_eq!(
+            state.ops.queued,
+            vec![(
+                id,
+                JobMeta {
+                    kind: OpKind::Copy,
+                    item_count: 3
+                }
+            )]
+        );
+        assert!(state.ops.running.is_none());
+    }
+
+    #[test]
+    fn started_event_moves_the_job_from_queued_to_running() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Move, 2, noop_run());
+
+        state.on_job_events(vec![JobEvent::Started(id)]);
+
+        assert!(state.ops.queued.is_empty());
+        let running = state.ops.running.as_ref().expect("expected a running job");
+        assert_eq!(running.id, id);
+        assert_eq!(
+            running.meta,
+            JobMeta {
+                kind: OpKind::Move,
+                item_count: 2
+            }
+        );
+        assert!(running.progress.is_none());
+    }
+
+    #[test]
+    fn progress_event_updates_progress_only_for_the_matching_running_job() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        // A second, never-started job, so there's another real `JobId` to
+        // prove a mismatched id's Progress event is ignored.
+        let other_id = state.submit_job(OpKind::Copy, 1, noop_run());
+        state.on_job_events(vec![JobEvent::Started(id)]);
+
+        let progress = Progress {
+            current: PathBuf::from("a.txt"),
+            files_done: 1,
+            files_total: 2,
+            bytes_done: 10,
+            bytes_total: 20,
+        };
+        state.on_job_events(vec![JobEvent::Progress(id, progress.clone())]);
+        assert_eq!(state.ops.running.as_ref().unwrap().progress, Some(progress));
+
+        let other_progress = Progress {
+            current: PathBuf::from("b.txt"),
+            files_done: 9,
+            files_total: 9,
+            bytes_done: 9,
+            bytes_total: 9,
+        };
+        state.on_job_events(vec![JobEvent::Progress(other_id, other_progress)]);
+        assert_eq!(
+            state
+                .ops
+                .running
+                .as_ref()
+                .unwrap()
+                .progress
+                .as_ref()
+                .unwrap()
+                .files_done,
+            1,
+            "a Progress event for a different job must not touch the running job's progress"
+        );
+    }
+
+    #[test]
+    fn conflict_event_sets_the_pending_conflict() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        state.on_job_events(vec![JobEvent::Started(id)]);
+
+        let dest = PathBuf::from(r"C:\dest\file.txt");
+        state.on_job_events(vec![JobEvent::Conflict(id, dest.clone())]);
+
+        assert_eq!(state.ops.conflict, Some(PendingConflict { id, dest }));
+    }
+
+    #[test]
+    fn stale_conflict_event_for_an_already_finished_job_does_not_corrupt_a_different_running_jobs_prompt(
+    ) {
+        // Only one job ever runs at a time (F3.12), and `jobs::JobQueue`
+        // fully drains one job's events (through its own `Finished`) before
+        // the next job's `Started` is even sent - so in practice a
+        // `Conflict` event can never actually arrive here for a job that
+        // has already finished. `on_job_event`'s `JobEvent::Conflict` arm
+        // has no defensive check against that anyway (unlike `Progress`,
+        // which is dropped unless it matches `ops.running.id`): it
+        // unconditionally overwrites `ops.conflict`. This test drives that
+        // arm directly with a synthetic "late" event (bypassing the real
+        // queue's ordering guarantee) to pin down what actually happens:
+        // a last-write-wins overwrite, not a panic and not silent
+        // corruption of a genuinely different, still-running job's state.
+        let (_left, _right, mut state) = two_panel_state();
+
+        // Job A runs to a clean finish.
+        let id_a = state.submit_job(OpKind::Copy, 1, noop_run());
+        state.on_job_events(vec![
+            JobEvent::Started(id_a),
+            JobEvent::Finished(id_a, empty_outcome()),
+        ]);
+        assert!(state.ops.conflict.is_none());
+        assert!(state.ops.finished.is_some());
+
+        // Job B is genuinely running and hits a real conflict via the real
+        // queue.
+        let id_b = state.submit_job(
+            OpKind::Move,
+            1,
+            Box::new(|ctx| {
+                let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\real.txt"));
+                JobOutcome {
+                    cancelled: choice == ConflictChoice::Cancel,
+                    errors: Vec::new(),
+                    completed: if choice == ConflictChoice::Overwrite {
+                        vec![PathBuf::from(r"C:\dest\real.txt")]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }),
+        );
+        wait_until_conflict(&mut state, id_b, Duration::from_secs(5));
+        assert_eq!(state.ops.conflict.as_ref().map(|c| c.id), Some(id_b));
+
+        // A stale Conflict event carrying job A's id "arrives late" -
+        // synthesized directly, since the real queue can never actually
+        // produce this ordering.
+        let stale_dest = PathBuf::from(r"C:\dest\stale.txt");
+        state.on_job_events(vec![JobEvent::Conflict(id_a, stale_dest.clone())]);
+        assert_eq!(
+            state.ops.conflict,
+            Some(PendingConflict {
+                id: id_a,
+                dest: stale_dest
+            }),
+            "current behaviour: the stale event overwrites the real pending conflict for B \
+             (last-write-wins, no ops.running-id check on Conflict) rather than being ignored \
+             or panicking"
+        );
+
+        // Answering the now-showing (stale, id_a) prompt clears
+        // ops.conflict (answer_conflict always clears whatever prompt is
+        // currently shown for the id it's called with) and is routed to
+        // `jobs::JobQueue::answer_conflict(id_a, ..)`, which is documented
+        // as a no-op for an id that isn't currently waiting (id_a already
+        // finished) - so job B must be left genuinely unaffected, still
+        // blocked on its own conflict.
+        state.answer_conflict(id_a, ConflictChoice::Overwrite);
+        assert!(state.ops.conflict.is_none());
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !state
+                .jobs
+                .poll()
+                .iter()
+                .any(|e| matches!(e, JobEvent::Finished(fid, _) if *fid == id_b)),
+            "the stale answer routed at id_a must not have unblocked job B"
+        );
+
+        // Answering B's real conflict for real still works normally.
+        state.answer_conflict(id_b, ConflictChoice::Skip);
+        let outcome_b = wait_for_finished(&mut state, id_b, Duration::from_secs(5));
+        assert!(
+            outcome_b.completed.is_empty(),
+            "Skip must not have completed B's file"
+        );
+    }
+
+    #[test]
+    fn finished_event_refreshes_both_panels_and_clears_only_completed_marks() {
+        let (left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").expect("write a.txt");
+        std::fs::write(left_dir.path().join("b.txt"), b"y").expect("write b.txt");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let a_idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .expect("a.txt listed");
+        let b_idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt listed");
+        state.left.toggle_mark_at(a_idx);
+        state.left.toggle_mark_at(b_idx);
+        assert!(state.left.is_marked(a_idx));
+        assert!(state.left.is_marked(b_idx));
+
+        // Written after the panel was listed, so only a real refresh (F3.11)
+        // picks it up.
+        std::fs::write(left_dir.path().join("c.txt"), b"z").expect("write c.txt");
+        std::fs::write(right_dir.path().join("d.txt"), b"z").expect("write d.txt");
+
+        let id = state.submit_job(OpKind::Copy, 2, noop_run());
+        state.on_job_events(vec![JobEvent::Started(id)]);
+
+        let outcome = JobOutcome {
+            cancelled: false,
+            errors: vec![(left_dir.path().join("b.txt"), "boom".to_string())],
+            completed: vec![left_dir.path().join("a.txt")],
+        };
+        state.on_job_events(vec![JobEvent::Finished(id, outcome.clone())]);
+
+        assert!(
+            state.left.entries.iter().any(|e| e.name == "c.txt"),
+            "F3.11: the active panel must refresh when the job ends"
+        );
+        assert!(
+            state.right.entries.iter().any(|e| e.name == "d.txt"),
+            "F3.11: the inactive panel must refresh too"
+        );
+
+        let a_idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .expect("a.txt still listed");
+        let b_idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt still listed");
+        assert!(
+            !state.left.is_marked(a_idx),
+            "a completed source's mark is cleared"
+        );
+        assert!(
+            state.left.is_marked(b_idx),
+            "a failed (not completed) source stays marked"
+        );
+
+        assert!(state.ops.running.is_none());
+        assert!(state.ops.conflict.is_none());
+        let finished = state.ops.finished.as_ref().expect("expected a summary");
+        assert_eq!(finished.kind, OpKind::Copy);
+        assert_eq!(finished.outcome, outcome);
+    }
+
+    #[test]
+    fn on_job_events_processes_a_whole_batch_in_order() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Delete, 1, noop_run());
+        let progress = Progress {
+            current: PathBuf::from("x"),
+            files_done: 1,
+            files_total: 1,
+            bytes_done: 0,
+            bytes_total: 0,
+        };
+
+        state.on_job_events(vec![
+            JobEvent::Started(id),
+            JobEvent::Progress(id, progress),
+            JobEvent::Finished(id, empty_outcome()),
+        ]);
+
+        assert!(
+            state.ops.running.is_none(),
+            "a Finished later in the same batch must leave no running job"
+        );
+        assert!(state.ops.finished.is_some());
+    }
+
+    #[test]
+    fn cancel_job_delegates_to_the_real_job_queue() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(
+            OpKind::Copy,
+            1,
+            Box::new(|ctx| {
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                JobOutcome {
+                    cancelled: true,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+
+        wait_until(Duration::from_secs(5), || {
+            state
+                .jobs
+                .poll()
+                .iter()
+                .any(|e| matches!(e, JobEvent::Started(sid) if *sid == id))
+        });
+
+        state.cancel_job(id);
+
+        let cancelled = wait_for_finished(&mut state, id, Duration::from_secs(5));
+        assert!(cancelled.cancelled, "cancel_job must cancel the real job");
+    }
+
+    #[test]
+    fn answer_conflict_delegates_to_the_real_job_queue() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(
+            OpKind::Copy,
+            1,
+            Box::new(|ctx| {
+                let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: if choice == ConflictChoice::Overwrite {
+                        vec![PathBuf::from(r"C:\dest\file.txt")]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }),
+        );
+
+        wait_until(Duration::from_secs(5), || {
+            state
+                .jobs
+                .poll()
+                .iter()
+                .any(|e| matches!(e, JobEvent::Conflict(cid, _) if *cid == id))
+        });
+
+        state.answer_conflict(id, ConflictChoice::Overwrite);
+
+        let outcome = wait_for_finished(&mut state, id, Duration::from_secs(5));
+        assert_eq!(outcome.completed, vec![PathBuf::from(r"C:\dest\file.txt")]);
+    }
+
+    #[test]
+    fn answer_conflict_clears_the_stale_prompt_but_leaves_the_job_running() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(
+            OpKind::Copy,
+            1,
+            Box::new(|ctx| {
+                let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: if choice == ConflictChoice::Overwrite {
+                        vec![PathBuf::from(r"C:\dest\file.txt")]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }),
+        );
+
+        wait_until_conflict(&mut state, id, Duration::from_secs(5));
+        assert!(state.ops.conflict.is_some(), "expected a pending conflict");
+        assert!(state.ops.running.is_some());
+
+        state.answer_conflict(id, ConflictChoice::Overwrite);
+
+        assert!(
+            state.ops.conflict.is_none(),
+            "answering a conflict must clear the stale prompt immediately, not just on a \
+             later Conflict/Finished event"
+        );
+        assert!(
+            state.ops.running.is_some(),
+            "the job keeps running/showing progress after being answered, only the prompt \
+             itself goes away"
+        );
+
+        let outcome = wait_for_finished(&mut state, id, Duration::from_secs(5));
+        assert_eq!(outcome.completed, vec![PathBuf::from(r"C:\dest\file.txt")]);
+    }
+
+    #[test]
+    fn cancel_job_at_a_conflict_prompt_clears_it_immediately() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(
+            OpKind::Copy,
+            1,
+            Box::new(|ctx| {
+                let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
+                JobOutcome {
+                    cancelled: choice == ConflictChoice::Cancel,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+
+        wait_until_conflict(&mut state, id, Duration::from_secs(5));
+        assert!(state.ops.conflict.is_some(), "expected a pending conflict");
+
+        state.cancel_job(id);
+
+        assert!(
+            state.ops.conflict.is_none(),
+            "cancelling a job at a conflict prompt must clear the stale prompt immediately"
+        );
+
+        let outcome = wait_for_finished(&mut state, id, Duration::from_secs(5));
+        assert!(outcome.cancelled);
+    }
+
+    #[test]
+    fn cancel_job_on_a_still_queued_job_removes_it_from_ops_queued() {
+        let (_left, _right, mut state) = two_panel_state();
+        // Job A blocks on a gate the test controls, so job B is guaranteed
+        // to still be queued (not running) while it's cancelled.
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let id_a = state.submit_job(
+            OpKind::Copy,
+            1,
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                empty_outcome()
+            }),
+        );
+        let id_b = state.submit_job(OpKind::Move, 2, noop_run());
+        assert!(
+            state.ops.queued.iter().any(|(qid, _)| *qid == id_b),
+            "B should be recorded as queued right after submit_job"
+        );
+
+        wait_until(Duration::from_secs(5), || {
+            state
+                .jobs
+                .poll()
+                .iter()
+                .any(|e| matches!(e, JobEvent::Started(sid) if *sid == id_a))
+        });
+
+        state.cancel_job(id_b);
+
+        assert!(
+            !state.ops.queued.iter().any(|(qid, _)| *qid == id_b),
+            "cancelling a still-queued job must remove its now-phantom entry from ops.queued, \
+             since no Started/Finished event will ever arrive for it"
+        );
+
+        let _ = gate_tx.send(());
+        wait_for_finished(&mut state, id_a, Duration::from_secs(5));
+
+        // B never started or finished; confirm no stray events show up for
+        // it either, and applying whatever did arrive doesn't resurrect it
+        // in ops.queued/ops.running.
+        let events = state.jobs.poll();
+        assert!(!events.iter().any(
+            |e| matches!(e, JobEvent::Started(sid) | JobEvent::Finished(sid, _) if *sid == id_b)
+        ));
+        state.on_job_events(events);
+        assert!(!state.ops.queued.iter().any(|(qid, _)| *qid == id_b));
+        assert!(!state.ops.running.as_ref().is_some_and(|r| r.id == id_b));
+    }
+
+    /// Polls `state.jobs` and applies every event via `on_job_events` until
+    /// a `Conflict` event for `id` has been folded into `state.ops.conflict`
+    /// (i.e. until `answer_conflict`/`cancel_job` would actually find a
+    /// pending conflict to clear) or `timeout` elapses.
+    fn wait_until_conflict(state: &mut AppState, id: JobId, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            let events = state.jobs.poll();
+            state.on_job_events(events);
+            if state.ops.conflict.as_ref().is_some_and(|c| c.id == id) {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for a conflict prompt for {id:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Polls `state.jobs` (dropping whatever comes back) until `pred`
+    /// matches or `timeout` elapses, in which case it panics with a clear
+    /// message. Used only to *wait* for a real background job to reach a
+    /// point in its lifecycle before driving `cancel_job`/`answer_conflict`.
+    /// `AppState::on_job_events` is applied separately (via
+    /// `wait_for_finished`), so it still sees every event, including the
+    /// ones this loop's own polls silently discard.
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let start = Instant::now();
+        loop {
+            if pred() {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for a condition"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Polls `state.jobs` and applies every event via `on_job_events` until
+    /// a `Finished` event for `id` arrives, returning its `JobOutcome`.
+    fn wait_for_finished(state: &mut AppState, id: JobId, timeout: Duration) -> JobOutcome {
+        let start = Instant::now();
+        loop {
+            let events = state.jobs.poll();
+            let finished = events.iter().find_map(|e| match e {
+                JobEvent::Finished(fid, outcome) if *fid == id => Some(outcome.clone()),
+                _ => None,
+            });
+            state.on_job_events(events);
+            if let Some(outcome) = finished {
+                return outcome;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for job {id:?} to finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dismiss_finished_summary_clears_it() {
+        let (_left, _right, mut state) = two_panel_state();
+        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        state.on_job_events(vec![
+            JobEvent::Started(id),
+            JobEvent::Finished(id, empty_outcome()),
+        ]);
+        assert!(state.ops.finished.is_some());
+
+        state.dismiss_finished_summary();
+        assert!(state.ops.finished.is_none());
+    }
+
+    // ---- FinishedSummary::is_expired / time_until_expiry --------------
+
+    #[test]
+    fn finished_summary_clean_finish_expires_after_the_auto_hide_window() {
+        let now = Instant::now();
+        let clean = FinishedSummary {
+            kind: OpKind::Copy,
+            outcome: empty_outcome(),
+            finished_at: now - FINISHED_SUMMARY_AUTO_HIDE - Duration::from_millis(1),
+        };
+        assert!(clean.is_expired(now));
+        assert!(clean.time_until_expiry(now).is_none());
+    }
+
+    #[test]
+    fn finished_summary_clean_finish_has_not_expired_yet_right_after_finishing() {
+        let now = Instant::now();
+        let fresh = FinishedSummary {
+            kind: OpKind::Copy,
+            outcome: empty_outcome(),
+            finished_at: now,
+        };
+        assert!(!fresh.is_expired(now));
+        assert!(fresh.time_until_expiry(now).unwrap() <= FINISHED_SUMMARY_AUTO_HIDE);
+    }
+
+    #[test]
+    fn finished_summary_clean_finish_just_before_the_auto_hide_window_has_not_expired() {
+        let now = Instant::now();
+        let almost = FinishedSummary {
+            kind: OpKind::Copy,
+            outcome: empty_outcome(),
+            finished_at: now - FINISHED_SUMMARY_AUTO_HIDE + Duration::from_millis(1),
+        };
+        assert!(
+            !almost.is_expired(now),
+            "1ms before the 3s mark must still be visible"
+        );
+        assert_eq!(
+            almost.time_until_expiry(now),
+            Some(Duration::from_millis(1)),
+            "1ms of visible time should remain"
+        );
+    }
+
+    #[test]
+    fn finished_summary_clean_finish_exactly_at_the_auto_hide_window_has_expired() {
+        // `is_expired` uses `>=`, so exactly `FINISHED_SUMMARY_AUTO_HIDE`
+        // elapsed already counts as expired (not "one tick later").
+        let now = Instant::now();
+        let exactly = FinishedSummary {
+            kind: OpKind::Copy,
+            outcome: empty_outcome(),
+            finished_at: now - FINISHED_SUMMARY_AUTO_HIDE,
+        };
+        assert!(
+            exactly.is_expired(now),
+            "exactly 3s elapsed must already count as expired"
+        );
+        // `time_until_expiry` computes the remaining time via
+        // `checked_sub`, which is `Some(Duration::ZERO)` right at the
+        // boundary rather than `None` - `is_expired` (used for visibility)
+        // and this (used for scheduling a repaint) intentionally disagree
+        // by this one instant; documenting both here so a future change to
+        // either doesn't silently drift out of sync unnoticed.
+        assert_eq!(exactly.time_until_expiry(now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn finished_summary_with_errors_never_auto_expires() {
+        let now = Instant::now();
+        let errored = FinishedSummary {
+            kind: OpKind::Copy,
+            outcome: JobOutcome {
+                cancelled: false,
+                errors: vec![(PathBuf::from("a.txt"), "boom".to_string())],
+                completed: Vec::new(),
+            },
+            finished_at: now - Duration::from_secs(9999),
+        };
+        assert!(!errored.is_expired(now));
+        assert!(errored.time_until_expiry(now).is_none());
+    }
+
+    // ---- OpsStripState::is_visible -------------------------------------
+
+    #[test]
+    fn ops_strip_is_hidden_with_no_jobs() {
+        let ops = OpsStripState::default();
+        assert!(
+            !ops.is_visible(Instant::now()),
+            "F3.6: hidden when no jobs exist"
+        );
+    }
+
+    #[test]
+    fn ops_strip_is_visible_while_queued_running_or_a_conflict_is_pending() {
+        let (_left, _right, mut state) = two_panel_state();
+        let now = Instant::now();
+
+        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        assert!(state.ops.is_visible(now), "a queued job is visible");
+
+        state.on_job_events(vec![JobEvent::Started(id)]);
+        assert!(state.ops.is_visible(now), "a running job is visible");
+
+        state.on_job_events(vec![JobEvent::Conflict(id, PathBuf::from("x"))]);
+        assert!(state.ops.is_visible(now), "a pending conflict is visible");
+    }
+
+    #[test]
+    fn ops_strip_finished_summary_visibility_follows_expiry_and_dismissal() {
+        let (_left, _right, mut state) = two_panel_state();
+        let now = Instant::now();
+
+        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        state.on_job_events(vec![
+            JobEvent::Started(id),
+            JobEvent::Finished(id, empty_outcome()),
+        ]);
+        assert!(
+            state.ops.is_visible(now),
+            "a just-finished clean summary is still visible immediately"
+        );
+        // Measured from the summary's own `finished_at` (set to
+        // `Instant::now()` inside `on_job_events` above, which necessarily
+        // runs a little after this test's own `now`), not from `now`
+        // itself, so this doesn't race against however long the lines above
+        // happened to take.
+        let finished_at = state
+            .ops
+            .finished
+            .as_ref()
+            .expect("summary set")
+            .finished_at;
+        let later = finished_at + FINISHED_SUMMARY_AUTO_HIDE + Duration::from_millis(1);
+        assert!(
+            !state.ops.is_visible(later),
+            "a clean finish auto-hides after ~3s (F3.10)"
+        );
+
+        let id2 = state.submit_job(OpKind::Copy, 1, noop_run());
+        let erroring_outcome = JobOutcome {
+            cancelled: false,
+            errors: vec![(PathBuf::from("a.txt"), "boom".to_string())],
+            completed: Vec::new(),
+        };
+        state.on_job_events(vec![
+            JobEvent::Started(id2),
+            JobEvent::Finished(id2, erroring_outcome),
+        ]);
+        let far_future = now + Duration::from_secs(9999);
+        assert!(
+            state.ops.is_visible(far_future),
+            "an errored summary stays visible until dismissed"
+        );
+        state.dismiss_finished_summary();
+        assert!(!state.ops.is_visible(far_future));
     }
 }
