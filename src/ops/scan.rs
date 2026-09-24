@@ -94,7 +94,10 @@ pub fn build_plan(sources: &[PathBuf], dest: &Destination) -> Plan {
     plan
 }
 
-fn dest_for_source(dest: &Destination, src: &Path) -> PathBuf {
+/// `pub(super)` (visible to `ops` and its submodules, including `ops::mv`) so
+/// T17's move executor can compute the same per-source effective destination
+/// path `build_plan` uses internally, without duplicating this one-line rule.
+pub(super) fn dest_for_source(dest: &Destination, src: &Path) -> PathBuf {
     match dest {
         Destination::IntoDir(dir) => match src.file_name() {
             Some(name) => dir.join(name),

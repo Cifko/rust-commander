@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 pub mod copy;
 pub mod mkdir;
+pub mod mv;
 pub mod scan;
 
 /// Which kind of job a [`Destination`] is being resolved/validated for.

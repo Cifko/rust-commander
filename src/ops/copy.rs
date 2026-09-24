@@ -96,8 +96,31 @@ pub struct CopyOutcome {
 pub fn copy_job(sources: Vec<PathBuf>, dest: Destination) -> JobRun {
     Box::new(move |ctx| {
         let plan = scan::build_plan(&sources, &dest);
-        execute_plan(ctx, &sources, &plan)
+        let mut policy = ConflictPolicy::Ask;
+        let base = ProgressBase {
+            files_done: 0,
+            files_total: plan.total_files,
+            bytes_done: 0,
+            bytes_total: plan.total_bytes,
+        };
+        execute_plan(ctx, &sources, &plan, &mut policy, base)
     })
+}
+
+/// The F3.6 progress denominators/starting point [`execute_plan`] reports
+/// against. [`copy_job`] always starts a fresh plan at `0`/`plan.total_*`
+/// (unchanged behavior). `ops::mv` (T17 review finding 5) instead passes a
+/// job-wide running total/offset, so a directory's fallback copy reports
+/// progress relative to the *whole move job* (every source processed so far,
+/// plus this one) rather than resetting to `0`/this-plan-only totals for
+/// every top-level source - matching F3.6's "files done / files total" for a
+/// job with more than one item.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ProgressBase {
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 
 /// The user's answer to F3.8's conflict prompt, remembered for the rest of
@@ -113,7 +136,12 @@ impl ConflictPolicy {
     /// Resolves what to do about `dest`, which already exists: `Some(true)`
     /// to overwrite, `Some(false)` to skip, `None` if the user cancelled the
     /// whole job at this prompt (F3.9: "Cancel ... at a conflict prompt").
-    fn resolve(&mut self, ctx: &JobContext, dest: &Path) -> Option<bool> {
+    ///
+    /// `pub(super)` (not just module-private) so `ops::mv` (T17) can resolve
+    /// F3.8 conflicts for a file it is *moving* (not copying) through this
+    /// exact same policy/prompt machinery, per F4.5's "same conflict
+    /// handling as F3.8".
+    pub(super) fn resolve(&mut self, ctx: &JobContext, dest: &Path) -> Option<bool> {
         match self {
             ConflictPolicy::AlwaysOverwrite => return Some(true),
             ConflictPolicy::AlwaysSkip => return Some(false),
@@ -148,7 +176,27 @@ fn owning_source_index(sources: &[PathBuf], path: &Path) -> Option<usize> {
 
 /// Runs `plan` to completion (or until cancelled), collecting a
 /// [`JobOutcome`] per F3.7-F3.10.
-pub(super) fn execute_plan(ctx: &JobContext, sources: &[PathBuf], plan: &Plan) -> JobOutcome {
+///
+/// `policy` is passed in (rather than created fresh here) so a caller that
+/// runs more than one [`Plan`] as part of a single logical job - `ops::mv`
+/// (T17), which builds one small [`Plan`] per top-level directory source it
+/// falls back to copying - can share one job-wide "Overwrite all"/"Skip all"
+/// memory across all of them, matching F3.8's "remembered for the rest of
+/// the job" for [`copy_job`] too (which simply passes a fresh
+/// `ConflictPolicy::Ask` since it only ever builds one `Plan` per job).
+/// Likewise, `progress_base` lets that same kind of caller report F3.6
+/// progress relative to the whole job instead of resetting to `0`/this-plan-
+/// only totals for every `Plan` it runs (T17 review finding 5); `copy_job`
+/// passes `ProgressBase { files_done: 0, bytes_done: 0, .. }` with this
+/// plan's own totals, which is exactly the previous, single-plan-per-job
+/// behavior.
+pub(super) fn execute_plan(
+    ctx: &JobContext,
+    sources: &[PathBuf],
+    plan: &Plan,
+    policy: &mut ConflictPolicy,
+    progress_base: ProgressBase,
+) -> JobOutcome {
     let mut errors: Vec<(PathBuf, String)> = plan.skipped.clone();
     // Sources with a scan-time skip under them (Q12 directory
     // symlinks/junctions, or an access-denied subdirectory - see
@@ -162,13 +210,12 @@ pub(super) fn execute_plan(ctx: &JobContext, sources: &[PathBuf], plan: &Plan) -
     }
 
     let mut completed: Vec<PathBuf> = Vec::new();
-    let mut policy = ConflictPolicy::Ask;
     let mut cancelled = false;
 
-    let files_total = plan.total_files;
-    let bytes_total = plan.total_bytes;
-    let mut files_done: u64 = 0;
-    let mut bytes_done: u64 = 0;
+    let files_total = progress_base.files_total;
+    let bytes_total = progress_base.bytes_total;
+    let mut files_done: u64 = progress_base.files_done;
+    let mut bytes_done: u64 = progress_base.bytes_done;
 
     // T14 review finding 5: destination directory paths whose `ensure_dir`
     // failed (e.g. a file blocks that name). Every later plan entry nested
@@ -241,8 +288,7 @@ pub(super) fn execute_plan(ctx: &JobContext, sources: &[PathBuf], plan: &Plan) -
                     });
                 };
 
-                let result =
-                    copy_plan_file(ctx, &entry.src, &entry.dst, &mut policy, &mut on_progress);
+                let result = copy_plan_file(ctx, &entry.src, &entry.dst, policy, &mut on_progress);
                 match result {
                     Ok(FileCopyOutcome::Copied { bytes, warning }) => {
                         files_done += 1;
