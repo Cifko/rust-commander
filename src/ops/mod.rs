@@ -7,6 +7,7 @@
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub mod copy;
+pub mod delete;
 pub mod mkdir;
 pub mod mv;
 pub mod scan;

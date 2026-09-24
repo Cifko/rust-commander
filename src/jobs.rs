@@ -18,14 +18,22 @@
 //! ```
 //!
 //! `JobQueue::new` therefore only takes the `repaint` callback for now (no
-//! `Trasher`). **T13/T14/T17/T19 will extend this**: once `OpKind` and
-//! `Destination` exist, a thin wrapper (either a new method, or `submit`
-//! itself changed to take `OpKind`/`Destination`/sources and build the
-//! `JobRun` closure internally by calling into `ops::copy`/`ops::mv`) will
-//! sit on top of the mechanics built here, and `JobQueue::new` will grow the
-//! `Box<dyn Trasher>` parameter once T19 adds that trait, so the delete
-//! executor can use it. Nothing here should need to change shape for that -
-//! only a new entry point is added.
+//! `Trasher`). **T13/T14/T17 extended this**: once `OpKind` and
+//! `Destination` existed, a thin wrapper (`ops::copy::copy_job`,
+//! `ops::mv::move_job`) sat on top of the mechanics built here, building a
+//! `JobRun` closure that already carries its own `sources`/`Destination`
+//! rather than reading them from `JobQueue` itself.
+//!
+//! **T19 (`ops::delete`) deliberately did *not* extend `JobQueue::new` with
+//! the `Box<dyn Trasher>` parameter this comment used to predict.** Instead,
+//! `ops::delete::delete_job(sources, trasher: Box<dyn Trasher>) -> JobRun`
+//! follows the exact same shape as `copy_job`/`move_job`: the trasher is a
+//! parameter of the `*_job` builder, closed over by the returned `JobRun`,
+//! not threaded through the queue itself. See `ops::delete`'s own module doc
+//! for the full reasoning (in short: `JobQueue` stays fully generic with no
+//! `OpKind`/`Trasher` awareness at all, matching how `sources`/`Destination`
+//! already work for copy/move; and `Box`, not `Arc`, because `Trasher` is
+//! only `Send`, not `Sync`, and ownership is all a single job ever needs).
 //!
 //! # Threads and channels
 //! - One worker thread runs for the lifetime of the `JobQueue`, pulling jobs
