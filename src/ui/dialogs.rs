@@ -21,16 +21,19 @@
 //!
 //! Two reusable pieces back every dialog: [`text_input_modal`] (a titled
 //! modal with a prompt, a focused/select-all-on-open text field, an inline
-//! error line, and OK/Cancel - F2.1/F2.4/F2.6, and later F3.1/F4.1's
+//! error line, and OK/Cancel - F2.1/F2.4/F2.6, and F3.1/F4.1's
 //! `Dialog::Transfer`) and [`confirm_modal`] (a titled Yes/No/Cancel modal -
-//! F5.1's `Dialog::ConfirmDelete`, T20). Only `Dialog::MkDir` is wired to
-//! the former as of T10; `confirm_modal` has no caller yet (`ConfirmDelete`
-//! doesn't exist until T20) but is `pub` and kept here so T20 doesn't have
-//! to rebuild the same modal shape.
+//! F5.1's `Dialog::ConfirmDelete`, T20). `Dialog::MkDir` (T11) and
+//! `Dialog::Transfer` (T16) are both wired to the former; `confirm_modal`
+//! has no caller yet (`ConfirmDelete` doesn't exist until T20) but is `pub`
+//! and kept here so T20 doesn't have to rebuild the same modal shape.
+
+use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::{mkdir_ok_enabled, Dialog};
+use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
+use crate::ops::OpKind;
 
 /// What the user did with the dialog this frame, or `None` if nothing
 /// happened yet.
@@ -71,6 +74,12 @@ pub fn show(
         Dialog::MkDir { text, error } => {
             show_mkdir(ctx, text, error.as_deref(), active_path, just_opened)
         }
+        Dialog::Transfer {
+            kind,
+            sources,
+            text,
+            error,
+        } => show_transfer(ctx, *kind, sources, text, error.as_deref(), just_opened),
     }
 }
 
@@ -115,6 +124,38 @@ fn show_mkdir(
         TextModalParams {
             id: egui::Id::new("mkdir_dialog"),
             title: "Create directory",
+            prompt: &prompt,
+            ok_enabled,
+            just_opened,
+        },
+        text,
+        error,
+    )
+}
+
+/// The F3/F4 copy/move confirm dialog (T16): title and prompt from
+/// [`transfer_title`]/[`transfer_prompt`] (F3.1/F4.1), `text` bound live to
+/// the target field, OK disabled while [`transfer_ok_enabled`] says the
+/// field is empty/whitespace, and `error` shown inline when set, with the
+/// dialog staying open (F3.4/F4.2). This function only renders the dialog;
+/// F3.1's prefill rule lives in `AppState::dispatch`'s `Command::Copy` arm,
+/// and `resolve_destination`/`validate`/`submit_job` live in
+/// `AppState::confirm_dialog` (both `src/app.rs`, T16).
+fn show_transfer(
+    ctx: &egui::Context,
+    kind: OpKind,
+    sources: &[PathBuf],
+    text: &mut String,
+    error: Option<&str>,
+    just_opened: bool,
+) -> Option<DialogOutcome> {
+    let ok_enabled = transfer_ok_enabled(text);
+    let prompt = transfer_prompt(kind, sources);
+    text_input_modal(
+        ctx,
+        TextModalParams {
+            id: egui::Id::new("transfer_dialog"),
+            title: transfer_title(kind),
             prompt: &prompt,
             ok_enabled,
             just_opened,

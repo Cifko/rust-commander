@@ -4,20 +4,21 @@
 //! corresponding change (F1.8-F1.10, F1.12).
 //!
 //! This module intentionally has no `egui` dependency, so it can be
-//! unit-tested without a window (DESIGN.md section 5, T6). The
-//! `Dialog::Transfer`/`Dialog::ConfirmDelete` variants are added in later
-//! tasks once `ops/mod.rs::OpKind` (T13, done) is actually wired up to them
-//! (T16/T18/T20). `Command::MkDir` is wired to `Dialog::MkDir` (T11, F2);
-//! `Copy`/`Move`/`Delete` are still no-op stubs in `dispatch`.
+//! unit-tested without a window (DESIGN.md section 5, T6). `Command::MkDir`
+//! is wired to `Dialog::MkDir` (T11, F2) and `Command::Copy` is wired to
+//! `Dialog::Transfer` (T16, F3.1-F3.4). `Dialog::ConfirmDelete` is added in
+//! a later task (T20); `Command::Move`/`Command::Delete` are still no-op
+//! stubs in `dispatch`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::command::Command;
 use crate::fs::EntryKind;
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
+use crate::ops::copy::copy_job;
 use crate::ops::mkdir::create_directory;
-use crate::ops::OpKind;
+use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -28,13 +29,30 @@ pub enum Side {
     Right,
 }
 
-/// A modal, in-app dialog. Only `MkDir` and `Error` are constructible so
-/// far; `Transfer` (F3/F4) and `ConfirmDelete` (F5) are added in later tasks
-/// alongside `ops::OpKind`.
+/// A modal, in-app dialog. `ConfirmDelete` (F5) is added in a later task
+/// (T20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
-    MkDir { text: String, error: Option<String> },
-    Error { message: String },
+    MkDir {
+        text: String,
+        error: Option<String>,
+    },
+    /// F3.1/F4.1's Copy/Move confirm dialog: `kind` picks the title/wording
+    /// (`transfer_title`/`transfer_prompt`) and, on confirm, which job gets
+    /// submitted; `sources` are the operation's targets (F1.13), fixed for
+    /// the life of the dialog; `text` is the editable target field, live-
+    /// bound the same way `MkDir`'s `text` is; `error` is set (F3.4/F4.2)
+    /// when `resolve_destination`/`validate` reject what's currently in
+    /// `text`, keeping the dialog open.
+    Transfer {
+        kind: OpKind,
+        sources: Vec<PathBuf>,
+        text: String,
+        error: Option<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// What kind of job is running/queued and how many source items it has
@@ -274,9 +292,39 @@ impl AppState {
                     .unwrap_or_default();
                 self.dialog = Some(Dialog::MkDir { text, error: None });
             }
-            // Wired up in later tasks: Copy/T16, Move/T18, Delete/T20.
-            // No-op stubs here per the T6 task description.
-            Command::Copy | Command::Move | Command::Delete => {}
+            // F3.1: opens the Copy confirm dialog for the active panel's
+            // targets (F1.13 - "F5 with no target does nothing" is exactly
+            // `targets()` returning empty here). The prefill rule
+            // (`transfer_prefill`) uses the *other* (inactive) panel's path,
+            // per F3.1/F4.1: "otherwise: `<other panel path>` followed by a
+            // trailing `\`". `sources`/`text` are fixed at dialog-open time;
+            // `confirm_dialog`'s `Dialog::Transfer` arm re-resolves `text`
+            // against them once the user confirms.
+            Command::Copy => {
+                let sources = self.active_panel().targets();
+                if !sources.is_empty() {
+                    let other_path = self.inactive_panel().path.clone();
+                    let text = transfer_prefill(&other_path, &sources);
+                    self.dialog = Some(Dialog::Transfer {
+                        kind: OpKind::Copy,
+                        sources,
+                        text,
+                        error: None,
+                    });
+                }
+            }
+            // Wired up in later tasks: Move/T18, Delete/T20. No-op stubs
+            // here per the T6 task description.
+            Command::Move | Command::Delete => {}
+        }
+    }
+
+    /// The panel that is *not* currently active - F3.1/F4.1's prefill rule
+    /// ("`<other panel path>` ...") refers to this one, not `active_panel`.
+    fn inactive_panel(&self) -> &PanelState {
+        match self.active {
+            Side::Left => &self.right,
+            Side::Right => &self.left,
         }
     }
 
@@ -400,6 +448,54 @@ impl AppState {
                     }
                     Err(e) => {
                         if let Some(Dialog::MkDir { error, .. }) = &mut self.dialog {
+                            *error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            // F3.3/F3.4/F3.5: resolves the current target text against
+            // `sources`, then validates the result before any work starts.
+            // Either failure sets `error` and leaves the dialog open with
+            // whatever the user typed (same "stay open" pattern as
+            // `Dialog::MkDir` above) rather than closing it - re-read
+            // DESIGN.md F3.4's "the dialog stays open". Success closes the
+            // dialog and hands the resolved `Destination` straight to
+            // `submit_job`/`copy_job` (T14/T15): the job then runs entirely
+            // on the worker thread, never blocking this call.
+            Some(Dialog::Transfer {
+                kind,
+                sources,
+                text,
+                ..
+            }) => {
+                if !transfer_ok_enabled(text) {
+                    return;
+                }
+                let kind = *kind;
+                let sources = sources.clone();
+                let base = self.active_panel().path.clone();
+                let outcome = resolve_destination(&base, text, &sources)
+                    .and_then(|dest| validate(kind, &sources, &dest).map(|()| dest));
+                match outcome {
+                    Ok(dest) => {
+                        self.dialog = None;
+                        let item_count = sources.len();
+                        let run = match kind {
+                            OpKind::Copy => copy_job(sources, dest),
+                            // Not reachable yet: `dispatch` only ever builds
+                            // `Dialog::Transfer` with `OpKind::Copy` until
+                            // T18 wires `Command::Move` up the same way.
+                            OpKind::Move => unreachable!(
+                                "Dialog::Transfer is only built with OpKind::Copy until T18"
+                            ),
+                            OpKind::Delete => {
+                                unreachable!("Dialog::Transfer is never built with OpKind::Delete")
+                            }
+                        };
+                        self.submit_job(kind, item_count, run);
+                    }
+                    Err(e) => {
+                        if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
                             *error = Some(e.to_string());
                         }
                     }
@@ -585,6 +681,79 @@ impl AppState {
 /// binding of its own.
 pub fn mkdir_ok_enabled(text: &str) -> bool {
     !text.trim().is_empty()
+}
+
+/// F3.1's prefill rule for `Dialog::Transfer`'s editable target field
+/// (shared with F4.1): one **file** as the (only) source -> `<other panel
+/// path>\<file name>`; otherwise (several sources, or a single directory) ->
+/// `<other panel path>` with exactly one trailing `\` (not appended a second
+/// time if `other_path` is already a drive root such as `C:\`, which already
+/// ends in one).
+fn transfer_prefill(other_path: &Path, sources: &[PathBuf]) -> String {
+    if let [only] = sources {
+        if only.is_file() {
+            if let Some(name) = only.file_name() {
+                return other_path.join(name).to_string_lossy().into_owned();
+            }
+        }
+    }
+    let mut text = other_path.to_string_lossy().into_owned();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    text
+}
+
+/// Whether `Dialog::Transfer`'s OK button/Enter should be active for the
+/// current target field contents. DESIGN.md's F3.1 doesn't spell out a
+/// specific rule beyond the field starting out prefilled and non-empty, so
+/// this reuses [`mkdir_ok_enabled`]'s "non-blank" rule (F2.4) for
+/// consistency - an empty/whitespace-only target can never resolve to a
+/// usable destination anyway (`resolve_destination` would just fail on it).
+pub fn transfer_ok_enabled(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// `Dialog::Transfer`'s modal title (F3.1: "Copy"; F4.1: "Move").
+pub fn transfer_title(kind: OpKind) -> &'static str {
+    match kind {
+        OpKind::Copy => "Copy",
+        OpKind::Move => "Move",
+        OpKind::Delete => unreachable!("Dialog::Transfer is never built with OpKind::Delete"),
+    }
+}
+
+/// `Dialog::Transfer`'s prompt line: `Copy "<name>" to` / `Rename/Move
+/// "<name>" to` for a single source (F3.1/F4.1), or `Copy <N> item(s) to` /
+/// `Move <N> item(s) to` for several. `<name>` is the source's full file
+/// name (with extension - unlike the Name column's split, F1.4), matching
+/// both reference dialogs (`copy.png`, `move.png`).
+pub fn transfer_prompt(kind: OpKind, sources: &[PathBuf]) -> String {
+    match sources {
+        [only] => {
+            let name = only
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match kind {
+                OpKind::Copy => format!("Copy \"{name}\" to"),
+                OpKind::Move => format!("Rename/Move \"{name}\" to"),
+                OpKind::Delete => {
+                    unreachable!("Dialog::Transfer is never built with OpKind::Delete")
+                }
+            }
+        }
+        many => {
+            let verb = match kind {
+                OpKind::Copy => "Copy",
+                OpKind::Move => "Move",
+                OpKind::Delete => {
+                    unreachable!("Dialog::Transfer is never built with OpKind::Delete")
+                }
+            };
+            format!("{verb} {} item(s) to", many.len())
+        }
+    }
 }
 
 #[cfg(test)]
