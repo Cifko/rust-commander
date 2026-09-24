@@ -1,0 +1,511 @@
+//! Integration tests for `panel::PanelState` against real temp directories,
+//! per docs/DESIGN.md T4 (F1.8, F1.10, F1.11, F1.16).
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use commander::fs::EntryKind;
+use commander::panel::PanelState;
+
+/// The root of whichever drive `path` lives on, e.g. `C:\`.
+fn drive_root(path: &std::path::Path) -> PathBuf {
+    path.components().take(2).collect()
+}
+
+#[test]
+fn open_lists_the_directory_with_cursor_on_row_0() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+
+    let panel = PanelState::open(root.to_path_buf()).expect("open");
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.cursor, 0);
+    assert!(panel.entries.iter().any(|e| e.name == "a.txt"));
+}
+
+/// F1.8: Up/Down-style movement clamps at the first/last row in both
+/// directions, no wrap-around.
+#[test]
+fn move_cursor_clamps_at_both_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+    // Non-root, so entries are `..`, `a.txt`, `b.txt` -> 3 rows.
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    assert_eq!(panel.entries.len(), 3);
+
+    panel.move_cursor(-5);
+    assert_eq!(panel.cursor, 0, "must clamp at the first row, no wrap");
+
+    panel.move_cursor(100);
+    assert_eq!(panel.cursor, 2, "must clamp at the last row, no wrap");
+
+    panel.move_cursor(-1);
+    assert_eq!(panel.cursor, 1);
+    panel.move_cursor(1);
+    assert_eq!(panel.cursor, 2);
+}
+
+/// F1.8: moving the cursor on a panel with no rows at all must not panic and
+/// must leave the cursor at 0.
+#[test]
+fn move_cursor_on_empty_panel_is_a_safe_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    // Force a zero-row panel (not reachable through real_dir, which always
+    // has at least `..` for a non-root path) to exercise the edge case.
+    panel.entries.clear();
+    panel.cursor = 0;
+
+    panel.move_cursor(5);
+    assert_eq!(panel.cursor, 0);
+    panel.move_cursor(-5);
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F1.8: Home/End jump to the first/last row.
+#[test]
+fn cursor_home_and_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    let last = panel.entries.len() - 1;
+
+    panel.move_cursor(2);
+    panel.cursor_end();
+    assert_eq!(panel.cursor, last);
+
+    panel.cursor_home();
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F1.10: Enter on a directory row opens it - cursor resets to row 0.
+#[test]
+fn enter_on_directory_opens_it_and_resets_cursor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    File::create(sub.join("inside.txt")).expect("create file");
+    // A second directory entry so the initial cursor position (after Home)
+    // is not already 0-and-`sub`, i.e. so entering `sub` really does move.
+    std::fs::create_dir(root.join("zzz_other")).expect("create dir");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("sub");
+    assert_ne!(panel.entries[panel.cursor].name, "..");
+
+    panel.enter().expect("enter sub");
+    assert_eq!(panel.path, sub);
+    assert_eq!(panel.cursor, 0);
+    assert!(panel.entries.iter().any(|e| e.name == "inside.txt"));
+}
+
+/// F1.10 / Q15: Enter on a file does nothing (no error, no state change).
+#[test]
+fn enter_on_file_is_a_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let cursor_before = panel.cursor;
+
+    panel.enter().expect("enter on file must not error");
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.cursor, cursor_before);
+}
+
+/// F1.10: Enter on `..` goes to the parent, with the cursor landing on the
+/// directory just left.
+#[test]
+fn enter_on_parent_row_goes_up_and_focuses_left_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+    assert_eq!(panel.entries[0].kind, EntryKind::Parent);
+    assert_eq!(panel.cursor, 0);
+
+    panel.enter().expect("enter on ..");
+    assert_eq!(panel.path, root);
+    assert_eq!(
+        panel.entries[panel.cursor].name, "sub",
+        "cursor should land on [sub], the directory just left"
+    );
+}
+
+/// F1.10: `go_up` directly (e.g. Backspace) puts the cursor on the
+/// directory just left, e.g. going up from `D:\x\sub` puts the cursor on
+/// `[sub]` in `D:\x`.
+#[test]
+fn go_up_places_cursor_on_directory_just_left() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    // Other siblings so `sub`'s position isn't trivially index 0/only entry.
+    std::fs::create_dir(root.join("aaa_before")).expect("create dir");
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    std::fs::create_dir(root.join("zzz_after")).expect("create dir");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+    panel.go_up().expect("go_up");
+
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.entries[panel.cursor].name, "sub");
+}
+
+/// Root handling: `go_up` at a drive root is a no-op (no parent to go to).
+#[test]
+fn go_up_at_drive_root_is_a_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = drive_root(dir.path());
+
+    let mut panel = PanelState::open(root.clone()).expect("open drive root");
+    let cursor_before = panel.cursor;
+    let entries_before = panel.entries.len();
+
+    panel.go_up().expect("go_up at root must not error");
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.cursor, cursor_before);
+    assert_eq!(panel.entries.len(), entries_before);
+}
+
+/// `go_up` still lands the cursor on the directory just left when the
+/// panel's path has different case than the on-disk name (Windows
+/// filesystems are case-insensitive but case-preserving, so `root.join`
+/// with the "wrong" case still resolves).
+#[test]
+fn go_up_places_cursor_correctly_with_mismatched_case() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mismatched = root.join("SUB");
+    let mut panel = PanelState::open(mismatched).expect("open SUB");
+    panel.go_up().expect("go_up");
+
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.entries[panel.cursor].name, "sub");
+}
+
+/// F1.10: if the directory just left has since been removed (so it no
+/// longer appears at all, under any name, in the parent's freshly-read
+/// listing), `go_up` still succeeds and simply leaves the cursor at row 0
+/// (the position `change_dir` sets), instead of erroring or panicking while
+/// looking for a row to focus. This exercises the "not found" branch of the
+/// name lookup, which every other `go_up` test leaves untouched because the
+/// child directory is still present after going up.
+#[test]
+fn go_up_falls_back_to_row_0_when_left_directory_is_gone_from_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+
+    // Remove `sub` itself before going up, so the parent's fresh listing no
+    // longer contains it under any name.
+    std::fs::remove_dir(&sub).expect("remove sub");
+
+    panel.go_up().expect("go_up must still succeed");
+    assert_eq!(panel.path, root);
+    assert_eq!(panel.cursor, 0);
+}
+
+/// `change_dir` navigates directly to an arbitrary path.
+#[test]
+fn change_dir_navigates_to_arbitrary_path() {
+    let dir_a = tempfile::tempdir().expect("tempdir a");
+    let dir_b = tempfile::tempdir().expect("tempdir b");
+    File::create(dir_b.path().join("only_in_b.txt")).expect("create file");
+
+    let mut panel = PanelState::open(dir_a.path().to_path_buf()).expect("open a");
+    panel.change_dir(dir_b.path().to_path_buf()).expect("cd b");
+
+    assert_eq!(panel.path, dir_b.path());
+    assert!(panel.entries.iter().any(|e| e.name == "only_in_b.txt"));
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F1.16: refresh keeps the cursor on the same name if it still exists,
+/// even though its row index changed.
+#[test]
+fn refresh_follows_cursor_by_name_across_index_shift() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("m.txt")).expect("create file");
+    File::create(root.join("z.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("z.txt");
+    assert_eq!(panel.entries[panel.cursor].name, "z.txt");
+
+    // Add a file that sorts before "z.txt" but after "m.txt", shifting
+    // z.txt's index up by one on refresh.
+    File::create(root.join("n.txt")).expect("create file");
+    panel.refresh().expect("refresh");
+
+    assert_eq!(
+        panel.entries[panel.cursor].name, "z.txt",
+        "cursor should still be on z.txt by name, despite the index shift"
+    );
+}
+
+/// F1.16: refresh falls back to the same index, clamped to the new list's
+/// length, when the previously-focused name no longer exists.
+#[test]
+fn refresh_falls_back_to_clamped_index_when_name_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.cursor_end();
+    let last_index = panel.cursor;
+    assert_eq!(panel.entries[last_index].name, "c.txt");
+
+    // Remove the cursor's item and everything after it, so the old index is
+    // now out of range and must be clamped.
+    std::fs::remove_file(root.join("c.txt")).expect("remove c.txt");
+    panel.refresh().expect("refresh");
+
+    assert_eq!(panel.cursor, panel.entries.len() - 1);
+    assert_ne!(panel.entries[panel.cursor].name, "c.txt");
+}
+
+/// `focus_name` moves the cursor to the named row when present, and is a
+/// no-op when it's not.
+#[test]
+fn focus_name_moves_cursor_or_is_noop_when_absent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("target.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.cursor_home();
+
+    panel.focus_name("target.txt");
+    assert_eq!(panel.entries[panel.cursor].name, "target.txt");
+
+    let cursor_before = panel.cursor;
+    panel.focus_name("does_not_exist.txt");
+    assert_eq!(
+        panel.cursor, cursor_before,
+        "focus_name on an absent name must not move the cursor"
+    );
+}
+
+/// F1.11: `change_dir` into a path that can't be read returns an error and
+/// leaves the panel's path/entries/cursor exactly as they were.
+#[test]
+fn f1_11_change_dir_error_keeps_old_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let path_before = panel.path.clone();
+    let entries_before = panel.entries.clone();
+    let cursor_before = panel.cursor;
+
+    let missing = root.join("does_not_exist_at_all");
+    let result = panel.change_dir(missing);
+
+    assert!(result.is_err(), "expected an error for a missing path");
+    assert_eq!(panel.path, path_before);
+    assert_eq!(panel.entries, entries_before);
+    assert_eq!(panel.cursor, cursor_before);
+}
+
+/// F1.11: `enter` on a directory that has since become unreadable (deleted
+/// out from under the panel) reports the error and leaves the panel on its
+/// previous directory.
+#[test]
+fn f1_11_enter_error_keeps_old_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("sub");
+    let path_before = panel.path.clone();
+    let cursor_before = panel.cursor;
+
+    // Remove the directory the cursor points at before entering it.
+    std::fs::remove_dir(&sub).expect("remove sub");
+    let result = panel.enter();
+
+    assert!(
+        result.is_err(),
+        "expected an error entering a gone directory"
+    );
+    assert_eq!(panel.path, path_before);
+    assert_eq!(panel.cursor, cursor_before);
+}
+
+/// F1.11: `refresh` on a directory that's since been removed returns an
+/// error and leaves the panel's old listing untouched.
+#[test]
+fn f1_11_refresh_error_keeps_old_state() {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let sub = outer.path().join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    File::create(sub.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+    let entries_before = panel.entries.clone();
+    let cursor_before = panel.cursor;
+
+    std::fs::remove_dir_all(&sub).expect("remove sub");
+    let result = panel.refresh();
+
+    assert!(
+        result.is_err(),
+        "expected an error refreshing a gone directory"
+    );
+    assert_eq!(panel.path, sub);
+    assert_eq!(panel.entries, entries_before);
+    assert_eq!(panel.cursor, cursor_before);
+}
+
+/// A genuine Windows access-denied fixture for F1.11: denies "list folder /
+/// read data" on `path` for the current user account via `icacls`, and
+/// restores access when dropped (including on panic), so a failing
+/// assertion never leaves a locked-down directory behind for `TempDir` to
+/// fail to clean up.
+///
+/// This was verified by hand in this environment (a local, non-elevated
+/// standard account under `BUILTIN\Administrators`): an explicit `(DENY)`
+/// ACE for the account takes priority over the inherited Allow ACE, so
+/// `std::fs::read_dir` genuinely fails with "Access is denied" / permission
+/// denied, not just a "path does not exist" style error. If this ever runs
+/// as `NT AUTHORITY\SYSTEM` or another account that bypasses ACL checks
+/// (e.g. via `SeBackupPrivilege`), the deny will silently not take effect;
+/// `new()` only asserts that `icacls` itself ran successfully, not that the
+/// resulting directory is actually unreadable, since there's no portable way
+/// to distinguish "denied" from "some other error" from Rust alone. The
+/// tests below therefore also assert `.is_err()` on the operation itself,
+/// which would fail loudly (not silently pass) if the deny had no effect.
+#[cfg(windows)]
+struct DenyReadGuard {
+    path: PathBuf,
+    username: String,
+}
+
+#[cfg(windows)]
+impl DenyReadGuard {
+    fn new(path: &Path) -> Self {
+        let username = std::env::var("USERNAME").expect("USERNAME env var must be set on Windows");
+        let status = Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg(format!("{username}:(RD)"))
+            .status()
+            .expect("run icacls /deny");
+        assert!(
+            status.success(),
+            "icacls /deny failed for {}",
+            path.display()
+        );
+        Self {
+            path: path.to_path_buf(),
+            username,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DenyReadGuard {
+    fn drop(&mut self) {
+        // Best-effort: never panic in a Drop impl (this can run during an
+        // unwind), but still try hard to restore access so the temp
+        // directory behind `self.path` can be cleaned up.
+        let _ = Command::new("icacls")
+            .arg(&self.path)
+            .arg("/remove:d")
+            .arg(&self.username)
+            .status();
+    }
+}
+
+/// F1.11: `change_dir` into a directory that is genuinely access-denied (a
+/// real `icacls` deny ACE, not just a missing path) returns an error and
+/// leaves the panel's previous path/entries/cursor untouched.
+#[cfg(windows)]
+#[test]
+fn f1_11_change_dir_into_real_access_denied_directory_keeps_old_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create file");
+    let denied = root.join("denied");
+    std::fs::create_dir(&denied).expect("create denied dir");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let path_before = panel.path.clone();
+    let entries_before = panel.entries.clone();
+    let cursor_before = panel.cursor;
+
+    // Guard is declared after `dir`, so it drops (restoring access) before
+    // `dir` drops (recursively deleting the tree), even on panic.
+    let _guard = DenyReadGuard::new(&denied);
+
+    let result = panel.change_dir(denied.clone());
+
+    assert!(
+        result.is_err(),
+        "expected an error entering a real access-denied directory"
+    );
+    assert_eq!(panel.path, path_before);
+    assert_eq!(panel.entries, entries_before);
+    assert_eq!(panel.cursor, cursor_before);
+}
+
+/// F1.11: `go_up` out of a directory whose *parent* has genuinely become
+/// access-denied since the panel opened returns an error and leaves the
+/// panel's path/entries/cursor untouched.
+#[cfg(windows)]
+#[test]
+fn f1_11_go_up_when_parent_is_real_access_denied_keeps_old_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    File::create(sub.join("inside.txt")).expect("create file");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+    let path_before = panel.path.clone();
+    let entries_before = panel.entries.clone();
+    let cursor_before = panel.cursor;
+
+    // Deny read/list access on the *parent* (root), then try to go up from
+    // `sub` into it. Declared after `dir` so it drops (restoring access)
+    // before `dir`'s own cleanup, even on panic.
+    let _guard = DenyReadGuard::new(&root);
+
+    let result = panel.go_up();
+
+    assert!(
+        result.is_err(),
+        "expected an error going up into a real access-denied parent"
+    );
+    assert_eq!(panel.path, path_before);
+    assert_eq!(panel.entries, entries_before);
+    assert_eq!(panel.cursor, cursor_before);
+}
