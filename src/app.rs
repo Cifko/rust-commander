@@ -6,12 +6,14 @@
 //! unit-tested without a window (DESIGN.md section 5, T6). `jobs: JobQueue`
 //! and the `Dialog::Transfer`/`Dialog::ConfirmDelete` variants are added in
 //! later tasks once `ops/mod.rs::OpKind` (T13) and `jobs.rs::JobQueue` (T12)
-//! exist; until then `Command::MkDir`/`Copy`/`Move`/`Delete` are no-op stubs
-//! in `dispatch`.
+//! exist. `Command::MkDir` is wired to `Dialog::MkDir` (T11, F2);
+//! `Copy`/`Move`/`Delete` are still no-op stubs in `dispatch`.
 
 use std::path::PathBuf;
 
 use crate::command::Command;
+use crate::fs::EntryKind;
+use crate::ops::mkdir::create_directory;
 use crate::panel::PanelState;
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -22,8 +24,8 @@ pub enum Side {
     Right,
 }
 
-/// A modal, in-app dialog. Only `MkDir` and `Error` are constructible as of
-/// T6; `Transfer` (F3/F4) and `ConfirmDelete` (F5) are added in T10/T11+
+/// A modal, in-app dialog. Only `MkDir` and `Error` are constructible so
+/// far; `Transfer` (F3/F4) and `ConfirmDelete` (F5) are added in later tasks
 /// alongside `ops::OpKind`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
@@ -125,9 +127,25 @@ impl AppState {
                 panel.toggle_mark();
                 panel.move_cursor(1);
             }
-            // Wired up in later tasks: MkDir/T11, Copy/T16, Move/T18,
-            // Delete/T20. No-op stubs here per the T6 task description.
-            Command::MkDir | Command::Copy | Command::Move | Command::Delete => {}
+            // F2.1: opens the "Create directory" dialog, prefilled from the
+            // cursor item per Q1 (confirmed): a file or directory (not `..`)
+            // prefills its display name (extension stripped for files, via
+            // `Entry::display_name`, the same split `fs/entry.rs` already
+            // uses for the Name column); `..` or an empty panel leaves the
+            // field empty. `ui/dialogs.rs`'s text field selects all of it.
+            Command::MkDir => {
+                let panel = self.active_panel();
+                let text = panel
+                    .entries
+                    .get(panel.cursor)
+                    .filter(|entry| entry.kind != EntryKind::Parent)
+                    .map(|entry| entry.display_name().to_string())
+                    .unwrap_or_default();
+                self.dialog = Some(Dialog::MkDir { text, error: None });
+            }
+            // Wired up in later tasks: Copy/T16, Move/T18, Delete/T20.
+            // No-op stubs here per the T6 task description.
+            Command::Copy | Command::Move | Command::Delete => {}
         }
     }
 
@@ -212,14 +230,48 @@ impl AppState {
     /// leaves OK disabled, and Enter does nothing"): confirming does
     /// nothing at all while [`mkdir_ok_enabled`] says no, so the dialog
     /// stays open with whatever the user typed. When the name *is* usable,
-    /// T10 only closes the dialog - actually creating the directory
-    /// (calling `ops::mkdir::create_directory`, refreshing the panels,
-    /// F2.2/F2.5-F2.7) is T11's job.
+    /// `ops::mkdir::create_directory` actually creates the directory in the
+    /// active panel's path. On success (F2.2/F2.5) the dialog closes, both
+    /// panels refresh (F2.7 - the inactive one may show the same directory)
+    /// and the active panel's cursor is placed on the returned path's name.
+    /// On failure (F2.6) the dialog stays open with the error message and
+    /// whatever the user typed, so they can fix it and retry.
     pub fn confirm_dialog(&mut self) {
         match &self.dialog {
             Some(Dialog::MkDir { text, .. }) => {
-                if mkdir_ok_enabled(text) {
-                    self.dialog = None;
+                if !mkdir_ok_enabled(text) {
+                    return;
+                }
+                let name = text.clone();
+                let parent = self.active_panel().path.clone();
+                match create_directory(&parent, &name) {
+                    Ok(new_path) => {
+                        self.dialog = None;
+                        // Both panels refresh: either could be showing the
+                        // directory the new one was created in (F2.7). The
+                        // other (inactive) panel's refresh is best-effort and
+                        // its error is dropped; only the active panel's
+                        // failure is surfaced, since that's where the user is
+                        // looking.
+                        let other = match self.active {
+                            Side::Left => Side::Right,
+                            Side::Right => Side::Left,
+                        };
+                        let _ = self.panel_mut(other).refresh();
+                        if let Err(e) = self.active_panel_mut().refresh() {
+                            self.dialog = Some(Dialog::Error {
+                                message: e.to_string(),
+                            });
+                        }
+                        if let Some(new_name) = new_path.file_name().and_then(|n| n.to_str()) {
+                            self.active_panel_mut().focus_name(new_name);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(Dialog::MkDir { error, .. }) = &mut self.dialog {
+                            *error = Some(e.to_string());
+                        }
+                    }
                 }
             }
             Some(Dialog::Error { .. }) => self.dialog = None,

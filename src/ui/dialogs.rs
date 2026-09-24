@@ -14,8 +14,10 @@
 //! text field to edit itself in place - and still reports OK/Cancel back as
 //! a `DialogOutcome` rather than closing the dialog itself, so
 //! `AppState::confirm_dialog`/`cancel_dialog` stay the single place that
-//! decides what confirming/cancelling *does* (T10 keeps that minimal for
-//! `MkDir`; T11 adds the actual `create_directory` call there).
+//! decides what confirming/cancelling *does*: `AppState::dispatch`'s
+//! `Command::MkDir` arm prefills the text field, and
+//! `AppState::confirm_dialog` calls `ops::mkdir::create_directory` and
+//! refreshes the panels (both in `src/app.rs`, T11).
 //!
 //! Two reusable pieces back every dialog: [`text_input_modal`] (a titled
 //! modal with a prompt, a focused/select-all-on-open text field, an inline
@@ -95,9 +97,10 @@ fn show_error(ctx: &egui::Context, message: &str) -> Option<DialogOutcome> {
 /// `New directory in <active_path>:` (F2.1), `text` bound live to the field,
 /// OK disabled while [`mkdir_ok_enabled`] says the name is empty/whitespace
 /// (F2.4), and `error` shown inline when set, with the dialog staying open
-/// (F2.6). T10 only builds this rendering; F2.1's prefill rule, actually
-/// calling `ops::mkdir::create_directory`, and F2.2/F2.5/F2.7's refresh are
-/// T11's job.
+/// (F2.6). This function only renders the dialog; F2.1's prefill rule lives
+/// in `AppState::dispatch`'s `Command::MkDir` arm, and actually calling
+/// `ops::mkdir::create_directory` plus F2.2/F2.5/F2.7's refresh live in
+/// `AppState::confirm_dialog` (both `src/app.rs`, T11).
 fn show_mkdir(
     ctx: &egui::Context,
     text: &mut String,

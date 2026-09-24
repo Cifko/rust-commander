@@ -4,6 +4,10 @@
 //! through `ui::keys::map_key`.
 
 use std::fs::File;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command as ProcessCommand;
 
 use commander::app::{mkdir_ok_enabled, AppState, Dialog, Side};
 use commander::command::Command;
@@ -270,22 +274,22 @@ fn toggle_mark_and_down_marks_then_moves_the_cursor() {
 
 #[test]
 fn operation_commands_are_no_op_stubs() {
+    // `Command::MkDir` is wired up as of T11 (F2); see the "T11" tests below
+    // for its behavior. `Copy`/`Move`/`Delete` remain no-op stubs.
     let (_left_dir, _right_dir, mut state) = two_panel_state();
     let left_cursor = state.left.cursor;
     let right_cursor = state.right.cursor;
 
-    for cmd in [
-        Command::MkDir,
-        Command::Copy,
-        Command::Move,
-        Command::Delete,
-    ] {
+    for cmd in [Command::Copy, Command::Move, Command::Delete] {
         state.dispatch(cmd);
     }
 
     assert_eq!(state.left.cursor, left_cursor);
     assert_eq!(state.right.cursor, right_cursor);
-    assert!(state.dialog.is_none(), "T6 does not wire dialogs yet");
+    assert!(
+        state.dialog.is_none(),
+        "Copy/Move/Delete are still no-op stubs"
+    );
 }
 
 #[test]
@@ -762,18 +766,27 @@ fn confirm_dialog_on_mkdir_treats_unicode_whitespace_like_ascii_whitespace() {
 #[test]
 fn confirm_dialog_on_mkdir_with_special_characters_only_is_usable() {
     // F2.4 only disables OK for empty/whitespace-only text; a name made up
-    // entirely of punctuation/special characters is neither, so OK is
-    // enabled here even though the OS might later reject it (F2.6, T11).
+    // entirely of punctuation/special characters is neither, so
+    // `mkdir_ok_enabled` lets confirm attempt it. `"???"` contains
+    // characters Windows rejects in a file name, so - as of T11, which
+    // actually calls `ops::mkdir::create_directory` - the attempt surfaces
+    // as an OS error (F2.6) and the dialog stays open, rather than closing.
     let (_left_dir, _right_dir, mut state) = two_panel_state();
     state.dialog = Some(Dialog::MkDir {
         text: "???".to_string(),
         error: None,
     });
     state.confirm_dialog();
-    assert!(
-        state.dialog.is_none(),
-        "a special-characters-only name is not empty/whitespace, so OK must be enabled"
-    );
+    match &state.dialog {
+        Some(Dialog::MkDir { text, error }) => {
+            assert_eq!(text, "???");
+            assert!(
+                error.is_some(),
+                "the OS must reject this name (F2.6), keeping the dialog open with an error"
+            );
+        }
+        other => panic!("expected the dialog to stay open as Dialog::MkDir, got {other:?}"),
+    }
 }
 
 #[test]
@@ -823,6 +836,410 @@ fn cancel_dialog_on_error_always_closes() {
     });
     state.cancel_dialog();
     assert!(state.dialog.is_none());
+}
+
+// ---- T11: F7 -> Dialog::MkDir wiring (F2) ----
+
+#[test]
+fn mkdir_command_prefills_from_a_file_cursor_without_extension() {
+    // F2.1: cursor on a file prefills the name minus its extension (the same
+    // split `Entry::display_name` uses for the Name column, F1.4).
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::MkDir);
+
+    match &state.dialog {
+        Some(Dialog::MkDir { text, error }) => {
+            assert_eq!(text, "a");
+            assert!(error.is_none());
+        }
+        other => panic!("expected Dialog::MkDir, got {other:?}"),
+    }
+}
+
+#[test]
+fn mkdir_command_prefills_from_a_directory_cursor_with_the_full_name() {
+    // F2.1/F1.4: directories are never split into name/ext, so a directory
+    // whose name itself contains a dot is prefilled whole.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub.dir")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "sub.dir")
+        .expect("sub.dir listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::MkDir);
+
+    match &state.dialog {
+        Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "sub.dir"),
+        other => panic!("expected Dialog::MkDir, got {other:?}"),
+    }
+}
+
+#[test]
+fn mkdir_command_on_parent_row_leaves_text_empty() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().join("sub")).expect("open sub");
+    let parent_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "..")
+        .expect("`..` present in a non-root directory");
+    state.left.cursor = parent_idx;
+
+    state.dispatch(Command::MkDir);
+
+    match &state.dialog {
+        Some(Dialog::MkDir { text, error }) => {
+            assert!(text.is_empty());
+            assert!(error.is_none());
+        }
+        other => panic!("expected Dialog::MkDir, got {other:?}"),
+    }
+}
+
+#[test]
+fn mkdir_command_on_an_empty_panel_leaves_text_empty() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.entries.clear();
+    state.left.cursor = 0;
+
+    state.dispatch(Command::MkDir);
+
+    match &state.dialog {
+        Some(Dialog::MkDir { text, .. }) => assert!(text.is_empty()),
+        other => panic!("expected Dialog::MkDir, got {other:?}"),
+    }
+}
+
+#[test]
+fn mkdir_confirm_creates_the_directory_closes_dialog_and_focuses_it() {
+    // F2.2: Enter/OK with a simple name creates it on disk, closes the
+    // dialog, refreshes the panel and puts the cursor on `[newdir]`.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "newdir".to_string();
+    }
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(left_dir.path().join("newdir").is_dir());
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "newdir")
+        .expect("newdir listed after refresh");
+    assert_eq!(state.left.cursor, idx, "cursor lands on the new directory");
+}
+
+#[test]
+fn mkdir_confirm_with_a_nested_name_creates_all_components_and_focuses_the_first() {
+    // F2.5: a relative name with separators creates every missing
+    // intermediate directory, and the cursor goes to `[a]`.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: "a\\b\\c".to_string(),
+        error: None,
+    });
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(left_dir.path().join("a").join("b").join("c").is_dir());
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a")
+        .expect("[a] listed after refresh");
+    assert_eq!(state.left.cursor, idx);
+}
+
+#[test]
+fn mkdir_confirm_with_an_existing_name_shows_the_error_and_keeps_the_dialog_open() {
+    // F2.6: an already-existing name is rejected, the dialog stays open with
+    // the error message, and nothing new is created.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("existing")).expect("pre-create dir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    state.dialog = Some(Dialog::MkDir {
+        text: "existing".to_string(),
+        error: None,
+    });
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::MkDir { text, error }) => {
+            assert_eq!(text, "existing", "the user's typed text is kept as-is");
+            assert_eq!(error.as_deref(), Some("\"existing\" already exists"));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::MkDir, got {other:?}"),
+    }
+    // `existing` is still just the directory it was; nothing new was
+    // created (F2.6: "nothing" besides the pre-existing entries from
+    // `two_panel_state()`: a.txt, b.txt, c.txt).
+    assert!(left_dir.path().join("existing").is_dir());
+    let mut names: Vec<_> = std::fs::read_dir(left_dir.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            std::ffi::OsString::from("a.txt"),
+            std::ffi::OsString::from("b.txt"),
+            std::ffi::OsString::from("c.txt"),
+            std::ffi::OsString::from("existing"),
+        ]
+    );
+}
+
+#[test]
+fn mkdir_confirm_refreshes_both_panels_when_they_show_the_same_directory() {
+    // F2.7: the inactive panel also refreshes if it shows the same directory
+    // as the one the new directory was created in.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.right =
+        PanelState::open(left_dir.path().to_path_buf()).expect("open right on left's path");
+    state.dialog = Some(Dialog::MkDir {
+        text: "shared".to_string(),
+        error: None,
+    });
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(
+        state.left.entries.iter().any(|e| e.name == "shared"),
+        "active panel must reflect the new directory"
+    );
+    assert!(
+        state.right.entries.iter().any(|e| e.name == "shared"),
+        "inactive panel showing the same path must also reflect the new directory"
+    );
+}
+
+#[test]
+fn mkdir_cancel_creates_nothing() {
+    // F2.3: Esc/Cancel closes the dialog without touching the file system.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "shouldnotexist".to_string();
+    }
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(!left_dir.path().join("shouldnotexist").exists());
+}
+
+#[test]
+fn mkdir_confirm_with_the_right_panel_active_creates_there_and_leaves_left_untouched() {
+    // Symmetry check: `confirm_dialog`'s F2.2/F2.7 handling goes through
+    // `self.active`/`self.active_panel_mut()` rather than hard-coding the
+    // left panel, so the exact same behaviour already covered above for the
+    // (default-active) left panel must also hold with the right panel
+    // active.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right);
+
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "newdir".to_string();
+    }
+    let left_entries_before: Vec<String> =
+        state.left.entries.iter().map(|e| e.name.clone()).collect();
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(right_dir.path().join("newdir").is_dir());
+    assert!(
+        !left_dir.path().join("newdir").is_dir(),
+        "the directory must be created in the active (right) panel's path, not the left one"
+    );
+    let idx = state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "newdir")
+        .expect("newdir listed after refresh");
+    assert_eq!(state.right.cursor, idx, "cursor lands on the new directory");
+    let left_entries_after: Vec<String> =
+        state.left.entries.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(
+        left_entries_after, left_entries_before,
+        "the inactive (left) panel's own directory has nothing new to reflect"
+    );
+}
+
+#[test]
+fn mkdir_confirm_drops_a_failed_inactive_panel_refresh_and_still_succeeds() {
+    // `confirm_dialog`'s doc comment: "The other (inactive) panel's refresh
+    // is best-effort and its error is dropped; only the active panel's
+    // failure is surfaced". Force the *inactive* panel's own refresh to fail
+    // (its directory is removed from disk after it was opened, so
+    // `PanelState::refresh` hits a real `ListError::Io`) and confirm that
+    // this neither opens an error dialog nor blocks the active panel's
+    // mkdir/refresh/focus from completing normally (F2.2/F2.7).
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    // Left is active (default). Blow away the right (inactive) panel's
+    // directory out from under it; `state.right` still holds the stale
+    // listing from `two_panel_state()`, exactly like the existing
+    // "*_deleted_out_from_under_the_cursor_*" tests above do for `enter`.
+    std::fs::remove_dir_all(right_dir.path()).expect("remove right dir");
+
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "newdir".to_string();
+    }
+
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_none(),
+        "a failed *inactive* panel refresh must not surface as Dialog::Error"
+    );
+    assert!(left_dir.path().join("newdir").is_dir());
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "newdir")
+        .expect("newdir listed after refresh on the active panel");
+    assert_eq!(
+        state.left.cursor, idx,
+        "the active panel still gets its cursor placed on the new directory \
+         even though the inactive panel's own refresh failed"
+    );
+}
+
+/// A genuine Windows access-denied fixture (mirrors `tests/panel.rs`'s
+/// `DenyReadGuard`, duplicated here since integration test binaries don't
+/// share code): denies "list folder / read data" on `path` for the current
+/// user account via `icacls`, restoring access when dropped (including on
+/// panic). Crucially, `(RD)` only denies *reading*/listing `path`'s
+/// contents - it does not deny adding a new subdirectory inside it (that's
+/// `FILE_ADD_SUBDIRECTORY`, a different access right) - so
+/// `std::fs::create_dir_all(path.join("newdir"))` still succeeds while
+/// `std::fs::read_dir(path)` (and therefore `PanelState::refresh`) fails.
+/// That gap is exactly what lets the test below force the "create succeeded,
+/// then the active panel's own `refresh()` failed" branch of
+/// `AppState::confirm_dialog` with a real filesystem, instead of only
+/// reading the code.
+#[cfg(windows)]
+struct DenyReadGuard {
+    path: PathBuf,
+    username: String,
+}
+
+#[cfg(windows)]
+impl DenyReadGuard {
+    fn new(path: &Path) -> Self {
+        let username = std::env::var("USERNAME").expect("USERNAME env var must be set on Windows");
+        let status = ProcessCommand::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg(format!("{username}:(RD)"))
+            .status()
+            .expect("run icacls /deny");
+        assert!(
+            status.success(),
+            "icacls /deny failed for {}",
+            path.display()
+        );
+        Self {
+            path: path.to_path_buf(),
+            username,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DenyReadGuard {
+    fn drop(&mut self) {
+        // Best-effort, never panics (this can run during an unwind): restore
+        // access so the `TempDir` behind `self.path` can actually clean up.
+        let _ = ProcessCommand::new("icacls")
+            .arg(&self.path)
+            .arg("/remove:d")
+            .arg(&self.username)
+            .status();
+    }
+}
+
+/// F2.2/F2.6 boundary, and the T11-review fix's "active panel's own refresh
+/// fails after a successful create" branch of `confirm_dialog`: `(RD)`-deny
+/// the active panel's own directory *before* confirming, so
+/// `create_directory` still succeeds (it only needs write/add-subdirectory
+/// access) but the subsequent `self.active_panel_mut().refresh()` genuinely
+/// fails with a real `ListError::Io`, exactly like the reviewed scenario
+/// ("the directory was just created successfully, but then refresh() fails,
+/// e.g. because the panel's own path became unreadable in between"). Asserts
+/// the dialog becomes `Dialog::Error` (not silently dropped, unlike the
+/// inactive-panel case above) and that the new directory really was created
+/// on disk despite the panel's in-memory listing not reflecting it.
+#[cfg(windows)]
+#[test]
+fn mkdir_confirm_shows_error_dialog_when_active_panel_refresh_fails_after_a_successful_create() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "newdir".to_string();
+    }
+    let left_entries_before = state.left.entries.clone();
+    let left_cursor_before = state.left.cursor;
+
+    // Guard is declared after `left_dir` so it drops (restoring access,
+    // letting the temp dir actually delete) before `left_dir` drops, even on
+    // panic/early return.
+    let _guard = DenyReadGuard::new(left_dir.path());
+
+    state.confirm_dialog();
+
+    assert!(
+        left_dir.path().join("newdir").is_dir(),
+        "create_directory itself must still have succeeded: (RD) only denies \
+         reading/listing the directory, not adding a subdirectory to it"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                !message.is_empty(),
+                "the surfaced error should carry the OS's real message"
+            );
+        }
+        other => panic!(
+            "expected the active panel's failed refresh to surface as \
+             Dialog::Error, got {other:?}"
+        ),
+    }
+    // The in-memory listing couldn't be updated (that's *why* the dialog
+    // became an error), so it's still whatever it was before `confirm_dialog`
+    // ran - `focus_name` on a stale listing that doesn't contain "newdir" is
+    // a harmless no-op, not a panic or a bogus cursor position.
+    assert_eq!(state.left.entries, left_entries_before);
+    assert_eq!(state.left.cursor, left_cursor_before);
 }
 
 #[test]

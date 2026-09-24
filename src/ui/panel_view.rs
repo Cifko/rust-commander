@@ -277,10 +277,44 @@ fn path_header(ui: &mut Ui, panel: &PanelState, side: Side, active: bool) -> Opt
         });
         let is_open_now = response.inner.is_some();
         ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
-        ui.label(
-            RichText::new(panel.path.display().to_string())
-                .color(color)
-                .strong(),
+        // `.truncate()` (F1.7's Name column already cuts long names off with
+        // an ellipsis the same way) is essential, not cosmetic: a plain
+        // `ui.label` here has no wrap and no clip, so `Ui::wrap_mode`
+        // defaults to `TextWrapMode::Extend` inside this `horizontal`'s
+        // non-wrapping layout (see `egui::Ui::wrap_mode`), and an `Extend`
+        // label is laid out at its full natural text width regardless of
+        // how much room is actually left. For a long path that natural
+        // width is far wider than the panel column - and because
+        // `Ui::horizontal` allocates the space its child actually used
+        // (`Ui::scope_dyn` -> `advance_cursor_after_rect` ->
+        // `Placer::expand_to_include_rect`), that oversized label rect
+        // widens *this whole panel's* `Ui::max_rect`/cursor for the rest of
+        // the frame. Everything painted below in the same `Ui` - the
+        // `TableBuilder`'s `Column::remainder()` - then measures
+        // `ui.available_width()` against that corrupted, far-too-wide
+        // rect, so the Name column (and everything after it) is sized and
+        // positioned way off, which paints past the panel's real screen
+        // area and over the other panel (this is the actual mechanism
+        // behind the long-path rendering corruption bug: a pure layout/
+        // paint overflow, not `AppState`/`PanelState` being wrong - Tab
+        // always moved the highlight to the right place because the
+        // underlying cursor/active state was fine all along).
+        // `Truncate` keeps the label's own allocated rect within
+        // `available_width` (`egui::widgets::Label::layout_in_ui`: `Wrap`
+        // and `Truncate` both set `layout_job.wrap.max_width =
+        // available_width`, only `Extend` sets it to `f32::INFINITY`), so
+        // it can no longer blow out this `Ui`'s width. `Label`'s default
+        // `show_tooltip_when_elided(true)` then shows the full path on
+        // hover for free whenever it actually got cut off, so the user can
+        // still always see exactly where they are (no explicit
+        // `on_hover_text` needed).
+        ui.add(
+            egui::Label::new(
+                RichText::new(panel.path.display().to_string())
+                    .color(color)
+                    .strong(),
+            )
+            .truncate(),
         );
     });
     ui.separator();
@@ -627,5 +661,169 @@ mod tests {
     fn drive_combo_label_examples() {
         assert_eq!(drive_combo_label(Some(Path::new(r"C:\"))), "C:");
         assert_eq!(drive_combo_label(None), "?");
+    }
+
+    /// Regression test for the long-path rendering corruption bug: an
+    /// unbounded (`Extend`-wrap) path label overflows its `Ui`'s allotted
+    /// width, and because `Ui::horizontal` allocates space for whatever its
+    /// child actually used, that overflow widens the *whole panel's*
+    /// `Ui::max_rect`/cursor for the rest of the frame - which is what then
+    /// throws off the table's column layout painted right below it (see the
+    /// long comment above the `path_header` call site this exercises).
+    /// Drives `path_header` itself (not a simplified stand-in) through a
+    /// real, headless `egui::Context`, with the panel's `Ui` deliberately
+    /// narrower than the path text, and asserts the `Ui` doesn't end up
+    /// wider than it was given - which only holds if the label is
+    /// truncated/clipped rather than left to overflow.
+    #[test]
+    fn path_header_of_a_long_path_does_not_widen_the_panel_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        // Deliberately much narrower than a temp directory's path text
+        // rendered at the default font size (but still wide enough for the
+        // drive combo box's own minimum width, which isn't the thing under
+        // test here), so an unbounded label would blow this width out by a
+        // wide margin if truncation ever regressed.
+        let narrow_width: f32 = 250.0;
+        let mut ui_width_after: f32 = 0.0;
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(narrow_width, 100.0), |ui| {
+                let _ = path_header(ui, &panel, Side::Left, true);
+                ui_width_after = ui.min_rect().width();
+            });
+        });
+        // `FullOutput::textures_delta` must be explicitly consumed/cleared
+        // (normally by uploading it to a renderer), or egui panics on drop
+        // as a safeguard against silently leaking GPU textures - irrelevant
+        // to this headless layout-only test.
+        output.textures_delta.clear();
+
+        // Generous slack above `narrow_width` for the combo box/spacing/
+        // rounding - the point isn't pixel-perfect containment, it's that
+        // the label must not have been laid out at its full, unclamped
+        // natural width (which for a temp-dir path is several hundred
+        // pixels wider than this).
+        let max_allowed = narrow_width + 60.0;
+        assert!(
+            ui_width_after <= max_allowed,
+            "path header overflowed its panel's Ui: {ui_width_after} > {max_allowed}"
+        );
+    }
+
+    /// A short path through the *full* `path_header` (not just the label in
+    /// isolation, unlike the boundary test below) must still lay out inside
+    /// the room it's given, the same way the long-path regression test
+    /// above checks - i.e. the fix doesn't only work for extreme cases, an
+    /// ordinary short path is fine too. This can't tell whether the label
+    /// text itself got needlessly clipped though (see that test's doc
+    /// comment for why: `path_header`'s trailing `ui.separator()` stretches
+    /// to fill the available width regardless of the label's own size, so
+    /// `ui.min_rect()` here is dominated by the separator, not the label).
+    #[test]
+    fn path_header_of_a_short_path_stays_within_its_panel_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(r"C:\src");
+
+        let width: f32 = 250.0;
+        let mut ui_width_after: f32 = 0.0;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, 100.0), |ui| {
+                let _ = path_header(ui, &panel, Side::Left, true);
+                ui_width_after = ui.min_rect().width();
+            });
+        });
+        output.textures_delta.clear();
+
+        let max_allowed = width + 60.0;
+        assert!(
+            ui_width_after <= max_allowed,
+            "a short path's header overflowed its panel's Ui: {ui_width_after} > {max_allowed}"
+        );
+    }
+
+    /// Checks the actual boundary the `.truncate()` fix depends on: it must
+    /// only ever *clip* a label that doesn't fit, not also shrink or alter
+    /// one that already fits - which would be a regression for the (by far
+    /// most common) short-path case that the long-path regression test
+    /// above doesn't cover. Exercises the exact label construction
+    /// `path_header` uses (`RichText::new(..).strong()` wrapped in
+    /// `egui::Label::new(..).truncate()`) directly and inspects the label
+    /// widget's own `Response::rect`, rather than going through the full
+    /// `path_header`/`ui.min_rect()` as the other tests here do: `
+    /// path_header`'s trailing `ui.separator()` always stretches to fill
+    /// the available width regardless of the label's own size (egui's
+    /// `Separator` docs: "The default is to take up the available
+    /// width/height of the parent"), which would swamp the very thing this
+    /// test needs to observe. The "just barely too long" boundary width is
+    /// derived from the label's own measured natural width at runtime
+    /// (via `measure_text`, the same font-metrics helper `show` itself uses
+    /// for column sizing) rather than a hard-coded pixel constant, so this
+    /// isn't tied to the exact font metrics of whatever machine/egui
+    /// version runs it.
+    #[test]
+    fn truncated_path_label_is_unaltered_when_it_fits_and_clipped_right_at_the_boundary() {
+        let path_text = r"C:\src";
+        let ctx = egui::Context::default();
+
+        let natural_width = {
+            let mut w = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                w = measure_text(ui, path_text, TextStyle::Body.resolve(ui.style()));
+            });
+            output.textures_delta.clear();
+            w
+        };
+        assert!(natural_width > 0.0, "sanity: the path text has some width");
+
+        let label = || egui::Label::new(RichText::new(path_text.to_string()).strong()).truncate();
+
+        // Ample room (well over the natural width): the label must come
+        // out at its own natural width, not shrunk - i.e. `.truncate()`
+        // must be a no-op when the text already fits. Wrapped in
+        // `ui.horizontal` like `path_header` itself does: that's what
+        // makes `Ui::wrap_mode` default to `TextWrapMode::Extend` (see the
+        // long comment at the `path_header` call site), so this is the
+        // layout context in which a missing `.truncate()` would actually
+        // matter, not an ordinary top-down `Ui` (which wraps by default
+        // regardless, making this assertion pass even without the fix).
+        let mut ample_width: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(natural_width + 200.0, 30.0), |ui| {
+                ui.horizontal(|ui| {
+                    ample_width = ui.add(label()).rect.width();
+                });
+            });
+        });
+        output.textures_delta.clear();
+        assert!(
+            (ample_width - natural_width).abs() < 1.0,
+            "a path label with ample room was altered by truncation: \
+             {ample_width} vs the untruncated natural width {natural_width}"
+        );
+
+        // Just barely too little room (a handful of pixels short of the
+        // natural width, not the wildly-too-long case the other regression
+        // test above uses): must be clipped to fit, not left to overflow.
+        let boundary_width = natural_width - 5.0;
+        let mut boundary_result: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(boundary_width, 30.0), |ui| {
+                ui.horizontal(|ui| {
+                    boundary_result = ui.add(label()).rect.width();
+                });
+            });
+        });
+        output.textures_delta.clear();
+        assert!(
+            boundary_result <= boundary_width + 1.0,
+            "a path label only a few pixels too wide for its available \
+             width overflowed instead of being clipped: \
+             {boundary_result} > {boundary_width}"
+        );
     }
 }
