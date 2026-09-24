@@ -573,6 +573,73 @@ fn toggle_mark_on_parent_row_is_noop() {
     );
 }
 
+/// F1.12/Q3: `toggle_mark_at` marks an arbitrary row (used by Ctrl+click)
+/// without moving the cursor, and still refuses to mark `..`.
+#[test]
+fn toggle_mark_at_marks_given_row_without_moving_cursor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create a.txt");
+    File::create(root.join("b.txt")).expect("create b.txt");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("a.txt");
+    let cursor_before = panel.cursor;
+    let b_idx = panel
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    assert_ne!(
+        b_idx, cursor_before,
+        "test needs a row other than the cursor"
+    );
+
+    panel.toggle_mark_at(b_idx);
+    assert_eq!(
+        panel.cursor, cursor_before,
+        "toggle_mark_at must not move cursor"
+    );
+    assert!(panel.is_marked(b_idx));
+    assert!(!panel.is_marked(cursor_before));
+
+    panel.toggle_mark_at(b_idx);
+    assert!(!panel.is_marked(b_idx));
+}
+
+/// F1.12: `..` can never be marked via `toggle_mark_at` either.
+#[test]
+fn toggle_mark_at_parent_row_is_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+
+    let mut panel = PanelState::open(sub).expect("open sub");
+    let parent_idx = panel
+        .entries
+        .iter()
+        .position(|e| e.kind == EntryKind::Parent)
+        .expect("`..` row present");
+
+    panel.toggle_mark_at(parent_idx);
+    assert!(!panel.is_marked(parent_idx));
+}
+
+/// An out-of-range index is a no-op, not a panic.
+#[test]
+fn toggle_mark_at_out_of_range_is_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create a.txt");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.toggle_mark_at(9999);
+    let summary = panel.summary();
+    assert_eq!(summary.marked_files, 0);
+    assert_eq!(summary.marked_dirs, 0);
+}
+
 /// `is_marked` reflects only the marked row, not others.
 #[test]
 fn is_marked_reflects_only_the_marked_row() {

@@ -346,6 +346,241 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
     );
 }
 
+// ---- T7: mouse (Q3, F1.10, F1.12) ----
+
+#[test]
+fn click_row_moves_cursor_and_activates_the_clicked_panel() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left);
+
+    state.click_row(Side::Right, 1);
+    assert_eq!(state.active, Side::Right, "a click activates that panel");
+    assert_eq!(state.right.cursor, 1);
+    assert_eq!(
+        state.left.cursor, 0,
+        "clicking the other panel must not move this one's cursor"
+    );
+}
+
+#[test]
+fn click_row_on_the_already_active_panel_just_moves_the_cursor() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.click_row(Side::Left, 2);
+    assert_eq!(state.active, Side::Left);
+    assert_eq!(state.left.cursor, 2);
+}
+
+#[test]
+fn click_row_clamps_to_the_last_row() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let last = state.left.entries.len() - 1;
+    state.click_row(Side::Left, 9999);
+    assert_eq!(state.left.cursor, last);
+}
+
+#[test]
+fn click_row_on_an_empty_panel_is_a_safe_noop() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.entries.clear();
+    state.left.cursor = 0;
+
+    // Must not panic on the `entries.len() - 1` clamp below, and must still
+    // activate the clicked panel even though there's nothing to move the
+    // cursor to (mirrors `PanelState::move_cursor`'s empty-panel handling).
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right);
+    state.click_row(Side::Left, 3);
+
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "a click still activates the panel"
+    );
+    assert_eq!(state.left.cursor, 0, "cursor stays put on an empty panel");
+}
+
+#[test]
+fn ctrl_click_row_toggles_mark_without_moving_cursor_or_changing_active_panel() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let cursor_before = state.left.cursor;
+
+    // Ctrl+click on a row of the (still) inactive right panel.
+    state.ctrl_click_row(Side::Right, 1);
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "Ctrl+click must not activate the clicked panel"
+    );
+    assert_eq!(state.left.cursor, cursor_before);
+    assert_eq!(state.right.cursor, 0, "Ctrl+click must not move the cursor");
+    assert!(state.right.is_marked(1));
+
+    state.ctrl_click_row(Side::Right, 1);
+    assert!(!state.right.is_marked(1), "a second Ctrl+click unmarks it");
+}
+
+#[test]
+fn ctrl_click_on_parent_row_is_a_noop() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let parent_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "..")
+        .expect("no `..` at a non-root path");
+
+    state.ctrl_click_row(Side::Left, parent_idx);
+    assert!(!state.left.is_marked(parent_idx));
+}
+
+#[test]
+fn ctrl_click_row_out_of_range_is_noop() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let cursor_before = state.left.cursor;
+    let active_before = state.active;
+
+    // Must not panic, and must leave everything else untouched (mirrors
+    // `PanelState::toggle_mark_at`'s own out-of-range handling, exercised
+    // here through the app-level Ctrl+click entry point).
+    state.ctrl_click_row(Side::Left, 9999);
+
+    assert_eq!(state.active, active_before);
+    assert_eq!(state.left.cursor, cursor_before);
+    assert_eq!(state.left.summary().marked_files, 0);
+    assert_eq!(state.left.summary().marked_dirs, 0);
+}
+
+#[test]
+fn double_click_on_a_directory_row_opens_it_like_enter() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let sub_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub listed");
+
+    state.double_click_row(Side::Left, sub_idx);
+    assert_eq!(state.active, Side::Left);
+    assert_eq!(state.left.path, left_dir.path().join("sub"));
+    assert_eq!(state.left.cursor, 0);
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn double_click_on_an_inactive_panel_activates_it_and_opens_the_directory() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(right_dir.path().join("sub")).expect("mkdir");
+    state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen");
+    let sub_idx = state
+        .right
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub listed");
+
+    state.double_click_row(Side::Right, sub_idx);
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "double-click activates that panel too"
+    );
+    assert_eq!(state.right.path, right_dir.path().join("sub"));
+}
+
+#[test]
+fn double_click_on_parent_row_goes_up_like_enter_or_backspace() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    let sub_state = PanelState::open(left_dir.path().join("sub")).expect("open sub");
+    state.left = sub_state;
+    let parent_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "..")
+        .expect("`..` row present in a non-root directory");
+
+    state.double_click_row(Side::Left, parent_idx);
+
+    assert_eq!(state.active, Side::Left);
+    assert_eq!(state.left.path, left_dir.path());
+    assert_eq!(
+        state.left.entries[state.left.cursor].name, "sub",
+        "double-click on `..` goes up and lands the cursor on the directory just left, like Enter/Backspace"
+    );
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn double_click_on_a_file_does_nothing_but_still_moves_cursor_and_activates() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+
+    let path_before = state.left.path.clone();
+    state.double_click_row(Side::Left, idx);
+    assert_eq!(state.left.path, path_before, "Enter on a file is a no-op");
+    assert_eq!(state.left.cursor, idx);
+    assert_eq!(state.active, Side::Left);
+}
+
+#[test]
+fn double_click_into_an_unreadable_directory_opens_an_error_dialog() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let sub_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub listed");
+
+    // Remove `sub` from disk after listing it, so opening it fails (F1.11),
+    // the same way keyboard Enter is tested above.
+    std::fs::remove_dir(left_dir.path().join("sub")).expect("remove sub");
+
+    state.double_click_row(Side::Left, sub_idx);
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "a failed double-click open must show an error dialog, not panic or fail silently"
+    );
+    assert_eq!(
+        state.left.path,
+        left_dir.path(),
+        "the panel must stay on its previous directory (F1.11)"
+    );
+}
+
+#[test]
+fn mouse_methods_are_ignored_while_a_dialog_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.click_row(Side::Right, 1);
+    state.ctrl_click_row(Side::Left, 1);
+    state.double_click_row(Side::Right, 0);
+
+    assert_eq!(state.active, active_before);
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert!(!state.left.is_marked(1));
+}
+
 #[test]
 fn confirm_and_cancel_dialog_clear_it() {
     let (_left_dir, _right_dir, mut state) = two_panel_state();

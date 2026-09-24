@@ -152,7 +152,14 @@ impl PanelState {
     /// no-op when the cursor is on it. Space and Insert (T6) both build on
     /// this primitive; Insert additionally moves the cursor down afterwards.
     pub fn toggle_mark(&mut self) {
-        let Some(entry) = self.entries.get(self.cursor) else {
+        self.toggle_mark_at(self.cursor);
+    }
+
+    /// Toggles the mark on row `idx`, without moving the cursor (used by
+    /// Ctrl+click, F1.12/Q3, and by `toggle_mark` for the cursor row). `..`
+    /// can never be marked, and an out-of-range index is a no-op.
+    pub fn toggle_mark_at(&mut self, idx: usize) {
+        let Some(entry) = self.entries.get(idx) else {
             return;
         };
         if entry.kind == EntryKind::Parent {

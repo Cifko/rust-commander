@@ -129,6 +129,59 @@ impl AppState {
         }
     }
 
+    /// A panel `side`'s `PanelState`, mutably, regardless of which one is
+    /// currently active (used by the mouse handlers below, which can act on
+    /// either panel, not just the active one).
+    fn panel_mut(&mut self, side: Side) -> &mut PanelState {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+
+    /// Plain click on row `row` of `side`'s panel (`ui/panel_view.rs`'s
+    /// `PanelClick::Cursor`): moves that panel's cursor there and makes it
+    /// the active panel (F1.10, Q3: "click = cursor + activate panel").
+    /// Ignored while a dialog is open, like all other input.
+    pub fn click_row(&mut self, side: Side, row: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.active = side;
+        let panel = self.panel_mut(side);
+        if !panel.entries.is_empty() {
+            panel.cursor = row.min(panel.entries.len() - 1);
+        }
+    }
+
+    /// Ctrl+click on row `row` of `side`'s panel (`PanelClick::CtrlMark`):
+    /// toggles that row's mark without moving the cursor or changing which
+    /// panel is active (F1.12, Q3).
+    pub fn ctrl_click_row(&mut self, side: Side, row: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.panel_mut(side).toggle_mark_at(row);
+    }
+
+    /// Double-click on row `row` of `side`'s panel (`PanelClick::Open`): acts
+    /// like Enter (F1.10, Q3). First applies the same cursor-move +
+    /// activate as a plain click (a double-click's first click already did
+    /// this in practice, but this keeps the two panels' state consistent
+    /// even if a caller ever invokes this directly), then opens the row the
+    /// same way keyboard Enter does, including F1.11 error handling.
+    pub fn double_click_row(&mut self, side: Side, row: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.click_row(side, row);
+        if let Err(e) = self.active_panel_mut().enter() {
+            self.dialog = Some(Dialog::Error {
+                message: e.to_string(),
+            });
+        }
+    }
+
     /// OK / Yes on the current dialog. A no-op if none is open. Real dialog
     /// confirmation (creating a directory, submitting a job, ...) is wired
     /// up in T10/T11+; for now this just clears whatever dialog exists.
