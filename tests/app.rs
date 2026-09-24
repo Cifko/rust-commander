@@ -5,7 +5,7 @@
 
 use std::fs::File;
 
-use commander::app::{AppState, Dialog, Side};
+use commander::app::{mkdir_ok_enabled, AppState, Dialog, Side};
 use commander::command::Command;
 use commander::panel::PanelState;
 
@@ -694,4 +694,173 @@ fn confirm_and_cancel_dialog_clear_it() {
     });
     state.cancel_dialog();
     assert!(state.dialog.is_none());
+}
+
+// ---- T10: dialog framework plumbing (F2.3, F2.4) ----
+
+#[test]
+fn confirm_dialog_on_mkdir_does_nothing_while_the_name_is_empty_or_blank() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    for text in ["", "   ", "\t"] {
+        state.dialog = Some(Dialog::MkDir {
+            text: text.to_string(),
+            error: None,
+        });
+        state.confirm_dialog();
+        assert!(
+            state.dialog.is_some(),
+            "an empty/whitespace-only name must leave OK/Enter a no-op (F2.4): {text:?}"
+        );
+    }
+}
+
+#[test]
+fn confirm_dialog_on_mkdir_closes_the_dialog_once_the_name_is_usable() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: "  newdir  ".to_string(),
+        error: None,
+    });
+    state.confirm_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "T10 only needs to close the dialog here; actually creating the \
+         directory is T11's job"
+    );
+}
+
+#[test]
+fn cancel_dialog_on_mkdir_always_closes_even_with_an_error_shown() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: "x".to_string(),
+        error: Some("\"x\" already exists".to_string()),
+    });
+    state.cancel_dialog();
+    assert!(state.dialog.is_none(), "F2.3: Esc/Cancel always closes");
+}
+
+#[test]
+fn confirm_dialog_on_mkdir_treats_unicode_whitespace_like_ascii_whitespace() {
+    // NBSP (U+00A0) and em space (U+2003) both carry the Unicode White_Space
+    // property, so `str::trim()` strips them same as ASCII whitespace -
+    // F2.4's "whitespace-only" rule is not ASCII-only.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    for text in ["\u{00A0}", "\u{2003}", "\u{00A0}\u{2003}"] {
+        state.dialog = Some(Dialog::MkDir {
+            text: text.to_string(),
+            error: None,
+        });
+        state.confirm_dialog();
+        assert!(
+            state.dialog.is_some(),
+            "unicode whitespace-only text must leave OK/Enter a no-op (F2.4): {text:?}"
+        );
+    }
+}
+
+#[test]
+fn confirm_dialog_on_mkdir_with_special_characters_only_is_usable() {
+    // F2.4 only disables OK for empty/whitespace-only text; a name made up
+    // entirely of punctuation/special characters is neither, so OK is
+    // enabled here even though the OS might later reject it (F2.6, T11).
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: "???".to_string(),
+        error: None,
+    });
+    state.confirm_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "a special-characters-only name is not empty/whitespace, so OK must be enabled"
+    );
+}
+
+#[test]
+fn confirm_dialog_on_mkdir_zero_width_space_is_not_considered_whitespace() {
+    // Zero-width space (U+200B) does NOT carry the Unicode White_Space
+    // property, so `str::trim()` leaves it in place and the text is
+    // considered non-empty - documents the actual (not just visual) rule
+    // F2.4 relies on via `mkdir_ok_enabled`/`str::trim`.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: "\u{200B}".to_string(),
+        error: None,
+    });
+    state.confirm_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "zero-width space is not Unicode White_Space, so the name counts as usable"
+    );
+}
+
+#[test]
+fn confirm_dialog_on_error_closes_even_with_an_empty_message() {
+    // Guards against the F2.4 empty/whitespace no-op rule accidentally
+    // leaking from `Dialog::MkDir` into `Dialog::Error`'s confirm handling -
+    // `Dialog::Error`'s only field is a message, not a name to validate, so
+    // confirming it must always close it regardless of that message's
+    // contents.
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    for message in ["", "   "] {
+        state.dialog = Some(Dialog::Error {
+            message: message.to_string(),
+        });
+        state.confirm_dialog();
+        assert!(
+            state.dialog.is_none(),
+            "Dialog::Error must always close on confirm, regardless of its \
+             message text: {message:?}"
+        );
+    }
+}
+
+#[test]
+fn cancel_dialog_on_error_always_closes() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+    state.cancel_dialog();
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn mkdir_ok_enabled_more_whitespace_and_special_character_edge_cases() {
+    // Direct, isolated coverage of `mkdir_ok_enabled` beyond app.rs's own
+    // ASCII-focused unit test: unicode whitespace, a zero-width space (which
+    // is NOT Unicode White_Space and so is not trimmed), and names made up
+    // entirely of non-whitespace special characters.
+    assert!(
+        !mkdir_ok_enabled("\u{00A0}"),
+        "NBSP carries the Unicode White_Space property"
+    );
+    assert!(
+        !mkdir_ok_enabled("\u{2003}"),
+        "em space carries the Unicode White_Space property"
+    );
+    assert!(
+        !mkdir_ok_enabled("\u{00A0}\u{2003}\u{3000}"),
+        "an all-unicode-whitespace name is still whitespace-only"
+    );
+    assert!(
+        mkdir_ok_enabled("\u{200B}"),
+        "zero-width space is not Unicode White_Space, so trim() leaves it \
+         and the name counts as non-empty"
+    );
+    assert!(
+        mkdir_ok_enabled("???"),
+        "punctuation-only names are non-empty/non-whitespace (OS-level \
+         validity is F2.6/T11's job, not F2.4's)"
+    );
+    assert!(
+        mkdir_ok_enabled(".."),
+        "`..` is non-empty/non-whitespace text (whether it's a sensible \
+         directory name is unrelated to F2.4's OK-enabled rule)"
+    );
+    assert!(
+        mkdir_ok_enabled("a b"),
+        "internal whitespace between non-whitespace characters keeps the \
+         name usable"
+    );
 }

@@ -36,6 +36,12 @@ pub struct CommanderApp {
     /// of frames, after which `ui` goes back to not requesting repaints, so
     /// this doesn't turn the app into a continuous-repaint loop.
     startup_frames: u8,
+    /// Whether `state.dialog` was `Some` on the *previous* frame, so this
+    /// frame can tell whether a dialog just opened
+    /// (`dialogs::show`'s `just_opened`) without `ui/dialogs.rs` needing to
+    /// track that itself - the same "only do this once" approach
+    /// `left_scroll_key`/`right_scroll_key` already use for the cursor row.
+    dialog_was_open: bool,
 }
 
 impl CommanderApp {
@@ -45,6 +51,7 @@ impl CommanderApp {
             left_scroll_key: None,
             right_scroll_key: None,
             startup_frames: 3,
+            dialog_was_open: false,
         }
     }
 }
@@ -143,20 +150,31 @@ impl eframe::App for CommanderApp {
         // Rendered last, so the dialog paints on top of the panels above
         // (`egui::Modal`'s foreground ordering already guarantees this
         // regardless of call order, but keeping it last here matches the
-        // draw order visually too). Computed via `dialog.as_ref().and_then(..)`
+        // draw order visually too). Computed via `dialog.as_mut().and_then(..)`
         // rather than a `while let`/`if let` that borrows `self.state.dialog`
         // for the whole block, so the borrow ends before `confirm_dialog`/
-        // `cancel_dialog` need to mutate it below.
+        // `cancel_dialog` need to mutate it below. `as_mut` (not `as_ref`)
+        // because `dialogs::show` needs a live `&mut String` for a dialog's
+        // text field (see `ui/dialogs.rs`'s module doc comment).
+        let just_opened = self.state.dialog.is_some() && !self.dialog_was_open;
+        let active_path = self.state.active_panel().path.clone();
         let dialog_outcome = self
             .state
             .dialog
-            .as_ref()
-            .and_then(|dialog| dialogs::show(&ctx, dialog));
+            .as_mut()
+            .and_then(|dialog| dialogs::show(&ctx, dialog, &active_path, just_opened));
         match dialog_outcome {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
             Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
             None => {}
         }
+        // Computed after the outcome above is applied, so it reflects
+        // whether a dialog is open going into the *next* frame rather than
+        // a stale pre-outcome snapshot: without this ordering, a dialog
+        // closed this frame by OK/Cancel would still count as "was open"
+        // for `just_opened`'s purposes, so reopening the same dialog type on
+        // the very next frame would wrongly skip its focus/select-all.
+        self.dialog_was_open = self.state.dialog.is_some();
     }
 }
 

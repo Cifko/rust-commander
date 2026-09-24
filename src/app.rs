@@ -207,15 +207,56 @@ impl AppState {
         }
     }
 
-    /// OK / Yes on the current dialog. A no-op if none is open. Real dialog
-    /// confirmation (creating a directory, submitting a job, ...) is wired
-    /// up in T10/T11+; for now this just clears whatever dialog exists.
+    /// OK / Yes on the current dialog. A no-op if none is open. For
+    /// `Dialog::MkDir`, this mirrors F2.4 ("empty or whitespace-only name
+    /// leaves OK disabled, and Enter does nothing"): confirming does
+    /// nothing at all while [`mkdir_ok_enabled`] says no, so the dialog
+    /// stays open with whatever the user typed. When the name *is* usable,
+    /// T10 only closes the dialog - actually creating the directory
+    /// (calling `ops::mkdir::create_directory`, refreshing the panels,
+    /// F2.2/F2.5-F2.7) is T11's job.
     pub fn confirm_dialog(&mut self) {
-        self.dialog = None;
+        match &self.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                if mkdir_ok_enabled(text) {
+                    self.dialog = None;
+                }
+            }
+            Some(Dialog::Error { .. }) => self.dialog = None,
+            None => {}
+        }
     }
 
     /// Cancel / No / Esc on the current dialog. A no-op if none is open.
+    /// Unlike `confirm_dialog`, this always closes whatever dialog is open
+    /// (F2.3: "Esc or Cancel closes the dialog without touching the file
+    /// system") and never has side effects.
     pub fn cancel_dialog(&mut self) {
         self.dialog = None;
+    }
+}
+
+/// Whether `Dialog::MkDir`'s OK button/Enter should be active for the
+/// current text field contents (F2.4): anything other than empty or
+/// whitespace-only. A free function (rather than a method on `Dialog`) so
+/// both `AppState::confirm_dialog` (Enter/OK doing nothing) and
+/// `ui/dialogs.rs` (greying out the OK button) share the exact same rule
+/// without `ui/dialogs.rs` needing an `egui`-free `Dialog::MkDir` variant
+/// binding of its own.
+pub fn mkdir_ok_enabled(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mkdir_ok_enabled_examples() {
+        assert!(!mkdir_ok_enabled(""));
+        assert!(!mkdir_ok_enabled("   "));
+        assert!(!mkdir_ok_enabled("\t\n"));
+        assert!(mkdir_ok_enabled("newdir"));
+        assert!(mkdir_ok_enabled("  newdir  "));
     }
 }
