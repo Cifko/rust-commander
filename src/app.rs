@@ -21,6 +21,7 @@ use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
+use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{self, Settings, SettingsError, SettingsLocation};
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -91,6 +92,35 @@ pub enum Dialog {
 pub struct SettingsDraft {
     pub settings: Settings,
     pub error: Option<String>,
+}
+
+/// The outcome of the most recent quick-search query change or
+/// `QuickSearchNext`/`QuickSearchPrev` step (F8.3, F8.6): `ui/panel_view.rs`
+/// (T27) uses this to pick the F8.6 suffix (` (no match)`/` (invalid
+/// pattern)`) shown after the query on the F8.3 status line, or no suffix at
+/// all for `Found`/`Empty`. `Empty` only ever happens for an empty query
+/// (reachable only via `AppState::quick_search_backspace`, since opening the
+/// search always starts with at least one typed character, F8.1) - unlike
+/// `NoMatch`, it is not a search failure: an empty query trivially matches
+/// everything, but `quick_search_apply` deliberately never runs `find` for
+/// one (see its own doc comment), so it needs a status of its own rather
+/// than reusing `Found`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchStatus {
+    Empty,
+    Found,
+    NoMatch,
+    InvalidPattern,
+}
+
+/// The active panel's in-progress quick search (F8): `AppState::search` is
+/// `Some` exactly while the search is open. `query` is the typed text so far
+/// (F8.2, never handled as commands while the search is open) and `status`
+/// is [`SearchStatus`]'s most recent result (F8.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickSearch {
+    pub query: String,
+    pub status: SearchStatus,
 }
 
 /// What kind of job is running/queued and how many source items it has
@@ -248,6 +278,12 @@ pub struct AppState {
     /// so the *next* sweep always works `s` out fresh (F7.4's "the next
     /// sweep works out `s` again").
     shift_sweep: Option<bool>,
+    /// F8's quick search: `Some` exactly while it is open, and always about
+    /// the active panel (DESIGN.md 5.1: "always about the active panel") -
+    /// switching panels closes it first (F8.11), so there is no separate
+    /// `Side` to track here. `None` in `AppState::new`/`new_with_repaint`
+    /// (no search open at start).
+    pub search: Option<QuickSearch>,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -314,6 +350,7 @@ impl AppState {
             settings_location: None,
             trasher_factory: Box::new(|| Box::new(NoTrasher)),
             shift_sweep: None,
+            search: None,
         }
     }
 
@@ -354,6 +391,18 @@ impl AppState {
                 | Command::SelectPageDown
         ) {
             self.end_shift_sweep();
+        }
+
+        // DESIGN.md section 5.2's dispatch-order rule (F8.11): any command
+        // that isn't itself one of the `QuickSearch*` ones closes an open
+        // search first, and then still runs normally below - this is what
+        // makes, for example, `Command::Enter` both close the search *and*
+        // do its own normal thing on the cursor row it left behind (F8.10),
+        // and `Command::SwitchPanel`/`Command::OpenSettings`/etc. close the
+        // search before doing anything else (F8.11, F8.12's "Opening
+        // Settings closes any open search").
+        if self.search.is_some() && !is_quick_search_command(&cmd) {
+            self.search = None;
         }
 
         match cmd {
@@ -503,6 +552,19 @@ impl AppState {
                 let page = self.page_rows as isize;
                 self.apply_select(page);
             }
+            // F8.1/F8.2: opens the search (if it isn't already open) with
+            // `c` as its whole query, or appends `c` to an already-open
+            // one, then re-runs it from the cursor row, including it
+            // (F8.5).
+            Command::QuickSearchType(c) => self.quick_search_type(c),
+            // F8.8.
+            Command::QuickSearchBackspace => self.quick_search_backspace(),
+            // F8.7: skips the cursor row itself (`include_from = false`).
+            Command::QuickSearchNext => self.quick_search_apply(SearchDir::Forward, false),
+            Command::QuickSearchPrev => self.quick_search_apply(SearchDir::Backward, false),
+            // F8.9: the cursor and marks are left exactly as the search left
+            // them - this arm touches nothing but `self.search` itself.
+            Command::QuickSearchClose => self.search = None,
         }
     }
 
@@ -546,6 +608,87 @@ impl AppState {
         self.shift_sweep = None;
     }
 
+    /// F8.1/F8.2: adds `c` to the end of the query, opening the search
+    /// first (F8.1 "Type opens the search if it is closed") if
+    /// `self.search` is currently `None`, then re-runs it from the cursor
+    /// row, including it (F8.5's `include_from = true`).
+    fn quick_search_type(&mut self, c: char) {
+        match &mut self.search {
+            Some(search) => search.query.push(c),
+            None => {
+                self.search = Some(QuickSearch {
+                    query: c.to_string(),
+                    status: SearchStatus::Empty,
+                });
+            }
+        }
+        self.quick_search_apply(SearchDir::Forward, true);
+    }
+
+    /// F8.8: removes the last character of the query and re-runs the search
+    /// (F8.5's `include_from = true`, same as typing). A no-op - the search
+    /// stays open, and (since this is a distinct `Command` from `GoUp`, the
+    /// two never actually collide here) the panel never falls through to
+    /// its parent directory - when the query is already empty. Also a no-op
+    /// if the search isn't open at all (`dispatch`'s `is_quick_search_command`
+    /// guard means this is normally unreachable then, but this stays safe on
+    /// its own).
+    fn quick_search_backspace(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.query.is_empty() {
+            return;
+        }
+        search.query.pop();
+        self.quick_search_apply(SearchDir::Forward, true);
+    }
+
+    /// Runs the active panel's compiled query against its entries, starting
+    /// at the cursor row in `dir`, and updates both the cursor (F8.13: only
+    /// the active panel's, never the inactive one's, and never any marks)
+    /// and `self.search`'s status (F8.6). `include_from` is F8.5's `true`
+    /// (a query change re-tests the cursor row itself, so it can stay put)
+    /// or F8.7's `false` (`QuickSearchNext`/`QuickSearchPrev`, which always
+    /// skip the cursor row and look past it).
+    ///
+    /// An empty query (only reachable via `quick_search_backspace`, since
+    /// opening the search always starts with at least one character, F8.1)
+    /// never calls `Matcher::new`/`search::find` and never moves the cursor,
+    /// reporting `SearchStatus::Empty` instead: an empty query would
+    /// otherwise trivially match every non-`..` row, which would move the
+    /// cursor off of a `..` starting row and so violate F8.8's "with an
+    /// empty query the cursor does not move".
+    ///
+    /// A no-op if the search isn't open at all (mirrors
+    /// `quick_search_backspace`'s own defensive check).
+    fn quick_search_apply(&mut self, dir: SearchDir, include_from: bool) {
+        let Some(query) = self.search.as_ref().map(|search| search.query.clone()) else {
+            return;
+        };
+        let status = if query.is_empty() {
+            SearchStatus::Empty
+        } else {
+            match Matcher::new(self.settings.quick_search.mode, &query) {
+                Ok(matcher) => {
+                    let panel = self.active_panel();
+                    let from = panel.cursor;
+                    match find(&panel.entries, from, dir, include_from, &matcher) {
+                        Some(idx) => {
+                            self.active_panel_mut().cursor = idx;
+                            SearchStatus::Found
+                        }
+                        None => SearchStatus::NoMatch,
+                    }
+                }
+                Err(SearchError::InvalidPattern(_)) => SearchStatus::InvalidPattern,
+            }
+        };
+        if let Some(search) = &mut self.search {
+            search.status = status;
+        }
+    }
+
     /// The panel that is *not* currently active - F3.1/F4.1's prefill rule
     /// ("`<other panel path>` ...") refers to this one, not `active_panel`.
     fn inactive_panel(&self) -> &PanelState {
@@ -574,6 +717,9 @@ impl AppState {
             return;
         }
         self.end_shift_sweep();
+        // F8.11: "A mouse click, double-click, Ctrl+click or drive
+        // selection on either panel also closes it first."
+        self.search = None;
         self.active = side;
         let panel = self.panel_mut(side);
         if !panel.entries.is_empty() {
@@ -589,6 +735,7 @@ impl AppState {
             return;
         }
         self.end_shift_sweep();
+        self.search = None; // F8.11
         self.panel_mut(side).toggle_mark_at(row);
     }
 
@@ -602,9 +749,9 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
-        // `click_row` already calls `end_shift_sweep` itself, so this is
-        // covered even though `double_click_row` doesn't call it a second
-        // time directly.
+        // `click_row` already calls `end_shift_sweep` and closes the search
+        // (F8.11) itself, so both are covered even though `double_click_row`
+        // doesn't do either a second time directly.
         self.click_row(side, row);
         if let Err(e) = self.active_panel_mut().enter() {
             self.dialog = Some(Dialog::Error {
@@ -628,6 +775,7 @@ impl AppState {
             return;
         }
         self.end_shift_sweep();
+        self.search = None; // F8.11
         self.active = side;
         let panel = self.panel_mut(side);
         if let Err(e) = panel.change_dir(root) {
@@ -967,6 +1115,22 @@ impl AppState {
             }
         }
     }
+}
+
+/// Whether `cmd` is one of the `Command::QuickSearch*` variants - `dispatch`'s
+/// own DESIGN.md section 5.2 dispatch-order rule (F8.11): every other command
+/// closes an open search first. A free function (rather than an inline
+/// `matches!` in `dispatch` itself) so the exact list of exempted variants is
+/// named in one place, next to `Command`'s own doc comments for them.
+fn is_quick_search_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::QuickSearchType(_)
+            | Command::QuickSearchBackspace
+            | Command::QuickSearchNext
+            | Command::QuickSearchPrev
+            | Command::QuickSearchClose
+    )
 }
 
 /// Whether `Dialog::MkDir`'s OK button/Enter should be active for the

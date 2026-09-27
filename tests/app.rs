@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
-    transfer_title, AppState, Dialog, SettingsDraft, Side,
+    transfer_title, AppState, Dialog, QuickSearch, SearchStatus, SettingsDraft, Side,
 };
 use commander::command::Command;
 use commander::ops::delete::Trasher;
@@ -319,6 +319,15 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
         Command::Move,
         Command::Delete,
         Command::OpenSettings,
+        // F8.1/F8.11: quick-search commands are commands like any other, so
+        // they must be blocked by the same top-of-`dispatch` dialog guard -
+        // in particular `QuickSearchType` must not leak through and open a
+        // search while a dialog is up.
+        Command::QuickSearchType('c'),
+        Command::QuickSearchBackspace,
+        Command::QuickSearchNext,
+        Command::QuickSearchPrev,
+        Command::QuickSearchClose,
     ] {
         state.dispatch(cmd);
     }
@@ -326,6 +335,10 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
     assert_eq!(state.left.cursor, left_cursor_before);
     assert_eq!(state.right.cursor, right_cursor_before);
     assert_eq!(state.active, active_before);
+    assert!(
+        state.search.is_none(),
+        "a leaking QuickSearchType must not open a search while a dialog is open"
+    );
     assert!(
         state.dialog.is_some(),
         "dispatch must not clear the dialog itself"
@@ -3613,5 +3626,556 @@ fn select_drive_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
         "select_drive must have ended the sweep, so this SelectDown recomputes \
          s fresh (row 0 is unmarked, so s = true) instead of reusing the \
          previous sweep's s = false"
+    );
+}
+
+// ---- T26 (F8): quick search ------------------------------------------
+
+/// Builds an `AppState` whose active (left) panel matches DESIGN.md section
+/// 4's F8 example listing exactly: rows `0:[..] 1:[.claude] 2:[docs]
+/// 3:[reference] 4:CLAUDE.md 5:copy.png 6:SPEC.md`, cursor starting on row
+/// 0. The right panel gets its own distinct, non-empty directory with its
+/// cursor left on row 0 too, so F8.13 cases have something concrete (an
+/// unrelated panel with its own listing) to assert stays completely
+/// untouched by a search that only ever runs against the *active* panel.
+fn f8_example_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    for name in [".claude", "docs", "reference"] {
+        std::fs::create_dir(left_dir.path().join(name)).expect("mkdir");
+    }
+    for name in ["CLAUDE.md", "copy.png", "SPEC.md"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    for name in ["x.txt", "y.txt"] {
+        File::create(right_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let state = AppState::new(left, right);
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "..",
+            ".claude",
+            "docs",
+            "reference",
+            "CLAUDE.md",
+            "copy.png",
+            "SPEC.md",
+        ],
+        "sanity: fixture must match F8's example listing exactly"
+    );
+    (left_dir, right_dir, state)
+}
+
+/// F8.1/F8.5, example 1: typing `c` (mode Prefix, the default) opens the
+/// search with query `c` and moves the cursor from row 0 to row 4
+/// (`CLAUDE.md`) - `.claude`, `docs` and `reference` don't start with `c`.
+#[test]
+fn f8_5_example_1_type_c_opens_search_and_moves_to_claude_md() {
+    let (_left, _right, mut state) = f8_example_state();
+
+    state.dispatch(Command::QuickSearchType('c'));
+
+    let search = state.search.as_ref().expect("typing must open the search");
+    assert_eq!(search.query, "c");
+    assert_eq!(search.status, SearchStatus::Found);
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// F8.5, example 2 (continues example 1): typing `o` (query becomes `co`)
+/// re-runs the search; row 4 (`CLAUDE.md`) no longer matches (`claude.md`
+/// doesn't start with `co`), so the cursor moves on to row 5 (`copy.png`).
+#[test]
+fn f8_5_example_2_more_typing_moves_to_copy_png() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.dispatch(Command::QuickSearchType('c'));
+    assert_eq!(state.left.cursor, 4);
+
+    state.dispatch(Command::QuickSearchType('o'));
+
+    assert_eq!(state.search.as_ref().unwrap().query, "co");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Found);
+    assert_eq!(state.left.cursor, 5);
+}
+
+/// F8.5, example 3 (continues example 2): Backspace removes the last
+/// character (query becomes `c` again) and re-runs the search from the
+/// cursor row, including it; row 5 (`copy.png`) still matches `c`, so the
+/// cursor stays at 5.
+#[test]
+fn f8_5_example_3_backspace_keeps_cursor_since_row_still_matches() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.dispatch(Command::QuickSearchType('c'));
+    state.dispatch(Command::QuickSearchType('o'));
+    assert_eq!(state.left.cursor, 5);
+
+    state.dispatch(Command::QuickSearchBackspace);
+
+    assert_eq!(state.search.as_ref().unwrap().query, "c");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Found);
+    assert_eq!(state.left.cursor, 5);
+}
+
+/// F8.5's Substring-mode example: typing `c`, `l`, `a` in Substring mode
+/// lands on row 1 (`.claude`), which contains `cla` even though it doesn't
+/// start with it.
+#[test]
+fn f8_5_substring_example_cla_lands_on_dot_claude() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.settings.quick_search.mode = MatchMode::Substring;
+
+    state.dispatch(Command::QuickSearchType('c'));
+    state.dispatch(Command::QuickSearchType('l'));
+    state.dispatch(Command::QuickSearchType('a'));
+
+    assert_eq!(state.search.as_ref().unwrap().query, "cla");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Found);
+    assert_eq!(state.left.cursor, 1);
+}
+
+/// F8.5's Regex-mode example: typing `\.md$` in Regex mode lands on row 4
+/// (`CLAUDE.md`), the first row (scanning forward from the starting
+/// cursor, row 0) whose name ends in `.md`.
+#[test]
+fn f8_5_regex_example_md_suffix_lands_on_claude_md() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.settings.quick_search.mode = MatchMode::Regex;
+
+    for c in r"\.md$".chars() {
+        state.dispatch(Command::QuickSearchType(c));
+    }
+
+    assert_eq!(state.search.as_ref().unwrap().query, r"\.md$");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Found);
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// F8.6: no match leaves the cursor exactly where it was and keeps the
+/// (now unmatched) query, reporting `SearchStatus::NoMatch`.
+#[test]
+fn f8_6_no_match_leaves_cursor_and_keeps_query() {
+    let (_left, _right, mut state) = f8_example_state();
+
+    state.dispatch(Command::QuickSearchType('z'));
+
+    let search = state.search.as_ref().unwrap();
+    assert_eq!(search.query, "z");
+    assert_eq!(search.status, SearchStatus::NoMatch);
+    assert_eq!(state.left.cursor, 0);
+}
+
+/// F8.6: "An empty panel always gives 'no match'."
+#[test]
+fn f8_6_empty_panel_always_gives_no_match() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.left.entries.clear();
+
+    state.dispatch(Command::QuickSearchType('a'));
+
+    let search = state.search.as_ref().unwrap();
+    assert_eq!(search.status, SearchStatus::NoMatch);
+    assert_eq!(state.left.cursor, 0);
+}
+
+/// F8.6: an invalid regex (typing `[` alone) shows `InvalidPattern` instead
+/// of running a search, and the cursor does not move; once the pattern
+/// becomes valid again (`[a]`), matching resumes as normal.
+#[test]
+fn f8_6_invalid_regex_reports_invalid_pattern_then_recovers() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.settings.quick_search.mode = MatchMode::Regex;
+
+    state.dispatch(Command::QuickSearchType('['));
+    let search = state.search.as_ref().unwrap();
+    assert_eq!(search.query, "[");
+    assert_eq!(search.status, SearchStatus::InvalidPattern);
+    assert_eq!(
+        state.left.cursor, 0,
+        "cursor must not move on an invalid pattern"
+    );
+
+    state.dispatch(Command::QuickSearchType('a'));
+    state.dispatch(Command::QuickSearchType(']'));
+
+    let search = state.search.as_ref().unwrap();
+    assert_eq!(search.query, "[a]");
+    assert_eq!(search.status, SearchStatus::Found);
+    assert_eq!(
+        state.left.cursor, 1,
+        "'[a]' matches any name containing 'a'; scanning forward from row 0 \
+         the first is row 1, '.claude'"
+    );
+}
+
+/// F8.6: an invalid regex typed as `(` alone also reports `InvalidPattern`
+/// (a second, independent example of DESIGN.md's "for example while typing
+/// `[` or `(`").
+#[test]
+fn f8_6_invalid_regex_open_paren_reports_invalid_pattern() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.settings.quick_search.mode = MatchMode::Regex;
+
+    state.dispatch(Command::QuickSearchType('('));
+
+    let search = state.search.as_ref().unwrap();
+    assert_eq!(search.query, "(");
+    assert_eq!(search.status, SearchStatus::InvalidPattern);
+    assert_eq!(state.left.cursor, 0);
+}
+
+/// F8.7's Prefix example: cursor on row 5 (`copy.png`, matching prefix
+/// `c`), `QuickSearchNext` (Down) skips the cursor row itself and wraps,
+/// landing on row 4 (`CLAUDE.md`) after passing through 6, 0, 1, 2, 3.
+#[test]
+fn f8_7_prefix_example_down_wraps_from_copy_png_to_claude_md() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.left.cursor = 5;
+    state.search = Some(QuickSearch {
+        query: "c".to_string(),
+        status: SearchStatus::Found,
+    });
+
+    state.dispatch(Command::QuickSearchNext);
+
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// F8.7's Regex example: cursor on row 4 (`CLAUDE.md`, matching `\.md$`),
+/// Down goes to row 6 (`SPEC.md`), Down again wraps back to row 4, and Up
+/// from there goes back to row 6.
+#[test]
+fn f8_7_regex_example_down_down_up_cycle_between_claude_md_and_spec_md() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.settings.quick_search.mode = MatchMode::Regex;
+    state.left.cursor = 4;
+    state.search = Some(QuickSearch {
+        query: r"\.md$".to_string(),
+        status: SearchStatus::Found,
+    });
+
+    state.dispatch(Command::QuickSearchNext);
+    assert_eq!(state.left.cursor, 6);
+
+    state.dispatch(Command::QuickSearchNext);
+    assert_eq!(state.left.cursor, 4, "must wrap back around to row 4");
+
+    state.dispatch(Command::QuickSearchPrev);
+    assert_eq!(state.left.cursor, 6);
+}
+
+/// F8.8: Backspace on an already-empty query does nothing at all - the
+/// search stays open, the cursor does not move, and the panel never falls
+/// through to `GoUp`/its parent directory (even though Backspace and
+/// `GoUp` share a physical key once T27 wires the keyboard).
+#[test]
+fn f8_8_backspace_on_an_empty_query_does_not_go_up() {
+    let (_left, _right, mut state) = f8_example_state();
+    let path_before = state.left.path.clone();
+    state.dispatch(Command::QuickSearchType('z')); // opens, no match, query "z"
+    assert_eq!(state.search.as_ref().unwrap().query, "z");
+
+    // First Backspace: query "z" -> "" (still runs, per F8.8's own text).
+    state.dispatch(Command::QuickSearchBackspace);
+    assert_eq!(state.search.as_ref().unwrap().query, "");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Empty);
+    assert_eq!(
+        state.left.cursor, 0,
+        "an empty query must never move the cursor"
+    );
+
+    // Second Backspace: the query is now already empty - a total no-op.
+    state.dispatch(Command::QuickSearchBackspace);
+
+    assert!(state.search.is_some(), "the search must stay open");
+    assert_eq!(state.search.as_ref().unwrap().query, "");
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(
+        state.left.path, path_before,
+        "Backspace on an empty query must never navigate to the parent directory"
+    );
+}
+
+/// F8.9: Esc (`QuickSearchClose`) closes the search. The cursor stays
+/// exactly where the search left it (it does not go back to where the
+/// search started), and marks are untouched.
+#[test]
+fn f8_9_esc_closes_search_and_leaves_cursor_and_marks_alone() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.left.toggle_mark_at(2); // mark `docs`, unrelated to the search below
+    state.dispatch(Command::QuickSearchType('c')); // moves the cursor to row 4
+
+    assert_eq!(state.left.cursor, 4);
+    state.dispatch(Command::QuickSearchClose);
+
+    assert!(state.search.is_none());
+    assert_eq!(
+        state.left.cursor, 4,
+        "the cursor stays where the search left it, not back to row 0"
+    );
+    assert!(state.left.is_marked(2), "Esc must not touch any marks");
+}
+
+/// F8.10: Enter closes the search and then does the normal Enter action on
+/// the cursor row - opening a directory match (F1.10).
+#[test]
+fn f8_10_enter_closes_search_and_opens_a_directory_match() {
+    let (_left, _right, mut state) = f8_example_state();
+    let docs_path = state.left.path.join("docs");
+    state.settings.quick_search.mode = MatchMode::Substring;
+    for c in "doc".chars() {
+        state.dispatch(Command::QuickSearchType(c));
+    }
+    assert_eq!(
+        state.left.cursor, 2,
+        "sanity: 'doc' must land on row 2, 'docs'"
+    );
+
+    state.dispatch(Command::Enter);
+
+    assert!(
+        state.search.is_none(),
+        "Enter must close the search first (F8.10/F8.11)"
+    );
+    assert_eq!(
+        state.left.path, docs_path,
+        "Enter must then open the directory the search left the cursor on"
+    );
+    assert_eq!(
+        state.left.cursor, 0,
+        "opening a directory resets the cursor (F1.10)"
+    );
+}
+
+/// F8.10: Enter on a file match closes the search but does nothing else
+/// (F1.10's "Enter on a file does nothing").
+#[test]
+fn f8_10_enter_on_a_file_match_closes_search_but_does_nothing_else() {
+    let (_left, _right, mut state) = f8_example_state();
+    let path_before = state.left.path.clone();
+    state.dispatch(Command::QuickSearchType('c')); // lands on row 4, CLAUDE.md (a file)
+    assert_eq!(state.left.cursor, 4);
+
+    state.dispatch(Command::Enter);
+
+    assert!(state.search.is_none());
+    assert_eq!(
+        state.left.path, path_before,
+        "Enter on a file must not navigate"
+    );
+    assert_eq!(state.left.cursor, 4, "the cursor stays on the file row");
+}
+
+/// F8.11: Tab (`SwitchPanel`) closes an open search before running as
+/// normal (switching the active panel).
+#[test]
+fn f8_11_tab_closes_search_before_switching_panels() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(state.search.is_some());
+    assert_eq!(state.active, Side::Left);
+
+    state.dispatch(Command::SwitchPanel);
+
+    assert!(
+        state.search.is_none(),
+        "Tab must close the search before switching (F8.11)"
+    );
+    assert_eq!(state.active, Side::Right);
+}
+
+/// F8.11: "A mouse click, double-click, Ctrl+click or drive selection on
+/// either panel also closes it first." Each of `click_row`, `ctrl_click_row`,
+/// `double_click_row` and `select_drive` is exercised in turn here, each
+/// against a freshly reopened search, so a regression in any single one of
+/// them (e.g. someone dropping the `self.search = None` line from just one
+/// handler) is caught independently of the others.
+#[test]
+fn f8_11_mouse_actions_close_an_open_search() {
+    let (left_dir, _right, mut state) = f8_example_state();
+
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(state.search.is_some(), "sanity: the search opened");
+    state.click_row(Side::Left, 2); // row 2 is `docs`
+    assert!(
+        state.search.is_none(),
+        "a plain click must close the search (F8.11)"
+    );
+
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(state.search.is_some(), "sanity: reopened before ctrl-click");
+    state.ctrl_click_row(Side::Left, 2);
+    assert!(
+        state.search.is_none(),
+        "a Ctrl+click must close the search (F8.11)"
+    );
+
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(
+        state.search.is_some(),
+        "sanity: reopened before double-click"
+    );
+    state.double_click_row(Side::Left, 2); // `docs`: opens it, no error
+    assert!(
+        state.search.is_none(),
+        "a double-click must close the search (F8.11)"
+    );
+
+    // Back in a fresh directory (double-click above navigated into `docs`),
+    // reopen the search and check drive selection.
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(
+        state.search.is_some(),
+        "sanity: reopened before drive selection"
+    );
+    state.select_drive(Side::Left, left_dir.path().to_path_buf());
+    assert!(
+        state.search.is_none(),
+        "drive selection must close the search (F8.11)"
+    );
+}
+
+/// F8.11/F8.12: "Opening Settings closes any open search." `OpenSettings` is
+/// dispatched like every other non-`QuickSearch*` command, through the same
+/// `dispatch`-level rule the other F8.11 cases use, but it is worth its own
+/// test since F8.12 calls it out by name.
+#[test]
+fn f8_11_open_settings_closes_an_open_search() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(state.search.is_some());
+
+    state.dispatch(Command::OpenSettings);
+
+    assert!(
+        state.search.is_none(),
+        "opening Settings must close the search first (F8.11, F8.12)"
+    );
+    assert!(matches!(state.dialog, Some(Dialog::Settings(_))));
+}
+
+/// F8.13: the search only ever moves the *active* panel's cursor, and it
+/// never changes any marks (on the row it lands on, or anywhere else) or
+/// touches the inactive panel's cursor.
+#[test]
+fn f8_13_search_never_touches_marks_or_the_inactive_panels_cursor() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.left.toggle_mark_at(4); // mark CLAUDE.md, unrelated to the query below
+    state.right.cursor = 1;
+
+    state.dispatch(Command::QuickSearchType('c'));
+    state.dispatch(Command::QuickSearchType('o')); // moves the cursor to row 5, copy.png
+
+    assert_eq!(state.left.cursor, 5);
+    assert_eq!(
+        state.right.cursor, 1,
+        "the inactive panel's cursor must never move because of a search"
+    );
+    assert!(
+        state.left.is_marked(4),
+        "a pre-existing mark must survive the search untouched"
+    );
+    assert!(
+        !state.left.is_marked(5),
+        "the search must never mark the row it lands the cursor on"
+    );
+}
+
+/// F8.14: a panel refresh (as `AppState::on_job_events` performs for every
+/// finished job, F3.11) leaves an open search untouched - it stays open with
+/// the same query, and does not itself re-run the search. This drives a real
+/// `Command::Delete` all the way through `AppState::confirm_dialog` and the
+/// real `commander::jobs::JobQueue` worker thread (like the T20 delete tests
+/// above), rather than calling `PanelState::refresh` directly, so it would
+/// actually fail if someone added `self.search = None` to
+/// `on_job_events`'s `JobEvent::Finished` handling.
+///
+/// The delete job is submitted *before* the search is opened (F8.11 would
+/// otherwise close the search the moment `Command::Delete` itself is
+/// dispatched - it is "any other command", not one of the `QuickSearch*`
+/// ones). `AppState` only ever learns about a finished job's result when
+/// something calls `state.jobs.poll()`/`on_job_events` (here, inside
+/// `wait_for_job_to_finish`, called only after the search below is opened),
+/// so there is no race: however fast the real worker thread finishes
+/// deleting the file on disk, `state.left`/`state.search` cannot change
+/// until this test says so.
+///
+/// The deleted item (`copy.png`, the search's current match at cursor row 5)
+/// is chosen so that a live re-run of query `co` against the post-delete
+/// listing would give a *different* outcome (`SearchStatus::NoMatch`, since
+/// no remaining entry starts with `co`) than what is asserted below
+/// (`SearchStatus::Found`, unchanged) - proving the status is genuinely
+/// stale/cached rather than recomputed by the refresh.
+#[test]
+fn f8_14_a_panel_refresh_leaves_an_open_search_untouched() {
+    let (left_dir, _right, mut state) = f8_example_state();
+    let (_calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+
+    // Put the cursor on copy.png (row 5) and submit its delete job *before*
+    // any search is open, so `Command::Delete` doesn't trip F8.11's
+    // close-the-search rule.
+    state.left.cursor = 5;
+    assert_eq!(state.left.entries[5].name, "copy.png", "sanity");
+    state.dispatch(Command::Delete);
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete { .. }) => {}
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+
+    // Only now open the search (the job may already be running in the
+    // background, but `AppState` hasn't observed any of its events yet - see
+    // this test's doc comment). copy.png is still listed at this point (no
+    // refresh has happened), so this finds it exactly as F8.5's example 2
+    // does.
+    state.dispatch(Command::QuickSearchType('c'));
+    state.dispatch(Command::QuickSearchType('o'));
+    assert_eq!(state.left.cursor, 5, "sanity: cursor lands on copy.png");
+    assert_eq!(state.search.as_ref().unwrap().query, "co");
+    assert_eq!(state.search.as_ref().unwrap().status, SearchStatus::Found);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("copy.png").exists(),
+        "sanity: the real job actually deleted copy.png from disk"
+    );
+    assert!(
+        state.left.entries.iter().all(|e| e.name != "copy.png"),
+        "sanity: the panel refresh (F3.11/F1.16) picked up the deletion"
+    );
+
+    let search = state
+        .search
+        .as_ref()
+        .expect("the search must stay open across the job's refresh (F8.14)");
+    assert_eq!(
+        search.query, "co",
+        "the query must be untouched by the refresh"
+    );
+    assert_eq!(
+        search.status,
+        SearchStatus::Found,
+        "F8.14: the search must not re-run on refresh, so the status stays \
+         the stale `Found` from before the delete even though a live re-run \
+         of `co` against the new listing (with copy.png gone) would give \
+         NoMatch - proving on_job_events doesn't recompute it"
+    );
+    // F1.16: copy.png's index (5) is now clamped to the shrunk list, landing
+    // on the entry that took its place (SPEC.md), *not* recomputed by
+    // re-running the search.
+    assert_eq!(
+        state.left.entries[state.left.cursor].name, "SPEC.md",
+        "sanity: F1.16's index-clamped-since-name-is-gone rule, not the \
+         search, is what moved the cursor here"
     );
 }

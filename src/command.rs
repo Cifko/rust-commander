@@ -36,4 +36,22 @@ pub enum Command {
     SelectDown,
     SelectPageUp,
     SelectPageDown,
+    /// F8.1/F8.2: adds one typed character to the active panel's quick
+    /// search, opening it first (with `c` as the whole query) if none is
+    /// currently open. `ui/keys.rs`/`ui/mod.rs::handle_keyboard` produce this
+    /// from T27 onward, for every character typed while Alt is held (or,
+    /// with the search already open, any character at all - F8.2).
+    QuickSearchType(char),
+    /// F8.8: removes the last character of the query and searches again. A
+    /// no-op when the query is already empty (the search stays open and the
+    /// panel never falls through to `GoUp`, even though Backspace/`GoUp`
+    /// share a physical key).
+    QuickSearchBackspace,
+    /// F8.7: while the search is open, moves to the next/previous match
+    /// (the cursor row itself is skipped, and the search wraps).
+    QuickSearchNext,
+    QuickSearchPrev,
+    /// F8.9: Esc closes the search. The cursor stays wherever the search
+    /// left it, and marks are untouched.
+    QuickSearchClose,
 }
