@@ -21,6 +21,7 @@ use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
+use crate::settings::{self, Settings, SettingsError, SettingsLocation};
 
 /// Which panel is active. The active panel receives navigation/marking
 /// commands and draws the cursor (F1.9).
@@ -71,6 +72,25 @@ pub enum Dialog {
     Error {
         message: String,
     },
+    /// F6's Settings dialog (T22): edits a draft copy of `AppState::settings`
+    /// (F6.3). Boxed since `Dialog` is otherwise cheap to move around and
+    /// `SettingsDraft` will grow (T28 adds a theme selection, T31 adds the
+    /// F6.12 folder field - see `SettingsDraft`'s own doc comment).
+    Settings(Box<SettingsDraft>),
+}
+
+/// A working copy of [`Settings`] edited inside `Dialog::Settings` (F6.3):
+/// `AppState::confirm_dialog`'s OK sequence (DESIGN.md section 5.2) applies
+/// it to `AppState::settings`; `AppState::cancel_dialog` just drops it,
+/// leaving the current settings and everything on disk untouched. T28 will
+/// add a `selected: ThemeSel` field (the Theme section's live combo
+/// selection) and T31 will add a `folder_text: String` field (F6.12's
+/// `Folder:` text field) - see DESIGN.md section 5.1's full `SettingsDraft`
+/// shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsDraft {
+    pub settings: Settings,
+    pub error: Option<String>,
 }
 
 /// What kind of job is running/queued and how many source items it has
@@ -185,6 +205,20 @@ pub struct AppState {
     pub jobs: JobQueue,
     pub ops: OpsStripState,
     pub page_rows: usize,
+    /// The current (applied) settings (F6). `AppState::new`/
+    /// `new_with_repaint` use `Settings::default()` (F6.10); `main.rs` is the
+    /// only place that overwrites this from a real `settings::load_from`
+    /// call (DESIGN.md section 5.2 "Settings file").
+    pub settings: Settings,
+    /// Where `self.settings` is saved to (F6.5), or `None` when there is
+    /// nowhere to save (F6.9: `APPDATA` is unset). `AppState::new`/
+    /// `new_with_repaint` leave this `None` - the same "safe default"
+    /// pattern as `trasher_factory`/`NoTrasher` (see that field's doc
+    /// comment), so a test can never read or overwrite the user's real
+    /// settings or location file unless it deliberately sets this to a
+    /// `tempfile` location. `main.rs` is the only place that builds a real
+    /// one, from `SettingsLocation::in_app_dir(default_app_dir())`.
+    pub settings_location: Option<SettingsLocation>,
     /// Builds a fresh `Box<dyn Trasher>` for each delete job (`delete_job`
     /// consumes ownership of one, so a factory - not a single stored value -
     /// is what lets more than one delete job ever be submitted). Defaults to
@@ -266,6 +300,8 @@ impl AppState {
             jobs: JobQueue::new(repaint),
             ops: OpsStripState::default(),
             page_rows: DEFAULT_PAGE_ROWS,
+            settings: Settings::default(),
+            settings_location: None,
             trasher_factory: Box::new(|| Box::new(NoTrasher)),
         }
     }
@@ -415,6 +451,18 @@ impl AppState {
                     let message = confirm_delete_message(&sources, is_directory);
                     self.dialog = Some(Dialog::ConfirmDelete { sources, message });
                 }
+            }
+            // F6.1: opens the Settings dialog with a draft copy of the
+            // current settings (F6.3 - the dialog edits a draft, never
+            // `self.settings` directly). While another dialog is open,
+            // `dispatch`'s guard above already returns before this arm ever
+            // runs (F6.1: "While another dialog is open, neither opens
+            // Settings"; F6.11).
+            Command::OpenSettings => {
+                self.dialog = Some(Dialog::Settings(Box::new(SettingsDraft {
+                    settings: self.settings.clone(),
+                    error: None,
+                })));
             }
         }
     }
@@ -617,6 +665,53 @@ impl AppState {
                 let trasher = (self.trasher_factory)();
                 let run = delete_job(sources, trasher);
                 self.submit_job(OpKind::Delete, item_count, run);
+            }
+            // F6's Settings dialog OK sequence (DESIGN.md section 5.2
+            // "Settings dialog OK sequence"). Steps 1 and 3 are the theme
+            // name validation (F9.6, T28) and the settings-folder move
+            // (F6.15, T31); neither exists yet, so both are no-ops here -
+            // step 1 always passes and step 3 is skipped entirely, leaving
+            // clear slots for T28/T31 to fill in without restructuring this
+            // arm.
+            Some(Dialog::Settings(draft)) => {
+                // Step 1 (F9.6, T28): `validate_names()` on the draft - no-op
+                // until T28.
+                // Step 2: the new value is a clone of the draft's settings
+                // (T28 additionally sets `new.theme.active` from
+                // `draft.selected` here). The draft itself is never mutated,
+                // so a failed OK could be retried - not reachable yet, since
+                // nothing before step 4 can fail until T28/T31 land.
+                let new = draft.settings.clone();
+                // Step 3 (F6.15, T31): parse `draft.folder_text` and, if it
+                // names a different folder, call `settings::move_settings` -
+                // skipped entirely until T31 (`settings_location` has no
+                // folder distinct from `app_dir` yet).
+                // Step 4: apply and close (F6.3), then save to the current
+                // location, if any (F6.5). On a save failure, or when there
+                // is no location at all (F6.9), the new settings still apply
+                // for this session and an Error dialog shows the F6.7
+                // wording.
+                self.settings = new;
+                self.dialog = None;
+                match &self.settings_location {
+                    Some(loc) => {
+                        if let Err(e) = settings::save_to(&loc.file(), &self.settings) {
+                            self.dialog = Some(Dialog::Error {
+                                message: format!("Settings could not be saved: {e}"),
+                            });
+                        }
+                        // T31 additionally calls
+                        // `settings::sync_location_file(loc)` here (F6.14).
+                    }
+                    None => {
+                        self.dialog = Some(Dialog::Error {
+                            message: format!(
+                                "Settings could not be saved: {}",
+                                SettingsError::NoLocation
+                            ),
+                        });
+                    }
+                }
             }
             Some(Dialog::Error { .. }) => self.dialog = None,
             None => {}
@@ -904,6 +999,22 @@ pub fn confirm_delete_message(sources: &[PathBuf], is_directory: bool) -> String
             many.len()
         ),
     }
+}
+
+/// F6.6's startup-load error wording for a settings file that exists but
+/// could not be read/parsed (`settings::LoadOutcome::Invalid`): `"Settings
+/// file \"<path>\" could not be read (<reason>). Default settings are used;
+/// the file will be overwritten when you save settings."`. `main.rs` is the
+/// only place that calls `settings::load_from` (DESIGN.md section 5.2
+/// "Settings file"); this is a free function, rather than inline text in
+/// `main.rs`, purely so the exact wording is unit-testable without running
+/// the binary.
+pub fn settings_load_error_message(path: &Path, reason: &str) -> String {
+    format!(
+        "Settings file \"{}\" could not be read ({reason}). Default settings are used; \
+         the file will be overwritten when you save settings.",
+        path.display()
+    )
 }
 
 #[cfg(test)]

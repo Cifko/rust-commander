@@ -80,6 +80,12 @@ pub fn show(
             error,
         } => show_transfer(ctx, *kind, sources, text, error.as_deref(), just_opened),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
+        // T23 replaces this with `settings_view`'s real F6.2 rendering
+        // (quick-search radios, theme editor, settings-folder field, error
+        // line, OK/Cancel). T22 only needs `Dialog::Settings` to exist and be
+        // handled by `AppState::dispatch`/`confirm_dialog`/`cancel_dialog`,
+        // so this arm is a placeholder just to keep this match exhaustive.
+        Dialog::Settings(_) => None,
     }
 }
 

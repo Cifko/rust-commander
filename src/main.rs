@@ -1,7 +1,8 @@
 //! Binary entry point: opens the `Commander` window.
 
-use commander::app::AppState;
+use commander::app::{AppState, Dialog};
 use commander::panel::PanelState;
+use commander::settings::{default_app_dir, load_from, LoadOutcome, Settings, SettingsLocation};
 use commander::ui::CommanderApp;
 
 fn main() -> anyhow::Result<()> {
@@ -13,6 +14,31 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to open \"{}\": {e}", cwd.display()))?;
     let right = PanelState::open(cwd.clone())
         .map_err(|e| anyhow::anyhow!("failed to open \"{}\": {e}", cwd.display()))?;
+
+    // F6.6/F6.9 startup load: `main.rs` is the only place that builds a real
+    // `SettingsLocation` and calls `settings::load_from` (DESIGN.md section
+    // 5.2 "Settings file"). `default_app_dir` returning `None` (F6.9,
+    // `APPDATA` unset) leaves `settings_location` at `None` - "no location
+    // file is read and nothing is loaded (defaults are used silently)". T31
+    // adds reading the location file first; until then the settings folder
+    // is always the app folder.
+    let settings_location = default_app_dir().map(SettingsLocation::in_app_dir);
+    let mut settings = Settings::default();
+    let mut startup_error = None;
+    if let Some(loc) = &settings_location {
+        match load_from(&loc.file()) {
+            LoadOutcome::Loaded(loaded) => settings = loaded,
+            // F6.6: "Settings file missing in the app folder: defaults are
+            // used silently".
+            LoadOutcome::Missing => {}
+            LoadOutcome::Invalid { reason } => {
+                startup_error = Some(commander::app::settings_load_error_message(
+                    &loc.file(),
+                    &reason,
+                ));
+            }
+        }
+    }
 
     let native_options = eframe::NativeOptions::default();
     eframe::run_native(
@@ -48,6 +74,11 @@ fn main() -> anyhow::Result<()> {
             let ctx = cc.egui_ctx.clone();
             let mut state =
                 AppState::new_with_repaint(left, right, Box::new(move || ctx.request_repaint()));
+            state.settings = settings;
+            state.settings_location = settings_location;
+            if let Some(message) = startup_error {
+                state.dialog = Some(Dialog::Error { message });
+            }
             // F5.3/T20: the real app always recycles through the Windows
             // Recycle Bin, never a fake. `AppState::new_with_repaint`
             // deliberately does *not* default `trasher_factory` to

@@ -22,4 +22,8 @@ pub enum Command {
     Copy,
     Move,
     Delete,
+    /// F6.1: opens `Dialog::Settings` with a draft copy of the current
+    /// settings. `ui/keys.rs::map_key` maps Ctrl+, to this from T23 onward;
+    /// nothing produces it yet.
+    OpenSettings,
 }

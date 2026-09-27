@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
-    mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, AppState, Dialog, Side,
+    mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
+    transfer_title, AppState, Dialog, SettingsDraft, Side,
 };
 use commander::command::Command;
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
+use commander::settings::{self, LoadOutcome, MatchMode, SettingsLocation};
 
 /// Builds an `AppState` whose left and right panels are two distinct,
 /// non-empty temp directories, so cursor movement has more than one row to
@@ -2881,4 +2883,268 @@ fn delete_confirm_with_the_default_trasher_factory_records_a_per_item_refusal_er
         err_message, "no trasher configured",
         "must surface NoTrasher's own refusal message as the per-item error"
     );
+}
+
+// ---- T22 (F6): AppState::settings/settings_location, SettingsDraft,
+// Dialog::Settings, Command::OpenSettings --------------------------------
+
+/// F6.3: `Command::OpenSettings` opens `Dialog::Settings` with a draft copy
+/// of the current settings; editing the draft and then cancelling leaves
+/// `AppState::settings` (and the closed dialog) exactly as they were.
+#[test]
+fn open_settings_opens_dialog_with_a_draft_and_cancel_leaves_settings_unchanged() {
+    let (_left, _right, mut state) = two_panel_state();
+    let original = state.settings.clone();
+    assert_eq!(
+        original.quick_search.mode,
+        MatchMode::Prefix,
+        "F6.10: the default mode is Prefix"
+    );
+
+    state.dispatch(Command::OpenSettings);
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => assert_eq!(draft.settings, original),
+        other => panic!("expected Dialog::Settings, got {other:?}"),
+    }
+
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none(), "Cancel must close the dialog");
+    assert_eq!(
+        state.settings, original,
+        "F6.3: after Cancel, the current settings must be exactly as they were \
+         before the dialog opened"
+    );
+}
+
+/// F6.11: while `Dialog::Settings` is open, `dispatch` is a no-op for every
+/// other command - the panels get no keyboard input, and (per F6.1) a second
+/// `OpenSettings` doesn't replace the open dialog either, since `dispatch`'s
+/// dialog-open guard is dialog-type-agnostic.
+#[test]
+fn dispatch_is_ignored_while_settings_dialog_is_open() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.dispatch(Command::OpenSettings);
+    assert!(state.dialog.is_some());
+
+    let cursor_before = state.left.cursor;
+    state.dispatch(Command::CursorDown);
+    assert_eq!(
+        state.left.cursor, cursor_before,
+        "F6.11: the panels get no keyboard input while Settings is open"
+    );
+
+    let draft_before: Box<SettingsDraft> = match &state.dialog {
+        Some(Dialog::Settings(draft)) => draft.clone(),
+        other => panic!("expected Dialog::Settings, got {other:?}"),
+    };
+    state.dispatch(Command::OpenSettings);
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            *draft, draft_before,
+            "a second OpenSettings must not replace the already-open dialog/draft"
+        ),
+        other => panic!("expected Dialog::Settings, got {other:?}"),
+    }
+}
+
+/// F6.11: "jobs keep running and the operations strip keeps updating (F3.5)"
+/// while `Dialog::Settings` is open - a real background job (submitted
+/// *before* Settings was opened) still runs to completion and its progress
+/// still folds into `state.ops` via `on_job_events` the same way it would
+/// with no dialog open at all; `Dialog::Settings` staying open throughout
+/// (finishing a job never touches `state.dialog`) is exactly what lets the
+/// dialog and the job progress side by side.
+#[test]
+fn job_keeps_running_and_ops_strip_keeps_updating_while_settings_dialog_is_open() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    // Submit a real Copy job while no dialog is open (F6.11 only promises
+    // jobs already running keep going - `dispatch` is otherwise a no-op
+    // while any dialog, including Settings, is open).
+    state.dispatch(Command::Copy);
+    state.confirm_dialog();
+    assert!(state.dialog.is_none(), "sanity: the Transfer dialog closed");
+    assert_eq!(
+        state.ops.queued.len(),
+        1,
+        "sanity: confirming Copy submitted exactly one job"
+    );
+
+    // Now open Settings. F6.1's "while another dialog is open, neither opens
+    // Settings" doesn't apply here since no dialog was open.
+    state.dispatch(Command::OpenSettings);
+    assert!(
+        matches!(state.dialog, Some(Dialog::Settings(_))),
+        "sanity: Settings opened with no other dialog in the way"
+    );
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        matches!(state.dialog, Some(Dialog::Settings(_))),
+        "F6.11: the Settings dialog must still be open - a job finishing \
+         must not touch it"
+    );
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("F6.11: the ops strip must still record the finished job");
+    assert_eq!(finished.kind, OpKind::Copy);
+    assert!(!finished.outcome.cancelled);
+    assert_eq!(
+        finished.outcome.completed,
+        vec![left_dir.path().join("a.txt")]
+    );
+    assert!(
+        right_dir.path().join("a.txt").exists(),
+        "F6.11: the job must actually keep running (and complete the copy) \
+         while Settings is open"
+    );
+}
+
+/// F6.6: an invalid (unparsable) settings file at startup must produce the
+/// exact F6.6 error wording. `main.rs` is the only place that actually calls
+/// `settings::load_from` for real (DESIGN.md section 5.2 "Settings file"),
+/// and its startup-loading sequence is inline in `fn main` rather than a
+/// separately callable/testable helper, so this test cannot drive that
+/// wiring end-to-end without either running the real (GUI-opening) binary or
+/// restructuring `main.rs` - neither of which is a test-only change. What it
+/// *can* do, and does, is pin down the two pieces `main.rs` combines:
+/// `settings::load_from` actually classifying this file as `Invalid` with a
+/// given reason, and `settings_load_error_message` turning `(path, reason)`
+/// into the exact F6.6 wording `main.rs` puts in `Dialog::Error`. Full
+/// end-to-end coverage of `main.rs`'s startup wiring is deferred until T31,
+/// which factors that startup loading into a testable helper (per DESIGN.md
+/// T31/T22) - that helper should be tested directly once it exists.
+#[test]
+fn invalid_settings_file_at_startup_produces_the_f6_6_error_dialog() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, "quick_search.mode = \"bogus\"\n").expect("write invalid settings");
+
+    let reason = match settings::load_from(&path) {
+        LoadOutcome::Invalid { reason } => reason,
+        other => panic!("expected Invalid, got {other:?}"),
+    };
+    let message = settings_load_error_message(&path, &reason);
+    assert_eq!(
+        message,
+        format!(
+            "Settings file \"{}\" could not be read ({reason}). Default settings are used; \
+             the file will be overwritten when you save settings.",
+            path.display()
+        )
+    );
+}
+
+/// F6.7: OK with a `settings_location` whose save fails (here: a directory
+/// already sits at the settings file's path, so `save_to`'s rename step
+/// fails - the same technique `tests/settings.rs`'s `save_to` failure tests
+/// use) still applies the new settings for this session, and shows the
+/// save-failure Error dialog instead of the (now-closed) Settings dialog.
+#[test]
+fn confirm_settings_applies_for_the_session_even_when_save_fails() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(settings_dir.path().join("settings.toml"))
+        .expect("create a directory at the settings file's path");
+    state.settings_location = Some(SettingsLocation::in_app_dir(
+        settings_dir.path().to_path_buf(),
+    ));
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Substring;
+    }
+
+    state.confirm_dialog();
+
+    assert_eq!(
+        state.settings.quick_search.mode,
+        MatchMode::Substring,
+        "F6.7: a save failure still applies the new settings for this session"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert!(
+            message.starts_with("Settings could not be saved: "),
+            "unexpected message: {message:?}"
+        ),
+        other => panic!("expected the F6.7 Error dialog, got {other:?}"),
+    }
+}
+
+/// F6.9: OK with no `settings_location` at all (F6.9: `AppState` built by
+/// tests has no settings location, `APPDATA` unset in the real app) still
+/// applies the new settings for this session and shows the exact F6.9/F6.7
+/// error wording (`"no settings file location is configured"` as the
+/// reason).
+#[test]
+fn confirm_settings_with_no_location_applies_for_the_session_and_shows_the_f6_9_error() {
+    let (_left, _right, mut state) = two_panel_state();
+    assert!(
+        state.settings_location.is_none(),
+        "AppState::new/new_with_repaint must leave settings_location at None"
+    );
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+
+    state.confirm_dialog();
+
+    assert_eq!(
+        state.settings.quick_search.mode,
+        MatchMode::Regex,
+        "F6.9: OK applies the settings even though there is nowhere to save"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(
+            message,
+            "Settings could not be saved: no settings file location is configured"
+        ),
+        other => panic!("expected the F6.9 Error dialog, got {other:?}"),
+    }
+}
+
+/// The plain success path (not on the acceptance-criteria list above, but
+/// the base case the F6.7/F6.9 failure tests are contrasted against): OK
+/// with a real, writable `settings_location` applies the draft, closes the
+/// dialog with no error, and actually writes `settings.toml` to
+/// `loc.file()`.
+#[test]
+fn confirm_settings_saves_to_the_configured_location_on_success() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Substring;
+    }
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert_eq!(state.settings.quick_search.mode, MatchMode::Substring);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved, state.settings),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
 }
