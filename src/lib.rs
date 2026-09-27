@@ -16,5 +16,6 @@ pub mod fs;
 pub mod jobs;
 pub mod ops;
 pub mod panel;
+pub mod search;
 pub mod settings;
 pub mod ui;
