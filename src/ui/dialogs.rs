@@ -33,6 +33,7 @@ use eframe::egui;
 
 use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
 use crate::ops::OpKind;
+use crate::ui::settings_view;
 
 /// What the user did with the dialog this frame, or `None` if nothing
 /// happened yet.
@@ -80,12 +81,14 @@ pub fn show(
             error,
         } => show_transfer(ctx, *kind, sources, text, error.as_deref(), just_opened),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
-        // T23 replaces this with `settings_view`'s real F6.2 rendering
-        // (quick-search radios, theme editor, settings-folder field, error
-        // line, OK/Cancel). T22 only needs `Dialog::Settings` to exist and be
-        // handled by `AppState::dispatch`/`confirm_dialog`/`cancel_dialog`,
-        // so this arm is a placeholder just to keep this match exhaustive.
-        Dialog::Settings(_) => None,
+        // F6.2's real rendering (quick-search radios, an empty Theme
+        // placeholder for T30, the error line, OK/Cancel) lives in
+        // `settings_view` rather than inline here, the same way panel
+        // rendering lives in `panel_view` rather than in `ui/mod.rs` - both
+        // are big enough, and `settings_view` will keep growing (T28-T31),
+        // to warrant their own module. Deref-coerces `draft` (a `&mut
+        // Box<SettingsDraft>` here) to `&mut SettingsDraft`.
+        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened),
     }
 }
 

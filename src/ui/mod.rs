@@ -7,13 +7,14 @@ pub mod dialogs;
 pub mod keys;
 pub mod ops_strip;
 pub mod panel_view;
+pub mod settings_view;
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
 
-use crate::app::{AppState, Side};
+use crate::app::{AppState, Dialog, Side};
 use crate::command::Command;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
@@ -80,6 +81,28 @@ impl eframe::App for CommanderApp {
         }
 
         handle_keyboard(&ctx, &mut self.state);
+
+        // F6.1: a thin menu bar across the top of the window, above both
+        // panels, with a single `Settings` entry (Q20). `egui::Panel::top`
+        // has no default outer size (unlike `left`/`right`), so it sizes
+        // itself to its content and stays "thin" - just tall enough for one
+        // row of buttons. Clicking the entry dispatches `Command::OpenSettings`
+        // through the ordinary `AppState::dispatch` path (the same one a
+        // keyboard shortcut goes through), rather than a separate "report a
+        // click" mechanism like `panel_view::PanelClick`: unlike a panel's
+        // row click, there's no state here that isn't already inside
+        // `AppState` itself, and `dispatch`'s own "ignored while a dialog is
+        // open" guard already covers F6.1's "while another dialog is open,
+        // neither opens Settings" - a click landing on this button while a
+        // modal is open is in any case swallowed by `egui::Modal`'s
+        // click-blocking backdrop before it ever reaches this closure.
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Settings").clicked() {
+                    self.state.dispatch(Command::OpenSettings);
+                }
+            });
+        });
 
         // Drain whatever job events arrived since the last frame (T15) and
         // fold them into `state.ops`/the panels (F3.6/F3.8/F3.10/F3.11)
@@ -217,6 +240,7 @@ impl eframe::App for CommanderApp {
         // because `dialogs::show` needs a live `&mut String` for a dialog's
         // text field (see `ui/dialogs.rs`'s module doc comment).
         let just_opened = self.state.dialog.is_some() && !self.dialog_was_open;
+        close_stray_popups_on_dialog_open(&ctx, just_opened);
         let active_path = self.state.active_panel().path.clone();
         let dialog_outcome = self
             .state
@@ -265,6 +289,13 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// to use. That preserves both repeats and cross-key ordering within a
 /// frame - e.g. an Insert then an ArrowUp pressed in the same frame are
 /// dispatched as Insert-then-Up, not reordered.
+///
+/// T23 stops forcing `egui::Modifiers::NONE` into `keys::map_key` here: the
+/// event's *real* modifiers are passed through instead, so F6.1's Ctrl+,
+/// shortcut can be recognised at all - `map_key` itself is what now decides
+/// which modifier combinations mean something (Modifiers::NONE for the
+/// pre-T23 scheme, Ctrl-only for Comma) and which don't (`None`, left for
+/// egui/a dialog).
 fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if state.dialog.is_none() {
         let commands: Vec<Command> = ctx.input_mut(|input| {
@@ -273,10 +304,7 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
                 let Some((key, modifiers)) = pressed_key(event) else {
                     return true;
                 };
-                if !modifiers.is_none() {
-                    return true;
-                }
-                match keys::map_key(key, egui::Modifiers::NONE) {
+                match keys::map_key(key, modifiers) {
                     Some(cmd) => {
                         commands.push(cmd);
                         false
@@ -300,20 +328,101 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // here does. (Table rows are additionally built with
         // `Sense::CLICK`, not `Sense::click()`, so they aren't focusable
         // targets in the first place; this covers any other focusable
-        // widget.)
+        // widget. The menu bar's `Settings` button (F6.1) is a normal
+        // clickable button, so it's covered the same way - Tab never moves
+        // egui focus onto or off of it while no dialog is open.)
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     } else {
-        let (enter, esc) = ctx.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
-        });
-        if enter {
-            state.confirm_dialog();
-        } else if esc {
-            state.cancel_dialog();
+        // F6.4: while `Dialog::Settings` has a popup of its own open (a
+        // colour picker or the theme combo list, from T30), Enter and Esc
+        // are left for egui to handle (closing just the popup) instead of
+        // being consumed here as OK/Cancel for the whole dialog. No other
+        // dialog ever opens an egui popup, so this only changes behaviour
+        // for `Dialog::Settings`. `egui::Popup::is_any_open` is 0.36's "is
+        // any popup open" query (DESIGN.md section 5.2, "Keyboard
+        // (F6-F8)").
+        let settings_popup_open =
+            matches!(state.dialog, Some(Dialog::Settings(_))) && egui::Popup::is_any_open(ctx);
+        if !settings_popup_open {
+            let (enter, esc) = ctx.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            });
+            if enter {
+                state.confirm_dialog();
+            } else if esc {
+                state.cancel_dialog();
+            }
         }
+    }
+}
+
+/// F6.4 fix-up (post-T23 review, finding 2): closes every currently-open
+/// egui popup (`egui::Popup::close_all`) the instant a dialog transitions
+/// from `None` to `Some` (`just_opened`, computed by `CommanderApp::ui`
+/// exactly the way it already is for `dialogs::show`'s own `just_opened`
+/// parameter), *before* `dialogs::show` builds that dialog's widgets this
+/// frame.
+///
+/// `egui::Popup::is_any_open` (used by `handle_keyboard`'s
+/// `settings_popup_open` check above) counts *every* open popup in the
+/// whole app, not just ones inside `Dialog::Settings` - so a panel's own
+/// popup left open from before the dialog opened (e.g. T8's drive-selector
+/// combo box: `panel_view` keeps rendering it regardless of
+/// `state.dialog`) would otherwise linger open behind the modal and get
+/// mistaken for one of the dialog's own popups, silently swallowing the
+/// first Enter/Esc meant for the dialog instead of confirming/cancelling
+/// it.
+///
+/// This only ever fires on the single frame a dialog opens - `just_opened`
+/// is `false` on every later frame the same dialog stays open - so it can
+/// never close a popup that legitimately belongs to the dialog itself
+/// (e.g. T30's theme combo/colour picker): nothing inside the dialog has
+/// had a chance to open a popup of its own yet at this point in the frame,
+/// since `dialogs::show` hasn't run yet.
+fn close_stray_popups_on_dialog_open(ctx: &egui::Context, just_opened: bool) {
+    if just_opened {
+        egui::Popup::close_all(ctx);
+    }
+}
+
+#[cfg(test)]
+mod close_stray_popups_on_dialog_open_tests {
+    use super::*;
+
+    /// The direct unit test for [`close_stray_popups_on_dialog_open`]:
+    /// `just_opened: true` closes an already-open popup, regardless of what
+    /// opened it (`egui::Popup::open_id` here, a panel's drive combo box in
+    /// the real app).
+    #[test]
+    fn just_opened_closes_every_open_popup() {
+        let ctx = egui::Context::default();
+        egui::Popup::open_id(&ctx, egui::Id::new("some_popup"));
+        assert!(egui::Popup::is_any_open(&ctx), "sanity: popup opened");
+
+        close_stray_popups_on_dialog_open(&ctx, true);
+
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    /// This must only fire on the exact frame a dialog opens, not on every
+    /// frame while it stays open - otherwise it would also close a popup
+    /// that's legitimately part of the dialog itself (e.g. T30's theme
+    /// combo/colour picker) on every later frame, not just leftover panel
+    /// popups on the opening frame.
+    #[test]
+    fn not_just_opened_leaves_open_popups_alone() {
+        let ctx = egui::Context::default();
+        egui::Popup::open_id(&ctx, egui::Id::new("some_popup"));
+
+        close_stray_popups_on_dialog_open(&ctx, false);
+
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "a popup open on a frame the dialog didn't just open must be left alone"
+        );
     }
 }
 
@@ -878,5 +987,236 @@ mod dialog_focus_tests {
         });
         out.textures_delta.clear();
         result.expect("confirm_modal_with_yes_id always returns an id")
+    }
+}
+
+/// F6.1/F6.3/F6.4 (T23): drives the real `handle_keyboard` (not
+/// `AppState::dispatch` directly) through a headless `egui::Context`, the
+/// same way `dialog_focus_tests` above does, to check the whole path end to
+/// end: `map_key`'s new Ctrl-only-Comma case, `handle_keyboard` now passing
+/// real (not forced-`NONE`) modifiers through to it, and the dialog-open
+/// branch's Esc handling for `Dialog::Settings`.
+#[cfg(test)]
+mod settings_shortcut_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog};
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// The task's own headless-test example: with no dialog open, Ctrl+,
+    /// opens `Dialog::Settings`; Esc then closes it again, and
+    /// `AppState::settings` is exactly what it was before (F6.3: Esc drops
+    /// the draft without applying or saving anything).
+    #[test]
+    fn ctrl_comma_opens_settings_and_esc_closes_it_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        let original_settings = state.settings.clone();
+
+        let ctx = egui::Context::default();
+
+        // Frame 0: idle, matching the app's normal startup - no dialog,
+        // nothing focused.
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 1: Ctrl+, is pressed, with no dialog open yet. Uses
+        // `Modifiers::CTRL | Modifiers::COMMAND`, not bare `Modifiers::CTRL`,
+        // since that's what a real Windows Ctrl+, key event actually carries
+        // (egui-winit mirrors ctrl into command on non-macOS platforms) - so
+        // this pins the real-world modifier combination `map_key` must
+        // handle via `matches_exact`, the same as `keys::tests::
+        // ctrl_comma_opens_settings_with_mirrored_command_modifier`.
+        // `handle_keyboard` should consume it via `map_key` and dispatch
+        // `Command::OpenSettings`.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            // Mirrors `ui/mod.rs::CommanderApp::ui` rendering whatever
+            // dialog `handle_keyboard`'s dispatch just opened, the same as
+            // `dialog_focus_tests` does for `Dialog::MkDir`/`ConfirmDelete`
+            // above - `active_path` is unused by `Dialog::Settings`.
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, std::path::Path::new(""), true);
+            }
+        });
+        out.textures_delta.clear();
+        assert!(
+            matches!(state.dialog, Some(Dialog::Settings(_))),
+            "Ctrl+, should have opened the Settings dialog"
+        );
+
+        // Frame 2: Esc is pressed while the dialog is open and no popup
+        // inside it is open (there's nothing that opens one yet), so F6.4's
+        // exception doesn't apply and `handle_keyboard` should consume Esc
+        // as Cancel.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.dialog.is_none(),
+            "Esc should have closed the Settings dialog"
+        );
+        assert_eq!(
+            state.settings, original_settings,
+            "Esc must drop the draft without changing the current settings (F6.3)"
+        );
+    }
+
+    /// F6.1: "While another dialog is open, neither [the menu bar entry nor
+    /// Ctrl+,] opens Settings." Unlike `dispatch_is_ignored_while_settings_dialog_is_open`
+    /// in `tests/app.rs` (which drives `AppState::dispatch` directly and so
+    /// only proves `dispatch`'s own dialog-open guard), this drives a real
+    /// Ctrl+, key event through `handle_keyboard` itself while
+    /// `Dialog::MkDir` is already open, checking the *other* code path that
+    /// must also respect the rule: `handle_keyboard`'s dialog-open branch,
+    /// which only ever consumes Enter/Esc and never even calls `map_key`
+    /// while any dialog is open. Esc is then still Cancel for the
+    /// already-open `MkDir` dialog, exactly as it would be had Ctrl+, never
+    /// been pressed at all - Ctrl+, must be a complete no-op, not merely
+    /// "does not replace" the dialog.
+    #[test]
+    fn ctrl_comma_does_nothing_while_another_dialog_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Ctrl+, while `Dialog::MkDir` is open must not open Settings, nor
+        // touch the `MkDir` dialog in any other way.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(
+            matches!(state.dialog, Some(Dialog::MkDir { .. })),
+            "Ctrl+, must not open Settings (or do anything else) while \
+             another dialog is already open"
+        );
+
+        // Esc still cancels the (unaffected) MkDir dialog afterwards.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(
+            state.dialog.is_none(),
+            "Esc should still cancel MkDir normally after the ignored Ctrl+,"
+        );
+    }
+
+    /// Fix-up round for T23's review, finding 2: a panel's own popup (a
+    /// stand-in for T8's drive-selector combo box, which `panel_view` keeps
+    /// rendering regardless of `state.dialog`) left open from before
+    /// Settings opens must not still be open once it has - otherwise
+    /// `egui::Popup::is_any_open`, which `handle_keyboard`'s
+    /// `settings_popup_open` check uses, would count it as if it belonged
+    /// to `Dialog::Settings` and swallow the dialog's first Enter/Esc.
+    /// Drives the same real functions `CommanderApp::ui` calls, in the same
+    /// order (`handle_keyboard`, then - on the frame a dialog just opened -
+    /// `close_stray_popups_on_dialog_open`, then `dialogs::show`), rather
+    /// than the full `eframe::App::ui`, matching this file's existing
+    /// convention (see `dialog_focus_tests`'s module doc comment) of testing
+    /// the real pieces `CommanderApp::ui` composes.
+    #[test]
+    fn ctrl_comma_closes_a_stray_panel_popup_when_settings_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut dialog_was_open = false;
+
+        // Frame 0: idle, except a panel's drive-selector combo box popup is
+        // (already) open, exactly as it would be if the user had opened it
+        // before pressing Ctrl+,.
+        let stray_popup_id = egui::Id::new("panel_left_drive_combo");
+        egui::Popup::open_id(&ctx, stray_popup_id);
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "sanity: the stray popup starts out open"
+        );
+
+        // Frame 1: Ctrl+, is pressed with no dialog open yet - the same
+        // sequence `CommanderApp::ui` runs every frame: consume input via
+        // `handle_keyboard` (which dispatches `Command::OpenSettings`),
+        // compute `just_opened` from the dialog's `None`-to-`Some`
+        // transition, close stray popups on that transition, and only then
+        // build the dialog's widgets.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+            let just_opened = state.dialog.is_some() && !dialog_was_open;
+            close_stray_popups_on_dialog_open(&ctx, just_opened);
+            if let Some(dialog) = state.dialog.as_mut() {
+                let _ = dialogs::show(&ctx, dialog, std::path::Path::new(""), just_opened);
+            }
+            dialog_was_open = state.dialog.is_some();
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            matches!(state.dialog, Some(Dialog::Settings(_))),
+            "Ctrl+, should have opened the Settings dialog"
+        );
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "the stray panel popup must no longer be open once Settings has opened"
+        );
     }
 }

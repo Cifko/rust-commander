@@ -318,6 +318,7 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
         Command::Copy,
         Command::Move,
         Command::Delete,
+        Command::OpenSettings,
     ] {
         state.dispatch(cmd);
     }
@@ -328,6 +329,11 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
     assert!(
         state.dialog.is_some(),
         "dispatch must not clear the dialog itself"
+    );
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "F6.1: while another dialog is open, OpenSettings must not replace it \
+         with Dialog::Settings"
     );
     assert!(
         !state.left.is_marked(state.left.cursor),
