@@ -26,6 +26,10 @@ Rust re-implementation of Total Commander, but only with basic functionality.
 3. user should be able to copy selected files/directories to the active folder on the other side. The should be confirmation dialog.
 4. user should be able to move selected files/directories to the active folder on the other side. The should be confirmation dialog.
 5. user should be able to delete selected files/directories. The should be confirmation dialog.
+6. add settings menu, in the later features I will tell if a thing is part of the settings
+7. user should be able to (de)select files when holding shift and up/down arrow or page up/down same as the original app
+8. user should be able to press alt and type and the cursor/selection box should go to a file/directory which has the text, in the settings choose an option, if it's a regex search, if it's substring or prefix
+9. add themes, fully customizable in settings
 
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
