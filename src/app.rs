@@ -238,6 +238,16 @@ pub struct AppState {
     /// dispatching `Command::Delete`, the same way other tests set
     /// `state.dialog` directly.
     pub trasher_factory: Box<dyn Fn() -> Box<dyn Trasher>>,
+    /// F7.4's shift-sweep state `s`: `None` when no sweep is currently in
+    /// progress; `Some(s)` once the first Shift+movement of a held-Shift
+    /// sequence has fixed `s` from the cursor row's mark state at that
+    /// moment (`apply_select`). `end_shift_sweep` resets this to `None` -
+    /// per DESIGN.md section 5.2's dispatch-order rule, `dispatch` calls it
+    /// for every command that isn't one of the `Select*` ones, and
+    /// `ui/mod.rs::handle_keyboard` calls it every frame Shift isn't held,
+    /// so the *next* sweep always works `s` out fresh (F7.4's "the next
+    /// sweep works out `s` again").
+    shift_sweep: Option<bool>,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -303,6 +313,7 @@ impl AppState {
             settings: Settings::default(),
             settings_location: None,
             trasher_factory: Box::new(|| Box::new(NoTrasher)),
+            shift_sweep: None,
         }
     }
 
@@ -329,6 +340,20 @@ impl AppState {
     pub fn dispatch(&mut self, cmd: Command) {
         if self.dialog.is_some() {
             return;
+        }
+
+        // DESIGN.md section 5.2's dispatch-order rule (F7.4): any command
+        // that isn't itself a `Select*` ends whatever shift sweep is
+        // currently in progress, so a later, fresh Shift+movement sequence
+        // works out its own `s` again instead of reusing a stale one.
+        if !matches!(
+            cmd,
+            Command::SelectUp
+                | Command::SelectDown
+                | Command::SelectPageUp
+                | Command::SelectPageDown
+        ) {
+            self.end_shift_sweep();
         }
 
         match cmd {
@@ -464,7 +489,61 @@ impl AppState {
                     error: None,
                 })));
             }
+            // F7.1/F7.2: Shift+Up/Down apply one row's worth of the sweep
+            // (`apply_select`'s `delta` mirrors `CursorUp`/`CursorDown`'s).
+            Command::SelectUp => self.apply_select(-1),
+            Command::SelectDown => self.apply_select(1),
+            // F7.3: Shift+PageUp/PageDown apply a page's worth of the sweep,
+            // the same `page_rows` size PageUp/PageDown (without Shift) use.
+            Command::SelectPageUp => {
+                let page = self.page_rows as isize;
+                self.apply_select(-page);
+            }
+            Command::SelectPageDown => {
+                let page = self.page_rows as isize;
+                self.apply_select(page);
+            }
         }
+    }
+
+    /// Applies one Shift+movement key press (F7.1-F7.4) to the active
+    /// panel: on the first Shift+movement since the last `end_shift_sweep`
+    /// (i.e. `self.shift_sweep` is currently `None`), fixes this sweep's
+    /// mark state `s` from the cursor row's *current* mark (`s =
+    /// !is_marked(c)`), or `true` if the cursor is on `..` or the panel is
+    /// empty (F7.4) - then applies `s` (reusing it as-is for every later
+    /// Shift+movement in the same sweep, even across rows with mixed marks
+    /// and after a direction change, F7.4/F7.5/Q24) to `delta`'s row range
+    /// via `PanelState::mark_and_move`, which also moves the cursor.
+    fn apply_select(&mut self, delta: isize) {
+        let s = match self.shift_sweep {
+            Some(s) => s,
+            None => {
+                let panel = self.active_panel();
+                let s = match panel.entries.get(panel.cursor) {
+                    Some(entry) if entry.kind != EntryKind::Parent => {
+                        !panel.is_marked(panel.cursor)
+                    }
+                    _ => true,
+                };
+                self.shift_sweep = Some(s);
+                s
+            }
+        };
+        self.active_panel_mut().mark_and_move(delta, s);
+    }
+
+    /// Ends whatever shift sweep is currently in progress (F7.4), so the
+    /// *next* Shift+movement sequence - even one that starts from the same
+    /// cursor row - works out a fresh `s` from that row's current mark
+    /// state rather than reusing this sweep's. Called by `dispatch` for
+    /// every non-`Select*` command, by `click_row`/`ctrl_click_row`/
+    /// `double_click_row`/`select_drive` (any mouse action on a panel), and
+    /// by `ui/mod.rs::handle_keyboard` every frame Shift is not held - the
+    /// exact three "the sweep ends when ..." triggers DESIGN.md's F7.4
+    /// names.
+    pub fn end_shift_sweep(&mut self) {
+        self.shift_sweep = None;
     }
 
     /// The panel that is *not* currently active - F3.1/F4.1's prefill rule
@@ -494,6 +573,7 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
+        self.end_shift_sweep();
         self.active = side;
         let panel = self.panel_mut(side);
         if !panel.entries.is_empty() {
@@ -508,6 +588,7 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
+        self.end_shift_sweep();
         self.panel_mut(side).toggle_mark_at(row);
     }
 
@@ -521,6 +602,9 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
+        // `click_row` already calls `end_shift_sweep` itself, so this is
+        // covered even though `double_click_row` doesn't call it a second
+        // time directly.
         self.click_row(side, row);
         if let Err(e) = self.active_panel_mut().enter() {
             self.dialog = Some(Dialog::Error {
@@ -543,6 +627,7 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
+        self.end_shift_sweep();
         self.active = side;
         let panel = self.panel_mut(side);
         if let Err(e) = panel.change_dir(root) {

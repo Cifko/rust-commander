@@ -3154,3 +3154,464 @@ fn confirm_settings_saves_to_the_configured_location_on_success() {
         other => panic!("expected the settings file to load back, got {other:?}"),
     }
 }
+
+// ---- T24 (F7): Select* / shift-sweep integration ----
+
+/// Builds an `AppState` whose active (left) panel matches DESIGN.md F7.5's
+/// exact fixture: rows `0:[..] 1:a 2:b 3:c 4:d`, no marks - with
+/// `page_rows` set to F7.5's own `page = 2`, so `Command::SelectPageUp`/
+/// `SelectPageDown` reproduce the worked examples exactly.
+fn f7_example_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a", "b", "c", "d"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.page_rows = 2;
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["..", "a", "b", "c", "d"],
+        "sanity: fixture must match F7.5's row layout exactly"
+    );
+    (left_dir, right_dir, state)
+}
+
+/// F7.5, example 1: cursor 1, Shift+Down, Shift+Down (one sweep, since
+/// nothing in between ends it): `a`, `b` marked, cursor 3.
+#[test]
+fn f7_5_example_1_two_select_down_in_one_sweep_marks_a_and_b() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+
+    assert!(state.left.is_marked(1), "a");
+    assert!(state.left.is_marked(2), "b");
+    assert!(!state.left.is_marked(3), "c must not be marked yet");
+    assert!(!state.left.is_marked(4), "d must not be marked yet");
+    assert_eq!(state.left.cursor, 3);
+}
+
+/// F7.5, example 2 (continues from example 1): releasing Shift
+/// (`end_shift_sweep`) and then Shift+Up starts a *new* sweep on the
+/// now-unmarked cursor row (`c`), so this sweep's `s = true` too. Result:
+/// `a`, `b`, `c` marked, cursor at 2.
+#[test]
+fn f7_5_example_2_new_sweep_after_shift_release_also_marks_c() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+    assert_eq!(state.left.cursor, 3);
+    assert!(
+        !state.left.is_marked(3),
+        "sanity: c starts this new sweep unmarked"
+    );
+
+    // Shift is released between the two key presses (mirrors
+    // `ui/mod.rs::handle_keyboard`'s per-frame "Shift not held" check).
+    state.end_shift_sweep();
+    state.dispatch(Command::SelectUp);
+
+    assert!(state.left.is_marked(1), "a");
+    assert!(state.left.is_marked(2), "b");
+    assert!(state.left.is_marked(3), "c");
+    assert_eq!(state.left.cursor, 2);
+}
+
+/// F7.5, example 3: cursor 1 with `a` and `c` already marked and `b`
+/// unmarked; Shift+Down x3 in one sweep. `s = false` (the start row, `a`,
+/// was marked), so `a`, `b`, `c` all end unmarked and the cursor is at 4.
+#[test]
+fn f7_5_example_3_three_select_down_unmark_when_the_start_row_was_marked() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.toggle_mark_at(1); // a
+    state.left.toggle_mark_at(3); // c
+    state.left.cursor = 1;
+
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+
+    assert!(!state.left.is_marked(1), "a");
+    assert!(!state.left.is_marked(2), "b");
+    assert!(!state.left.is_marked(3), "c");
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// F7.5, example 4: cursor 0 (on `..`), Shift+PageDown with `page = 2`.
+/// `s = true` (the start row is `..`), `t = 2`. `a` is marked (`..` is
+/// skipped) and the cursor is at 2; `b` (the destination) is not marked.
+#[test]
+fn f7_5_example_4_select_page_down_from_parent_row_skips_it_and_marks_a() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 0;
+
+    state.dispatch(Command::SelectPageDown);
+
+    assert!(!state.left.is_marked(0), "`..` can never be marked");
+    assert!(state.left.is_marked(1), "a");
+    assert!(!state.left.is_marked(2), "b is the destination, excluded");
+    assert_eq!(state.left.cursor, 2);
+}
+
+/// F7.5, example 5: cursor 4, Shift+PageUp with `page = 2`. `s = true`,
+/// `t = 2`. `c` and `d` are marked and the cursor is at 2.
+#[test]
+fn f7_5_example_5_select_page_up_marks_c_and_d() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 4;
+
+    state.dispatch(Command::SelectPageUp);
+
+    assert!(!state.left.is_marked(2), "b is the destination, excluded");
+    assert!(state.left.is_marked(3), "c");
+    assert!(state.left.is_marked(4), "d");
+    assert_eq!(state.left.cursor, 2);
+}
+
+/// F7.5, example 6: cursor 4 (the last row), Shift+Down twice in one sweep.
+/// `d` is marked and stays marked (it does not flip back), and the cursor
+/// stays at 4 both times.
+#[test]
+fn f7_5_example_6_select_down_at_the_last_row_marks_d_and_the_cursor_stays() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 4;
+
+    state.dispatch(Command::SelectDown);
+    assert!(state.left.is_marked(4));
+    assert_eq!(state.left.cursor, 4);
+
+    state.dispatch(Command::SelectDown);
+    assert!(
+        state.left.is_marked(4),
+        "d must stay marked, not flip back, on the second Shift+Down"
+    );
+    assert_eq!(state.left.cursor, 4);
+}
+
+/// Q24's resolution, direction-reversal case (not itself one of F7.5's
+/// worked examples): reversing direction *without* releasing Shift (no
+/// `end_shift_sweep` call in between, i.e. still the same sweep) must not
+/// unmark the rows the sweep just marked - `s` stays whatever the sweep's
+/// first key press fixed it to (F7.4), it is never re-derived from the
+/// cursor's new row mid-sweep.
+#[test]
+fn reversing_direction_mid_sweep_does_not_unmark_rows_already_marked() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+
+    state.dispatch(Command::SelectDown); // s = true; marks a, cursor -> 2
+    state.dispatch(Command::SelectDown); // marks b, cursor -> 3
+    assert!(state.left.is_marked(1) && state.left.is_marked(2));
+
+    // Reverse direction - same sweep, same `s = true`.
+    state.dispatch(Command::SelectUp); // marks c (F7.2's start-row rule), cursor -> 2
+    state.dispatch(Command::SelectUp); // re-marks b, cursor -> 1
+    state.dispatch(Command::SelectUp); // re-marks a, cursor -> 0
+
+    assert!(
+        state.left.is_marked(1),
+        "a must stay marked after the reversal passes back over it"
+    );
+    assert!(
+        state.left.is_marked(2),
+        "b must stay marked after the reversal passes back over it"
+    );
+    assert!(
+        state.left.is_marked(3),
+        "c gets marked too, by the reversal's own start-row rule (F7.2)"
+    );
+    assert_eq!(state.left.cursor, 0);
+}
+
+/// Releasing Shift and then starting a new sweep - from the very same row
+/// the previous sweep ended on - must decide a fresh `s` from that row's
+/// *current* mark state, not remember the previous sweep's `s` (F7.4: "The
+/// next sweep works out `s` again").
+#[test]
+fn releasing_shift_then_restarting_from_the_same_row_recomputes_s_fresh() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1; // a, unmarked
+
+    state.dispatch(Command::SelectDown); // sweep 1: s = true (a was unmarked); marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+    assert_eq!(state.left.cursor, 2);
+
+    // Release Shift (ends sweep 1's `s`), then move back onto `a` (now
+    // marked) without Shift - a plain cursor command, which per F7.7 must
+    // not itself touch any marks.
+    state.end_shift_sweep();
+    state.dispatch(Command::CursorUp);
+    assert_eq!(state.left.cursor, 1);
+    assert!(
+        state.left.is_marked(1),
+        "F7.7: plain CursorUp must not unmark a"
+    );
+
+    // A brand-new sweep starting from `a`, which is now marked: `s` must be
+    // decided fresh as `!is_marked(a) == false`, not reused as `true` from
+    // sweep 1.
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(1),
+        "a fresh sweep must recompute s = false (a is marked), not reuse sweep 1's s = true"
+    );
+    assert_eq!(state.left.cursor, 2);
+}
+
+/// F7.4: "If `c` is `[..]` or the panel is empty, `s = true`" - this is
+/// `AppState::apply_select`'s own `panel.entries.get(panel.cursor)` lookup
+/// falling through to its `_ => true` arm (an empty panel has no row for the
+/// cursor to point at), a code path distinct from - and not exercised by -
+/// `panel.rs`'s `mark_and_move_on_empty_panel_is_a_safe_noop`, which calls
+/// `PanelState::mark_and_move` directly with an explicit `s` and so never
+/// goes through `apply_select`'s own sweep-start decision at all. Must not
+/// panic, and must leave the cursor at 0 with nothing marked.
+#[test]
+fn select_down_on_an_empty_panel_is_a_safe_noop_via_the_empty_panel_sweep_rule() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.left.entries.clear();
+    state.left.cursor = 0;
+
+    state.dispatch(Command::SelectDown);
+    assert_eq!(state.left.cursor, 0);
+
+    state.dispatch(Command::SelectPageDown);
+    assert_eq!(state.left.cursor, 0);
+
+    state.dispatch(Command::SelectUp);
+    assert_eq!(state.left.cursor, 0);
+}
+
+/// F7.6: marks made by `Select*` commands are reflected immediately by
+/// `targets()` (F1.13) and `summary()` (F1.14) - the same underlying mark
+/// set Insert/Space/Ctrl+click already use, no special-casing needed.
+#[test]
+fn f7_6_select_commands_update_targets_and_summary_immediately() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+
+    let mut targets = state.left.targets();
+    targets.sort();
+    let mut expected = vec![state.left.path.join("a"), state.left.path.join("b")];
+    expected.sort();
+    assert_eq!(targets, expected);
+
+    let summary = state.left.summary();
+    assert_eq!(summary.marked_files, 2);
+    assert_eq!(summary.marked_dirs, 0);
+}
+
+/// F7.7: Up/Down/PageUp/PageDown *without* Shift behave exactly as before
+/// and never mark or unmark anything - a regression check that plain
+/// navigation (F1.8) is completely unaffected by F7.
+#[test]
+fn f7_7_plain_cursor_commands_do_not_mark_anything() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+
+    state.dispatch(Command::CursorDown);
+    state.dispatch(Command::CursorDown);
+    state.dispatch(Command::PageDown);
+    state.dispatch(Command::PageUp);
+    state.dispatch(Command::CursorUp);
+
+    for idx in 0..state.left.entries.len() {
+        assert!(
+            !state.left.is_marked(idx),
+            "plain navigation must never mark a row (row {idx})"
+        );
+    }
+}
+
+/// F7.8: `Select*` commands are complete no-ops while a dialog is open,
+/// consistent with every other command (`dispatch`'s own "ignored while a
+/// dialog is open" guard).
+#[test]
+fn f7_8_select_commands_are_ignored_while_a_dialog_is_open() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectPageDown);
+
+    assert_eq!(
+        state.left.cursor, 1,
+        "cursor must not move while a dialog is open"
+    );
+    for idx in 0..state.left.entries.len() {
+        assert!(!state.left.is_marked(idx));
+    }
+}
+
+/// F7.8: only the *active* panel is ever affected by a `Select*` command -
+/// the inactive panel's cursor and marks are untouched.
+#[test]
+fn select_commands_only_affect_the_active_panel() {
+    let (_left, _right, mut state) = f7_example_state();
+    let right_cursor_before = state.right.cursor;
+    state.left.cursor = 1;
+
+    state.dispatch(Command::SelectDown);
+
+    assert_eq!(state.right.cursor, right_cursor_before);
+    for idx in 0..state.right.entries.len() {
+        assert!(!state.right.is_marked(idx));
+    }
+}
+
+/// DESIGN.md section 5.2's dispatch-order rule: any command that isn't
+/// itself a `Select*` ends the sweep - exercised here with `ToggleMark`
+/// (Insert/Space's primitive) running "mid-sequence", between two
+/// `SelectDown` calls that would otherwise be one sweep.
+#[test]
+fn a_non_select_command_ends_the_sweep_mid_sequence() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+
+    state.dispatch(Command::ToggleMark); // marks b (row 2, currently unmarked); cursor stays at 2
+    assert!(
+        state.left.is_marked(2),
+        "sanity: ToggleMark actually marked b"
+    );
+
+    // A fresh sweep from row 2 (b), which ToggleMark just marked: s must be
+    // decided fresh as `!is_marked(b) == false`, not reused from the first
+    // sweep's `s = true`.
+    state.dispatch(Command::SelectDown);
+    assert!(
+        !state.left.is_marked(2),
+        "fresh sweep must recompute s = false (b is marked), not reuse the previous sweep's s = true"
+    );
+}
+
+/// `click_row` (a mouse action on a panel, F7.4) ends the sweep, so a
+/// `Select*` command right after it starts a fresh sweep instead of reusing
+/// the ended one's `s`.
+#[test]
+fn click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+
+    // A mouse click back onto the now-marked row 1.
+    state.click_row(Side::Left, 1);
+    assert_eq!(state.left.cursor, 1);
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(1),
+        "click_row must have ended the sweep, so this SelectDown recomputes \
+         s fresh (row 1 is now marked, so s = false) instead of reusing the \
+         previous sweep's s = true"
+    );
+}
+
+/// `ctrl_click_row` (also a mouse action on a panel, F7.4) ends the sweep
+/// too.
+#[test]
+fn ctrl_click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+
+    // Ctrl+click on the cursor row (b, currently unmarked) marks it too
+    // (F1.12), on top of ending the sweep.
+    state.ctrl_click_row(Side::Left, 2);
+    assert!(state.left.is_marked(2), "sanity: ctrl-click marked b");
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(2),
+        "ctrl_click_row must have ended the sweep, so this SelectDown \
+         recomputes s fresh (row 2 is now marked, so s = false)"
+    );
+}
+
+/// `double_click_row` (also a mouse action on a panel, F7.4) ends the sweep
+/// too - even though double-clicking a file is otherwise a no-op (F1.10).
+#[test]
+fn double_click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
+    let (_left, _right, mut state) = f7_example_state();
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
+    assert!(state.left.is_marked(1));
+
+    state.double_click_row(Side::Left, 1); // a is a file: Enter is a no-op
+    assert_eq!(state.left.cursor, 1);
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(1),
+        "double_click_row must have ended the sweep, so this SelectDown \
+         recomputes s fresh (row 1 is now marked, so s = false)"
+    );
+}
+
+/// `select_drive` (also a mouse action on a panel, F7.4) ends the sweep
+/// too.
+///
+/// This case needs a real drive root rather than a tempdir: `is_root`
+/// (`src/fs/listing.rs`) is `path.parent().is_none()`, which is only ever
+/// true for an actual drive root such as `C:\` - a tempdir always has a
+/// parent, so it can never produce the "row 0 is a real entry, not `..`"
+/// situation this test relies on. To avoid hardcoding `C:\` in particular
+/// (and being flaky if that one drive happens to be unreadable in some
+/// environment), this probes every existing local drive via the same
+/// `list_drives` enumeration the real drive combo uses (F1.15) and uses the
+/// first one that actually opens; it only needs *some* readable local
+/// drive, which every Windows machine this app runs on has.
+#[test]
+fn select_drive_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
+    let (_left, _right, mut state) = f7_example_state();
+    // A sweep whose `s` ends up `false` (the start row, `a`, was marked).
+    state.left.toggle_mark_at(1);
+    state.left.cursor = 1;
+    state.dispatch(Command::SelectDown); // s = false; unmarks a, cursor -> 2
+    assert!(!state.left.is_marked(1));
+
+    // Navigate to a drive root: its first row is a real entry (never
+    // `..`, F1.3) and, being a freshly opened panel, unmarked - a correctly
+    // recomputed fresh sweep must give `s = true` there.
+    let root = commander::fs::list_drives()
+        .into_iter()
+        .find(|drive| PanelState::open(drive.clone()).is_ok())
+        .expect("at least one local drive must be readable to run this test");
+    state.select_drive(Side::Left, root.clone());
+    assert_eq!(state.left.path, root);
+    assert_eq!(state.left.cursor, 0);
+
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(0),
+        "select_drive must have ended the sweep, so this SelectDown recomputes \
+         s fresh (row 0 is unmarked, so s = true) instead of reusing the \
+         previous sweep's s = false"
+    );
+}

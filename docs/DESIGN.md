@@ -1472,7 +1472,9 @@ been reviewed with the user as well and are resolved.
   - rows are **set** to the sweep state `s`, not toggled one by one;
   - `s` is fixed by the start row of the first Shift+movement while Shift is held (F7.4), and it
     stays the same after reversing direction, so reversing does not unmark the rows just marked
-    (see the second F7.5 example).
+    (see F7.4's "even across rows with mixed marks and after changing direction" - none of F7.5's
+    six examples actually reverses direction within one held-Shift sweep, so this is not literally
+    demonstrated there; T24's tests added a dedicated case for it instead).
   Alternatives:
   - (a) plain per-row toggle, like repeated Insert;
   - (b) Explorer-style anchor ranges, where reversing shrinks the range. This clashes with the

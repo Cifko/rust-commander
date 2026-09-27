@@ -298,6 +298,15 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// egui/a dialog).
 fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if state.dialog.is_none() {
+        // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
+        // ends whatever sweep is in progress, even on a frame that dispatches
+        // no command at all (e.g. Shift alone is released with no key
+        // pressed alongside it that frame).
+        let shift_held = ctx.input(|input| input.modifiers.shift);
+        if !shift_held {
+            state.end_shift_sweep();
+        }
+
         let commands: Vec<Command> = ctx.input_mut(|input| {
             let mut commands = Vec::new();
             input.events.retain(|event| {
@@ -1218,5 +1227,201 @@ mod settings_shortcut_tests {
             !egui::Popup::is_any_open(&ctx),
             "the stray panel popup must no longer be open once Settings has opened"
         );
+    }
+}
+
+/// F7/T24: drives the real `handle_keyboard` through a headless
+/// `egui::Context`, the same way `settings_shortcut_tests` does, to check
+/// the Shift+arrow wiring end to end: `map_key`'s new Select* mappings,
+/// `handle_keyboard` reading `input.modifiers.shift` each frame (via
+/// `egui::Event::ModifiersChanged`, which is how a real winit integration
+/// reports modifier changes - not each key event's own `modifiers` field,
+/// which egui's `InputState` never folds into `input.modifiers` on its
+/// own), and `AppState::end_shift_sweep` actually being called on a frame
+/// where Shift is not held, even with no command dispatched that frame.
+#[cfg(test)]
+mod shift_sweep_keyboard_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Builds a state whose left (active) panel matches DESIGN.md F7.5's
+    /// exact fixture: rows `0:[..] 1:a 2:b 3:c 4:d`.
+    fn f7_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::File::create(left_dir.path().join(name)).unwrap();
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, AppState::new(left, right))
+    }
+
+    /// Two Shift+Down key presses while Shift stays held (no
+    /// `ModifiersChanged` in between, exactly like two key-repeat/press
+    /// events during one real held-Shift gesture) are one sweep: `a` and
+    /// `b` end up marked and the cursor lands on 3 (F7.5's first example,
+    /// driven through the real keyboard path this time).
+    #[test]
+    fn shift_down_twice_while_held_marks_a_and_b() {
+        let (_left_dir, _right_dir, mut state) = f7_state();
+        state.left.cursor = 1;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 1: Shift goes down alongside the first ArrowDown.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(state.left.is_marked(1), "a should be marked after frame 1");
+        assert_eq!(state.left.cursor, 2);
+
+        // Frame 2: Shift is still held (no `ModifiersChanged` this frame -
+        // `InputState::modifiers` is sticky across frames, matching a real
+        // winit integration), second ArrowDown.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(state.left.is_marked(1), "a");
+        assert!(state.left.is_marked(2), "b");
+        assert_eq!(state.left.cursor, 3);
+    }
+
+    /// Section 5.2's "Keyboard (F6-F8)" step 1: releasing Shift ends the
+    /// sweep even on a frame that dispatches no command at all - here, a
+    /// frame with no key events whatsoever, just the modifier release.
+    /// Starting a fresh Shift+Down sweep afterward, from the very row the
+    /// previous sweep marked, must then recompute `s` from that row's
+    /// current mark (now marked, so `s = false`), not reuse the previous
+    /// sweep's `s = true`.
+    #[test]
+    fn releasing_shift_with_no_command_still_ends_the_sweep() {
+        let (_left_dir, _right_dir, mut state) = f7_state();
+        state.left.cursor = 1;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 1: Shift+Down marks `a` and starts the sweep.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(state.left.is_marked(1));
+        assert_eq!(state.left.cursor, 2);
+
+        // Frame 2: Shift is released, with no key event alongside it at
+        // all - `handle_keyboard`'s per-frame "Shift not held" check must
+        // still fire and end the sweep.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        // Frame 3: the cursor moves back onto the now-marked row 1 (without
+        // Shift, e.g. the mouse or a plain arrow key - simulated directly
+        // here), then a brand-new Shift+Down sweep starts from it.
+        state.left.cursor = 1;
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !state.left.is_marked(1),
+            "the sweep must have been ended by the shift-released frame (even \
+             though it dispatched no command), so this new Shift+Down \
+             recomputes s fresh (row 1 is marked, so s = false) instead of \
+             reusing the previous sweep's s = true"
+        );
+    }
+
+    /// F7.8: `Select*` commands are ignored while a dialog is open, the same
+    /// as every other command - checked here through the real
+    /// `handle_keyboard` dialog-open branch (which only ever consumes
+    /// Enter/Esc while a dialog is open, never reaching `map_key` at all).
+    #[test]
+    fn shift_down_does_nothing_while_a_dialog_is_open() {
+        let (_left_dir, _right_dir, mut state) = f7_state();
+        state.left.cursor = 1;
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(state.left.cursor, 1, "cursor must not move");
+        assert!(!state.left.is_marked(1));
     }
 }

@@ -984,3 +984,259 @@ fn marks_pruned_not_cleared_on_refresh() {
     // keep.txt should be a target now.
     assert_eq!(panel.targets(), vec![root.join("keep.txt")]);
 }
+
+// ---- T24: F7 sweep primitives (`set_mark_at`, `mark_and_move`) ----
+
+/// Builds DESIGN.md F7.5's exact example fixture: rows `0:[..] 1:a 2:b 3:c
+/// 4:d`, no marks. Used by every F7.5-example test below.
+fn f7_example_panel() -> (tempfile::TempDir, PanelState) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a", "b", "c", "d"] {
+        File::create(root.join(name)).expect("create file");
+    }
+    let panel = PanelState::open(root.to_path_buf()).expect("open");
+    assert_eq!(
+        panel
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["..", "a", "b", "c", "d"],
+        "sanity: fixture must match F7.5's row layout exactly"
+    );
+    (dir, panel)
+}
+
+/// `set_mark_at` **sets** (never toggles) a row's mark: setting the same
+/// value twice in a row leaves it unchanged either way (F7's "Row r gets s.
+/// ... It is never toggled").
+#[test]
+fn set_mark_at_sets_rather_than_toggles() {
+    let (_dir, mut panel) = f7_example_panel();
+
+    panel.set_mark_at(1, true);
+    assert!(panel.is_marked(1));
+    panel.set_mark_at(1, true);
+    assert!(
+        panel.is_marked(1),
+        "setting true a second time must stay marked, not toggle off"
+    );
+
+    panel.set_mark_at(1, false);
+    assert!(!panel.is_marked(1));
+    panel.set_mark_at(1, false);
+    assert!(
+        !panel.is_marked(1),
+        "setting false a second time must stay unmarked, not toggle on"
+    );
+}
+
+/// `set_mark_at` on the `..` row is always a no-op (F7: "The `[..]` row is
+/// always skipped: it never gets marked").
+#[test]
+fn set_mark_at_on_parent_row_is_noop() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.set_mark_at(0, true);
+    assert!(!panel.is_marked(0));
+}
+
+/// `set_mark_at` on an out-of-range index is a no-op, not a panic.
+#[test]
+fn set_mark_at_out_of_range_is_noop() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.set_mark_at(9999, true);
+}
+
+/// F7.5, example 1: cursor 1, Shift+Down, Shift+Down in one sweep (`s =
+/// true`, decided once outside `PanelState` and passed in unchanged for
+/// every call in the sweep): `a`, `b` end up marked and the cursor is at 3.
+#[test]
+fn f7_5_example_1_two_shift_downs_mark_a_and_b() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 1;
+
+    panel.mark_and_move(1, true);
+    panel.mark_and_move(1, true);
+
+    assert!(panel.is_marked(1), "a");
+    assert!(panel.is_marked(2), "b");
+    assert!(!panel.is_marked(3), "c must not be marked yet");
+    assert!(!panel.is_marked(4), "d must not be marked yet");
+    assert_eq!(panel.cursor, 3);
+}
+
+/// F7.5, example 2 (continues from example 1): releasing Shift and pressing
+/// Shift+Up starts a *new* sweep on the now-unmarked cursor row (`c`), so
+/// this new sweep's `s = true` too (a fresh sweep, computed the same way
+/// example 1's was - `PanelState` itself has no sweep memory, so this is
+/// just another `mark_and_move(_, true)` call). Result: `a`, `b`, `c`
+/// marked, cursor at 2.
+#[test]
+fn f7_5_example_2_new_sweep_after_release_also_marks_c() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 1;
+    panel.mark_and_move(1, true);
+    panel.mark_and_move(1, true);
+    assert_eq!(panel.cursor, 3);
+    assert!(
+        !panel.is_marked(3),
+        "sanity: c starts this new sweep unmarked"
+    );
+
+    panel.mark_and_move(-1, true);
+
+    assert!(panel.is_marked(1), "a");
+    assert!(panel.is_marked(2), "b");
+    assert!(panel.is_marked(3), "c");
+    assert_eq!(panel.cursor, 2);
+}
+
+/// F7.5, example 3: cursor 1 with `a` and `c` already marked and `b`
+/// unmarked; Shift+Down x3 in one sweep. `s = false` (decided outside
+/// `PanelState` from `a` being marked at the start), so `a`, `b`, `c` all
+/// end unmarked and the cursor is at 4.
+#[test]
+fn f7_5_example_3_three_shift_downs_unmark_when_the_start_row_was_marked() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.set_mark_at(1, true); // a
+    panel.set_mark_at(3, true); // c
+    panel.cursor = 1;
+
+    panel.mark_and_move(1, false);
+    panel.mark_and_move(1, false);
+    panel.mark_and_move(1, false);
+
+    assert!(!panel.is_marked(1), "a");
+    assert!(!panel.is_marked(2), "b");
+    assert!(!panel.is_marked(3), "c");
+    assert_eq!(panel.cursor, 4);
+}
+
+/// F7.5, example 4: cursor 0 (on `..`), Shift+PageDown with `page = 2`. `s =
+/// true` (the start row is `..`), `t = 2`. `a` is marked (`..` is skipped)
+/// and the cursor is at 2; `b` (the destination) is not marked.
+#[test]
+fn f7_5_example_4_page_down_from_parent_row_skips_it_and_marks_a() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 0;
+
+    panel.mark_and_move(2, true);
+
+    assert!(!panel.is_marked(0), "`..` can never be marked");
+    assert!(panel.is_marked(1), "a");
+    assert!(!panel.is_marked(2), "b is the destination, excluded");
+    assert_eq!(panel.cursor, 2);
+}
+
+/// F7.5, example 5: cursor 4, Shift+PageUp with `page = 2`. `s = true`, `t =
+/// 2`. `c` and `d` are marked and the cursor is at 2.
+#[test]
+fn f7_5_example_5_page_up_marks_c_and_d() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 4;
+
+    panel.mark_and_move(-2, true);
+
+    assert!(!panel.is_marked(2), "b is the destination, excluded");
+    assert!(panel.is_marked(3), "c");
+    assert!(panel.is_marked(4), "d");
+    assert_eq!(panel.cursor, 2);
+}
+
+/// F7.5, example 6: cursor 4 (the last row), Shift+Down twice in one sweep.
+/// `d` is marked and stays marked (it does not flip back), and the cursor
+/// stays at 4 both times (`t == c`, so `move_cursor`'s clamp would leave it
+/// unchanged too).
+#[test]
+fn f7_5_example_6_shift_down_at_the_last_row_marks_d_and_the_cursor_stays() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 4;
+
+    panel.mark_and_move(1, true);
+    assert!(panel.is_marked(4));
+    assert_eq!(panel.cursor, 4);
+
+    panel.mark_and_move(1, true);
+    assert!(
+        panel.is_marked(4),
+        "d must stay marked, not flip back, on the second Shift+Down"
+    );
+    assert_eq!(panel.cursor, 4);
+}
+
+/// Q24's resolution, direction-reversal case (not itself one of F7.5's
+/// worked examples, since none of them reverse direction mid-sweep while
+/// Shift stays held - `AppState`'s own tests cover the full sweep-state
+/// story; this is the `PanelState`-level half of it): once `mark_and_move`
+/// has set a row to `marked` for a sweep, reversing direction and passing
+/// back over that same row with the *same* `marked` value (exactly what
+/// `AppState::apply_select` always passes mid-sweep, since it never
+/// re-derives `s`) must not flip it back - `set_mark_at` sets, it never
+/// toggles.
+#[test]
+fn mark_and_move_reversal_does_not_unmark_rows_already_set_by_the_sweep() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 1;
+
+    panel.mark_and_move(1, true); // marks a (row 1), cursor -> 2
+    panel.mark_and_move(1, true); // marks b (row 2), cursor -> 3
+    assert!(panel.is_marked(1) && panel.is_marked(2));
+
+    // Reverse direction, still the same sweep value `s = true`.
+    panel.mark_and_move(-1, true); // marks c (row 3), cursor -> 2
+    panel.mark_and_move(-1, true); // re-marks b (row 2), cursor -> 1
+    panel.mark_and_move(-1, true); // re-marks a (row 1), cursor -> 0
+
+    assert!(
+        panel.is_marked(1),
+        "a must still be marked after the reversal passes back over it"
+    );
+    assert!(
+        panel.is_marked(2),
+        "b must still be marked after the reversal passes back over it"
+    );
+    assert!(
+        panel.is_marked(3),
+        "c gets marked by the reversal's own start-row rule (F7.2)"
+    );
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F7.6: marks made via `mark_and_move` are the same marks `targets()`
+/// (F1.13) and `summary()` (F1.14) already read - no special-casing needed,
+/// since `mark_and_move` goes through `set_mark_at`, which uses the same
+/// underlying mark set as `toggle_mark`/`toggle_mark_at`.
+#[test]
+fn mark_and_move_marks_are_reflected_in_targets_and_summary() {
+    let (_dir, mut panel) = f7_example_panel();
+    panel.cursor = 1;
+    panel.mark_and_move(1, true); // marks a, cursor -> 2
+    panel.mark_and_move(1, true); // marks b, cursor -> 3
+
+    let mut targets = panel.targets();
+    targets.sort();
+    let mut expected = vec![panel.path.join("a"), panel.path.join("b")];
+    expected.sort();
+    assert_eq!(targets, expected);
+
+    let summary = panel.summary();
+    assert_eq!(summary.marked_files, 2);
+    assert_eq!(summary.marked_dirs, 0);
+}
+
+/// `mark_and_move` on a panel with no rows at all must not panic and must
+/// leave the cursor at 0 (mirrors `move_cursor_on_empty_panel_is_a_safe_noop`
+/// above).
+#[test]
+fn mark_and_move_on_empty_panel_is_a_safe_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries.clear();
+    panel.cursor = 0;
+
+    panel.mark_and_move(1, true);
+    assert_eq!(panel.cursor, 0);
+    panel.mark_and_move(-1, true);
+    assert_eq!(panel.cursor, 0);
+}

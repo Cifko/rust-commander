@@ -170,6 +170,71 @@ impl PanelState {
         }
     }
 
+    /// Directly sets (rather than toggles) the mark state of the row at
+    /// `idx` (F7's "Row r gets s" rule, used by `mark_and_move` below).
+    /// `..` (`EntryKind::Parent`) can never be marked, and an out-of-range
+    /// index is a no-op - the same guards `toggle_mark_at` uses.
+    pub fn set_mark_at(&mut self, idx: usize, marked: bool) {
+        let Some(entry) = self.entries.get(idx) else {
+            return;
+        };
+        if entry.kind == EntryKind::Parent {
+            return;
+        }
+        if marked {
+            self.marked.insert(entry.name.clone());
+        } else {
+            self.marked.remove(&entry.name);
+        }
+    }
+
+    /// Applies one Shift+movement key press's sweep step (F7.1-F7.3) to the
+    /// active panel and then moves the cursor exactly like
+    /// `move_cursor(delta)` (clamped, no wrap-around, F1.8): every row the
+    /// cursor passes over - the starting row included, the destination row
+    /// excluded - is set (not toggled) to `marked` via `set_mark_at`, which
+    /// already skips `..` on its own (F7's "the `[..]` row is always
+    /// skipped" rule), so the cursor can still move onto and across it
+    /// normally. `delta` picks the direction and page size the same way
+    /// `move_cursor` already does: `-1`/`+1` for Shift+Up/Down, `-page`/
+    /// `+page` for Shift+PageUp/PageDown (F7.3). When the cursor is already
+    /// at the boundary `delta` points toward (so `move_cursor` would leave
+    /// it unchanged), the starting row still gets `marked` on its own
+    /// (F7.1's/F7.3's "if `t == c`" case). `marked` (F7's `s`) is decided by
+    /// the caller (`AppState`'s shift-sweep state, F7.4) - this method only
+    /// ever applies a value it's given, it never inspects or toggles
+    /// per-row marks itself.
+    pub fn mark_and_move(&mut self, delta: isize, marked: bool) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let start = self.cursor;
+        let last = self.entries.len() - 1;
+        let target = (start as isize)
+            .saturating_add(delta)
+            .clamp(0, last as isize) as usize;
+
+        if delta < 0 {
+            // Shift+Up/Shift+PageUp (F7.2/F7.3): rows `target+1..=start` get
+            // `marked`, or just `start` when the cursor can't move any
+            // further up (`target == start`).
+            let from = if target == start { start } else { target + 1 };
+            for row in from..=start {
+                self.set_mark_at(row, marked);
+            }
+        } else {
+            // Shift+Down/Shift+PageDown (F7.1/F7.3): rows `start..target` get
+            // `marked`, or just `start` when the cursor can't move any
+            // further down (`target == start`).
+            let to = if target == start { start + 1 } else { target };
+            for row in start..to {
+                self.set_mark_at(row, marked);
+            }
+        }
+
+        self.cursor = target;
+    }
+
     /// Clears the mark on `name`, if it is currently marked (F3.11/F1.16:
     /// `AppState::on_job_events`, T15, uses this to unmark sources a job
     /// completed successfully - a copy's source stays listed afterwards, so
