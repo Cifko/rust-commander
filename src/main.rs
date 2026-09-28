@@ -1,8 +1,14 @@
 //! Binary entry point: opens the `Commander` window.
 
-use commander::app::{AppState, Dialog};
+use commander::app::{
+    combine_startup_errors, location_load_error_message, missing_custom_settings_message,
+    settings_load_error_message, AppState, Dialog,
+};
 use commander::panel::PanelState;
-use commander::settings::{default_app_dir, load_from, LoadOutcome, Settings, SettingsLocation};
+use commander::settings::{
+    default_app_dir, load_from, read_location_file, LoadOutcome, LocationOutcome, Settings,
+    SettingsLocation,
+};
 use commander::ui::CommanderApp;
 
 fn main() -> anyhow::Result<()> {
@@ -16,29 +22,49 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to open \"{}\": {e}", cwd.display()))?;
 
     // F6.6/F6.9 startup load: `main.rs` is the only place that builds a real
-    // `SettingsLocation` and calls `settings::load_from` (DESIGN.md section
-    // 5.2 "Settings file"). `default_app_dir` returning `None` (F6.9,
-    // `APPDATA` unset) leaves `settings_location` at `None` - "no location
-    // file is read and nothing is loaded (defaults are used silently)". T31
-    // adds reading the location file first; until then the settings folder
-    // is always the app folder.
-    let settings_location = default_app_dir().map(SettingsLocation::in_app_dir);
+    // `SettingsLocation` and calls `settings::read_location_file`/
+    // `settings::load_from` (DESIGN.md section 5.2 "Settings file").
+    // `default_app_dir` returning `None` (F6.9, `APPDATA` unset) leaves
+    // `settings_location` at `None` - "no location file is read and nothing
+    // is loaded (defaults are used silently)".
+    let app_dir = default_app_dir();
+    let mut startup_errors: Vec<String> = Vec::new();
+    let settings_location = app_dir.map(|app_dir| {
+        // The location file is read first, to find the settings folder,
+        // before `settings.toml` is loaded from it (F6.6).
+        match read_location_file(&app_dir) {
+            LocationOutcome::Default => SettingsLocation::in_app_dir(app_dir),
+            LocationOutcome::Custom(folder) => SettingsLocation { app_dir, folder },
+            LocationOutcome::Invalid { reason } => {
+                startup_errors.push(location_load_error_message(
+                    &app_dir.join(commander::settings::LOCATION_FILE_NAME),
+                    &reason,
+                ));
+                SettingsLocation::in_app_dir(app_dir)
+            }
+        }
+    });
     let mut settings = Settings::default();
-    let mut startup_error = None;
     if let Some(loc) = &settings_location {
         match load_from(&loc.file()) {
             LoadOutcome::Loaded(loaded) => settings = loaded,
             // F6.6: "Settings file missing in the app folder: defaults are
-            // used silently".
-            LoadOutcome::Missing => {}
+            // used silently" - but a *custom* settings folder's missing file
+            // (Q40) gets an Error dialog instead (`loc.is_default()` tells
+            // the two apart).
+            LoadOutcome::Missing => {
+                if !loc.is_default() {
+                    startup_errors.push(missing_custom_settings_message(&loc.file()));
+                }
+            }
             LoadOutcome::Invalid { reason } => {
-                startup_error = Some(commander::app::settings_load_error_message(
-                    &loc.file(),
-                    &reason,
-                ));
+                startup_errors.push(settings_load_error_message(&loc.file(), &reason));
             }
         }
     }
+    // F6.6: "If more than one of these errors happens, a single Error dialog
+    // shows all the messages, one paragraph each."
+    let startup_error = combine_startup_errors(&startup_errors);
 
     let native_options = eframe::NativeOptions::default();
     eframe::run_native(

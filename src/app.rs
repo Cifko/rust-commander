@@ -76,8 +76,8 @@ pub enum Dialog {
     },
     /// F6's Settings dialog (T22): edits a draft copy of `AppState::settings`
     /// (F6.3). Boxed since `Dialog` is otherwise cheap to move around and
-    /// `SettingsDraft` will grow (T28 adds a theme selection, T31 adds the
-    /// F6.12 folder field - see `SettingsDraft`'s own doc comment).
+    /// `SettingsDraft` is not (T28's theme selection, T31's F6.12 folder
+    /// field - see `SettingsDraft`'s own doc comment).
     Settings(Box<SettingsDraft>),
 }
 
@@ -90,13 +90,18 @@ pub enum Dialog {
 /// ever changed by the theme combo/`New`/`Delete` (T30) - it is deliberately
 /// not derived from `settings.theme.active` on every read, so picking
 /// `System` in the combo and then editing other, unrelated settings doesn't
-/// lose that selection. T31 will add a `folder_text: String` field (F6.12's
-/// `Folder:` text field) - see DESIGN.md section 5.1's full `SettingsDraft`
-/// shape.
+/// lose that selection. `folder_text` (T31) is the F6.12 `Folder:` field's
+/// live text: it starts at `settings_location.folder`'s display text (or
+/// empty when there is no location, F6.9) when the dialog opens, and is
+/// otherwise only ever changed by the text field itself - it is deliberately
+/// a separate `String`, not derived from anything else in `AppState`, so it
+/// can hold text that doesn't parse to a valid folder yet (F6.15 step 1) while
+/// the user is still typing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub settings: Settings,
     pub selected: ThemeSel,
+    pub folder_text: String,
     pub error: Option<String>,
 }
 
@@ -568,9 +573,20 @@ impl AppState {
             // runs (F6.1: "While another dialog is open, neither opens
             // Settings"; F6.11).
             Command::OpenSettings => {
+                // F6.12: "prefilled with the current settings folder as an
+                // absolute path". With no settings location at all (F6.9,
+                // `APPDATA` unset), there is no folder to prefill; the
+                // `Settings file` section renders as disabled instead of
+                // reading this field (`ui/settings_view.rs`).
+                let folder_text = self
+                    .settings_location
+                    .as_ref()
+                    .map(|loc| loc.folder.display().to_string())
+                    .unwrap_or_default();
                 self.dialog = Some(Dialog::Settings(Box::new(SettingsDraft {
                     settings: self.settings.clone(),
                     selected: self.settings.theme.active_sel(),
+                    folder_text,
                     error: None,
                 })));
             }
@@ -936,10 +952,7 @@ impl AppState {
                 self.submit_job(OpKind::Delete, item_count, run);
             }
             // F6's Settings dialog OK sequence (DESIGN.md section 5.2
-            // "Settings dialog OK sequence"). Step 3 is the settings-folder
-            // move (F6.15, T31), which doesn't exist yet, so it is skipped
-            // entirely here, leaving a clear slot for T31 to fill in without
-            // restructuring this arm.
+            // "Settings dialog OK sequence").
             Some(Dialog::Settings(draft)) => {
                 // Step 1 (F9.6): validate the draft's custom theme names. On
                 // error, set `draft.error` and keep the dialog open, exactly
@@ -966,26 +979,68 @@ impl AppState {
                     t.name = t.name.trim().to_string();
                 }
                 new.theme.active = new.theme.name(draft.selected).to_string();
-                // Step 3 (F6.15, T31): parse `draft.folder_text` and, if it
-                // names a different folder, call `settings::move_settings` -
-                // skipped entirely until T31 (`settings_location` has no
-                // folder distinct from `app_dir` yet).
-                // Step 4: apply and close (F6.3), then save to the current
-                // location, if any (F6.5). On a save failure, or when there
-                // is no location at all (F6.9), the new settings still apply
-                // for this session and an Error dialog shows the F6.7
+
+                // Step 3 (F6.15): a changed settings folder moves the file.
+                // `.clone()`s `self.settings_location` so the borrow doesn't
+                // outlive the `settings::move_settings` call below - `loc` is
+                // only ever read, never written, until a successful move
+                // needs to update `self.settings_location.folder` itself.
+                if let Some(loc) = self.settings_location.clone() {
+                    match settings::parse_folder_text(&draft.folder_text, &loc.app_dir) {
+                        Ok(new_folder) if !settings::same_folder(&new_folder, &loc.folder) => {
+                            match settings::move_settings(&loc, &new_folder, &new) {
+                                Ok(moved) => {
+                                    self.settings_location = Some(SettingsLocation {
+                                        folder: new_folder,
+                                        ..loc
+                                    });
+                                    self.settings = new;
+                                    self.dialog = None;
+                                    if let Some(message) = moved.old_file_error {
+                                        self.dialog = Some(Dialog::Error { message });
+                                    }
+                                    return;
+                                }
+                                Err(message) => {
+                                    if let Some(Dialog::Settings(draft)) = &mut self.dialog {
+                                        draft.error = Some(message);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        // The folder text parses, but names the same folder
+                        // as `loc.folder` (F6.14) - nothing to move, fall
+                        // through to step 4's plain save below.
+                        Ok(_) => {}
+                        Err(message) => {
+                            if let Some(Dialog::Settings(draft)) = &mut self.dialog {
+                                draft.error = Some(message);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // Step 4: the folder is unchanged, or there is no location
+                // at all. Apply and close (F6.3), then save to the current
+                // location, if any (F6.5), and bring the location file in
+                // line with it (F6.14). On a save/sync failure, or when
+                // there is no location at all (F6.9), the new settings still
+                // apply for this session and an Error dialog shows the F6.7
                 // wording.
                 self.settings = new;
                 self.dialog = None;
                 match &self.settings_location {
                     Some(loc) => {
-                        if let Err(e) = settings::save_to(&loc.file(), &self.settings) {
+                        let sync_error = settings::save_to(&loc.file(), &self.settings)
+                            .err()
+                            .or_else(|| settings::sync_location_file(loc).err());
+                        if let Some(e) = sync_error {
                             self.dialog = Some(Dialog::Error {
                                 message: format!("Settings could not be saved: {e}"),
                             });
                         }
-                        // T31 additionally calls
-                        // `settings::sync_location_file(loc)` here (F6.14).
                     }
                     None => {
                         self.dialog = Some(Dialog::Error {
@@ -1317,6 +1372,48 @@ pub fn settings_load_error_message(path: &Path, reason: &str) -> String {
     )
 }
 
+/// F6.6's startup-load error wording for a location file that could not be
+/// read/parsed (`settings::LocationOutcome::Invalid`): `"Settings location
+/// file \"<path>\" could not be read (<reason>). The default settings folder
+/// is used."`. Free function for the same reason as
+/// [`settings_load_error_message`] - `main.rs` is the only caller of
+/// `settings::read_location_file`.
+pub fn location_load_error_message(path: &Path, reason: &str) -> String {
+    format!(
+        "Settings location file \"{}\" could not be read ({reason}). \
+         The default settings folder is used.",
+        path.display()
+    )
+}
+
+/// F6.6's startup wording for a *missing* settings file in a custom settings
+/// folder (Q40, e.g. a removable or network drive that isn't connected):
+/// `"Settings file \"<path>\" was not found. Default settings are used; they
+/// will be saved to this location when you save settings."` - distinct from
+/// [`settings_load_error_message`] both in wording and in when it applies
+/// (F6.6: a missing file in the *app* folder is silent; only a missing file
+/// in a *custom* folder gets this message).
+pub fn missing_custom_settings_message(path: &Path) -> String {
+    format!(
+        "Settings file \"{}\" was not found. Default settings are used; \
+         they will be saved to this location when you save settings.",
+        path.display()
+    )
+}
+
+/// F6.6: "If more than one of these errors happens, a single Error dialog
+/// shows all the messages, one paragraph each." `main.rs` collects every
+/// startup message (location-file and settings-file) into one `Vec` and
+/// passes it here; `None` when there is nothing to report, so callers can
+/// feed the result straight into `Option<Dialog::Error>`.
+pub fn combine_startup_errors(messages: &[String]) -> Option<String> {
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join("\n\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,6 +1426,47 @@ mod tests {
         assert!(!mkdir_ok_enabled("\t\n"));
         assert!(mkdir_ok_enabled("newdir"));
         assert!(mkdir_ok_enabled("  newdir  "));
+    }
+
+    // ---- T31 (F6.6): the startup-message helpers ----------------------
+
+    /// F6.6's exact wording for a location file that could not be read.
+    #[test]
+    fn location_load_error_message_exact_f6_6_wording() {
+        let path = std::path::Path::new(r"C:\Users\me\AppData\Roaming\Commander\location.toml");
+        assert_eq!(
+            location_load_error_message(path, "invalid TOML"),
+            "Settings location file \"C:\\Users\\me\\AppData\\Roaming\\Commander\\location.toml\" \
+             could not be read (invalid TOML). The default settings folder is used."
+        );
+    }
+
+    /// F6.6's exact wording for a missing settings file in a *custom*
+    /// settings folder (Q40).
+    #[test]
+    fn missing_custom_settings_message_exact_f6_6_wording() {
+        let path = std::path::Path::new(r"D:\Sync\Commander\settings.toml");
+        assert_eq!(
+            missing_custom_settings_message(path),
+            "Settings file \"D:\\Sync\\Commander\\settings.toml\" was not found. Default \
+             settings are used; they will be saved to this location when you save settings."
+        );
+    }
+
+    /// F6.6: "If more than one of these errors happens, a single Error
+    /// dialog shows all the messages, one paragraph each." - `None` for no
+    /// messages, and messages joined as `"a\n\nb"` for more than one.
+    #[test]
+    fn combine_startup_errors_joins_messages_as_paragraphs_or_none_when_empty() {
+        assert_eq!(combine_startup_errors(&[]), None);
+        assert_eq!(
+            combine_startup_errors(&["a".to_string()]),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            combine_startup_errors(&["a".to_string(), "b".to_string()]),
+            Some("a\n\nb".to_string())
+        );
     }
 
     // ---- Review fix-up: `AppState::new`'s default `trasher_factory` must

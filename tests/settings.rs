@@ -1,13 +1,17 @@
 //! Integration tests for `settings.rs` against real temp directories, per
-//! docs/DESIGN.md T21 (F6.5, F6.6, F6.8).
+//! docs/DESIGN.md T21 (F6.5, F6.6, F6.8) and T31 (F6.12-F6.16, the Q22
+//! "movable settings file" decision).
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use commander::settings::{
-    default_app_dir, from_toml_str, load_from, save_to, to_toml_string, LoadOutcome, MatchMode,
-    QuickSearchSettings, Settings, SettingsLocation,
+    default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
+    read_location_file, same_folder, save_to, sync_location_file, to_toml_string, LoadOutcome,
+    LocationOutcome, MatchMode, QuickSearchSettings, Settings, SettingsLocation,
+    LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -335,4 +339,548 @@ fn default_app_dir_reflects_appdata_env_var_at_call_time() {
         None,
         "default_app_dir must be None once APPDATA is unset"
     );
+}
+
+// ---- T31 (F6.12-F6.16, Q22): the movable settings file -------------------
+
+// ---- same_folder / parse_folder_text (F6.14, F6.15 step 1) --------------
+
+/// F6.14's own example: `D:\Cfg\` and `d:\cfg` are the same folder (equal
+/// after trimming, dropping one trailing `\`, and comparing
+/// case-insensitively).
+#[test]
+fn same_folder_f6_14_example_matches_despite_case_and_trailing_slash() {
+    assert!(same_folder(Path::new(r"D:\Cfg\"), Path::new(r"d:\cfg"),));
+}
+
+/// `same_folder` is not merely "same length prefix": a folder is not the
+/// same as one of its own subfolders, and unrelated folders are not equal
+/// either.
+#[test]
+fn same_folder_distinguishes_unrelated_and_nested_folders() {
+    assert!(!same_folder(Path::new(r"D:\Cfg"), Path::new(r"D:\Cfg\Sub")));
+    assert!(!same_folder(Path::new(r"D:\Cfg"), Path::new(r"D:\Other")));
+    // Only one trailing `\` is dropped, so two are not the same as none.
+    assert!(!same_folder(Path::new(r"D:\Cfg\\"), Path::new(r"D:\Cfg")));
+}
+
+/// F6.12: "An empty or whitespace-only field means the app folder."
+#[test]
+fn parse_folder_text_empty_or_whitespace_means_app_dir() {
+    let app_dir = PathBuf::from(r"C:\Users\me\AppData\Roaming\Commander");
+    assert_eq!(parse_folder_text("", &app_dir), Ok(app_dir.clone()));
+    assert_eq!(parse_folder_text("   ", &app_dir), Ok(app_dir.clone()));
+    assert_eq!(parse_folder_text("\t\n", &app_dir), Ok(app_dir));
+}
+
+/// F6.15 step 1's own example: an absolute path with a drive letter (like
+/// `D:\Settings`) parses successfully - trimmed, and even with a trailing
+/// backslash.
+#[test]
+fn parse_folder_text_absolute_drive_path_is_ok() {
+    let app_dir = PathBuf::from(r"C:\Users\me\AppData\Roaming\Commander");
+    assert_eq!(
+        parse_folder_text(r"D:\Settings", &app_dir),
+        Ok(PathBuf::from(r"D:\Settings"))
+    );
+    assert_eq!(
+        parse_folder_text("  D:\\Settings\\  ", &app_dir),
+        Ok(PathBuf::from(r"D:\Settings\"))
+    );
+}
+
+/// F6.15 step 1's own counter-examples: `cfg` (relative), `\cfg` (rooted but
+/// no drive), `D:cfg` (drive-relative, not absolute) and `\\server\share\cfg`
+/// (a UNC path, no drive letter) are all rejected with the exact F6.15 step 1
+/// wording.
+#[test]
+fn parse_folder_text_rejects_every_f6_15_step_1_counter_example() {
+    let app_dir = PathBuf::from(r"C:\Users\me\AppData\Roaming\Commander");
+    let expected = "Settings folder must be an absolute path on a drive, such as D:\\Settings";
+    for text in [r"cfg", r"\cfg", r"D:cfg", r"\\server\share\cfg"] {
+        assert_eq!(
+            parse_folder_text(text, &app_dir),
+            Err(expected.to_string()),
+            "text={text:?}"
+        );
+    }
+}
+
+// ---- read_location_file (F6.6) -------------------------------------------
+
+/// A missing location file is `Default` (F6.6: "Location file missing: the
+/// settings folder is the app folder").
+#[test]
+fn read_location_file_missing_is_default() {
+    let app_dir = tempfile::tempdir().expect("tempdir");
+    assert_eq!(read_location_file(app_dir.path()), LocationOutcome::Default);
+}
+
+/// A valid location file (a `folder` that passes the F6.15 step 1 check) is
+/// `Custom(folder)`.
+#[test]
+fn read_location_file_valid_is_custom() {
+    let app_dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        app_dir.path().join(LOCATION_FILE_NAME),
+        "folder = \"D:\\\\Sync\\\\Commander\"\n",
+    )
+    .expect("write location.toml");
+
+    assert_eq!(
+        read_location_file(app_dir.path()),
+        LocationOutcome::Custom(PathBuf::from(r"D:\Sync\Commander"))
+    );
+}
+
+/// Malformed TOML in the location file is `Invalid` with a non-empty reason.
+#[test]
+fn read_location_file_invalid_toml_is_invalid() {
+    let app_dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        app_dir.path().join(LOCATION_FILE_NAME),
+        "this is not [valid toml",
+    )
+    .expect("write");
+
+    match read_location_file(app_dir.path()) {
+        LocationOutcome::Invalid { reason } => assert!(!reason.is_empty()),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+/// F6.6: "with a missing or invalid `folder`" - a relative `folder` value
+/// fails the F6.15 step 1 check and so is `Invalid`, not silently accepted.
+#[test]
+fn read_location_file_relative_folder_is_invalid() {
+    let app_dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        app_dir.path().join(LOCATION_FILE_NAME),
+        "folder = \"relative\\\\path\"\n",
+    )
+    .expect("write");
+
+    match read_location_file(app_dir.path()) {
+        LocationOutcome::Invalid { reason } => assert!(!reason.is_empty()),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+// ---- move_settings (F6.15 steps 2, 3, 4, 6) ------------------------------
+
+/// The plain success path: moving `<A>\settings.toml` to a brand-new
+/// `<T>\sub` folder saves the new settings there, records the new folder in
+/// the location file, and deletes the old file - matching F6.16's first
+/// example end to end.
+#[test]
+fn move_settings_success_writes_new_file_location_file_and_deletes_old_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+    let new_folder = t.path().join("sub");
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Regex,
+        },
+        ..Default::default()
+    };
+
+    let moved = move_settings(&from, &new_folder, &new_settings).expect("move_settings");
+
+    assert_eq!(moved.old_file_error, None);
+    match load_from(&new_folder.join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the new file to load back, got {other:?}"),
+    }
+    assert!(!from.file().exists(), "the old file must be gone");
+    match read_location_file(a.path()) {
+        LocationOutcome::Custom(folder) => assert!(same_folder(&folder, &new_folder)),
+        other => panic!("expected a Custom location file, got {other:?}"),
+    }
+}
+
+/// F6.15 step 2/Q37: a `settings.toml` already sitting at the new location is
+/// never overwritten - `move_settings` fails with the exact "already exists"
+/// wording and leaves that file untouched.
+#[test]
+fn move_settings_refuses_to_overwrite_an_existing_target_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+    let target_file = t.path().join(SETTINGS_FILE_NAME);
+    fs::write(&target_file, "mode = \"already here\"\n").expect("seed the target file");
+    let target_bytes_before = fs::read(&target_file).expect("read target before");
+
+    let result = move_settings(&from, t.path(), &Settings::default());
+
+    assert_eq!(
+        result,
+        Err(format!(
+            "\"{}\" already exists. Choose another folder or remove that file.",
+            target_file.display()
+        ))
+    );
+    assert_eq!(
+        fs::read(&target_file).expect("read target after"),
+        target_bytes_before,
+        "the existing target file must be byte-for-byte unchanged"
+    );
+    assert!(from.file().exists(), "the old file must still exist");
+}
+
+/// A new folder that cannot actually be created (an ancestor component,
+/// `<T>\afile`, is a plain file, not a directory) fails at F6.15 step 3's
+/// save, with the exact message wording (the OS reason itself is not
+/// checked, since it's platform-specific text).
+#[test]
+fn move_settings_with_an_unusable_target_folder_fails_at_the_save_step() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+    let a_file = t.path().join("afile");
+    fs::write(&a_file, b"not a directory").expect("create a file where a folder is expected");
+    let new_folder = a_file.join("sub");
+
+    let result = move_settings(&from, &new_folder, &Settings::default());
+
+    let expected_prefix = format!(
+        "Settings could not be saved to \"{}\": ",
+        new_folder.join(SETTINGS_FILE_NAME).display()
+    );
+    match result {
+        Err(message) => assert!(
+            message.starts_with(&expected_prefix),
+            "unexpected message: {message:?}"
+        ),
+        Ok(moved) => panic!("expected an error, got Ok({moved:?})"),
+    }
+    assert!(from.file().exists(), "the old file must still exist");
+}
+
+/// F6.15's rollback guarantee: if the location file cannot be written (step
+/// 4), the new settings file that step 3 just created is removed again, and
+/// the old file is left completely unchanged. Simulated the way
+/// `tests/settings.rs`'s own `save_to` failure tests do: a directory sits at
+/// the path `sync_location_file` needs to write to
+/// (`<app_dir>\location.toml`), so the rename in `write_via_tmp_and_rename`
+/// fails.
+#[test]
+fn move_settings_rolls_back_the_new_file_when_the_location_file_cannot_be_written() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+    let old_bytes_before = fs::read(from.file()).expect("read old file before");
+    fs::create_dir(a.path().join(LOCATION_FILE_NAME))
+        .expect("create a directory at the location file's path");
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Substring,
+        },
+        ..Default::default()
+    };
+
+    let result = move_settings(&from, t.path(), &new_settings);
+
+    let expected_prefix = format!(
+        "The settings location could not be recorded in \"{}\": ",
+        a.path().join(LOCATION_FILE_NAME).display()
+    );
+    match result {
+        Err(message) => assert!(
+            message.starts_with(&expected_prefix),
+            "unexpected message: {message:?}"
+        ),
+        Ok(moved) => panic!("expected an error, got Ok({moved:?})"),
+    }
+    assert!(
+        !t.path().join(SETTINGS_FILE_NAME).exists(),
+        "the new settings file must be removed again on rollback"
+    );
+    assert!(from.file().exists(), "the old file must still exist");
+    assert_eq!(
+        fs::read(from.file()).expect("read old file after"),
+        old_bytes_before,
+        "the old file must be byte-for-byte unchanged after a rolled-back move"
+    );
+}
+
+/// Review fix-up (BLOCKER): the old-folder text and the new-folder text can
+/// be different STRINGS that name the exact same directory on disk - here, a
+/// trailing `\` appended to the app folder's own path - which `same_folder`
+/// (F6.14, text-only) doesn't catch. With no `settings.toml` in the app
+/// folder beforehand, `move_settings` must not end up deleting the very file
+/// step 3 just wrote: `Ok` must come back with the new file still on disk,
+/// holding the settings that were passed in.
+#[test]
+fn move_settings_trailing_backslash_alias_of_the_same_empty_folder_does_not_delete_the_new_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    assert!(!from.file().exists(), "no old file to begin with");
+    let new_folder = PathBuf::from(format!("{}\\", a.path().display()));
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Regex,
+        },
+        ..Default::default()
+    };
+
+    let moved = move_settings(&from, &new_folder, &new_settings).expect("move_settings");
+
+    assert_eq!(moved.old_file_error, None);
+    assert!(
+        a.path().join(SETTINGS_FILE_NAME).exists(),
+        "the settings file must still exist somewhere after a successful move"
+    );
+    match load_from(&a.path().join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the settings file to still load back, got {other:?}"),
+    }
+}
+
+/// The same alias bug, but with a trailing `/` instead of `\`.
+#[test]
+fn move_settings_trailing_forward_slash_alias_of_the_same_empty_folder_does_not_delete_the_new_file(
+) {
+    let a = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    assert!(!from.file().exists(), "no old file to begin with");
+    let new_folder = PathBuf::from(format!("{}/", a.path().display()));
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Substring,
+        },
+        ..Default::default()
+    };
+
+    let moved = move_settings(&from, &new_folder, &new_settings).expect("move_settings");
+
+    assert_eq!(moved.old_file_error, None);
+    assert!(
+        a.path().join(SETTINGS_FILE_NAME).exists(),
+        "the settings file must still exist somewhere after a successful move"
+    );
+    match load_from(&a.path().join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the settings file to still load back, got {other:?}"),
+    }
+}
+
+/// The same alias family again, but this time there *is* a pre-existing old
+/// file: the new-folder text is a `<folder>\.` alias of the old folder,
+/// canonicalizing to the very same directory. Since that alias names a file
+/// that already exists, step 2/Q37 correctly refuses the move outright (as
+/// `move_settings_refuses_to_overwrite_an_existing_target_file` already
+/// covers for an unrelated target) - but the regression this pins down is
+/// that refusal must leave the pre-existing file completely untouched, not
+/// deleted, even though `old_path` and `new_path` name the same file.
+#[test]
+fn move_settings_dot_alias_of_an_existing_folder_is_refused_without_touching_the_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+    let old_bytes_before = fs::read(from.file()).expect("read old file before");
+    let new_folder = a.path().join(".");
+
+    let result = move_settings(&from, &new_folder, &Settings::default());
+
+    assert!(
+        matches!(result, Err(ref message) if message.contains("already exists")),
+        "expected an already-exists error, got {result:?}"
+    );
+    assert!(
+        a.path().join(SETTINGS_FILE_NAME).exists(),
+        "the settings file must still exist after a refused move"
+    );
+    assert_eq!(
+        fs::read(a.path().join(SETTINGS_FILE_NAME)).expect("read after"),
+        old_bytes_before,
+        "the file must be byte-for-byte unchanged, not deleted or overwritten"
+    );
+}
+
+/// The same alias bug once more, this time via a case difference (F6.14's own
+/// example is `D:\Cfg\` vs `d:\cfg`): the new-folder text is the old folder's
+/// path with its case flipped, which NTFS treats as the same directory.
+/// `move_settings` must still end up with exactly one settings file, holding
+/// the new settings.
+#[test]
+fn move_settings_case_flip_alias_of_the_same_empty_folder_does_not_delete_the_new_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    assert!(!from.file().exists(), "no old file to begin with");
+    let flipped: String = a
+        .path()
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect();
+    let new_folder = PathBuf::from(flipped);
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Substring,
+        },
+        ..Default::default()
+    };
+
+    let moved = move_settings(&from, &new_folder, &new_settings).expect("move_settings");
+
+    assert_eq!(moved.old_file_error, None);
+    assert!(
+        a.path().join(SETTINGS_FILE_NAME).exists(),
+        "the settings file must still exist somewhere after a successful move"
+    );
+    match load_from(&a.path().join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the settings file to still load back, got {other:?}"),
+    }
+}
+
+/// F6.15's plain success path with no pre-existing old file at all (a fresh
+/// install: the app folder never had a `settings.toml`) - distinct from
+/// `move_settings_success_writes_new_file_location_file_and_deletes_old_file`
+/// above, which always seeds an old file first. Step 6 must not try (and
+/// fail) to delete a file that was never there.
+#[test]
+fn move_settings_succeeds_with_no_pre_existing_old_file() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    assert!(
+        !from.file().exists(),
+        "sanity: no old file to begin with, as on a fresh install"
+    );
+    let new_folder = t.path().join("sub");
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Regex,
+        },
+        ..Default::default()
+    };
+
+    let moved = move_settings(&from, &new_folder, &new_settings).expect("move_settings");
+
+    assert_eq!(
+        moved.old_file_error, None,
+        "nothing to delete, so no delete error"
+    );
+    match load_from(&new_folder.join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the new file to load back, got {other:?}"),
+    }
+    match read_location_file(a.path()) {
+        LocationOutcome::Custom(folder) => assert!(same_folder(&folder, &new_folder)),
+        other => panic!("expected a Custom location file, got {other:?}"),
+    }
+}
+
+/// F6.15 step 6: a move that otherwise succeeds fully (the new file is
+/// written and read back, and the location file is recorded) still "counts
+/// as done" (`Ok`) even when the old file can't actually be deleted
+/// afterwards - here, because it is locked open elsewhere (the same
+/// `share_mode` technique `tests/move.rs`'s cancel-cleanup test uses: opening
+/// it without `FILE_SHARE_DELETE` so `std::fs::remove_file` fails with a
+/// sharing violation), standing in for another process/handle holding the
+/// file, e.g. an antivirus scan or the file still being open. `Moved` carries
+/// the F6.15 step 6 message in that case, and the old (undeletable) file is
+/// left exactly as it was; this is the one `move_settings` outcome none of
+/// the tests above exercise, since they either have no old file, a
+/// deletable one, or fail earlier.
+#[test]
+fn move_settings_succeeds_but_reports_when_the_old_file_cannot_be_deleted() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let from = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    save_to(&from.file(), &Settings::default()).expect("seed the old file");
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    let locked_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE) // no FILE_SHARE_DELETE
+        .open(from.file())
+        .expect("open the old file to lock it against deletion");
+
+    let new_folder = t.path().join("sub");
+    let new_settings = Settings {
+        quick_search: QuickSearchSettings {
+            mode: MatchMode::Regex,
+        },
+        ..Default::default()
+    };
+
+    let result = move_settings(&from, &new_folder, &new_settings);
+
+    // Unlock right away, regardless of what the move returned, so this
+    // test's own tempdir can clean itself up afterwards.
+    drop(locked_handle);
+
+    let moved = result.expect("the move itself must still count as done (F6.15 step 6)");
+    let expected_prefix = format!(
+        "Settings were moved to \"{}\", but the old file \"{}\" could not be removed: ",
+        new_folder.join(SETTINGS_FILE_NAME).display(),
+        from.file().display()
+    );
+    match &moved.old_file_error {
+        Some(message) => assert!(
+            message.starts_with(&expected_prefix),
+            "unexpected message: {message:?}"
+        ),
+        None => panic!("expected Some(old_file_error), got None"),
+    }
+    match load_from(&new_folder.join(SETTINGS_FILE_NAME)) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, new_settings),
+        other => panic!("expected the new file to load back regardless, got {other:?}"),
+    }
+    assert!(
+        from.file().exists(),
+        "the undeletable old file must still exist"
+    );
+}
+
+// ---- sync_location_file (F6.13/F6.14) ------------------------------------
+
+/// A non-default location writes `<app_dir>\location.toml` naming `folder`.
+#[test]
+fn sync_location_file_writes_the_folder_for_a_non_default_location() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let t = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation {
+        app_dir: a.path().to_path_buf(),
+        folder: t.path().to_path_buf(),
+    };
+
+    sync_location_file(&loc).expect("sync_location_file");
+
+    match read_location_file(a.path()) {
+        LocationOutcome::Custom(folder) => assert!(same_folder(&folder, t.path())),
+        other => panic!("expected a Custom location file, got {other:?}"),
+    }
+    assert!(!a.path().join(format!("{LOCATION_FILE_NAME}.tmp")).exists());
+}
+
+/// A default location (`folder == app_dir`) removes any existing location
+/// file, and is a no-op (not an error) when there is none to remove.
+#[test]
+fn sync_location_file_removes_the_file_for_the_default_location() {
+    let a = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    fs::write(a.path().join(LOCATION_FILE_NAME), "folder = \"D:\\\\X\"\n")
+        .expect("seed an existing location file");
+
+    sync_location_file(&loc).expect("sync_location_file removes the existing file");
+    assert_eq!(read_location_file(a.path()), LocationOutcome::Default);
+
+    sync_location_file(&loc).expect("sync_location_file is a no-op when already default");
+    assert_eq!(read_location_file(a.path()), LocationOutcome::Default);
 }

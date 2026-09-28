@@ -5,6 +5,8 @@
 
 use std::fs::File;
 #[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(windows)]
@@ -20,7 +22,9 @@ use commander::command::Command;
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
-use commander::settings::{self, LoadOutcome, MatchMode, SettingsLocation};
+use commander::settings::{
+    self, same_folder, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
+};
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel};
 
 /// Builds an `AppState` whose left and right panels are two distinct,
@@ -3634,6 +3638,559 @@ fn cancel_settings_after_new_edit_and_delete_leaves_settings_unchanged() {
         state.settings, before,
         "F6.3: Cancel must leave AppState::settings completely unchanged"
     );
+}
+
+// ---- T31 (F6.12-F6.16, Q22): the movable settings file -------------------
+
+/// Builds an `AppState` with a real `settings_location` whose app folder
+/// `A` (a fresh tempdir, kept alive as long as the returned `TempDir` is)
+/// already holds `A\settings.toml` with mode `substring` - the exact fixture
+/// F6.16's examples share ("`A` is the app folder ... and `A\settings.toml`
+/// holds mode `substring`").
+fn f6_16_state() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    AppState,
+) {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let a = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(a.path().to_path_buf());
+    let seed = settings::Settings {
+        quick_search: settings::QuickSearchSettings {
+            mode: MatchMode::Substring,
+        },
+        ..Default::default()
+    };
+    settings::save_to(&loc.file(), &seed).expect("seed A\\settings.toml");
+    state.settings = seed;
+    state.settings_location = Some(loc);
+    (left_dir, right_dir, a, state)
+}
+
+/// F6.16's first example: a folder that doesn't exist yet, `T\sub`, plus a
+/// settings change, moves the file there, records it in the location file,
+/// and deletes the old one - and a fresh startup load from `A` finds it
+/// again at `T\sub`.
+#[test]
+fn f6_16_example_1_move_to_a_new_folder() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_none(),
+        "a successful move closes the dialog"
+    );
+    assert_eq!(state.settings.quick_search.mode, MatchMode::Regex);
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(same_folder(&loc.folder, &new_folder));
+    match settings::load_from(&new_folder.join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.quick_search.mode, MatchMode::Regex),
+        other => panic!("expected the new file to load back, got {other:?}"),
+    }
+    assert!(
+        !a.path().join("settings.toml").exists(),
+        "the old A\\settings.toml must be gone"
+    );
+    let recorded_folder = match settings::read_location_file(a.path()) {
+        LocationOutcome::Custom(folder) => folder,
+        other => panic!("expected a Custom location file, got {other:?}"),
+    };
+    assert!(same_folder(&recorded_folder, &new_folder));
+
+    // "A fresh startup load with app folder A gives mode regex and settings
+    // folder T\sub."
+    let fresh_loc = SettingsLocation {
+        app_dir: a.path().to_path_buf(),
+        folder: recorded_folder,
+    };
+    assert!(same_folder(&fresh_loc.folder, &new_folder));
+    match settings::load_from(&fresh_loc.file()) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.quick_search.mode, MatchMode::Regex),
+        other => panic!("expected the fresh startup load to succeed, got {other:?}"),
+    }
+}
+
+/// F6.16's second example, continuing from the first: an empty folder field
+/// moves the file back to the app folder and removes both the folder's
+/// `settings.toml` and the location file, but leaves the now-empty folder
+/// itself in place.
+#[test]
+fn f6_16_example_2_empty_folder_moves_back_to_the_app_folder() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+
+    // First move to T\sub, mirroring example 1's end state.
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+    assert!(state.dialog.is_none(), "sanity: the first move succeeded");
+
+    // Then an empty folder field and OK.
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = String::new();
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(same_folder(&loc.folder, a.path()));
+    match settings::load_from(&a.path().join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.quick_search.mode, MatchMode::Regex),
+        other => panic!("expected A\\settings.toml to hold the settings, got {other:?}"),
+    }
+    assert!(
+        !new_folder.join("settings.toml").exists(),
+        "T\\sub\\settings.toml must be gone"
+    );
+    assert_eq!(
+        settings::read_location_file(a.path()),
+        LocationOutcome::Default,
+        "A\\location.toml must be gone"
+    );
+    assert!(new_folder.exists(), "the folder T\\sub itself remains");
+}
+
+/// F6.16's third example: a folder path with a file (not a directory) as one
+/// of its ancestors can't be created, so the dialog stays open with the
+/// F6.15 step 3 save-failure wording, and nothing changes - `A\settings.toml`
+/// is byte-for-byte unchanged, there is no location file, and
+/// `state.settings` is unchanged (including the quick-search mode edit made
+/// alongside the folder edit).
+#[test]
+fn f6_16_example_3_unusable_folder_keeps_dialog_open_and_changes_nothing() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let original_settings = state.settings.clone();
+    let original_bytes =
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
+    let t = tempfile::tempdir().expect("tempdir");
+    let a_file = t.path().join("afile");
+    std::fs::write(&a_file, b"not a directory").expect("seed a file where a folder is expected");
+    let new_folder = a_file.join("sub");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+
+    let expected_prefix = format!(
+        "Settings could not be saved to \"{}\": ",
+        new_folder.join("settings.toml").display()
+    );
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => assert!(
+            draft
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(&expected_prefix),
+            "unexpected error: {:?}",
+            draft.error
+        ),
+        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
+        original_bytes,
+        "A\\settings.toml must be byte-for-byte unchanged"
+    );
+    assert_eq!(
+        settings::read_location_file(a.path()),
+        LocationOutcome::Default,
+        "no location file must have been written"
+    );
+    assert_eq!(
+        state.settings, original_settings,
+        "state.settings must be unchanged"
+    );
+}
+
+/// F6.16's fourth example: `cfg` fails the F6.15 step 1 absolute-path check,
+/// so the dialog stays open with the exact wording and nothing is written.
+#[test]
+fn f6_16_example_4_relative_folder_text_keeps_dialog_open_with_the_absolute_path_error() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let original_settings = state.settings.clone();
+    let original_bytes =
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = "cfg".to_string();
+    }
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            draft.error.as_deref(),
+            Some("Settings folder must be an absolute path on a drive, such as D:\\Settings")
+        ),
+        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
+        original_bytes
+    );
+    assert_eq!(
+        settings::read_location_file(a.path()),
+        LocationOutcome::Default
+    );
+    assert_eq!(state.settings, original_settings);
+}
+
+/// F6.16's fifth example: `T\settings.toml` already exists, so the dialog
+/// stays open with the "already exists" wording and that file is unchanged.
+#[test]
+fn f6_16_example_5_existing_target_file_keeps_dialog_open_with_the_already_exists_error() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let original_settings = state.settings.clone();
+    let original_bytes =
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
+    let t = tempfile::tempdir().expect("tempdir");
+    std::fs::write(t.path().join("settings.toml"), b"mode = \"already here\"\n")
+        .expect("seed an existing target file");
+    let target_bytes_before =
+        std::fs::read(t.path().join("settings.toml")).expect("read target before");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = t.path().display().to_string();
+    }
+    state.confirm_dialog();
+
+    let expected = format!(
+        "\"{}\" already exists. Choose another folder or remove that file.",
+        t.path().join("settings.toml").display()
+    );
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => {
+            assert_eq!(draft.error.as_deref(), Some(expected.as_str()))
+        }
+        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(t.path().join("settings.toml")).expect("read target after"),
+        target_bytes_before,
+        "the existing target file must be byte-for-byte unchanged"
+    );
+    assert_eq!(
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
+        original_bytes,
+        "the old A\\settings.toml must also be unchanged"
+    );
+    assert_eq!(state.settings, original_settings);
+}
+
+/// F6.16's sixth example: `<A in upper case>\` counts as unchanged (F6.14),
+/// so OK behaves like a normal save (F6.14, not F6.15) rather than a move -
+/// no location file is written for the (still default) app folder.
+#[test]
+fn f6_16_example_6_uppercased_folder_text_counts_as_unchanged() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let uppercased = format!("{}\\", a.path().display().to_string().to_uppercase());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = uppercased;
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+
+    assert!(
+        state.dialog.is_none(),
+        "an unchanged folder is a normal save, not a move"
+    );
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(same_folder(&loc.folder, a.path()));
+    match settings::load_from(&a.path().join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.quick_search.mode, MatchMode::Regex),
+        other => panic!("expected A\\settings.toml to hold the settings, got {other:?}"),
+    }
+    assert_eq!(
+        settings::read_location_file(a.path()),
+        LocationOutcome::Default,
+        "no location file for the (unchanged) app folder"
+    );
+}
+
+/// F6.16's seventh example, and the general F6.3 Cancel rule applied to the
+/// folder field specifically: editing the folder field and then Cancel
+/// writes, moves and deletes nothing on disk, and leaves `state.settings`
+/// and `state.settings_location` exactly as they were.
+#[test]
+fn f6_16_example_7_and_f6_3_cancel_after_editing_the_folder_changes_nothing_on_disk() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let original_settings = state.settings.clone();
+    let original_bytes =
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
+    let t = tempfile::tempdir().expect("tempdir");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = t.path().display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: Cancel closed the dialog");
+    assert_eq!(
+        state.settings, original_settings,
+        "F6.3: Cancel must leave AppState::settings completely unchanged"
+    );
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(
+        same_folder(&loc.folder, a.path()),
+        "F6.3: the settings folder is unchanged too"
+    );
+    assert_eq!(
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
+        original_bytes
+    );
+    assert!(
+        !t.path().join("settings.toml").exists(),
+        "nothing must be written to T"
+    );
+    assert_eq!(
+        settings::read_location_file(a.path()),
+        LocationOutcome::Default,
+        "no location file must have been created"
+    );
+}
+
+// ---- Tester pass (T31 fix-up round): combinations the review's fix-up did
+// not itself add tests for - `move_settings` failing partway through
+// `confirm_dialog` (not just called directly), `sync_location_file` failing
+// on its own on the F6.14 "unchanged folder" path, and a successful move
+// whose old-file deletion fails (F6.15 step 6). ----------------------------
+
+/// F6.15 steps 1-4/`confirm_dialog`: when `move_settings` itself fails (here,
+/// step 4 - the location file can't be written because a directory sits at
+/// `<app>\location.toml`, the same technique
+/// `move_settings_rolls_back_the_new_file_when_the_location_file_cannot_be_written`
+/// uses directly against `move_settings`), `confirm_dialog` must leave the
+/// Settings dialog open with the error in its error line rather than losing
+/// the change - not close it, not silently drop the edit. `state.settings`,
+/// the old settings file and the (still-missing) location file must all be
+/// exactly as they were before OK, matching F6.15's "an error in steps 1-4 ...
+/// the dialog stays open ... the old file is never deleted".
+#[test]
+fn confirm_settings_keeps_dialog_open_when_move_settings_fails_at_the_location_file_step() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let original_settings = state.settings.clone();
+    let original_bytes =
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+    // Block step 4's location-file write: a directory sits where
+    // `location.toml` needs to be written.
+    std::fs::create_dir(a.path().join(settings::LOCATION_FILE_NAME))
+        .expect("create a directory at the location file's path");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+
+    let expected_prefix = format!(
+        "The settings location could not be recorded in \"{}\": ",
+        a.path().join(settings::LOCATION_FILE_NAME).display()
+    );
+    match &state.dialog {
+        Some(Dialog::Settings(draft)) => assert!(
+            draft
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(&expected_prefix),
+            "unexpected error: {:?}",
+            draft.error
+        ),
+        other => panic!(
+            "expected the Settings dialog to stay open with an error, got {other:?} - a lost \
+             edit here would be a silent data-loss regression"
+        ),
+    }
+    assert_eq!(
+        state.settings, original_settings,
+        "state.settings must be unchanged after a failed move"
+    );
+    assert_eq!(
+        std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
+        original_bytes,
+        "the old settings file must be byte-for-byte unchanged"
+    );
+    assert!(
+        !new_folder.join("settings.toml").exists(),
+        "the new settings file must have been rolled back, not left behind"
+    );
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(
+        same_folder(&loc.folder, a.path()),
+        "the settings folder must still be the (unchanged) app folder"
+    );
+}
+
+/// F6.15 step 6/`confirm_dialog`: a move that succeeds but whose old file
+/// can't be deleted afterwards (here: the old file is locked open elsewhere -
+/// the same `share_mode` technique `tests/move.rs`'s cancel-cleanup test
+/// uses, opening it without `FILE_SHARE_DELETE` so `std::fs::remove_file`
+/// fails with a sharing violation, standing in for another process/handle
+/// holding the file) still "counts as done" - the dialog closes, the new
+/// settings and settings folder are already in effect - and an Error dialog
+/// reports the F6.15 step 6 wording separately, rather than that failure
+/// silently rolling back the otherwise-successful move or getting lost.
+#[cfg(windows)]
+#[test]
+fn confirm_settings_move_succeeds_but_reports_when_the_old_file_cannot_be_deleted() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+    let old_path = a.path().join("settings.toml");
+
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    let locked_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE) // no FILE_SHARE_DELETE
+        .open(&old_path)
+        .expect("open the old file to lock it against deletion");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.confirm_dialog();
+
+    // Unlock right away so this test's tempdir can clean itself up
+    // afterwards regardless of the assertions below.
+    drop(locked_handle);
+
+    // The move itself already counts as done: the new settings and folder
+    // are in effect even though an Error dialog (not the Settings dialog) is
+    // now showing.
+    assert_eq!(state.settings.quick_search.mode, MatchMode::Regex);
+    let loc = state
+        .settings_location
+        .as_ref()
+        .expect("settings_location must still be Some");
+    assert!(same_folder(&loc.folder, &new_folder));
+    match settings::load_from(&new_folder.join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.quick_search.mode, MatchMode::Regex),
+        other => panic!("expected the new file to load back, got {other:?}"),
+    }
+    let expected_prefix = format!(
+        "Settings were moved to \"{}\", but the old file \"{}\" could not be removed: ",
+        new_folder.join("settings.toml").display(),
+        old_path.display()
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert!(
+            message.starts_with(&expected_prefix),
+            "unexpected message: {message:?}"
+        ),
+        other => panic!("expected the F6.15 step 6 Error dialog, got {other:?}"),
+    }
+    assert!(
+        old_path.exists(),
+        "the undeletable old file must still exist, unchanged"
+    );
+}
+
+/// F6.14/`confirm_dialog`'s "unchanged folder" path (step 2 of F6.14, not
+/// F6.15): the settings folder is already a non-default custom folder and
+/// stays exactly the same, so `move_settings` is never called - but bringing
+/// the location file in line with it (`sync_location_file`) can still fail
+/// on its own, independently of `save_to` (here: a directory sits at
+/// `<app>\location.toml`, so writing it fails while saving the settings file
+/// itself succeeds). This is the F6.7 rule ("A failure ... applies when the
+/// settings folder is unchanged"): the new settings still apply for this
+/// session, the dialog closes, and an Error dialog reports the failure -
+/// distinct from `confirm_settings_applies_for_the_session_even_when_save_fails`,
+/// which fails at the earlier `save_to` step instead.
+#[test]
+fn confirm_settings_unchanged_custom_folder_reports_when_only_sync_location_file_fails() {
+    let (_left, _right, mut state) = two_panel_state();
+    let app_dir = tempfile::tempdir().expect("tempdir");
+    let custom_folder = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation {
+        app_dir: app_dir.path().to_path_buf(),
+        folder: custom_folder.path().to_path_buf(),
+    };
+    settings::save_to(&loc.file(), &settings::Settings::default())
+        .expect("seed the current settings file in the custom folder");
+    state.settings_location = Some(loc.clone());
+    // Block the location-file write with a directory at its path - `save_to`
+    // (writing `<custom folder>\settings.toml`) is unaffected by this.
+    std::fs::create_dir(app_dir.path().join(settings::LOCATION_FILE_NAME))
+        .expect("create a directory at the location file's path");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        assert!(
+            same_folder(
+                std::path::Path::new(&draft.folder_text),
+                custom_folder.path()
+            ),
+            "sanity: the folder field is prefilled with the current (unchanged) custom folder"
+        );
+        draft.settings.quick_search.mode = MatchMode::Substring;
+    }
+    state.confirm_dialog();
+
+    assert_eq!(
+        state.settings.quick_search.mode,
+        MatchMode::Substring,
+        "F6.7: the new settings still apply for this session even though only \
+         sync_location_file failed"
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(
+            loaded.quick_search.mode,
+            MatchMode::Substring,
+            "save_to itself must have actually succeeded and written the new value"
+        ),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert!(
+            message.starts_with("Settings could not be saved: "),
+            "unexpected message: {message:?}"
+        ),
+        other => panic!("expected the F6.7 Error dialog, got {other:?}"),
+    }
 }
 
 // ---- T24 (F7): Select* / shift-sweep integration ----

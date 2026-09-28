@@ -4,14 +4,15 @@
 //! [`SettingsLocation`]). See docs/DESIGN.md section 5.1 ("Additions for
 //! F6-F9") for the exact schema and section 2.7/F6 for the behaviour.
 //!
-//! T21 builds only the pieces F6.5, F6.6 and F6.8 need: loading/saving a
-//! `Settings` value at a known path, and a `SettingsLocation` that can only
-//! point at the default app folder ([`SettingsLocation::in_app_dir`]). The
-//! rest of `SettingsLocation` (`location_file`, `is_default`) and the
-//! location-file/move-settings machinery (`same_folder`, `parse_folder_text`,
-//! `LocationOutcome`, `read_location_file`, `sync_location_file`,
-//! `move_settings`) are T31's job (F6.12-F6.16), not this one. `Settings`'s
-//! `theme` field ([`crate::theme::ThemeSettings`], F9) was added in T28.
+//! T21 built the pieces F6.5, F6.6 and F6.8 need: loading/saving a `Settings`
+//! value at a known path, and a `SettingsLocation` that can only point at the
+//! default app folder ([`SettingsLocation::in_app_dir`]). `Settings`'s
+//! `theme` field ([`crate::theme::ThemeSettings`], F9) was added in T28. T31
+//! adds the rest of `SettingsLocation` ([`SettingsLocation::location_file`],
+//! [`SettingsLocation::is_default`]) and the location-file/move-settings
+//! machinery ([`same_folder`], [`parse_folder_text`], [`LocationOutcome`],
+//! [`read_location_file`], [`sync_location_file`], [`move_settings`]) that
+//! F6.12-F6.16 (the Q22 "movable settings file" decision) need.
 
 use std::fs::File;
 use std::io::Write;
@@ -102,19 +103,19 @@ pub enum SettingsError {
 /// `settings.toml` (F6.12: "the file is always `settings.toml`").
 pub const SETTINGS_FILE_NAME: &str = "settings.toml";
 
+/// The location file's name inside the app folder, `location.toml` (F6.13).
+pub const LOCATION_FILE_NAME: &str = "location.toml";
+
 /// Where the settings file lives: the app folder (`%APPDATA%\Commander`) by
-/// default, or a user-chosen folder (F6.12, T31).
-///
-/// T21 only builds the default case ([`SettingsLocation::in_app_dir`]) and
-/// [`SettingsLocation::file`]; a settings-folder field distinct from
-/// `app_dir` (and everything that changes it) is T31's job.
+/// default, or a user-chosen folder (F6.12).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsLocation {
     /// `%APPDATA%\Commander`, from [`default_app_dir`]. Also where the
-    /// location file lives (T31), regardless of `folder`.
+    /// location file lives ([`SettingsLocation::location_file`]), regardless
+    /// of `folder`.
     pub app_dir: PathBuf,
     /// The folder that holds `settings.toml`. Equal to `app_dir` by default;
-    /// from T31, the user can point it elsewhere.
+    /// the user can point it elsewhere (F6.12-F6.16).
     pub folder: PathBuf,
 }
 
@@ -129,6 +130,21 @@ impl SettingsLocation {
     /// `<folder>\settings.toml` (F6.5).
     pub fn file(&self) -> PathBuf {
         self.folder.join(SETTINGS_FILE_NAME)
+    }
+
+    /// `<app_dir>\location.toml` (F6.13) - always under `app_dir`, not
+    /// `folder`, since the location file has to be found without already
+    /// knowing where the settings folder is (Q36).
+    pub fn location_file(&self) -> PathBuf {
+        self.app_dir.join(LOCATION_FILE_NAME)
+    }
+
+    /// Whether `folder` is the app folder, using [`same_folder`]'s F6.14
+    /// comparison. F6.13: "When the settings folder is the app folder, the
+    /// location file does not exist" - [`sync_location_file`] uses this to
+    /// decide whether to remove the location file or write it.
+    pub fn is_default(&self) -> bool {
+        same_folder(&self.folder, &self.app_dir)
     }
 }
 
@@ -146,10 +162,13 @@ pub fn default_app_dir() -> Option<PathBuf> {
 /// unreachable today, but real from T28 onward) case that `Settings` fails to
 /// serialize, rather than panicking - see [`SettingsError::Serialize`]'s doc
 /// comment. This fallback is fine here because `to_toml_string` never touches
-/// disk (T31 uses it only for a plain-string comparison in a read-back
-/// check); `save_to` itself does its own fallible serialization instead of
-/// calling this function, precisely so it never writes that empty fallback
-/// to disk.
+/// disk; it exists for callers outside this module (tests, mainly) that want
+/// the exact text a save would write without saving. `move_settings`'s own
+/// read-back check (F6.15 step 3) does not use it - it re-loads the saved
+/// file with `load_from` and compares the resulting `Settings` values for
+/// equality instead; `save_to` itself does its own fallible serialization
+/// rather than calling this function, precisely so it never writes that empty
+/// fallback to disk.
 pub fn to_toml_string(settings: &Settings) -> String {
     toml::to_string_pretty(settings).unwrap_or_default()
 }
@@ -185,30 +204,36 @@ pub fn load_from(path: &Path) -> LoadOutcome {
     }
 }
 
-/// Saves `settings` to `path` (F6.5): creates `path`'s parent directory if
-/// it doesn't exist yet, writes the TOML text to `<path>.tmp` in the same
-/// directory (flushing and `fsync`-ing it before the rename, so the data is
-/// actually on disk and not just the rename's metadata), and then renames it
-/// over `path`. `std::fs::rename` on Windows (same volume, which this always
-/// is - `path.tmp` sits right next to `path`) replaces an existing
-/// destination file, so a crash between the write and the rename leaves the
-/// previous `path` untouched, and a crash during the write leaves only a
-/// `.tmp` file behind, never a half-written `path`.
-///
-/// Serialization happens before anything touches disk, and any error from it
-/// (unreachable for today's plain `Settings`, but reachable from T28 onward)
-/// is returned as [`SettingsError::Serialize`] instead of writing an empty
-/// file over a good one. If the write or the rename then fails, the `.tmp`
-/// file is removed on a best-effort basis before returning the error, so a
-/// failed save never leaves litter behind (F6.15).
+/// Saves `settings` to `path` (F6.5). Serialization happens before anything
+/// touches disk, and any error from it (unreachable for today's plain
+/// `Settings`, but reachable from T28 onward) is returned as
+/// [`SettingsError::Serialize`] instead of writing an empty file over a good
+/// one; the actual write goes through [`write_via_tmp_and_rename`], shared
+/// with [`sync_location_file`] since F6.5 says the location file "is written
+/// the same way".
 pub fn save_to(path: &Path, settings: &Settings) -> Result<(), SettingsError> {
+    let text =
+        toml::to_string_pretty(settings).map_err(|e| SettingsError::Serialize(e.to_string()))?;
+    write_via_tmp_and_rename(path, &text)
+}
+
+/// Writes `text` to `path` (F6.5): creates `path`'s parent directory if it
+/// doesn't exist yet, writes the text to `<path>.tmp` in the same directory
+/// (flushing and `fsync`-ing it before the rename, so the data is actually on
+/// disk and not just the rename's metadata), and then renames it over `path`.
+/// `std::fs::rename` on Windows (same volume, which this always is -
+/// `path.tmp` sits right next to `path`) replaces an existing destination
+/// file, so a crash between the write and the rename leaves the previous
+/// `path` untouched, and a crash during the write leaves only a `.tmp` file
+/// behind, never a half-written `path`. If the write or the rename then
+/// fails, the `.tmp` file is removed on a best-effort basis before returning
+/// the error, so a failed save never leaves litter behind (F6.15).
+fn write_via_tmp_and_rename(path: &Path, text: &str) -> Result<(), SettingsError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text =
-        toml::to_string_pretty(settings).map_err(|e| SettingsError::Serialize(e.to_string()))?;
     let tmp_path = tmp_path_for(path);
-    if let Err(e) = write_and_sync(&tmp_path, &text) {
+    if let Err(e) = write_and_sync(&tmp_path, text) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
@@ -235,6 +260,274 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     let mut with_suffix = path.as_os_str().to_os_string();
     with_suffix.push(".tmp");
     PathBuf::from(with_suffix)
+}
+
+// ---- T31 (F6.12-F6.16, Q22): the movable settings file -------------------
+
+/// F6.14's folder-equality rule: two folders are "the same" when they are
+/// equal after trimming, dropping one trailing `\`, and comparing
+/// case-insensitively - so `D:\Cfg\` and `d:\cfg` are the same folder, but
+/// `D:\Cfg` and `D:\Cfg\Sub` are not. `SettingsLocation::is_default` and
+/// `AppState::confirm_dialog`'s OK sequence (5.2, T31) both use this instead
+/// of `Path`'s own `PartialEq` (which doesn't ignore case).
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    normalize_folder_for_compare(a) == normalize_folder_for_compare(b)
+}
+
+/// `path`'s display text, trimmed, with at most one trailing `\` dropped,
+/// lowercased - the normal form [`same_folder`] compares.
+fn normalize_folder_for_compare(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim();
+    let without_trailing_slash = trimmed.strip_suffix('\\').unwrap_or(trimmed);
+    without_trailing_slash.to_lowercase()
+}
+
+/// F6.12's `Folder:` field / F6.15 step 1: parses raw folder text into an
+/// absolute path. An empty or whitespace-only `text` means the app folder
+/// (F6.12: "An empty or whitespace-only field means the app folder"). Any
+/// other `text` must be an absolute path with a drive letter (`D:\Settings`);
+/// anything else - a relative path (`cfg`), a rooted-but-driveless path
+/// (`\cfg`), a drive-relative path (`D:cfg`) or a UNC path
+/// (`\\server\share\cfg`) - is the F6.15 step 1 error.
+pub fn parse_folder_text(text: &str, app_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(app_dir.to_path_buf());
+    }
+    let path = PathBuf::from(trimmed);
+    let has_drive_prefix = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    );
+    if has_drive_prefix && path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("Settings folder must be an absolute path on a drive, such as D:\\Settings".to_string())
+    }
+}
+
+/// The result of reading `<app_dir>\location.toml` at startup (F6.6, F6.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocationOutcome {
+    /// The file does not exist: the settings folder is the app folder.
+    Default,
+    /// The file exists and its `folder` value passes the F6.15 step 1 check:
+    /// the settings folder is that folder.
+    Custom(PathBuf),
+    /// The file exists but could not be read, was not valid TOML, or named a
+    /// missing or invalid `folder` - `reason` is the underlying error text.
+    Invalid { reason: String },
+}
+
+/// The `location.toml` schema (5.1): a single required `folder` key. Not
+/// `#[serde(default)]`, so a file missing `folder` fails to deserialize
+/// (F6.6: "with a missing or invalid `folder`" is one of the Invalid cases).
+#[derive(Deserialize)]
+struct LocationFile {
+    folder: String,
+}
+
+/// Read-only counterpart of [`LocationFile`], borrowing the string it writes
+/// rather than owning it, for [`sync_location_file`].
+#[derive(Serialize)]
+struct LocationFileRef<'a> {
+    folder: &'a str,
+}
+
+/// Reads `<app_dir>\location.toml` (F6.6). `main.rs` calls this before
+/// `load_from` (5.2 "Settings file"), so the settings folder is known before
+/// the settings file itself is loaded.
+pub fn read_location_file(app_dir: &Path) -> LocationOutcome {
+    let path = app_dir.join(LOCATION_FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LocationOutcome::Default,
+        Err(e) => {
+            return LocationOutcome::Invalid {
+                reason: e.to_string(),
+            }
+        }
+    };
+    let parsed: LocationFile = match toml::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return LocationOutcome::Invalid {
+                reason: e.to_string(),
+            }
+        }
+    };
+    match parse_folder_text(&parsed.folder, app_dir) {
+        Ok(folder) => LocationOutcome::Custom(folder),
+        Err(reason) => LocationOutcome::Invalid { reason },
+    }
+}
+
+/// F6.13/F6.14: brings `loc.location_file()` in line with `loc.folder` -
+/// removes it if `loc.is_default()` (removing an already-missing file is not
+/// an error, so this is safe to call unconditionally), otherwise writes
+/// `folder = "<loc.folder>"` to it via [`write_via_tmp_and_rename`], the same
+/// `.tmp` + rename technique [`save_to`] uses (F6.5).
+pub fn sync_location_file(loc: &SettingsLocation) -> Result<(), SettingsError> {
+    let path = loc.location_file();
+    if loc.is_default() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    } else {
+        let folder = loc.folder.to_string_lossy().into_owned();
+        let text = toml::to_string_pretty(&LocationFileRef { folder: &folder })
+            .map_err(|e| SettingsError::Serialize(e.to_string()))?;
+        write_via_tmp_and_rename(&path, &text)
+    }
+}
+
+/// The outcome of a successful [`move_settings`] (F6.15 steps 2-4 and 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// F6.15 step 6's message, when the old file existed but could not be
+    /// deleted - the move still counts as done (`Ok`) in that case, and the
+    /// caller (`AppState::confirm_dialog`) opens an Error dialog with it.
+    pub old_file_error: Option<String>,
+}
+
+/// F6.15 steps 2, 3, 4 and 6, strictly in that order. Step 1 (the
+/// absolute-path-with-a-drive-letter check) is the caller's job, via
+/// [`parse_folder_text`]; step 5 (swapping in the new settings/location and
+/// closing the dialog) is also the caller's, since this function never
+/// touches `AppState`. `Err` carries the step 2-4 message; on `Err`, the old
+/// settings file and the location file are exactly as they were before the
+/// call, and any new settings file this call created has already been
+/// removed again - the old file is never deleted until steps 3 and 4 have
+/// both succeeded.
+pub fn move_settings(
+    from: &SettingsLocation,
+    new_folder: &Path,
+    settings: &Settings,
+) -> Result<Moved, String> {
+    let new_path = new_folder.join(SETTINGS_FILE_NAME);
+    let old_path = from.file();
+
+    // Captured before anything below writes to disk. `same_folder`/F6.14
+    // (and so `SettingsLocation::is_default`) only compares folder text, not
+    // canonical paths, so `new_folder` can be a different STRING that still
+    // names the exact same directory as `from.folder` - a trailing `\` or
+    // `/`, a different drive-letter case, or a `<folder>\.` suffix. In that
+    // case `old_path` and `new_path` are the same file, and step 3 below
+    // overwrites it intentionally; step 6 must then never "clean up" that
+    // same file thinking it's the old one, whether by seeing it exists (it
+    // does - step 3 just wrote it) or via the canonicalize check below. If
+    // there was no file at `old_path` before this call at all, step 6 must
+    // never delete anything either.
+    let old_existed = old_path.exists();
+
+    // Step 2 (Q37): never overwrite an existing file at the new location.
+    // `try_exists` (rather than `exists`) is used so that an error telling
+    // apart from "not found" (e.g. access denied) is not silently treated as
+    // "nothing there" and papered over.
+    match new_path.try_exists() {
+        Ok(true) => {
+            return Err(format!(
+                "\"{}\" already exists. Choose another folder or remove that file.",
+                new_path.display()
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Err(format!(
+                "Settings could not be saved to \"{}\": {e}",
+                new_path.display()
+            ));
+        }
+    }
+
+    // Step 3: create the new folder (`save_to` creates any missing parents)
+    // and save the settings there, then read them back and compare with what
+    // was saved (F6.8's round-trip equality, reused here as the read-back
+    // check).
+    if let Err(e) = save_to(&new_path, settings) {
+        return Err(format!(
+            "Settings could not be saved to \"{}\": {e}",
+            new_path.display()
+        ));
+    }
+    let read_back_matches =
+        matches!(load_from(&new_path), LoadOutcome::Loaded(loaded) if &loaded == settings);
+    if !read_back_matches {
+        if let Err(e) = std::fs::remove_file(&new_path) {
+            return Err(format!(
+                "Settings could not be saved to \"{}\": the saved file could not be read back \
+                 (the new file \"{}\" could not be removed: {e})",
+                new_path.display(),
+                new_path.display()
+            ));
+        }
+        return Err(format!(
+            "Settings could not be saved to \"{}\": the saved file could not be read back",
+            new_path.display()
+        ));
+    }
+
+    // Step 4: record (or clear) the location file for the new folder.
+    let new_loc = SettingsLocation {
+        app_dir: from.app_dir.clone(),
+        folder: new_folder.to_path_buf(),
+    };
+    if let Err(e) = sync_location_file(&new_loc) {
+        if let Err(remove_err) = std::fs::remove_file(&new_path) {
+            return Err(format!(
+                "The settings location could not be recorded in \"{}\": {e} (the new file \"{}\" \
+                 could not be removed: {remove_err})",
+                new_loc.location_file().display(),
+                new_path.display()
+            ));
+        }
+        return Err(format!(
+            "The settings location could not be recorded in \"{}\": {e}",
+            new_loc.location_file().display()
+        ));
+    }
+
+    // Step 6: only now that steps 3 and 4 have both succeeded, best-effort
+    // delete the old file. Folders are never deleted. Skip the delete
+    // entirely when there was no old file to begin with, or when `old_path`
+    // and `new_path` turn out to be the same file on disk (a same-folder
+    // alias, see the `old_existed` comment above) - in both cases deleting
+    // would either be a no-op error or would destroy the file step 3 just
+    // wrote.
+    let old_file_error = if !old_existed || paths_name_the_same_file(&old_path, &new_path) {
+        None
+    } else {
+        std::fs::remove_file(&old_path).err().map(|e| {
+            format!(
+                "Settings were moved to \"{}\", but the old file \"{}\" could not be removed: {e}",
+                new_path.display(),
+                old_path.display()
+            )
+        })
+    };
+
+    Ok(Moved { old_file_error })
+}
+
+/// Whether `a` and `b` canonicalize to the same file on disk. Used only as
+/// [`move_settings`] step 6's extra guard against deleting the very file step
+/// 3 just wrote (see the `old_existed` comment there): a folder-text alias
+/// (trailing `\`/`/`, drive-letter case, `<folder>\.`) can make `old_path` and
+/// `new_path` differ as strings but name the same file. `false` on any
+/// `canonicalize` error (e.g. a path that no longer exists), since that means
+/// there is nothing to conflate them on.
+fn paths_name_the_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

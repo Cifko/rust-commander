@@ -276,8 +276,22 @@ impl eframe::App for CommanderApp {
         close_stray_popups_on_dialog_open(&ctx, just_opened);
         let active_path = self.state.active_panel().path.clone();
         let os_theme = self.state.os_theme;
+        // Cloned (rather than referenced) so the closure below doesn't need
+        // to borrow `self` at all - it already takes `dialog` as a plain
+        // `&mut Dialog` argument from `self.state.dialog.as_mut()`, and
+        // borrowing `self.state.settings_location` too, from inside the
+        // closure, would conflict with that outstanding mutable borrow.
+        let settings_location = self.state.settings_location.clone();
         let dialog_outcome = self.state.dialog.as_mut().and_then(|dialog| {
-            dialogs::show(&ctx, dialog, &active_path, just_opened, os_theme, &palette)
+            dialogs::show(
+                &ctx,
+                dialog,
+                &active_path,
+                just_opened,
+                os_theme,
+                settings_location.as_ref(),
+                &palette,
+            )
         });
         match dialog_outcome {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
@@ -887,6 +901,7 @@ mod dialog_focus_tests {
                     &active_path,
                     true,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -906,6 +921,7 @@ mod dialog_focus_tests {
                     &active_path,
                     false,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -986,6 +1002,7 @@ mod dialog_focus_tests {
                     &active_path,
                     true,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -999,6 +1016,7 @@ mod dialog_focus_tests {
                     &active_path,
                     false,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -1080,6 +1098,7 @@ mod dialog_focus_tests {
                     &active_path,
                     true,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -1130,6 +1149,7 @@ mod dialog_focus_tests {
                     &active_path,
                     true,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -1143,6 +1163,7 @@ mod dialog_focus_tests {
                     &active_path,
                     false,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -1305,6 +1326,7 @@ mod settings_shortcut_tests {
                     std::path::Path::new(""),
                     true,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }
@@ -1454,6 +1476,7 @@ mod settings_shortcut_tests {
                     std::path::Path::new(""),
                     just_opened,
                     state.os_theme,
+                    state.settings_location.as_ref(),
                     &test_palette(),
                 );
             }

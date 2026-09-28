@@ -28,10 +28,12 @@
 //! `color_edit_button_srgb` popup (both added by this task) need no changes
 //! there.
 
+use std::path::PathBuf;
+
 use eframe::egui;
 
 use crate::app::SettingsDraft;
-use crate::settings::MatchMode;
+use crate::settings::{self, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
 use crate::ui::palette::Palette;
@@ -39,15 +41,21 @@ use crate::ui::palette::Palette;
 /// Renders `Dialog::Settings`'s `draft` as a modal overlay, returning what
 /// the user did with it this frame (if anything) - mirrors `ui/dialogs.rs`'s
 /// other `show_*` functions' shape (`ctx`, the live dialog state, then
-/// `just_opened`, `palette`). `just_opened` is unused for now: there is no
-/// text field to focus/select-all until T31 adds the `Settings file` folder
-/// field, the same way `show_confirm_delete` takes a `just_opened` it only
-/// needs for its Yes button, not for anything this dialog has yet.
+/// `just_opened`, `palette`, and - from T31 - `settings_location`).
+/// `just_opened` is still unused: unlike `Dialog::MkDir`/`Dialog::Transfer`'s
+/// field (F2.1/F3.1), F6.12 names no focus/select-all rule for the `Folder:`
+/// field, so it behaves like any other plain `egui::TextEdit` (the same as
+/// the Theme section's `Name:` field, T30) instead of the
+/// `text_input_modal`/focus-snapshot machinery those two dialogs use.
+/// `settings_location` mirrors `AppState::settings_location` (F6.9's
+/// disabled state, and F6.12's live `File:` line, both need `loc.app_dir`);
+/// `ui/mod.rs` passes `state.settings_location.as_ref()`.
 pub fn show(
     ctx: &egui::Context,
     draft: &mut SettingsDraft,
     _just_opened: bool,
     os_theme: OsTheme,
+    settings_location: Option<&SettingsLocation>,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     let mut outcome = None;
@@ -83,6 +91,9 @@ pub fn show(
 
                 ui.add_space(8.0);
                 show_theme_section(ui, draft, os_theme, palette);
+
+                ui.add_space(8.0);
+                show_settings_file_section(ui, draft, settings_location, palette);
             });
 
         // F6.2: "an error line (hidden when empty)". Drawn outside the
@@ -218,6 +229,50 @@ fn show_theme_section(
     }
 }
 
+/// F6.12's `Settings file` section: a `Folder:` text field bound live to
+/// `draft.folder_text`, and below it a read-only `File:` line that updates as
+/// the user types (F6.12: "which updates as the user types") - the text
+/// itself is never validated here (F6.15 step 1's absolute-path-with-a-drive
+/// check only ever runs on OK, in `AppState::confirm_dialog`); whatever
+/// doesn't currently parse is echoed back verbatim so the line still tracks
+/// every keystroke. F6.4's "Enter in the field means OK" needs no code here:
+/// `ui/mod.rs::handle_keyboard` already treats Enter as OK/Cancel for the
+/// whole dialog regardless of which field has focus (T22), and this field
+/// opens no popup of its own for F6.4's "while a popup is open" exception to
+/// apply to.
+///
+/// With no `settings_location` at all (F6.9: `APPDATA` unset, so there is no
+/// app folder and so no settings location), the whole section collapses to a
+/// single disabled field showing the F6.9 explanation instead - there is no
+/// app folder for `Folder:`/`File:` to be relative to.
+fn show_settings_file_section(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    settings_location: Option<&SettingsLocation>,
+    palette: &Palette,
+) {
+    ui.strong("Settings file");
+    match settings_location {
+        Some(loc) => {
+            ui.horizontal(|ui| {
+                ui.label("Folder:");
+                ui.text_edit_singleline(&mut draft.folder_text);
+            });
+            let folder = settings::parse_folder_text(&draft.folder_text, &loc.app_dir)
+                .unwrap_or_else(|_| PathBuf::from(draft.folder_text.trim()));
+            let file = folder.join(settings::SETTINGS_FILE_NAME);
+            ui.colored_label(palette.muted_text, format!("File: {}", file.display()));
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.label("Folder:");
+                let mut text = "Not available: APPDATA is not set".to_string();
+                ui.add_enabled(false, egui::TextEdit::singleline(&mut text));
+            });
+        }
+    }
+}
+
 /// F9.5's 14 role rows, in the F9 role-table order (matching `ThemeColors`'s
 /// own field order): role label, `color_edit_button_srgb` and the `#RRGGBB`
 /// hex value. `editable: false` (a built-in theme, `colors` a throwaway local
@@ -321,6 +376,7 @@ mod theme_wiring_tests {
             let mut draft = SettingsDraft {
                 settings: Settings::default(),
                 selected: ThemeSel::System,
+                folder_text: String::new(),
                 error: Some("A theme named \"Dark\" already exists".to_string()),
             };
             // A brand-new `egui::Modal` id's very first frame is egui's own
@@ -328,12 +384,12 @@ mod theme_wiring_tests {
             // doc comment) - nothing meaningful is painted to inspect a
             // colour from until the second, now-visible pass.
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
+                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
             });
             warm_up.textures_delta.clear();
 
             let mut output = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
+                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
             });
             output.textures_delta.clear();
 
@@ -357,10 +413,11 @@ mod theme_wiring_tests {
         let mut draft = SettingsDraft {
             settings: Settings::default(),
             selected: ThemeSel::System,
+            folder_text: String::new(),
             error: None,
         };
         let mut output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
+            let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
         });
         let has_error_colored_text = output.shapes.iter().any(|clipped| match &clipped.shape {
             egui::Shape::Text(text_shape) => text_shape
@@ -408,15 +465,16 @@ mod theme_wiring_tests {
             let mut draft = SettingsDraft {
                 settings: Settings::default(),
                 selected: ThemeSel::System,
+                folder_text: String::new(),
                 error: None,
             };
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, os, &palette);
+                let _ = show(&ctx, &mut draft, true, os, None, &palette);
             });
             warm_up.textures_delta.clear();
 
             let mut output = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, os, &palette);
+                let _ = show(&ctx, &mut draft, true, os, None, &palette);
             });
             output.textures_delta.clear();
 
@@ -446,14 +504,29 @@ mod theme_wiring_tests {
         let mut builtin_draft = SettingsDraft {
             settings: Settings::default(),
             selected: ThemeSel::Builtin(0), // "Light"
+            folder_text: String::new(),
             error: None,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut builtin_draft, true, OsTheme::Unknown, &palette);
+            let _ = show(
+                &ctx,
+                &mut builtin_draft,
+                true,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
         });
         warm_up.textures_delta.clear();
         let mut builtin_output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut builtin_draft, true, OsTheme::Unknown, &palette);
+            let _ = show(
+                &ctx,
+                &mut builtin_draft,
+                true,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
         });
         builtin_output.textures_delta.clear();
         assert!(
@@ -470,14 +543,29 @@ mod theme_wiring_tests {
         let mut custom_draft = SettingsDraft {
             settings: custom_settings,
             selected: ThemeSel::Custom(0),
+            folder_text: String::new(),
             error: None,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut custom_draft, true, OsTheme::Unknown, &palette);
+            let _ = show(
+                &ctx,
+                &mut custom_draft,
+                true,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
         });
         warm_up.textures_delta.clear();
         let mut custom_output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut custom_draft, true, OsTheme::Unknown, &palette);
+            let _ = show(
+                &ctx,
+                &mut custom_draft,
+                true,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
         });
         custom_output.textures_delta.clear();
         assert!(
@@ -485,4 +573,20 @@ mod theme_wiring_tests {
             "the read-only hint should not be shown while a custom theme is selected"
         );
     }
+
+    // A headless render-based test of `show_settings_file_section` (F6.9's
+    // disabled message, F6.12's live `File:` line) was attempted here but
+    // dropped: that section sits below `show`'s `ScrollArea::vertical()
+    // .max_height(400.0)` once the always-present 14-row Theme table is
+    // above it, and egui's widgets skip painting text outside the current
+    // clip rect - so nothing from that section ever appears in
+    // `ctx.run_ui`'s output shapes in a headless test, regardless of
+    // `draft`/`settings_location`. Scrolling it into view from a test would
+    // need either an unpredictable auto-generated `ScrollArea` id (egui
+    // 0.36's `Modal`/`Frame::show` nest content in an auto-id'd child `Ui`,
+    // not a fixed one derivable from `Id::new("settings_dialog")`) or a
+    // production-code seam (e.g. a `vertical_scroll_offset` call, or
+    // extracting the folder/file text computation into a pure, egui-free
+    // function) - both out of a tester's "tests only" remit. See this task's
+    // report for the resulting coverage gap and suggested follow-up.
 }

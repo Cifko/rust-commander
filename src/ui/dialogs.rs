@@ -33,6 +33,7 @@ use eframe::egui;
 
 use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
 use crate::ops::OpKind;
+use crate::settings::SettingsLocation;
 use crate::theme::OsTheme;
 use crate::ui::palette::Palette;
 use crate::ui::settings_view;
@@ -70,13 +71,17 @@ pub enum DialogOutcome {
 /// "for `System`, the rows show the colours of the built-in it currently
 /// shows" needs `state.os_theme`, resolved once per frame by
 /// `apply_frame_theme` before this runs, DESIGN.md section 5.2 "Colours
-/// (F9)") - every other dialog ignores it.
+/// (F9)") - every other dialog ignores it. `settings_location` (T31) is also
+/// only used by `Dialog::Settings` (F6.9's disabled `Settings file` section,
+/// F6.12's live `File:` line); `ui/mod.rs` passes
+/// `state.settings_location.as_ref()`.
 pub fn show(
     ctx: &egui::Context,
     dialog: &mut Dialog,
     active_path: &std::path::Path,
     just_opened: bool,
     os_theme: OsTheme,
+    settings_location: Option<&SettingsLocation>,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     match dialog {
@@ -115,7 +120,14 @@ pub fn show(
         // `panel_view`/`dialogs`/`ops_strip` as one of the callers `Palette`
         // is built for each frame, so its error line uses `palette.error_text`
         // (F9.1) the same as every other dialog's, not a literal colour.
-        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened, os_theme, palette),
+        Dialog::Settings(draft) => settings_view::show(
+            ctx,
+            draft,
+            just_opened,
+            os_theme,
+            settings_location,
+            palette,
+        ),
     }
 }
 
@@ -604,6 +616,7 @@ mod theme_wiring_tests {
                 std::path::Path::new(r"C:\"),
                 true,
                 OsTheme::Unknown,
+                None,
                 palette,
             );
         });
@@ -616,6 +629,7 @@ mod theme_wiring_tests {
                 std::path::Path::new(r"C:\"),
                 true,
                 OsTheme::Unknown,
+                None,
                 palette,
             );
         });
