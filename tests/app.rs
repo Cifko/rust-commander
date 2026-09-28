@@ -3350,6 +3350,292 @@ fn confirm_settings_with_a_clashing_theme_name_keeps_dialog_open_and_saves_nothi
     );
 }
 
+// ---- T30 (F9): Theme section UI-driven behaviour (New/Delete, F9.4/F9.7) --
+
+/// F9.6: OK with two custom themes sharing a name (a duplicate, case-
+/// differing name typed into the second one's name field) keeps the dialog
+/// open with the F9.6 "already exists" message and saves nothing.
+#[test]
+fn confirm_settings_with_a_duplicate_custom_theme_name_keeps_dialog_open_and_saves_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Other".to_string(),
+        colors: ThemeColors::default(),
+    });
+    let before = state.settings.clone();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        // The second theme's name field is typed to clash (case-
+        // insensitively, F9.6) with the first one's.
+        draft.settings.theme.custom[1].name = "mine".to_string();
+        draft.selected = ThemeSel::Custom(1);
+    }
+    state.confirm_dialog();
+
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            draft.error.as_deref(),
+            // `validate_names` reports the first clash it finds in
+            // `self.custom`'s order - the first ("Mine") theme's own
+            // (trimmed) name, not the second ("mine") one that was actually
+            // just typed.
+            Some("A theme named \"Mine\" already exists"),
+            "F9.6: the dialog's error line gets the message"
+        ),
+        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+    }
+    assert_eq!(
+        state.settings, before,
+        "F9.6: nothing is saved on a validation error"
+    );
+    assert!(
+        !loc.file().exists(),
+        "F9.6: OK must not write the settings file on a validation error"
+    );
+}
+
+/// F9.6: OK with a custom theme's name field left empty (or whitespace-only,
+/// which trims to empty) keeps the dialog open with the "cannot be empty"
+/// message and saves nothing.
+#[test]
+fn confirm_settings_with_an_empty_custom_theme_name_keeps_dialog_open_and_saves_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    let before = state.settings.clone();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.theme.custom[0].name = "   ".to_string();
+        draft.selected = ThemeSel::Custom(0);
+    }
+    state.confirm_dialog();
+
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            draft.error.as_deref(),
+            Some("Theme name cannot be empty"),
+            "F9.6: the dialog's error line gets the message"
+        ),
+        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+    }
+    assert_eq!(
+        state.settings, before,
+        "F9.6: nothing is saved on a validation error"
+    );
+    assert!(
+        !loc.file().exists(),
+        "F9.6: OK must not write the settings file on a validation error"
+    );
+}
+
+/// F9.6: OK with a custom theme renamed to exactly `System` (the built-in
+/// name, not just a case-differing clash) keeps the dialog open with the
+/// F9.6 message and saves nothing.
+#[test]
+fn confirm_settings_with_a_custom_theme_named_system_keeps_dialog_open_and_saves_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    let before = state.settings.clone();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.theme.custom[0].name = "System".to_string();
+        draft.selected = ThemeSel::Custom(0);
+    }
+    state.confirm_dialog();
+
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            draft.error.as_deref(),
+            Some("A theme named \"System\" already exists"),
+            "F9.6: the dialog's error line gets the message"
+        ),
+        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+    }
+    assert_eq!(
+        state.settings, before,
+        "F9.6: nothing is saved on a validation error"
+    );
+    assert!(
+        !loc.file().exists(),
+        "F9.6: OK must not write the settings file on a validation error"
+    );
+}
+
+/// OK with `draft.selected` set to a custom theme saves `theme.active` as
+/// that theme's own name (not `"System"`) and writes it to the tempfile
+/// settings location.
+#[test]
+fn confirm_settings_with_a_custom_theme_selected_saves_its_name_as_active() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.selected = ThemeSel::Custom(0);
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert_eq!(state.settings.theme.active, "Mine");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "Mine"),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F9.7: `Delete` of the selected custom theme (simulated the same way
+/// `settings_view`'s Delete button calls it: `ThemeSettings::delete` on
+/// `draft.selected`, with `draft.selected` following its return value) moves
+/// the selection to `System`; OK then saves `active = "System"`, not the
+/// deleted theme's name.
+#[test]
+fn confirm_settings_delete_of_selected_custom_theme_moves_selection_to_system_and_saves_it() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    state.settings.theme.active = "Mine".to_string();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        assert_eq!(
+            draft.selected,
+            ThemeSel::Custom(0),
+            "sanity: Settings opens with the active custom theme selected"
+        );
+        draft.selected = draft.settings.theme.delete(draft.selected);
+        assert_eq!(
+            draft.selected,
+            ThemeSel::System,
+            "F9.7: Delete moves the selection to System"
+        );
+        assert!(
+            draft.settings.theme.custom.is_empty(),
+            "F9.7: Delete actually removes the custom theme from the draft"
+        );
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert_eq!(state.settings.theme.active, "System");
+    assert!(
+        state.settings.theme.custom.is_empty(),
+        "the deleted theme must not come back"
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.theme.active, "System");
+            assert!(saved.theme.custom.is_empty());
+        }
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F9.4: `New` (simulated the same way `settings_view`'s New button calls
+/// it: `ThemeSettings::duplicate` on `draft.selected`, given `state.os_theme`,
+/// with `draft.selected` following its return value) with `System` selected
+/// and `os_theme = Dark` creates a custom theme named `"Dark copy"` holding
+/// the `DARK` values, and selects it.
+#[test]
+fn confirm_settings_new_with_system_selected_and_os_dark_creates_and_selects_dark_copy() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.os_theme = OsTheme::Dark;
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        assert_eq!(
+            draft.selected,
+            ThemeSel::System,
+            "sanity: a fresh state's active theme is System"
+        );
+        draft.selected = draft
+            .settings
+            .theme
+            .duplicate(draft.selected, state.os_theme);
+    }
+
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => {
+            assert_eq!(draft.selected, ThemeSel::Custom(0));
+            assert_eq!(draft.settings.theme.custom[0].name, "Dark copy");
+            assert_eq!(
+                draft.settings.theme.custom[0].colors,
+                commander::theme::DARK
+            );
+        }
+        other => panic!("expected Dialog::Settings, got {other:?}"),
+    }
+}
+
+/// F6.3: Cancel after New/Delete/an edit through the draft leaves
+/// `AppState::settings` completely unchanged - the draft (and whatever
+/// `New`/`Delete`/the name field/colour buttons did to it) is simply
+/// dropped, never applied.
+#[test]
+fn cancel_settings_after_new_edit_and_delete_leaves_settings_unchanged() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    let before = state.settings.clone();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        // New: duplicates the active (System) theme.
+        draft.selected = draft
+            .settings
+            .theme
+            .duplicate(draft.selected, state.os_theme);
+        // Edit: renames the new custom theme and tweaks a colour.
+        if let ThemeSel::Custom(idx) = draft.selected {
+            draft.settings.theme.custom[idx].name = "Edited".to_string();
+            draft.settings.theme.custom[idx].colors.background =
+                commander::theme::Rgb::new(1, 2, 3);
+        }
+        // Delete: removes the pre-existing "Mine" custom theme.
+        draft.selected = draft.settings.theme.delete(ThemeSel::Custom(0));
+    }
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: Cancel closed the dialog");
+    assert_eq!(
+        state.settings, before,
+        "F6.3: Cancel must leave AppState::settings completely unchanged"
+    );
+}
+
 // ---- T24 (F7): Select* / shift-sweep integration ----
 
 /// Builds an `AppState` whose active (left) panel matches DESIGN.md F7.5's

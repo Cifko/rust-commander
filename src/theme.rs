@@ -320,7 +320,7 @@ impl ThemeSettings {
             ThemeSel::System => Self::os_builtin(os),
             other => other,
         };
-        let base_name = self.name(base_sel).to_string();
+        let base_name = self.name(base_sel).trim().to_string();
         let colors = self.colors(base_sel, os);
 
         let mut candidate = format!("{base_name} copy");

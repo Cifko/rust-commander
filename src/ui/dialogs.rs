@@ -33,6 +33,7 @@ use eframe::egui;
 
 use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
 use crate::ops::OpKind;
+use crate::theme::OsTheme;
 use crate::ui::palette::Palette;
 use crate::ui::settings_view;
 
@@ -64,11 +65,18 @@ pub enum DialogOutcome {
 /// (F2.1/F3.1); on every later frame while the same dialog stays open, the
 /// field is left alone so the user can freely move the cursor/selection
 /// inside it.
+///
+/// `os_theme` is only used by `Dialog::Settings` (T30's Theme section: F9.5's
+/// "for `System`, the rows show the colours of the built-in it currently
+/// shows" needs `state.os_theme`, resolved once per frame by
+/// `apply_frame_theme` before this runs, DESIGN.md section 5.2 "Colours
+/// (F9)") - every other dialog ignores it.
 pub fn show(
     ctx: &egui::Context,
     dialog: &mut Dialog,
     active_path: &std::path::Path,
     just_opened: bool,
+    os_theme: OsTheme,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     match dialog {
@@ -96,18 +104,18 @@ pub fn show(
             palette,
         ),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
-        // F6.2's real rendering (quick-search radios, an empty Theme
-        // placeholder for T30, the error line, OK/Cancel) lives in
-        // `settings_view` rather than inline here, the same way panel
-        // rendering lives in `panel_view` rather than in `ui/mod.rs` - both
-        // are big enough, and `settings_view` will keep growing (T28-T31),
-        // to warrant their own module. Deref-coerces `draft` (a `&mut
+        // F6.2's real rendering (quick-search radios, the F9.3-F9.7 Theme
+        // section, the error line, OK/Cancel) lives in `settings_view`
+        // rather than inline here, the same way panel rendering lives in
+        // `panel_view` rather than in `ui/mod.rs` - both are big enough, and
+        // `settings_view` will keep growing (T31), to warrant their own
+        // module. Deref-coerces `draft` (a `&mut
         // Box<SettingsDraft>` here) to `&mut SettingsDraft`. DESIGN.md
         // section 5.2 "Colours (F9)" names `settings_view` alongside
         // `panel_view`/`dialogs`/`ops_strip` as one of the callers `Palette`
         // is built for each frame, so its error line uses `palette.error_text`
         // (F9.1) the same as every other dialog's, not a literal colour.
-        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened, palette),
+        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened, os_theme, palette),
     }
 }
 
@@ -590,12 +598,26 @@ mod theme_wiring_tests {
     fn render_dialog_twice(dialog: &mut Dialog, palette: &Palette) -> egui::FullOutput {
         let ctx = egui::Context::default();
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+            let _ = show(
+                &ctx,
+                dialog,
+                std::path::Path::new(r"C:\"),
+                true,
+                OsTheme::Unknown,
+                palette,
+            );
         });
         warm_up.textures_delta.clear();
 
         let mut output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+            let _ = show(
+                &ctx,
+                dialog,
+                std::path::Path::new(r"C:\"),
+                true,
+                OsTheme::Unknown,
+                palette,
+            );
         });
         output.textures_delta.clear();
         output

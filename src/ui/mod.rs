@@ -275,10 +275,10 @@ impl eframe::App for CommanderApp {
         let just_opened = self.state.dialog.is_some() && !self.dialog_was_open;
         close_stray_popups_on_dialog_open(&ctx, just_opened);
         let active_path = self.state.active_panel().path.clone();
-        let dialog_outcome =
-            self.state.dialog.as_mut().and_then(|dialog| {
-                dialogs::show(&ctx, dialog, &active_path, just_opened, &palette)
-            });
+        let os_theme = self.state.os_theme;
+        let dialog_outcome = self.state.dialog.as_mut().and_then(|dialog| {
+            dialogs::show(&ctx, dialog, &active_path, just_opened, os_theme, &palette)
+        });
         match dialog_outcome {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
             Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
@@ -881,7 +881,14 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    true,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -893,7 +900,14 @@ mod dialog_focus_tests {
         // so the dialog is actually enabled/visible for the first time.
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    false,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -966,13 +980,27 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    true,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    false,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -1046,7 +1074,14 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    true,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -1089,13 +1124,27 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    true,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    &active_path,
+                    false,
+                    state.os_theme,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -1255,6 +1304,7 @@ mod settings_shortcut_tests {
                     dialog,
                     std::path::Path::new(""),
                     true,
+                    state.os_theme,
                     &test_palette(),
                 );
             }
@@ -1403,6 +1453,7 @@ mod settings_shortcut_tests {
                     dialog,
                     std::path::Path::new(""),
                     just_opened,
+                    state.os_theme,
                     &test_palette(),
                 );
             }

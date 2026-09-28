@@ -1,31 +1,38 @@
 //! Renders `Dialog::Settings` (F6.2): a modal titled `Settings` with, in
-//! order, a `Quick search` section (F8.12's radio buttons, this task), an
-//! empty `Theme` section placeholder (T30 fills it in), an error line
-//! (hidden when empty) and OK/Cancel. The `Settings file` section (F6.12)
-//! is added by T31. Everything above the error line/buttons sits inside an
-//! `egui::ScrollArea` so OK/Cancel stay reachable even once T30's theme
-//! editor makes the dialog taller than the window (F6.2: "When the dialog
-//! is taller than the window, its content scrolls and the OK/Cancel buttons
-//! stay visible").
+//! order, a `Quick search` section (F8.12's radio buttons, T23), the F9.3-F9.7
+//! `Theme` section (this task, T30), an error line (hidden when empty) and
+//! OK/Cancel. The `Settings file` section (F6.12) is added by T31. Everything
+//! above the error line/buttons sits inside an `egui::ScrollArea` so OK/Cancel
+//! stay reachable even once the theme editor makes the dialog taller than the
+//! window (F6.2: "When the dialog is taller than the window, its content
+//! scrolls and the OK/Cancel buttons stay visible").
 //!
 //! Like `ui/dialogs.rs`'s other `show_*` functions, this mutates the live
 //! `SettingsDraft` in place (F6.3: "edits a draft copy") - the radio buttons
 //! bind straight to `draft.settings.quick_search.mode`, live, as egui's own
-//! `radio_value` already does - and reports OK/Cancel back as a
-//! `DialogOutcome` rather than applying anything itself.
-//! `AppState::confirm_dialog`'s Settings OK sequence (`src/app.rs`, T22) is
-//! still the only place that copies the draft into `AppState::settings` and
-//! saves it; this module never touches `AppState` at all.
+//! `radio_value` already does, and the Theme section's combo/name field/
+//! colour buttons bind straight to `draft.settings.theme`/`draft.selected`
+//! the same way (F9.3's live preview: `AppState::current_theme` reads
+//! `draft.selected` back every frame while this dialog is open, so a change
+//! here is visible on the very same frame it's made, with no separate
+//! "apply" step) - and reports OK/Cancel back as a `DialogOutcome` rather
+//! than applying anything itself. `AppState::confirm_dialog`'s Settings OK
+//! sequence (`src/app.rs`, T22/T28) is still the only place that copies the
+//! draft into `AppState::settings` and saves it; this module never touches
+//! `AppState` at all.
 //!
 //! F6.4's exception (Enter/Esc going to egui instead of OK/Cancel while a
 //! popup inside this dialog is open) is decided in `ui/mod.rs::handle_keyboard`,
-//! not here - there's no popup-producing widget in this dialog until T30's
-//! theme combo/colour pickers, so nothing here needs to know about it yet.
+//! not here - it already covers *any* open popup generically
+//! (`egui::Popup::is_any_open`), so the theme combo and each role's
+//! `color_edit_button_srgb` popup (both added by this task) need no changes
+//! there.
 
 use eframe::egui;
 
 use crate::app::SettingsDraft;
 use crate::settings::MatchMode;
+use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
 use crate::ui::palette::Palette;
 
@@ -40,6 +47,7 @@ pub fn show(
     ctx: &egui::Context,
     draft: &mut SettingsDraft,
     _just_opened: bool,
+    os_theme: OsTheme,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     let mut outcome = None;
@@ -74,10 +82,7 @@ pub fn show(
                 });
 
                 ui.add_space(8.0);
-                // F9.3-F9.7's theme combo, New/Delete, name field and 14
-                // colour rows all land here in T30. F6.2 only asks for an
-                // empty section placeholder until then.
-                ui.strong("Theme");
+                show_theme_section(ui, draft, os_theme, palette);
             });
 
         // F6.2: "an error line (hidden when empty)". Drawn outside the
@@ -102,6 +107,169 @@ pub fn show(
     outcome
 }
 
+/// F9.3-F9.7: the `Theme` section - a combo box (`System`, `Light`, `Dark`,
+/// then the custom themes in creation order, F9.3), `New`/`Delete` buttons,
+/// a name field and the 14 role rows.
+///
+/// `New` and `Delete` change `draft.settings.theme` through
+/// `ThemeSettings::duplicate`/`delete` and follow their returned selection
+/// into `draft.selected` (F9.4/F9.7) - the exact same methods and rule
+/// `AppState::confirm_dialog`'s OK sequence already trusts to keep
+/// `draft.selected` valid for `draft.settings.theme` (`app.rs`, T28).
+/// `duplicate` is given `os_theme` so `New` on `System` duplicates the
+/// built-in it currently shows (F9.4's "With Windows in dark mode, New on
+/// `System` gives `Dark copy` with the `Dark` values").
+///
+/// For `System`, `Light` and `Dark` (i.e. `draft.selected` is anything but
+/// `ThemeSel::Custom`), the name field, every colour button and `Delete` are
+/// disabled and the F9.5 hint is shown; the rows display - but can't edit -
+/// `draft.settings.theme.colors(draft.selected, os_theme)`, which for
+/// `System` is exactly F9.5's "the rows show the colours of the built-in it
+/// currently shows" (`ThemeSettings::colors`'s own `System` case resolves
+/// through `os_builtin(os)`, DESIGN.md section 5.1).
+fn show_theme_section(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    os_theme: OsTheme,
+    palette: &Palette,
+) {
+    ui.strong("Theme");
+
+    ui.horizontal(|ui| {
+        ui.label("Theme:");
+        let selected_text = draft.settings.theme.name(draft.selected).to_string();
+        egui::ComboBox::from_id_salt("settings_theme_combo")
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        matches!(draft.selected, ThemeSel::System),
+                        SYSTEM_THEME_NAME,
+                    )
+                    .clicked()
+                {
+                    draft.selected = ThemeSel::System;
+                }
+                for (idx, (name, _)) in BUILTIN_THEMES.iter().enumerate() {
+                    let is_selected = matches!(draft.selected, ThemeSel::Builtin(i) if i == idx);
+                    if ui.selectable_label(is_selected, *name).clicked() {
+                        draft.selected = ThemeSel::Builtin(idx);
+                    }
+                }
+                for idx in 0..draft.settings.theme.custom.len() {
+                    let is_selected = matches!(draft.selected, ThemeSel::Custom(i) if i == idx);
+                    let name = draft.settings.theme.custom[idx].name.clone();
+                    if ui.selectable_label(is_selected, name).clicked() {
+                        draft.selected = ThemeSel::Custom(idx);
+                    }
+                }
+            });
+
+        // F9.4: `New` always succeeds (there's no invalid starting
+        // selection), so its click is unconditional, unlike `Delete` below.
+        if ui.button("New").clicked() {
+            draft.selected = draft.settings.theme.duplicate(draft.selected, os_theme);
+        }
+
+        // F9.7: disabled for `System`/`Light`/`Dark` - only a custom theme
+        // can be deleted.
+        let can_delete = matches!(draft.selected, ThemeSel::Custom(_));
+        if ui
+            .add_enabled(can_delete, egui::Button::new("Delete"))
+            .clicked()
+        {
+            draft.selected = draft.settings.theme.delete(draft.selected);
+        }
+    });
+
+    let editable = matches!(draft.selected, ThemeSel::Custom(_));
+
+    ui.horizontal(|ui| {
+        ui.label("Name:");
+        match draft.selected {
+            ThemeSel::Custom(idx) => {
+                ui.text_edit_singleline(&mut draft.settings.theme.custom[idx].name);
+            }
+            _ => {
+                // F9.5: the name field is shown but disabled for a built-in
+                // theme, displaying its own (uneditable) name.
+                let mut name = draft.settings.theme.name(draft.selected).to_string();
+                ui.add_enabled(false, egui::TextEdit::singleline(&mut name));
+            }
+        }
+    });
+
+    if !editable {
+        // F9.5: "Built-in themes are read-only - use New to customize."
+        ui.colored_label(
+            palette.muted_text,
+            "Built-in themes are read-only - use New to customize.",
+        );
+    }
+
+    match draft.selected {
+        ThemeSel::Custom(idx) => {
+            theme_rows(ui, &mut draft.settings.theme.custom[idx].colors, true);
+        }
+        other => {
+            let mut colors = draft.settings.theme.colors(other, os_theme);
+            theme_rows(ui, &mut colors, false);
+        }
+    }
+}
+
+/// F9.5's 14 role rows, in the F9 role-table order (matching `ThemeColors`'s
+/// own field order): role label, `color_edit_button_srgb` and the `#RRGGBB`
+/// hex value. `editable: false` (a built-in theme, `colors` a throwaway local
+/// copy - see `show_theme_section`) disables the colour button via
+/// `add_enabled_ui`, so egui renders it greyed out and inert regardless of
+/// mouse input; `editable: true` (a custom theme's own `colors`, borrowed
+/// straight from the draft) writes any change straight back into `colors`,
+/// which is what gives F9.3's live preview - `AppState::current_theme`
+/// re-reads `draft.settings.theme` every frame, so there is no separate
+/// "apply" step.
+fn theme_rows(ui: &mut egui::Ui, colors: &mut ThemeColors, editable: bool) {
+    macro_rules! row {
+        ($label:literal, $field:ident) => {
+            theme_role_row(ui, $label, &mut colors.$field, editable);
+        };
+    }
+    row!("Background", background);
+    row!("Text", text);
+    row!("Muted text", muted_text);
+    row!("Active header", active_header);
+    row!("List background", list_background);
+    row!("List stripe", list_stripe);
+    row!("Cursor background", cursor_background);
+    row!("Cursor text", cursor_text);
+    row!("Marked text", marked_text);
+    row!("Accent", accent);
+    row!("Widget background", widget_background);
+    row!("Dialog background", dialog_background);
+    row!("Border", border);
+    row!("Error text", error_text);
+}
+
+/// One role row: `label`, an opaque RGB colour button
+/// (`egui::Ui::color_edit_button_srgb`, F9.5) and the resulting `#RRGGBB`
+/// hex text. Disabled (via `add_enabled_ui`) when `editable` is false, so a
+/// built-in theme's rows can be shown without letting the user change them;
+/// a change while `editable` is true is written straight back into `*color`.
+fn theme_role_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb, editable: bool) {
+    ui.horizontal(|ui| {
+        ui.add_sized([140.0, 0.0], egui::Label::new(label));
+        let mut rgb = [color.r, color.g, color.b];
+        let changed = ui
+            .add_enabled_ui(editable, |ui| ui.color_edit_button_srgb(&mut rgb))
+            .inner
+            .changed();
+        if changed && editable {
+            *color = Rgb::new(rgb[0], rgb[1], rgb[2]);
+        }
+        ui.monospace(color.to_hex());
+    });
+}
+
 /// T29/F9.1: `settings_view` is the exact module the post-T29-review
 /// fix-up round found wired to no `&Palette` parameter at all (so its error
 /// line - `draft.error`, F6.9's location-move-failure text among others -
@@ -117,7 +285,7 @@ pub fn show(
 mod theme_wiring_tests {
     use super::*;
     use crate::settings::Settings;
-    use crate::theme::{ThemeSel, DARK, LIGHT};
+    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT};
     use crate::ui::palette::Palette;
 
     fn windowed_input() -> egui::RawInput {
@@ -160,12 +328,12 @@ mod theme_wiring_tests {
             // doc comment) - nothing meaningful is painted to inspect a
             // colour from until the second, now-visible pass.
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, &palette);
+                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
             });
             warm_up.textures_delta.clear();
 
             let mut output = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, &palette);
+                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
             });
             output.textures_delta.clear();
 
@@ -192,7 +360,7 @@ mod theme_wiring_tests {
             error: None,
         };
         let mut output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut draft, true, &palette);
+            let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, &palette);
         });
         let has_error_colored_text = output.shapes.iter().any(|clipped| match &clipped.shape {
             egui::Shape::Text(text_shape) => text_shape
@@ -208,6 +376,113 @@ mod theme_wiring_tests {
         assert!(
             !has_error_colored_text,
             "no text should be painted in palette.error_text while draft.error is None"
+        );
+    }
+
+    /// F9.5: "For `System`, the rows show the colours of the built-in it
+    /// currently shows." Renders the Theme section with `draft.selected ==
+    /// ThemeSel::System` under both `OsTheme::Light` and `OsTheme::Dark`,
+    /// and checks that the `Background` row's hex text (painted by
+    /// `theme_role_row`'s `ui.monospace(color.to_hex())`) is the matching
+    /// built-in's own value, not the other one's - a regression that lost
+    /// the `os_theme` wiring into `show_theme_section` (e.g. always showing
+    /// `LIGHT`, or not reacting to `os_theme` at all) would be caught here,
+    /// even though it can't be caught by a real OS switch in an automated
+    /// test.
+    #[test]
+    fn theme_section_for_system_selection_shows_the_os_resolved_background_hex() {
+        let palette = Palette::from(&LIGHT);
+        for (os, expected, other) in [
+            (
+                OsTheme::Light,
+                LIGHT.background.to_hex(),
+                DARK.background.to_hex(),
+            ),
+            (
+                OsTheme::Dark,
+                DARK.background.to_hex(),
+                LIGHT.background.to_hex(),
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut draft = SettingsDraft {
+                settings: Settings::default(),
+                selected: ThemeSel::System,
+                error: None,
+            };
+            let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = show(&ctx, &mut draft, true, os, &palette);
+            });
+            warm_up.textures_delta.clear();
+
+            let mut output = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = show(&ctx, &mut draft, true, os, &palette);
+            });
+            output.textures_delta.clear();
+
+            assert!(
+                painted_text_color(&output.shapes, &expected).is_some(),
+                "System's Background row should show {expected} for {os:?}"
+            );
+            assert!(
+                painted_text_color(&output.shapes, &other).is_none(),
+                "System's Background row should not show {other} (the other \
+                 built-in's value) for {os:?}"
+            );
+        }
+    }
+
+    /// F9.5: the read-only hint ("Built-in themes are read-only - use New to
+    /// customize.") is shown for a built-in selection and not for a custom
+    /// one - the exact condition `show_theme_section` uses to disable the
+    /// name field and colour buttons too, so this doubles as a check that
+    /// `editable`/the hint agree with `draft.selected`.
+    #[test]
+    fn theme_section_shows_the_readonly_hint_only_for_a_builtin_selection() {
+        let hint = "Built-in themes are read-only - use New to customize.";
+        let palette = Palette::from(&LIGHT);
+
+        let ctx = egui::Context::default();
+        let mut builtin_draft = SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::Builtin(0), // "Light"
+            error: None,
+        };
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut builtin_draft, true, OsTheme::Unknown, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut builtin_output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut builtin_draft, true, OsTheme::Unknown, &palette);
+        });
+        builtin_output.textures_delta.clear();
+        assert!(
+            painted_text_color(&builtin_output.shapes, hint).is_some(),
+            "the read-only hint should be shown while a built-in theme is selected"
+        );
+
+        let ctx = egui::Context::default();
+        let mut custom_settings = Settings::default();
+        custom_settings.theme.custom.push(CustomTheme {
+            name: "Mine".to_string(),
+            colors: ThemeColors::default(),
+        });
+        let mut custom_draft = SettingsDraft {
+            settings: custom_settings,
+            selected: ThemeSel::Custom(0),
+            error: None,
+        };
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut custom_draft, true, OsTheme::Unknown, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut custom_output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut custom_draft, true, OsTheme::Unknown, &palette);
+        });
+        custom_output.textures_delta.clear();
+        assert!(
+            painted_text_color(&custom_output.shapes, hint).is_none(),
+            "the read-only hint should not be shown while a custom theme is selected"
         );
     }
 }

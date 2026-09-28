@@ -149,6 +149,24 @@ fn duplicate_system_in_dark_mode_gives_dark_copy_with_the_dark_values() {
 }
 
 #[test]
+fn duplicate_of_a_custom_theme_with_untrimmed_whitespace_in_its_name_trims_the_base_name() {
+    let mut settings = ThemeSettings::default();
+    settings.custom.push(CustomTheme {
+        name: "  Mine  ".to_string(),
+        colors: DARK,
+    });
+
+    let sel = settings.duplicate(ThemeSel::Custom(0), OsTheme::Unknown);
+
+    assert_eq!(
+        settings.name(sel),
+        "Mine copy",
+        "the base name must be trimmed before \" copy\" is appended, \
+         not \"Mine   copy\" (untrimmed name with trailing spaces)"
+    );
+}
+
+#[test]
 fn duplicate_returns_the_new_themes_selection() {
     let mut settings = ThemeSettings::default();
     let sel = settings.duplicate(ThemeSel::Builtin(0), OsTheme::Unknown);
