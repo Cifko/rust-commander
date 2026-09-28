@@ -192,6 +192,14 @@ impl eframe::App for CommanderApp {
                     ui.visuals().widgets.noninteractive.bg_stroke,
                 );
 
+                // F8.3/F8.13: the quick search always belongs to the active
+                // panel, so only that side's `show` call gets `Some`.
+                let mode = self.state.settings.quick_search.mode;
+                let (left_search, right_search) = if left_active {
+                    (self.state.search.as_ref(), None)
+                } else {
+                    (None, self.state.search.as_ref())
+                };
                 ui.columns(2, |columns| {
                     let left_out = panel_view::show(
                         &mut columns[0],
@@ -199,6 +207,8 @@ impl eframe::App for CommanderApp {
                         Side::Left,
                         left_active,
                         left_scroll,
+                        left_search,
+                        mode,
                     );
                     let right_out = panel_view::show(
                         &mut columns[1],
@@ -206,6 +216,8 @@ impl eframe::App for CommanderApp {
                         Side::Right,
                         right_active,
                         right_scroll,
+                        right_search,
+                        mode,
                     );
                     (left_out, right_out)
                 })
@@ -296,6 +308,31 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// which modifier combinations mean something (Modifiers::NONE for the
 /// pre-T23 scheme, Ctrl-only for Comma) and which don't (`None`, left for
 /// egui/a dialog).
+///
+/// T27 adds F8's Alt-arming/text-routing on top, per DESIGN.md section 5.2's
+/// "Keyboard (F6-F8)" step 2/3: while `state.search` is open, a key press
+/// first tries `keys::map_search_key` (Esc/Backspace/Up/Down), then - if
+/// that gives nothing - a plain Space is consumed and silently dropped
+/// (F8.2: its own `Text(" ")` event does the actual typing, so this only
+/// stops Space from falling through to `map_key`'s `ToggleMark`), then
+/// falls through to the ordinary `map_key` step (F8.10/F8.11: Enter, Tab,
+/// Insert, ... all close the search first via `AppState::dispatch`'s own
+/// dispatch-order rule, then run their normal command). While the search is
+/// closed, a key pressed with Alt held and Ctrl not held is instead
+/// "armed" (except Space, which is never armed - see below), remembered
+/// locally, for this call only, and its event consumed with nothing
+/// dispatched yet - `Event::Text` events are otherwise left
+/// alone by every branch below, *except* while the search is open or a key
+/// is armed, in which case each of their non-control `char`s becomes a
+/// `Command::QuickSearchType`, clearing the armed key. If a key is still
+/// armed once every event has been walked (no accompanying text event
+/// arrived this frame - some platforms send none for an Alt combination at
+/// all), `keys::alt_fallback_char` supplies a fallback character for plain
+/// letter/digit keys; every other armed key (arrows, F-keys, Enter, Tab,
+/// Alt+F4, ...) simply starts nothing, leaving its normal meaning (e.g.
+/// Alt+F4 still closes the window, handled entirely outside egui's own
+/// input queue - consuming its `Event::Key` here does not stop the OS/
+/// winit's own window-close handling) intact.
 fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if state.dialog.is_none() {
         // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
@@ -307,24 +344,80 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             state.end_shift_sweep();
         }
 
-        let commands: Vec<Command> = ctx.input_mut(|input| {
-            let mut commands = Vec::new();
-            input.events.retain(|event| {
-                let Some((key, modifiers)) = pressed_key(event) else {
-                    return true;
-                };
-                match keys::map_key(key, modifiers) {
-                    Some(cmd) => {
-                        commands.push(cmd);
+        // The Alt+letter/digit key currently "armed" (F8.1), local to this
+        // one call: a key press with Alt held and Ctrl not held while the
+        // search is closed sets this instead of dispatching anything yet; an
+        // `Event::Text` later in the same frame's event list (the ordinary
+        // case) clears it again once it has supplied the actual typed
+        // character. Nothing carries this across frames - if no text event
+        // ever arrives for an armed key, the post-loop fallback below runs
+        // once, on this same call.
+        let mut armed: Option<egui::Key> = None;
+
+        ctx.input_mut(|input| {
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let key = *key;
+                    let modifiers = *modifiers;
+                    if state.search.is_some() {
+                        if let Some(cmd) = keys::map_search_key(key, modifiers) {
+                            state.dispatch(cmd);
+                            false
+                        } else if key == egui::Key::Space {
+                            // F8.2: Space is swallowed here so it never
+                            // falls through to `map_key`'s `ToggleMark` -
+                            // its own `Event::Text(" ")` (handled below)
+                            // does the actual typing.
+                            false
+                        } else if let Some(cmd) = keys::map_key(key, modifiers) {
+                            state.dispatch(cmd);
+                            false
+                        } else {
+                            true
+                        }
+                    } else if modifiers.alt && !modifiers.ctrl && key != egui::Key::Space {
+                        // Alt+Space is deliberately excluded from arming a
+                        // quick search: Windows treats it as the window's
+                        // system-menu shortcut regardless of what this app
+                        // consumes at the egui level (the same
+                        // can't-be-overridden-without-unsafe-Win32-hooking
+                        // situation as Alt+F4). Arming it anyway would
+                        // make the app ALSO open a quick search with a
+                        // literal space as the query - which can never
+                        // match a real file name - stacking a confusing
+                        // "(no match)" search line on top of the native
+                        // system menu. Leaving the event (and its Event::
+                        // Text(" "), via the guard below) unconsumed lets
+                        // Windows/winit handle Alt+Space purely natively.
+                        armed = Some(key);
                         false
+                    } else if let Some(cmd) = keys::map_key(key, modifiers) {
+                        state.dispatch(cmd);
+                        false
+                    } else {
+                        true
                     }
-                    None => true,
                 }
+                egui::Event::Text(text) if state.search.is_some() || armed.is_some() => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        state.dispatch(Command::QuickSearchType(c));
+                    }
+                    armed = None;
+                    false
+                }
+                _ => true,
             });
-            commands
         });
-        for cmd in commands {
-            state.dispatch(cmd);
+
+        if let Some(key) = armed {
+            if let Some(c) = keys::alt_fallback_char(key) {
+                state.dispatch(Command::QuickSearchType(c));
+            }
         }
 
         // `egui::Context::begin_pass` reads this frame's raw key events to
@@ -432,20 +525,6 @@ mod close_stray_popups_on_dialog_open_tests {
             egui::Popup::is_any_open(&ctx),
             "a popup open on a frame the dialog didn't just open must be left alone"
         );
-    }
-}
-
-/// The `(key, modifiers)` of a pressed-key event, or `None` for any other
-/// event (key releases, pointer/scroll events, text input, ...).
-fn pressed_key(event: &egui::Event) -> Option<(egui::Key, egui::Modifiers)> {
-    match event {
-        egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } => Some((*key, *modifiers)),
-        _ => None,
     }
 }
 
@@ -1423,5 +1502,565 @@ mod shift_sweep_keyboard_tests {
 
         assert_eq!(state.left.cursor, 1, "cursor must not move");
         assert!(!state.left.is_marked(1));
+    }
+}
+
+/// T27 (F8): drives the real `handle_keyboard` through a headless
+/// `egui::Context`, the same way `shift_sweep_keyboard_tests`/
+/// `settings_shortcut_tests` above do, to check DESIGN.md section 5.2's
+/// "Keyboard (F6-F8)" Alt-arming/text-routing algorithm end to end - the
+/// five cases the task names.
+#[cfg(test)]
+mod quick_search_keyboard_tests {
+    use super::*;
+    use crate::app::{AppState, QuickSearch, SearchStatus};
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A left (active) panel with one file whose name starts with `c`
+    /// (rows `0:[..] 1:cats.txt`), so a query of `c` in the default Prefix
+    /// mode has a real match to move the cursor onto - just enough fixture
+    /// for these tests to exercise the real `AppState::dispatch`/
+    /// `quick_search_apply` path, not only `handle_keyboard`'s own event
+    /// bookkeeping.
+    fn search_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(left_dir.path().join("cats.txt")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, AppState::new(left, right))
+    }
+
+    /// (a) An Alt+C key event plus a `Text("č")` event opens the search
+    /// with query `č` - the real `Event::Text` character, not `c`, which
+    /// `alt_fallback_char(Key::C)` would *also* produce (it only ever maps
+    /// `A`-`Z` to their plain ASCII lowercase form), so this proves the real
+    /// text event actually took priority over the fallback rather than
+    /// merely happening to agree with it.
+    #[test]
+    fn alt_c_with_text_event_opens_search_with_c() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::ALT));
+        raw_input.events.push(egui::Event::Text("č".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state.search.expect("Alt+C should have opened the search");
+        assert_eq!(search.query, "č");
+    }
+
+    /// (b) Alt+C with no accompanying text event uses `alt_fallback_char`
+    /// instead - still ending up with query `c`, this time via the
+    /// fallback derivation from `Key::C` itself rather than an
+    /// `Event::Text`.
+    #[test]
+    fn alt_c_with_no_text_event_uses_the_fallback() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::ALT));
+        // Deliberately no `Event::Text` this frame - some platforms send
+        // none at all for an Alt-held combination.
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state
+            .search
+            .expect("Alt+C should have opened the search via the fallback");
+        assert_eq!(search.query, "c");
+    }
+
+    /// (c) Space while the search is open adds a space to the query and
+    /// does not toggle a mark on the cursor row (F8.2) - unlike a plain
+    /// Space with no search open, which `map_key` maps to
+    /// `Command::ToggleMark`. The cursor is moved onto the real file first
+    /// (not left on `..`, whose mark `PanelState::set_mark_at` always
+    /// ignores regardless - see its own doc comment - which would make the
+    /// "does not mark" half of this assertion trivially true either way).
+    #[test]
+    fn space_while_open_adds_to_query_and_does_not_mark() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+        state.left.cursor = 1; // off `..`, onto `cats.txt`
+        state.search = Some(QuickSearch {
+            query: "c".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Space, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text(" ".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state.search.expect("the search should still be open");
+        assert_eq!(search.query, "c ");
+        assert!(
+            !state.left.is_marked(1),
+            "Space must not toggle a mark while the search is open"
+        );
+    }
+
+    /// (d) Backspace with an empty query does not change directory (F8.8:
+    /// it never falls through to `GoUp`, even though the two share a
+    /// physical key).
+    #[test]
+    fn backspace_with_empty_query_does_not_go_up() {
+        let (left_dir, _right_dir, mut state) = search_state();
+        state.search = Some(QuickSearch {
+            query: String::new(),
+            status: SearchStatus::Empty,
+        });
+        let path_before = state.left.path.clone();
+        assert_eq!(path_before, left_dir.path());
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Backspace, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            state.left.path, path_before,
+            "Backspace on an empty query must never go to the parent directory"
+        );
+        assert!(
+            state.search.is_some(),
+            "the search must stay open, not fall through to GoUp/close"
+        );
+    }
+
+    /// (e) An Alt+F4 key event starts nothing: `Key::F4` has no
+    /// `alt_fallback_char`, so no search opens (F8.1's "Alt with a key that
+    /// produces no character ... starts nothing and keeps its normal
+    /// meaning"). Actually closing the window on Alt+F4 is native OS/winit
+    /// behaviour outside of `AppState`'s own command dispatch (see
+    /// `handle_keyboard`'s own doc comment) and cannot be exercised by a
+    /// headless `egui::Context` - this only checks the one thing under this
+    /// crate's control, that quick search does not start (the manual
+    /// "Alt+F4 still closes the window" check is left for the orchestrator
+    /// to run by hand, per Q26).
+    #[test]
+    fn alt_f4_starts_nothing() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::F4, egui::Modifiers::ALT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "Alt+F4 must not start a quick search"
+        );
+    }
+
+    /// (e2) An Alt+Space key event (plus its own `Text(" ")` event, matching
+    /// real egui/winit behaviour) also starts nothing: `Key::Space` is
+    /// explicitly excluded from arming (see `handle_keyboard`'s own comment
+    /// on that exclusion), so neither the key event nor the text event is
+    /// consumed here - both are left for Windows to handle as the native
+    /// system-menu shortcut (the same can't-be-overridden-without-unsafe-
+    /// Win32-hooking situation as Alt+F4 above, and likewise not exercisable
+    /// by a headless `egui::Context`; the manual "Alt+Space still opens only
+    /// the native system menu, with no quick search stacked on top" check is
+    /// left for the orchestrator to run by hand). Before this exclusion
+    /// existed, arming on Space and then reading its `Text(" ")` would have
+    /// opened a search with a literal-space query that can never match a
+    /// real file name. This also checks, from *inside* the `run_ui` closure
+    /// (egui's input queue does not survive past `run_ui` returning), that
+    /// both the `Event::Key` and the `Event::Text(" ")` are still sitting
+    /// unconsumed in `ctx.input(...).events` afterwards - proving the fix's
+    /// actual mechanism (leaving the events alone for Windows/winit), not
+    /// just its `AppState`-visible effect.
+    #[test]
+    fn alt_space_starts_nothing() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+        state.left.cursor = 1; // off `..`, onto `cats.txt` - see (c) above for
+                               // why this matters for the mark assertion
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Space, egui::Modifiers::ALT));
+        raw_input.events.push(egui::Event::Text(" ".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+
+            ctx.input(|input| {
+                assert_eq!(
+                    input.events.len(),
+                    2,
+                    "both the Alt+Space key event and its Text(\" \") event \
+                     must be left unconsumed for Windows/winit"
+                );
+                assert!(
+                    matches!(
+                        &input.events[0],
+                        egui::Event::Key {
+                            key: egui::Key::Space,
+                            modifiers,
+                            ..
+                        } if modifiers.alt
+                    ),
+                    "the Alt+Space key event must still be in the queue"
+                );
+                assert!(
+                    matches!(&input.events[1], egui::Event::Text(t) if t == " "),
+                    "the Text(\" \") event must still be in the queue"
+                );
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "Alt+Space must not start a quick search"
+        );
+        assert!(
+            !state.left.is_marked(1),
+            "Alt+Space must not toggle a mark either"
+        );
+    }
+
+    /// Q26: AltGr is reported as Ctrl+Alt on Windows. A key press with both
+    /// held while the search is closed must not arm a quick search - the
+    /// `modifiers.alt && !modifiers.ctrl` guard in `handle_keyboard` exists
+    /// precisely so typing `[`, `\` or `$` on a Slovak/Czech layout never
+    /// starts one by accident (DESIGN.md's Q26). `map_key` also has no
+    /// mapping for Ctrl+Alt+OpenBracket, so the key event is simply left
+    /// unconsumed for egui/the OS, same as any other unmapped combination.
+    #[test]
+    fn ctrl_alt_key_press_does_not_arm_a_search_altgr_simulation() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::OpenBracket,
+            egui::Modifiers::ALT | egui::Modifiers::CTRL,
+        ));
+        raw_input.events.push(egui::Event::Text("[".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "AltGr (Ctrl+Alt on Windows) must never arm/open a quick search"
+        );
+    }
+
+    /// Q26's other half: once a search *is* already open, a character typed
+    /// with AltGr held (Ctrl+Alt reported together on Windows) must still
+    /// reach the query, exactly like any other typed character (F8.2) - the
+    /// `map_search_key` "Shift or Ctrl held gives None" guard only rules out
+    /// Ctrl/Shift being mistaken for one of the four search-specific keys
+    /// (Esc/Backspace/Up/Down); it must not also swallow the accompanying
+    /// `Event::Text`, since `handle_keyboard` routes text to the query
+    /// whenever `state.search.is_some()`, regardless of modifiers.
+    #[test]
+    fn altgr_text_while_search_is_open_is_added_to_the_query() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+        state.search = Some(QuickSearch {
+            query: "c".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::OpenBracket,
+            egui::Modifiers::ALT | egui::Modifiers::CTRL,
+        ));
+        raw_input.events.push(egui::Event::Text("[".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        let search = state
+            .search
+            .expect("the search must stay open through an AltGr character");
+        assert_eq!(
+            search.query, "c[",
+            "an AltGr-typed character must still be appended to the query (F8.2, Q26)"
+        );
+    }
+
+    /// (f) Plain Space (with its own `Text(" ")` event, matching real
+    /// egui/winit behaviour) while no search is open still toggles the mark
+    /// on the cursor row (F1.12) via `map_key`'s ordinary `ToggleMark`
+    /// mapping, and does not start a search - unlike (c) above, where the
+    /// same key is instead swallowed and typed into an already-open query.
+    #[test]
+    fn plain_space_with_no_search_open_toggles_mark() {
+        let (_left_dir, _right_dir, mut state) = search_state();
+        state.left.cursor = 1; // off `..`, onto `cats.txt`
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Space, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text(" ".to_string()));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.left.is_marked(1),
+            "Space with no search open must toggle the mark on the cursor row"
+        );
+        assert!(
+            state.search.is_none(),
+            "Space with no search open must not start a quick search"
+        );
+    }
+
+    /// (g) Plain ArrowDown while a search is open is treated *only* as
+    /// `QuickSearchNext` (F8.7) - it must not also move the cursor via the
+    /// normal `CursorDown` path. Three files starting with `c` (rows
+    /// `0:[..] 1:cars.txt 2:cats.txt 3:cubs.txt`) give three matches for the
+    /// default Prefix mode's query `c`, so with the cursor starting on the
+    /// first match, a bug that ran both `QuickSearchNext` (cursor 1 -> 2)
+    /// and `CursorDown` (cursor 2 -> 3) in the same key event would land one
+    /// row past the correct next-match row - this checks the cursor ends up
+    /// on exactly row 2, not row 3.
+    #[test]
+    fn arrow_down_while_open_only_moves_to_the_next_match() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(left_dir.path().join("cars.txt")).unwrap();
+        std::fs::File::create(left_dir.path().join("cats.txt")).unwrap();
+        std::fs::File::create(left_dir.path().join("cubs.txt")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.cursor = 1; // "cars.txt", the first match
+        state.search = Some(QuickSearch {
+            query: "c".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            state.left.cursor, 2,
+            "ArrowDown must move to exactly the next match (cats.txt), not \
+             one row further, which would mean CursorDown also fired"
+        );
+    }
+
+    /// F8.10, driven through the real `handle_keyboard` routing (unlike
+    /// `tests/app.rs`'s `f8_10_enter_closes_search_and_opens_a_directory_match`,
+    /// which calls `AppState::dispatch(Command::Enter)` directly and so only
+    /// proves `AppState`'s own dispatch-order rule): a single Enter key
+    /// event, in one frame/one call to `handle_keyboard`, must (a) not be
+    /// treated as a search-specific key (`map_search_key` has no mapping for
+    /// Enter), (b) fall through to `map_key`'s ordinary `Command::Enter`
+    /// mapping and dispatch it exactly once, and (c) end up with the search
+    /// closed *and* the directory it left the cursor on opened - all within
+    /// this one call, not spread across a later frame.
+    #[test]
+    fn enter_through_handle_keyboard_closes_search_and_opens_a_directory_in_one_frame() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("cave")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.cursor = 1; // "cave", the directory the search below left the cursor on
+        state.search = Some(QuickSearch {
+            query: "c".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "Enter must close the search (F8.10), through the real \
+             handle_keyboard routing, not just AppState::dispatch called \
+             directly"
+        );
+        assert_eq!(
+            state.left.path,
+            left_dir.path().join("cave"),
+            "Enter must then open the directory the search left the cursor \
+             on, in the same call that closed the search"
+        );
+        assert_eq!(
+            state.left.cursor, 0,
+            "opening a directory resets the cursor (F1.10)"
+        );
+    }
+
+    /// The same F8.10 sequence as above, but exercising `handle_keyboard`'s
+    /// documented cross-key ordering guarantee (its own doc comment: "an
+    /// Insert then an ArrowUp pressed in the same frame are dispatched as
+    /// Insert-then-Up, not reordered") together with F8.10: within *one*
+    /// frame's event list, ArrowDown (`QuickSearchNext`, F8.7) moves the
+    /// cursor to the next match first, and only then does the Enter event
+    /// later in that same event list close the search and open the
+    /// directory ArrowDown left it on - not the row the search was on when
+    /// the frame started, and not out of order. This also rules out the
+    /// ArrowDown event leaving any stray state (the locally-scoped `armed`
+    /// key in particular, which this path never even touches since the
+    /// search stays open throughout) that could make the Enter event later
+    /// in the very same `handle_keyboard` call misbehave or dispatch twice.
+    #[test]
+    fn search_next_then_enter_in_the_same_frame_moves_first_then_closes_and_opens() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("cats")).unwrap();
+        std::fs::create_dir(left_dir.path().join("cave")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        assert_eq!(
+            state
+                .left
+                .entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["..", "cats", "cave"],
+            "sanity: alphabetical order, both entries matching query 'c'"
+        );
+        state.left.cursor = 1; // "cats", the first match
+        state.search = Some(QuickSearch {
+            query: "c".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.search.is_none(),
+            "the search must end up closed after this one frame"
+        );
+        assert_eq!(
+            state.left.path,
+            left_dir.path().join("cave"),
+            "Enter must open 'cave' - where ArrowDown (processed first, \
+             within the same frame) left the cursor - not 'cats', the row \
+             the search was on when the frame started"
+        );
+        assert_eq!(
+            state.left.cursor, 0,
+            "opening a directory resets the cursor (F1.10)"
+        );
     }
 }

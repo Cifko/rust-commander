@@ -69,6 +69,84 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     }
 }
 
+/// Maps one key press to a [`Command`] while a quick search (F8) is open, per
+/// DESIGN.md section 5.1's signature comment: Alt is ignored (F8.2's "this
+/// applies with or without Alt held" - typing can keep Alt held down the
+/// whole time, Q25), but Shift or Ctrl held maps to `None` (AltGr is reported
+/// as Ctrl+Alt on Windows, Q26 - held Ctrl here must not be mistaken for one
+/// of the four keys below). Only Escape/Backspace/ArrowDown/ArrowUp have a
+/// search-specific meaning (F8.7-F8.9); every other key (including every
+/// plain letter/digit, which `ui/mod.rs::handle_keyboard` instead reads off
+/// the accompanying `Event::Text`, F8.2) returns `None` here, so
+/// `handle_keyboard` falls through to `map_key` for it (F8.10/F8.11: Enter,
+/// Tab, Insert, Home/End, PageUp/PageDown, F5-F8, Delete, Shift+arrows and
+/// Ctrl+, all close the search first and then run their own normal command).
+pub fn map_search_key(key: Key, mods: Modifiers) -> Option<Command> {
+    if mods.shift || mods.ctrl {
+        return None;
+    }
+    match key {
+        Key::Escape => Some(Command::QuickSearchClose),
+        Key::Backspace => Some(Command::QuickSearchBackspace),
+        Key::ArrowDown => Some(Command::QuickSearchNext),
+        Key::ArrowUp => Some(Command::QuickSearchPrev),
+        _ => None,
+    }
+}
+
+/// The character `handle_keyboard` should type into a just-armed quick
+/// search when the Alt+letter/digit key press that armed it (F8.1) arrived
+/// with no accompanying `Event::Text` this frame - some platforms send no
+/// text for an Alt-held combination at all (DESIGN.md section 5.2's
+/// "Keyboard (F6-F8)" step 3). Only plain letters (`A`-`Z`, mapped to their
+/// lowercase form - matching, F8.4, is case-insensitive anyway, so the exact
+/// case here doesn't matter) and digits (`Num0`-`Num9`) have an
+/// unambiguous, layout-independent character; every other key (arrows,
+/// F-keys, Enter, Tab, Alt+F4, ...) returns `None`, so Alt held with one of
+/// those starts nothing (F8.1) and keeps its normal meaning (Alt+F4 still
+/// closes the window).
+pub fn alt_fallback_char(key: Key) -> Option<char> {
+    match key {
+        Key::A => Some('a'),
+        Key::B => Some('b'),
+        Key::C => Some('c'),
+        Key::D => Some('d'),
+        Key::E => Some('e'),
+        Key::F => Some('f'),
+        Key::G => Some('g'),
+        Key::H => Some('h'),
+        Key::I => Some('i'),
+        Key::J => Some('j'),
+        Key::K => Some('k'),
+        Key::L => Some('l'),
+        Key::M => Some('m'),
+        Key::N => Some('n'),
+        Key::O => Some('o'),
+        Key::P => Some('p'),
+        Key::Q => Some('q'),
+        Key::R => Some('r'),
+        Key::S => Some('s'),
+        Key::T => Some('t'),
+        Key::U => Some('u'),
+        Key::V => Some('v'),
+        Key::W => Some('w'),
+        Key::X => Some('x'),
+        Key::Y => Some('y'),
+        Key::Z => Some('z'),
+        Key::Num0 => Some('0'),
+        Key::Num1 => Some('1'),
+        Key::Num2 => Some('2'),
+        Key::Num3 => Some('3'),
+        Key::Num4 => Some('4'),
+        Key::Num5 => Some('5'),
+        Key::Num6 => Some('6'),
+        Key::Num7 => Some('7'),
+        Key::Num8 => Some('8'),
+        Key::Num9 => Some('9'),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +285,86 @@ mod tests {
         assert_eq!(map_key(Key::Home, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::End, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::Enter, Modifiers::SHIFT), None);
+    }
+
+    /// F8.7-F8.9: `map_search_key`'s four mapped keys, with `Modifiers::NONE`
+    /// (the ordinary case, no Alt held).
+    #[test]
+    fn map_search_key_maps_the_four_documented_keys() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_search_key(Key::Escape, none),
+            Some(Command::QuickSearchClose)
+        );
+        assert_eq!(
+            map_search_key(Key::Backspace, none),
+            Some(Command::QuickSearchBackspace)
+        );
+        assert_eq!(
+            map_search_key(Key::ArrowDown, none),
+            Some(Command::QuickSearchNext)
+        );
+        assert_eq!(
+            map_search_key(Key::ArrowUp, none),
+            Some(Command::QuickSearchPrev)
+        );
+    }
+
+    /// F8.2/Q25: Alt held makes no difference - typing can keep Alt held
+    /// down the whole time.
+    #[test]
+    fn map_search_key_ignores_alt() {
+        assert_eq!(
+            map_search_key(Key::Escape, Modifiers::ALT),
+            Some(Command::QuickSearchClose)
+        );
+        assert_eq!(
+            map_search_key(Key::ArrowDown, Modifiers::ALT),
+            Some(Command::QuickSearchNext)
+        );
+    }
+
+    /// Q26: AltGr is reported as Ctrl+Alt on Windows - held Ctrl here must
+    /// not be mistaken for one of the four mapped keys (or anything else).
+    #[test]
+    fn map_search_key_gives_none_with_shift_or_ctrl_held() {
+        assert_eq!(map_search_key(Key::Escape, Modifiers::SHIFT), None);
+        assert_eq!(map_search_key(Key::Backspace, Modifiers::CTRL), None);
+        assert_eq!(
+            map_search_key(Key::ArrowDown, Modifiers::CTRL | Modifiers::ALT),
+            None
+        );
+    }
+
+    /// Every other key (plain letters included - `handle_keyboard` reads
+    /// those off `Event::Text` instead) is unmapped here.
+    #[test]
+    fn map_search_key_gives_none_for_other_keys() {
+        assert_eq!(map_search_key(Key::A, Modifiers::NONE), None);
+        assert_eq!(map_search_key(Key::Space, Modifiers::NONE), None);
+        assert_eq!(map_search_key(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(map_search_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_search_key(Key::F4, Modifiers::NONE), None);
+    }
+
+    /// `alt_fallback_char`'s documented A-Z/Num0-9 mapping.
+    #[test]
+    fn alt_fallback_char_maps_letters_and_digits() {
+        assert_eq!(alt_fallback_char(Key::A), Some('a'));
+        assert_eq!(alt_fallback_char(Key::C), Some('c'));
+        assert_eq!(alt_fallback_char(Key::Z), Some('z'));
+        assert_eq!(alt_fallback_char(Key::Num0), Some('0'));
+        assert_eq!(alt_fallback_char(Key::Num9), Some('9'));
+    }
+
+    /// F8.1: Alt with a key that produces no character (arrows, F-keys,
+    /// Enter, Tab, Alt+F4) starts nothing.
+    #[test]
+    fn alt_fallback_char_is_none_for_non_character_keys() {
+        assert_eq!(alt_fallback_char(Key::F4), None);
+        assert_eq!(alt_fallback_char(Key::ArrowUp), None);
+        assert_eq!(alt_fallback_char(Key::Enter), None);
+        assert_eq!(alt_fallback_char(Key::Tab), None);
+        assert_eq!(alt_fallback_char(Key::Space), None);
     }
 }

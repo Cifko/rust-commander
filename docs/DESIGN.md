@@ -628,8 +628,10 @@ Acceptance criteria:
   **Alt** is held (and Ctrl is not) opens the quick search for the active panel, with that
   character as the query, and runs the search (F8.5). The key press is not handled in any other
   way. Alt with a key that produces no character (arrows, F-keys, Enter, Tab, Alt+F4) starts
-  nothing and keeps its normal meaning (Alt+F4 still closes the window). Pressing and releasing
-  Alt alone does nothing visible.
+  nothing and keeps its normal meaning (Alt+F4 still closes the window). Alt+Space is a
+  deliberate exception (Q26): even though Space produces a character, it also starts nothing, so
+  it still opens the window's system menu instead of the quick search. Pressing and releasing Alt
+  alone does nothing visible.
 - F8.2 While the search is open, every typed character is added to the end of the query and the
   search runs again. This applies with or without Alt held, and includes space and characters
   typed with AltGr (Q25, Q26). Typed characters are never handled as commands while the search is
@@ -1200,8 +1202,8 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
      - **Key press, search open:** try `map_search_key` first; if it gives a command, dispatch
        it and consume the event. Otherwise, a plain `Space` key press is consumed and ignored
        (its `Text(" ")` event does the typing, F8.2). Otherwise go on to the `map_key` step.
-     - **Key press, search closed, Alt held and Ctrl not held:** remember the key as the "armed"
-       key, consume the event, and dispatch nothing yet.
+     - **Key press, search closed, Alt held, Ctrl not held, and the key is not Space:** remember
+       the key as the "armed" key, consume the event, and dispatch nothing yet.
      - **Key press, all other cases:** `map_key(key, modifiers)` with the **real** modifiers.
        If it gives a command, dispatch it and consume the event. Otherwise leave the event.
      - **`Event::Text`, while the search is open or a key is armed:** for each non-control
@@ -1496,6 +1498,13 @@ been reviewed with the user as well and are resolved.
   - tapping Alt may put the window into system-menu mode.
   If one of these cannot be fixed within egui/eframe, it is recorded as a known limitation
   rather than worked around with `unsafe` Win32 code (CLAUDE.md), unless the user asks for that.
+  - Alt+Space is excluded from arming a quick search (unlike other Alt+key combinations) so its
+    key and `Text(" ")` events are left unconsumed for native Windows handling - the same
+    can't-override-without-unsafe-Win32-hooking situation as Alt+F4. If a quick search is
+    *already* open and the user holds Alt while typing (Q25's "Alt can stay held down"
+    behavior), Alt+Space still opens the native system menu **and** still adds a space to the
+    query per F8.2 - this is a known, unavoidable Windows limitation, not a bug, since F8.2
+    requires typed spaces to reach the query regardless of Alt.
 - **Q27 - Case sensitivity.** *Assumption:* always case-insensitive in every mode (Windows file
   names are case-insensitive), with no setting for it. Should it be a setting?
 - **Q28 - Text that is matched.** *Assumption:* the full name with extension (`CLAUDE.md`), no

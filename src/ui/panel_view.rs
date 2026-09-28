@@ -19,10 +19,11 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
-use crate::app::Side;
+use crate::app::{QuickSearch, SearchStatus, Side};
 use crate::format::{format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
+use crate::settings::MatchMode;
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -85,12 +86,24 @@ pub struct PanelOutput {
 /// (`ui/mod.rs`) only sets it when the panel's cursor or directory actually
 /// changed since the last frame, so that scrolling the table with the mouse
 /// wheel isn't undone on the very next frame by re-snapping to the cursor.
+///
+/// `search` (T27, F8.3) is `Some` exactly when *this* panel currently has an
+/// open quick search (`ui/mod.rs` only ever passes `state.search.as_ref()`
+/// for the active side, `None` for the other - the search always belongs to
+/// the active panel, F8.13) - when it is, the status line below the table is
+/// replaced by the quick-search line instead (`quick_search_line_text`,
+/// F8.3), with the F8.6 no-match/invalid-pattern suffix appended in the
+/// current `error_fg_color` when `search.status` calls for one. `mode` is
+/// the current `quick_search.mode` setting (F8.12), used for the line's
+/// `<Mode>:` prefix regardless of whether `search` is `Some` this frame.
 pub fn show(
     ui: &mut Ui,
     panel: &PanelState,
     side: Side,
     active: bool,
     scroll_to_cursor: bool,
+    search: Option<&QuickSearch>,
+    mode: MatchMode,
 ) -> PanelOutput {
     let drive_selected = path_header(ui, panel, side, active);
 
@@ -250,9 +263,13 @@ pub fn show(
             });
             strip.cell(|ui| {
                 // F1.14's status line, horizontally centered within the
-                // panel's width.
-                centered(ui, |ui| {
-                    ui.label(format_status(&panel.summary()));
+                // panel's width - or, while this panel has an open quick
+                // search (F8.3), that line instead (T27).
+                centered(ui, |ui| match search {
+                    Some(search) => quick_search_line(ui, search, mode),
+                    None => {
+                        ui.label(format_status(&panel.summary()));
+                    }
                 });
             });
         });
@@ -416,6 +433,72 @@ fn drive_combo_label(drive: Option<&Path>) -> String {
         Some(text) => text.trim_end_matches(['\\', '/']).to_string(),
         None => "?".to_string(),
     }
+}
+
+/// The `<Mode>:` prefix used by [`quick_search_line_text`] (F8.3), matching
+/// the setting's radio-button labels (F8.12) and their worked example
+/// (`Prefix: co`).
+fn mode_label(mode: MatchMode) -> &'static str {
+    match mode {
+        MatchMode::Prefix => "Prefix",
+        MatchMode::Substring => "Substring",
+        MatchMode::Regex => "Regex",
+    }
+}
+
+/// F8.3's quick-search line text, without the F8.6 suffix (kept separate so
+/// it can be given its own colour - see [`quick_search_line`]):
+/// `<Mode>: <query>`, for example `Prefix: co`.
+pub fn quick_search_line_text(query: &str, mode: MatchMode) -> String {
+    format!("{}: {}", mode_label(mode), query)
+}
+
+/// F8.6's suffix appended right after the query on the quick-search line,
+/// or `None` for `Found`/`Empty` (no suffix at all - an empty query is not a
+/// search failure, DESIGN.md's own `SearchStatus::Empty` doc comment).
+pub fn quick_search_suffix(status: SearchStatus) -> Option<&'static str> {
+    match status {
+        SearchStatus::Empty | SearchStatus::Found => None,
+        SearchStatus::NoMatch => Some(" (no match)"),
+        SearchStatus::InvalidPattern => Some(" (invalid pattern)"),
+    }
+}
+
+/// Renders F8.3's quick-search line in place of the panel's normal status
+/// line: `<Mode>: <query>` in the ordinary text colour, immediately followed
+/// by F8.6's suffix, if any, in the current `error_fg_color` (section 5.2's
+/// "Colours" rule for F9 maps this egui field to the theme's `error_text`
+/// role; T29 wires that mapping in, so this reads the same field
+/// `ui/dialogs.rs`/`ui/settings_view.rs`'s own error lines already use
+/// today). Both sections are laid out as a single `LayoutJob` rendered by one
+/// `ui.label` call (rather than `ui.horizontal` with two labels) so the
+/// surrounding `centered()` wrapper - which centers a `Ui`'s children, not
+/// the text within a single child that always claims the full row width -
+/// actually centers this line, matching the normal status line it replaces.
+fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode) {
+    let font_id = TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &quick_search_line_text(&search.query, mode),
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            color: ui.visuals().text_color(),
+            ..Default::default()
+        },
+    );
+    if let Some(suffix) = quick_search_suffix(search.status) {
+        job.append(
+            suffix,
+            0.0,
+            egui::TextFormat {
+                font_id,
+                color: ui.visuals().error_fg_color,
+                ..Default::default()
+            },
+        );
+    }
+    ui.label(job);
 }
 
 /// Renders one cell's text, in red when the row is marked (F1.12, section 5
@@ -633,6 +716,40 @@ mod tests {
         assert!(!needs_vscroll(5, 18.0, 3.0, 102.0));
         // One byte short doesn't fit.
         assert!(needs_vscroll(5, 18.0, 3.0, 101.0));
+    }
+
+    /// F8.3's worked example: `Prefix: co`.
+    #[test]
+    fn quick_search_line_text_examples() {
+        assert_eq!(
+            quick_search_line_text("co", MatchMode::Prefix),
+            "Prefix: co"
+        );
+        assert_eq!(
+            quick_search_line_text("cla", MatchMode::Substring),
+            "Substring: cla"
+        );
+        assert_eq!(
+            quick_search_line_text(r"\.md$", MatchMode::Regex),
+            r"Regex: \.md$"
+        );
+        assert_eq!(quick_search_line_text("", MatchMode::Prefix), "Prefix: ");
+    }
+
+    /// F8.6: no suffix for `Empty`/`Found`, the two exact wordings for
+    /// `NoMatch`/`InvalidPattern`.
+    #[test]
+    fn quick_search_suffix_examples() {
+        assert_eq!(quick_search_suffix(SearchStatus::Empty), None);
+        assert_eq!(quick_search_suffix(SearchStatus::Found), None);
+        assert_eq!(
+            quick_search_suffix(SearchStatus::NoMatch),
+            Some(" (no match)")
+        );
+        assert_eq!(
+            quick_search_suffix(SearchStatus::InvalidPattern),
+            Some(" (invalid pattern)")
+        );
     }
 
     #[test]
@@ -984,7 +1101,7 @@ mod tests {
         let mut consumed_height: f32 = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                let _ = show(ui, &panel, Side::Left, true, false);
+                let _ = show(ui, &panel, Side::Left, true, false, None, MatchMode::Prefix);
                 consumed_height = ui.min_rect().height();
             });
         });
@@ -996,6 +1113,132 @@ mod tests {
              it was given (so its status line stays pinned to the bottom, \
              not stranded right under an empty table): consumed \
              {consumed_height} of {given_height}"
+        );
+    }
+
+    /// F8.3, driven through the real `show` (not just `quick_search_line_text`
+    /// in isolation, unlike `quick_search_line_text_examples` above): with an
+    /// open search passed in, the painted status-line area shows the
+    /// `<Mode>: <query>` line instead of the panel's normal F1.14 status
+    /// text. Inspects the real painted output (`egui::FullOutput::shapes`,
+    /// specifically the `Shape::Text` variant's `galley.job.text`) rather
+    /// than calling the private `quick_search_line` helper directly, so this
+    /// actually proves `show`'s `match search { Some(..) => .., None => .. }`
+    /// wiring (T27's UI glue), not just that the helper functions compute the
+    /// right strings.
+    #[test]
+    fn show_with_open_search_renders_the_quick_search_line_instead_of_the_status_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let normal_status = format_status(&panel.summary());
+
+        let search = QuickSearch {
+            query: "co".to_string(),
+            status: SearchStatus::Found,
+        };
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    Some(&search),
+                    MatchMode::Prefix,
+                );
+            });
+        });
+
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text_shape) => Some(text_shape.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == "Prefix: co"),
+            "expected the F8.3 quick-search line 'Prefix: co' to be painted, \
+             got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == &normal_status),
+            "the normal F1.14 status line must not be painted while a quick \
+             search is open, got {texts:?}"
+        );
+    }
+
+    /// F8.6, also through the real `show`: a `NoMatch` search status paints
+    /// one combined line (`quick_search_line` builds a single `LayoutJob` so
+    /// `centered()` centers the whole thing, per its own doc comment) whose
+    /// second section - the ` (no match)` suffix - uses the visuals'
+    /// `error_fg_color`, while the first section (the `<Mode>: <query>` part)
+    /// does not.
+    #[test]
+    fn show_with_no_match_status_appends_the_f8_6_suffix_in_error_colour() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        let search = QuickSearch {
+            query: "zz".to_string(),
+            status: SearchStatus::NoMatch,
+        };
+
+        let ctx = egui::Context::default();
+        // Captured from inside the same `Ui` `show` itself paints into
+        // (rather than a separate `ctx.style_of(..)` call outside the
+        // closure), so this can't accidentally compare against the wrong
+        // theme/style if egui's default ever changes.
+        let mut expected_error_color = Color32::default();
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                expected_error_color = ui.visuals().error_fg_color;
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    Some(&search),
+                    MatchMode::Prefix,
+                );
+            });
+        });
+
+        let mut found = false;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.galley.job.text == "Prefix: zz (no match)" {
+                    found = true;
+                    let sections = &text_shape.galley.job.sections;
+                    assert_eq!(
+                        sections.len(),
+                        2,
+                        "expected two sections: the query text and the F8.6 suffix"
+                    );
+                    assert_ne!(
+                        sections[0].format.color, expected_error_color,
+                        "the 'Prefix: zz' part must not use the error colour"
+                    );
+                    assert_eq!(
+                        sections[1].format.color, expected_error_color,
+                        "the F8.6 ' (no match)' suffix must use the error colour"
+                    );
+                }
+            }
+        }
+        output.textures_delta.clear();
+
+        assert!(
+            found,
+            "expected the combined F8.3/F8.6 line 'Prefix: zz (no match)' to be painted"
         );
     }
 
@@ -1029,7 +1272,7 @@ mod tests {
             let mut page_rows = 0usize;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                    let out = show(ui, &panel, Side::Left, true, false);
+                    let out = show(ui, &panel, Side::Left, true, false, None, MatchMode::Prefix);
                     page_rows = out.page_rows;
                 });
             });
@@ -1066,7 +1309,7 @@ mod tests {
             let mut consumed_height: f32 = 0.0;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                    let _ = show(ui, panel, Side::Left, true, false);
+                    let _ = show(ui, panel, Side::Left, true, false, None, MatchMode::Prefix);
                     consumed_height = ui.min_rect().height();
                 });
             });
