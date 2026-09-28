@@ -24,6 +24,7 @@ fn save_to_writes_via_tmp_file_then_renames() {
         quick_search: QuickSearchSettings {
             mode: MatchMode::Regex,
         },
+        ..Default::default()
     };
 
     save_to(&path, &settings).expect("save_to");
@@ -52,6 +53,7 @@ fn save_to_overwrites_existing_file_via_rename() {
             quick_search: QuickSearchSettings {
                 mode: MatchMode::Prefix,
             },
+            ..Default::default()
         },
     )
     .expect("first save_to");
@@ -61,6 +63,7 @@ fn save_to_overwrites_existing_file_via_rename() {
             quick_search: QuickSearchSettings {
                 mode: MatchMode::Substring,
             },
+            ..Default::default()
         },
     )
     .expect("second save_to");
@@ -198,9 +201,9 @@ fn load_from_unknown_keys_are_ignored_not_invalid() {
 }
 
 /// F6.6's own example: "a file with only `[quick_search]\nmode = \"regex\"`
-/// loads as mode Regex with every other setting at its default." (`Settings`
-/// currently has nothing else, so this mainly pins the exact example text,
-/// but stays valid once T28 adds `theme`.)
+/// loads as mode Regex with every other setting at its default." - including
+/// `theme` (F9, T28), which is at its default here too since `expected` is
+/// built from `Settings::default()`.
 #[test]
 fn partial_file_loads_with_missing_keys_at_default() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -242,6 +245,7 @@ fn round_trip_save_then_load_gives_equal_settings() {
         let path = dir.path().join("settings.toml");
         let settings = Settings {
             quick_search: QuickSearchSettings { mode },
+            ..Default::default()
         };
 
         save_to(&path, &settings).expect("save_to");

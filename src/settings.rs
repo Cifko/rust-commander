@@ -10,14 +10,16 @@
 //! rest of `SettingsLocation` (`location_file`, `is_default`) and the
 //! location-file/move-settings machinery (`same_folder`, `parse_folder_text`,
 //! `LocationOutcome`, `read_location_file`, `sync_location_file`,
-//! `move_settings`) are T31's job (F6.12-F6.16), not this one. `ThemeSettings`
-//! (T28, F9) is likewise not part of `Settings` yet.
+//! `move_settings`) are T31's job (F6.12-F6.16), not this one. `Settings`'s
+//! `theme` field ([`crate::theme::ThemeSettings`], F9) was added in T28.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::theme::ThemeSettings;
 
 /// F8's quick-search match mode (F8.12). The default is `Prefix` (F6.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -47,12 +49,13 @@ pub struct QuickSearchSettings {
 /// serde's ordinary behaviour for a struct without `deny_unknown_fields`, so
 /// no extra attribute is needed for that half of F6.6.
 ///
-/// `theme` (F9, `ThemeSettings`) is added in T28; until then this only holds
-/// `quick_search`.
+/// `theme` (F9, `ThemeSettings`) holds the `[theme]` section: the active
+/// theme's name (F9.8) and the user's custom themes.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub quick_search: QuickSearchSettings,
+    pub theme: ThemeSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).

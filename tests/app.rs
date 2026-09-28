@@ -21,6 +21,7 @@ use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::settings::{self, LoadOutcome, MatchMode, SettingsLocation};
+use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel};
 
 /// Builds an `AppState` whose left and right panels are two distinct,
 /// non-empty temp directories, so cursor movement has more than one row to
@@ -3166,6 +3167,187 @@ fn confirm_settings_saves_to_the_configured_location_on_success() {
         LoadOutcome::Loaded(saved) => assert_eq!(saved, state.settings),
         other => panic!("expected the settings file to load back, got {other:?}"),
     }
+}
+
+// ---- T28 (F9): theme.active written on OK (F9.13) ----------------------
+
+/// F9.13: on a fresh state (no settings file yet), opening Settings and
+/// confirming OK after changing only the quick-search mode (never touching
+/// the theme combo) still writes `active = "System"` - `theme.active` is set
+/// from the combo's current selection unconditionally, not only when the
+/// selection changed.
+#[test]
+fn confirm_settings_after_changing_only_quick_search_writes_active_system() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        assert_eq!(
+            draft.selected,
+            ThemeSel::System,
+            "sanity: a fresh state's active theme is System"
+        );
+        draft.settings.quick_search.mode = MatchMode::Substring;
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert_eq!(state.settings.theme.active, "System");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "System"),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F9.13: selecting `Dark` in the combo and pressing OK writes
+/// `active = "Dark"`.
+#[test]
+fn confirm_settings_after_selecting_dark_writes_active_dark() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.selected = ThemeSel::Builtin(1);
+    }
+    state.confirm_dialog();
+
+    assert_eq!(state.settings.theme.active, "Dark");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "Dark"),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F9.13's full example: after selecting `Dark` and confirming OK (writing
+/// `active = "Dark"`), reopening Settings, selecting `System` and confirming
+/// OK again writes `active = "System"` back.
+#[test]
+fn confirm_settings_selecting_system_after_dark_writes_active_system_again() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.selected = ThemeSel::Builtin(1);
+    }
+    state.confirm_dialog();
+    assert_eq!(state.settings.theme.active, "Dark");
+
+    state.dispatch(Command::OpenSettings);
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => assert_eq!(
+            draft.selected,
+            ThemeSel::Builtin(1),
+            "sanity: reopening Settings selects the now-active Dark theme"
+        ),
+        other => panic!("expected Dialog::Settings, got {other:?}"),
+    }
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.selected = ThemeSel::System;
+    }
+    state.confirm_dialog();
+
+    assert_eq!(state.settings.theme.active, "System");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "System"),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F9.6: "On OK, names are trimmed". A custom theme named `"  Mine  "`,
+/// selected in the draft, comes out of OK with both the saved theme's own
+/// name and `settings.theme.active` trimmed to `"Mine"` - not the untrimmed
+/// `"  Mine  "`.
+#[test]
+fn confirm_settings_trims_custom_theme_name_and_active_on_ok() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "  Mine  ".to_string(),
+        colors: ThemeColors::default(),
+    });
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.selected = ThemeSel::Custom(0);
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert_eq!(state.settings.theme.custom[0].name, "Mine");
+    assert_eq!(state.settings.theme.active, "Mine");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.theme.custom[0].name, "Mine");
+            assert_eq!(saved.theme.active, "Mine");
+        }
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// DESIGN.md 5.1: `AppState::os_theme` is "Unknown from `new()`" - nothing
+/// sets it until T29's per-frame `ctx.system_theme()` feed exists, so a
+/// freshly constructed state must not default to `Light`/`Dark`.
+#[test]
+fn app_state_os_theme_defaults_to_unknown() {
+    let (_left, _right, state) = two_panel_state();
+    assert_eq!(state.os_theme, OsTheme::Unknown);
+}
+
+/// F9.6 integration (5.2 "Settings dialog OK sequence" step 1): OK with a
+/// custom theme name that clashes with a built-in name, case-insensitively,
+/// sets the dialog's error line to the F9.6 message, leaves the dialog open,
+/// and saves nothing at all - neither `state.settings` nor the settings file
+/// change. This exercises `confirm_dialog`'s `validate_names` call itself
+/// (the `ThemeSettings::validate_names` unit behaviour is covered in
+/// `tests/theme.rs`).
+#[test]
+fn confirm_settings_with_a_clashing_theme_name_keeps_dialog_open_and_saves_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    let before = state.settings.clone();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+        draft.settings.theme.custom[0].name = "system".to_string();
+        draft.selected = ThemeSel::Custom(0);
+    }
+    state.confirm_dialog();
+
+    match state.dialog.as_ref() {
+        Some(Dialog::Settings(draft)) => {
+            assert_eq!(
+                draft.error.as_deref(),
+                Some("A theme named \"system\" already exists"),
+                "F9.6: the dialog's error line gets the message"
+            );
+        }
+        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+    }
+    assert_eq!(
+        state.settings, before,
+        "F9.6: nothing is saved on a validation error"
+    );
+    assert!(
+        !loc.file().exists(),
+        "F9.6: OK must not write the settings file on a validation error"
+    );
 }
 
 // ---- T24 (F7): Select* / shift-sweep integration ----

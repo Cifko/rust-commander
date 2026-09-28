@@ -18,4 +18,5 @@ pub mod ops;
 pub mod panel;
 pub mod search;
 pub mod settings;
+pub mod theme;
 pub mod ui;

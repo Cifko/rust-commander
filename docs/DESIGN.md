@@ -1324,7 +1324,7 @@ infrastructure, and it keeps the next free number so that existing task IDs stay
     - a settings round trip with a custom theme.
   - `tests/app.rs` cases for F9.13 (tempfile settings location):
     - OK after changing only the quick-search mode on a fresh state writes `active = "System"`;
-    - OK after selecting `Light` writes `active = "Light"`;
+    - OK after selecting `Dark` writes `active = "Dark"`;
     - then reopening, selecting `System` and OK writes `active = "System"` again.
   - Deps: T21, T22.
 - [ ] T29 (F9): Palette, OS-theme feed and colour wiring.

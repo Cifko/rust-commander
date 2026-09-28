@@ -23,6 +23,7 @@ use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{self, Settings, SettingsError, SettingsLocation};
+use crate::theme::{OsTheme, ThemeSel};
 
 /// Which panel is active. The active panel receives navigation/marking
 /// commands and draws the cursor (F1.9).
@@ -83,14 +84,19 @@ pub enum Dialog {
 /// A working copy of [`Settings`] edited inside `Dialog::Settings` (F6.3):
 /// `AppState::confirm_dialog`'s OK sequence (DESIGN.md section 5.2) applies
 /// it to `AppState::settings`; `AppState::cancel_dialog` just drops it,
-/// leaving the current settings and everything on disk untouched. T28 will
-/// add a `selected: ThemeSel` field (the Theme section's live combo
-/// selection) and T31 will add a `folder_text: String` field (F6.12's
+/// leaving the current settings and everything on disk untouched. `selected`
+/// is the Theme section's live combo selection (F9.3): it starts at
+/// `settings.theme.active_sel()` when the dialog opens and is otherwise only
+/// ever changed by the theme combo/`New`/`Delete` (T30) - it is deliberately
+/// not derived from `settings.theme.active` on every read, so picking
+/// `System` in the combo and then editing other, unrelated settings doesn't
+/// lose that selection. T31 will add a `folder_text: String` field (F6.12's
 /// `Folder:` text field) - see DESIGN.md section 5.1's full `SettingsDraft`
 /// shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub settings: Settings,
+    pub selected: ThemeSel,
     pub error: Option<String>,
 }
 
@@ -249,6 +255,13 @@ pub struct AppState {
     /// `tempfile` location. `main.rs` is the only place that builds a real
     /// one, from `SettingsLocation::in_app_dir(default_app_dir())`.
     pub settings_location: Option<SettingsLocation>,
+    /// The OS's current light/dark preference (F9.2, F9.11), mirrored
+    /// `egui`-free. `AppState::new`/`new_with_repaint` leave this `Unknown`
+    /// (F9.2 treats that the same as `Light`); `ui/mod.rs` sets it from
+    /// `ctx.system_theme()` every frame (T29), since it is only known once a
+    /// frame starts (it must not be read in `main.rs`, DESIGN.md section
+    /// 5.2 "Colours (F9)").
+    pub os_theme: OsTheme,
     /// Builds a fresh `Box<dyn Trasher>` for each delete job (`delete_job`
     /// consumes ownership of one, so a factory - not a single stored value -
     /// is what lets more than one delete job ever be submitted). Defaults to
@@ -348,6 +361,7 @@ impl AppState {
             page_rows: DEFAULT_PAGE_ROWS,
             settings: Settings::default(),
             settings_location: None,
+            os_theme: OsTheme::Unknown,
             trasher_factory: Box::new(|| Box::new(NoTrasher)),
             shift_sweep: None,
             search: None,
@@ -535,6 +549,7 @@ impl AppState {
             Command::OpenSettings => {
                 self.dialog = Some(Dialog::Settings(Box::new(SettingsDraft {
                     settings: self.settings.clone(),
+                    selected: self.settings.theme.active_sel(),
                     error: None,
                 })));
             }
@@ -900,21 +915,36 @@ impl AppState {
                 self.submit_job(OpKind::Delete, item_count, run);
             }
             // F6's Settings dialog OK sequence (DESIGN.md section 5.2
-            // "Settings dialog OK sequence"). Steps 1 and 3 are the theme
-            // name validation (F9.6, T28) and the settings-folder move
-            // (F6.15, T31); neither exists yet, so both are no-ops here -
-            // step 1 always passes and step 3 is skipped entirely, leaving
-            // clear slots for T28/T31 to fill in without restructuring this
-            // arm.
+            // "Settings dialog OK sequence"). Step 3 is the settings-folder
+            // move (F6.15, T31), which doesn't exist yet, so it is skipped
+            // entirely here, leaving a clear slot for T31 to fill in without
+            // restructuring this arm.
             Some(Dialog::Settings(draft)) => {
-                // Step 1 (F9.6, T28): `validate_names()` on the draft - no-op
-                // until T28.
-                // Step 2: the new value is a clone of the draft's settings
-                // (T28 additionally sets `new.theme.active` from
-                // `draft.selected` here). The draft itself is never mutated,
-                // so a failed OK could be retried - not reachable yet, since
-                // nothing before step 4 can fail until T28/T31 land.
-                let new = draft.settings.clone();
+                // Step 1 (F9.6): validate the draft's custom theme names. On
+                // error, set `draft.error` and keep the dialog open, exactly
+                // like `Dialog::MkDir`/`Dialog::Transfer`'s own "stay open on
+                // error" arms above - nothing past this point may run.
+                if let Err(e) = draft.settings.theme.validate_names() {
+                    if let Some(Dialog::Settings(draft)) = &mut self.dialog {
+                        draft.error = Some(e);
+                    }
+                    return;
+                }
+                // Step 2: the new value is a clone of the draft's settings,
+                // with every custom theme's name trimmed (F9.6: "On OK, names
+                // are trimmed") and `new.theme.active` set to the name of the
+                // combo's current selection (F9.13) - whichever theme it is
+                // and whether or not the selection actually changed. `name`
+                // is looked up on the already-trimmed `new.theme`, not
+                // `draft.settings.theme`, so `active` picks up the trimmed
+                // name when the current selection is a custom theme that just
+                // got trimmed. The draft itself is never mutated, so a failed
+                // OK (step 3/4 below) could be retried.
+                let mut new = draft.settings.clone();
+                for t in &mut new.theme.custom {
+                    t.name = t.name.trim().to_string();
+                }
+                new.theme.active = new.theme.name(draft.selected).to_string();
                 // Step 3 (F6.15, T31): parse `draft.folder_text` and, if it
                 // names a different folder, call `settings::move_settings` -
                 // skipped entirely until T31 (`settings_location` has no
