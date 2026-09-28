@@ -1327,7 +1327,7 @@ infrastructure, and it keeps the next free number so that existing task IDs stay
     - OK after selecting `Dark` writes `active = "Dark"`;
     - then reopening, selecting `System` and OK writes `active = "System"` again.
   - Deps: T21, T22.
-- [ ] T29 (F9): Palette, OS-theme feed and colour wiring.
+- [x] T29 (F9): Palette, OS-theme feed and colour wiring.
   - `ui/palette.rs` gets `Palette`, `visuals_for` (F9.9 base plus the 5.2 mapping table), `apply_theme` and `os_theme_from`.
   - Add `AppState::current_theme`: while Settings is open, the draft's selection resolved with `os_theme` (live preview, F9.3); otherwise the active theme resolved with `os_theme`, so `System` gives the OS-matching built-in.
   - Each frame, `CommanderApp` sets `state.os_theme` from `ctx.system_theme()` and then applies the theme only when it changes (5.2 "Colours (F9)").
