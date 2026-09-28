@@ -27,18 +27,20 @@ use eframe::egui;
 use crate::app::SettingsDraft;
 use crate::settings::MatchMode;
 use crate::ui::dialogs::DialogOutcome;
+use crate::ui::palette::Palette;
 
 /// Renders `Dialog::Settings`'s `draft` as a modal overlay, returning what
 /// the user did with it this frame (if anything) - mirrors `ui/dialogs.rs`'s
 /// other `show_*` functions' shape (`ctx`, the live dialog state, then
-/// `just_opened`). `just_opened` is unused for now: there is no text field
-/// to focus/select-all until T31 adds the `Settings file` folder field, the
-/// same way `show_confirm_delete` takes a `just_opened` it only needs for
-/// its Yes button, not for anything this dialog has yet.
+/// `just_opened`, `palette`). `just_opened` is unused for now: there is no
+/// text field to focus/select-all until T31 adds the `Settings file` folder
+/// field, the same way `show_confirm_delete` takes a `just_opened` it only
+/// needs for its Yes button, not for anything this dialog has yet.
 pub fn show(
     ctx: &egui::Context,
     draft: &mut SettingsDraft,
     _just_opened: bool,
+    palette: &Palette,
 ) -> Option<DialogOutcome> {
     let mut outcome = None;
     egui::Modal::new(egui::Id::new("settings_dialog")).show(ctx, |ui| {
@@ -84,7 +86,7 @@ pub fn show(
         // above it.
         if let Some(message) = &draft.error {
             ui.add_space(4.0);
-            ui.colored_label(egui::Color32::RED, message);
+            ui.colored_label(palette.error_text, message);
         }
 
         ui.add_space(8.0);
@@ -98,4 +100,114 @@ pub fn show(
         });
     });
     outcome
+}
+
+/// T29/F9.1: `settings_view` is the exact module the post-T29-review
+/// fix-up round found wired to no `&Palette` parameter at all (so its error
+/// line - `draft.error`, F6.9's location-move-failure text among others -
+/// couldn't have used anything but a hard-coded colour). A code-reading
+/// review can miss a whole missing parameter; only actually running `show`
+/// through a headless `egui::Context` and inspecting the painted output
+/// proves the fix, both that the wiring exists at all and that it tracks
+/// the given `Palette` rather than some other fixed colour. Checked against
+/// two different palettes (`LIGHT`/`DARK`, whose `error_text` values
+/// genuinely differ) so a colour hard-coded to one of them by coincidence
+/// still fails the other.
+#[cfg(test)]
+mod theme_wiring_tests {
+    use super::*;
+    use crate::settings::Settings;
+    use crate::theme::{ThemeSel, DARK, LIGHT};
+    use crate::ui::palette::Palette;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn painted_text_color(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<egui::Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => text_shape
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|s| s.format.color),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn settings_dialog_error_line_uses_palette_error_text() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            let mut draft = SettingsDraft {
+                settings: Settings::default(),
+                selected: ThemeSel::System,
+                error: Some("A theme named \"Dark\" already exists".to_string()),
+            };
+            // A brand-new `egui::Modal` id's very first frame is egui's own
+            // disabled "sizing pass" (see `ui/dialogs.rs::text_input_modal`'s
+            // doc comment) - nothing meaningful is painted to inspect a
+            // colour from until the second, now-visible pass.
+            let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = show(&ctx, &mut draft, true, &palette);
+            });
+            warm_up.textures_delta.clear();
+
+            let mut output = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = show(&ctx, &mut draft, true, &palette);
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                painted_text_color(&output.shapes, "A theme named \"Dark\" already exists"),
+                Some(palette.error_text),
+                "Dialog::Settings's error line should be painted in \
+                 palette.error_text for theme {theme:?}, not a hard-coded colour"
+            );
+        }
+    }
+
+    /// With no error, the error line must not be painted at all (F6.2:
+    /// "hidden when empty") - the counterpart to the check above, so a
+    /// regression that always shows *some* line (even an empty-string one)
+    /// regardless of `draft.error` would still be caught.
+    #[test]
+    fn settings_dialog_with_no_error_paints_no_error_line() {
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::System,
+            error: None,
+        };
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut draft, true, &palette);
+        });
+        let has_error_colored_text = output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) => text_shape
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|s| s.format.color == palette.error_text),
+            _ => false,
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            !has_error_colored_text,
+            "no text should be painted in palette.error_text while draft.error is None"
+        );
+    }
 }

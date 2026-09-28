@@ -1,0 +1,344 @@
+//! The `egui`-facing half of theming (F9), built on top of `theme.rs`'s
+//! `egui`-free [`ThemeColors`]/[`OsTheme`] (T28): [`Palette`] (one
+//! `egui::Color32` per role, for the handful of places `ui/panel_view.rs`/
+//! `ui/dialogs.rs`/`ui/ops_strip.rs` paint a role's colour directly, rather
+//! than through `egui::Visuals`), [`visuals_for`] (the F9.9 base plus the
+//! DESIGN.md section 5.2 "Colours (F9)" role-to-`egui::Visuals`-field
+//! mapping table), [`apply_theme`] (applies a `Visuals` app-wide, overriding
+//! egui's own light/dark style switching) and [`os_theme_from`] (turns
+//! `egui::Context::system_theme()`'s `Option<egui::Theme>` into `theme.rs`'s
+//! `egui`-free [`OsTheme`]).
+//!
+//! `ui/mod.rs::CommanderApp::ui` is the one place that ties all four
+//! together, every frame: `os_theme_from` feeds `AppState::os_theme`, whose
+//! resolved colours (`AppState::current_theme`) are compared against the
+//! last-applied set and, only when they differ, hand `apply_theme` a fresh
+//! `Visuals` and a fresh [`Palette`] to this frame's `panel_view`/`dialogs`/
+//! `ops_strip` calls.
+
+use eframe::egui;
+
+use crate::theme::{OsTheme, Rgb, ThemeColors};
+
+/// One `egui::Color32` per [`ThemeColors`] role - built once per frame
+/// (`Palette::from`) and handed to `ui/panel_view.rs`/`ui/dialogs.rs`/
+/// `ui/ops_strip.rs`'s `show` functions for the colours DESIGN.md section
+/// 5.2 "Colours (F9)" says they paint directly (list background/stripe,
+/// cursor fill/text, marked text, header colours, the F8 line, and error
+/// text) rather than through `egui::Visuals` alone - `visuals_for` already
+/// covers everything else (panel/window fill, ordinary text, widget
+/// backgrounds, accent, borders).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub background: egui::Color32,
+    pub text: egui::Color32,
+    pub muted_text: egui::Color32,
+    pub active_header: egui::Color32,
+    pub list_background: egui::Color32,
+    pub list_stripe: egui::Color32,
+    pub cursor_background: egui::Color32,
+    pub cursor_text: egui::Color32,
+    pub marked_text: egui::Color32,
+    pub accent: egui::Color32,
+    pub widget_background: egui::Color32,
+    pub dialog_background: egui::Color32,
+    pub border: egui::Color32,
+    pub error_text: egui::Color32,
+}
+
+impl From<&ThemeColors> for Palette {
+    fn from(theme: &ThemeColors) -> Self {
+        Palette {
+            background: color32(theme.background),
+            text: color32(theme.text),
+            muted_text: color32(theme.muted_text),
+            active_header: color32(theme.active_header),
+            list_background: color32(theme.list_background),
+            list_stripe: color32(theme.list_stripe),
+            cursor_background: color32(theme.cursor_background),
+            cursor_text: color32(theme.cursor_text),
+            marked_text: color32(theme.marked_text),
+            accent: color32(theme.accent),
+            widget_background: color32(theme.widget_background),
+            dialog_background: color32(theme.dialog_background),
+            border: color32(theme.border),
+            error_text: color32(theme.error_text),
+        }
+    }
+}
+
+/// An opaque `egui::Color32` for `rgb` - `theme.rs` deliberately has no
+/// `egui` dependency (its own module doc), so this one-line conversion lives
+/// here instead.
+fn color32(rgb: Rgb) -> egui::Color32 {
+    egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Blends `color` `t` of the way towards `target` (`t == 0.0` is `color`
+/// unchanged, `t == 1.0` is `target`), channel by channel. Used by
+/// [`visuals_for`] for the "hovered/active: blended 15% toward `text`"
+/// half of the `widgets.inactive.bg_fill`/`weak_bg_fill` mapping row -
+/// `ecolor::tint_color_towards` (egui's own helper for a similar-sounding
+/// purpose, e.g. `Grid::striped`) always blends towards a fixed ~50/50
+/// split for an opaque colour, not an arbitrary fraction, so it doesn't fit
+/// F9.9's specific "15%" here.
+fn blend_towards(color: egui::Color32, target: egui::Color32, t: f32) -> egui::Color32 {
+    let lerp_channel = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgb(
+        lerp_channel(color.r(), target.r()),
+        lerp_channel(color.g(), target.g()),
+        lerp_channel(color.b(), target.b()),
+    )
+}
+
+/// F9.9's base visuals plus the DESIGN.md section 5.2 "Colours (F9)" role
+/// mapping table: `egui::Visuals::dark()` when `theme.background`'s relative
+/// luminance is below 0.5, `egui::Visuals::light()` otherwise (F9.9), with
+/// every mapped field overridden from `theme`'s roles on top. Nothing else in
+/// the base `Visuals` changes (F9.10: "Applying or previewing a theme only
+/// changes colours. The other style settings stay as egui's defaults").
+pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
+    let mut visuals = if theme.background.relative_luminance() < 0.5 {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    let text = color32(theme.text);
+    let widget_background = color32(theme.widget_background);
+    let accent = color32(theme.accent);
+
+    // `panel_fill` | `background`; `window_fill` (modals, popups, menus) |
+    // `dialog_background`.
+    visuals.panel_fill = color32(theme.background);
+    visuals.window_fill = color32(theme.dialog_background);
+
+    // `widgets.{noninteractive,inactive,hovered,active,open}.fg_stroke.color`
+    // | `text`.
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.fg_stroke.color = text;
+    }
+
+    // `weak_text_color` | `muted_text`.
+    visuals.weak_text_color = Some(color32(theme.muted_text));
+    // `faint_bg_color` | `list_stripe`.
+    visuals.faint_bg_color = color32(theme.list_stripe);
+    // `extreme_bg_color` (text-field background) | `widget_background`.
+    visuals.extreme_bg_color = widget_background;
+
+    // `widgets.inactive.bg_fill`/`weak_bg_fill` | `widget_background`
+    // (hovered/active: blended 15% toward `text`).
+    visuals.widgets.inactive.bg_fill = widget_background;
+    visuals.widgets.inactive.weak_bg_fill = widget_background;
+    let hover_active_fill = blend_towards(widget_background, text, 0.15);
+    visuals.widgets.hovered.bg_fill = hover_active_fill;
+    visuals.widgets.hovered.weak_bg_fill = hover_active_fill;
+    visuals.widgets.active.bg_fill = hover_active_fill;
+    visuals.widgets.active.weak_bg_fill = hover_active_fill;
+
+    // `selection.bg_fill`, `hyperlink_color`, hovered/active `bg_stroke` |
+    // `accent`.
+    visuals.selection.bg_fill = accent;
+    visuals.hyperlink_color = accent;
+    visuals.widgets.hovered.bg_stroke.color = accent;
+    visuals.widgets.active.bg_stroke.color = accent;
+
+    // `widgets.noninteractive.bg_stroke.color`, `window_stroke.color` |
+    // `border`.
+    visuals.widgets.noninteractive.bg_stroke.color = color32(theme.border);
+    visuals.window_stroke.color = color32(theme.border);
+
+    // `error_fg_color` | `error_text`.
+    visuals.error_fg_color = color32(theme.error_text);
+
+    visuals
+}
+
+/// Applies `theme`'s [`visuals_for`] app-wide, via `egui::Context::
+/// all_styles_mut` (both the light and dark style slots), so egui's own
+/// light/dark style switching (which would otherwise silently undo a
+/// `ctx.style_mut`-only change whenever `ctx.system_theme()`/the requested
+/// theme flips) can never override it - DESIGN.md section 5.2's "Colours
+/// (F9)" rule.
+pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
+    let visuals = visuals_for(theme);
+    ctx.all_styles_mut(|style| style.visuals = visuals.clone());
+}
+
+/// `theme.rs`'s `egui`-free mirror of `egui::Context::system_theme()`'s
+/// result (F9.2): `Some(Dark)` -> `OsTheme::Dark`, `Some(Light)` ->
+/// `OsTheme::Light`, `None` (no OS preference known yet, e.g. before the
+/// first frame, or a platform/windowing backend that never reports one) ->
+/// `OsTheme::Unknown`.
+pub fn os_theme_from(theme: Option<egui::Theme>) -> OsTheme {
+    match theme {
+        Some(egui::Theme::Dark) => OsTheme::Dark,
+        Some(egui::Theme::Light) => OsTheme::Light,
+        None => OsTheme::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{DARK, LIGHT};
+
+    #[test]
+    fn os_theme_from_all_three_inputs() {
+        assert_eq!(os_theme_from(Some(egui::Theme::Dark)), OsTheme::Dark);
+        assert_eq!(os_theme_from(Some(egui::Theme::Light)), OsTheme::Light);
+        assert_eq!(os_theme_from(None), OsTheme::Unknown);
+    }
+
+    #[test]
+    fn palette_from_theme_colors_matches_every_role() {
+        let palette = Palette::from(&LIGHT);
+        assert_eq!(palette.background, color32(LIGHT.background));
+        assert_eq!(palette.text, color32(LIGHT.text));
+        assert_eq!(palette.muted_text, color32(LIGHT.muted_text));
+        assert_eq!(palette.active_header, color32(LIGHT.active_header));
+        assert_eq!(palette.list_background, color32(LIGHT.list_background));
+        assert_eq!(palette.list_stripe, color32(LIGHT.list_stripe));
+        assert_eq!(palette.cursor_background, color32(LIGHT.cursor_background));
+        assert_eq!(palette.cursor_text, color32(LIGHT.cursor_text));
+        assert_eq!(palette.marked_text, color32(LIGHT.marked_text));
+        assert_eq!(palette.accent, color32(LIGHT.accent));
+        assert_eq!(palette.widget_background, color32(LIGHT.widget_background));
+        assert_eq!(palette.dialog_background, color32(LIGHT.dialog_background));
+        assert_eq!(palette.border, color32(LIGHT.border));
+        assert_eq!(palette.error_text, color32(LIGHT.error_text));
+    }
+
+    /// F9.9: `DARK`'s low-luminance `background` picks the dark base
+    /// visuals; `LIGHT`'s picks the light one.
+    #[test]
+    fn visuals_for_picks_the_right_base() {
+        assert!(visuals_for(&DARK).dark_mode);
+        assert!(!visuals_for(&LIGHT).dark_mode);
+    }
+
+    /// The 5.2 mapping table's fields, for both built-ins: every field set
+    /// straight from a role equals that role's colour, and the accent-styled
+    /// hovered/active `bg_stroke` colours also match `accent` even though
+    /// their `width` is left at the base visuals' own value (F9.10: only
+    /// colours change).
+    #[test]
+    fn visuals_for_sets_every_mapped_field() {
+        for theme in [&LIGHT, &DARK] {
+            let visuals = visuals_for(theme);
+            assert_eq!(visuals.panel_fill, color32(theme.background));
+            assert_eq!(visuals.window_fill, color32(theme.dialog_background));
+            for widget in [
+                &visuals.widgets.noninteractive,
+                &visuals.widgets.inactive,
+                &visuals.widgets.hovered,
+                &visuals.widgets.active,
+                &visuals.widgets.open,
+            ] {
+                assert_eq!(widget.fg_stroke.color, color32(theme.text));
+            }
+            assert_eq!(visuals.weak_text_color, Some(color32(theme.muted_text)));
+            assert_eq!(visuals.faint_bg_color, color32(theme.list_stripe));
+            assert_eq!(visuals.extreme_bg_color, color32(theme.widget_background));
+            assert_eq!(
+                visuals.widgets.inactive.bg_fill,
+                color32(theme.widget_background)
+            );
+            assert_eq!(
+                visuals.widgets.inactive.weak_bg_fill,
+                color32(theme.widget_background)
+            );
+            assert_eq!(visuals.selection.bg_fill, color32(theme.accent));
+            assert_eq!(visuals.hyperlink_color, color32(theme.accent));
+            assert_eq!(
+                visuals.widgets.hovered.bg_stroke.color,
+                color32(theme.accent)
+            );
+            assert_eq!(
+                visuals.widgets.active.bg_stroke.color,
+                color32(theme.accent)
+            );
+            assert_eq!(
+                visuals.widgets.noninteractive.bg_stroke.color,
+                color32(theme.border)
+            );
+            assert_eq!(visuals.window_stroke.color, color32(theme.border));
+            assert_eq!(visuals.error_fg_color, color32(theme.error_text));
+
+            // hovered/active bg_fill/weak_bg_fill: blended 15% toward
+            // `text`, not left equal to `widget_background` outright.
+            let expected =
+                blend_towards(color32(theme.widget_background), color32(theme.text), 0.15);
+            assert_eq!(visuals.widgets.hovered.bg_fill, expected);
+            assert_eq!(visuals.widgets.hovered.weak_bg_fill, expected);
+            assert_eq!(visuals.widgets.active.bg_fill, expected);
+            assert_eq!(visuals.widgets.active.weak_bg_fill, expected);
+        }
+    }
+
+    #[test]
+    fn blend_towards_examples() {
+        let black = egui::Color32::from_rgb(0, 0, 0);
+        let white = egui::Color32::from_rgb(255, 255, 255);
+        assert_eq!(blend_towards(black, white, 0.0), black);
+        assert_eq!(blend_towards(black, white, 1.0), white);
+        assert_eq!(
+            blend_towards(black, white, 0.5),
+            egui::Color32::from_rgb(128, 128, 128)
+        );
+    }
+
+    /// F9.10: `apply_theme` changes only `s.visuals`, nothing else - a
+    /// headless check that a style field outside `Visuals` (`selectable_labels`,
+    /// the same one `main.rs` sets once at startup) survives `apply_theme`
+    /// untouched, and that `selectable_labels` in particular (the post-T20
+    /// bug-fix round's own regression concern) stays `false` afterwards.
+    #[test]
+    fn apply_theme_leaves_selectable_labels_false() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        apply_theme(&ctx, &DARK);
+
+        assert!(
+            !ctx.style_of(egui::Theme::Dark)
+                .interaction
+                .selectable_labels
+        );
+        assert!(
+            !ctx.style_of(egui::Theme::Light)
+                .interaction
+                .selectable_labels
+        );
+    }
+
+    /// `apply_theme` sets `s.visuals` for *both* style slots (light and
+    /// dark), via `all_styles_mut` - so egui's own light/dark switching can
+    /// never revert it (DESIGN.md 5.2 "Colours (F9)": "so egui's own
+    /// light/dark style switching can never override it").
+    #[test]
+    fn apply_theme_sets_visuals_on_both_style_slots() {
+        let ctx = egui::Context::default();
+
+        apply_theme(&ctx, &DARK);
+
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            color32(DARK.background)
+        );
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+            color32(DARK.background)
+        );
+    }
+}

@@ -28,6 +28,7 @@ use eframe::egui;
 use crate::app::{FinishedSummary, JobMeta, OpsStripState};
 use crate::jobs::{ConflictChoice, JobId};
 use crate::ops::OpKind;
+use crate::ui::palette::Palette;
 
 /// What the user did with the strip this frame, or `None` if nothing
 /// happened yet. `ui/mod.rs` applies this the same way it applies
@@ -51,7 +52,12 @@ pub enum OpsStripAction {
 /// error/expandable-details branch vs. the clean/auto-hiding one (the
 /// visibility decision itself - whether to call this at all - is made by
 /// the caller via `OpsStripState::is_visible`).
-pub fn show(ui: &mut egui::Ui, ops: &OpsStripState, now: Instant) -> Option<OpsStripAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    ops: &OpsStripState,
+    now: Instant,
+    palette: &Palette,
+) -> Option<OpsStripAction> {
     let mut action = None;
 
     ui.add_space(4.0);
@@ -128,7 +134,7 @@ pub fn show(ui: &mut egui::Ui, ops: &OpsStripState, now: Instant) -> Option<OpsS
             let has_errors = !finished.outcome.errors.is_empty();
             ui.horizontal(|ui| {
                 if has_errors {
-                    ui.label(finished_error_summary_text(finished));
+                    ui.colored_label(palette.error_text, finished_error_summary_text(finished));
                 } else {
                     ui.label(finished_clean_text(finished));
                 }
@@ -138,7 +144,10 @@ pub fn show(ui: &mut egui::Ui, ops: &OpsStripState, now: Instant) -> Option<OpsS
                     .id_salt("ops_strip_finished_errors")
                     .show(ui, |ui| {
                         for (path, error) in &finished.outcome.errors {
-                            ui.label(format!("{}: {error}", path.display()));
+                            ui.colored_label(
+                                palette.error_text,
+                                format!("{}: {error}", path.display()),
+                            );
                         }
                     });
                 if ui.button("Dismiss").clicked() {
@@ -358,5 +367,63 @@ mod tests {
             finished_error_summary_text(&finished(OpKind::Copy, outcome)),
             "Copy finished with 2 error(s)"
         );
+    }
+
+    /// T29/F9.1: real-rendering check that the finished-with-errors summary
+    /// line is actually painted from `Palette::error_text`, not a
+    /// hard-coded colour - `ui/dialogs.rs`/`ui/settings_view.rs` have the
+    /// same class of check for their own error lines (see their module doc
+    /// comments for why a code-reading review alone isn't enough: this is
+    /// exactly the kind of wiring the post-T29-review fix-up round found
+    /// missing for `settings_view`). Two different palettes so a colour
+    /// hard-coded to one of them by coincidence still fails the other.
+    #[test]
+    fn finished_with_errors_summary_uses_palette_error_text() {
+        use crate::theme::{DARK, LIGHT};
+        use crate::ui::palette::Palette;
+
+        fn painted_text_color(
+            shapes: &[egui::epaint::ClippedShape],
+            text: &str,
+        ) -> Option<egui::Color32> {
+            shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => text_shape
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color),
+                _ => None,
+            })
+        }
+
+        let outcome = JobOutcome {
+            cancelled: false,
+            errors: vec![(PathBuf::from("a.txt"), "boom".to_string())],
+            completed: Vec::new(),
+        };
+        let summary = finished(OpKind::Copy, outcome);
+        let summary_text = finished_error_summary_text(&summary);
+        let ops = OpsStripState {
+            finished: Some(summary),
+            ..Default::default()
+        };
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            let now = Instant::now();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                painted_text_color(&output.shapes, &summary_text),
+                Some(palette.error_text),
+                "the finished-with-errors summary line should be painted in \
+                 palette.error_text for theme {theme:?}, not a hard-coded colour"
+            );
+        }
     }
 }

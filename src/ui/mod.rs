@@ -6,6 +6,7 @@
 pub mod dialogs;
 pub mod keys;
 pub mod ops_strip;
+pub mod palette;
 pub mod panel_view;
 pub mod settings_view;
 
@@ -16,6 +17,7 @@ use eframe::egui;
 
 use crate::app::{AppState, Dialog, Side};
 use crate::command::Command;
+use crate::theme::ThemeColors;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
 /// every frame.
@@ -45,6 +47,13 @@ pub struct CommanderApp {
     /// track that itself - the same "only do this once" approach
     /// `left_scroll_key`/`right_scroll_key` already use for the cursor row.
     dialog_was_open: bool,
+    /// The `ThemeColors` last applied via `palette::apply_theme` (T29,
+    /// DESIGN.md section 5.2 "Colours (F9)"), or `None` before the first
+    /// frame has applied anything yet. Compared against `state.current_theme()`
+    /// every frame; `apply_theme` (and updating this field) only runs when
+    /// they differ, so an unrelated frame - most of them - doesn't rebuild
+    /// and reapply a whole `egui::Visuals` for nothing.
+    last_theme: Option<ThemeColors>,
 }
 
 impl CommanderApp {
@@ -59,6 +68,7 @@ impl CommanderApp {
             right_scroll_key: None,
             startup_frames: 3,
             dialog_was_open: false,
+            last_theme: None,
         }
     }
 }
@@ -66,6 +76,11 @@ impl CommanderApp {
 impl eframe::App for CommanderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // DESIGN.md section 5.2 "Colours (F9)": before anything else that
+        // uses the theme, feed/resolve/apply it, and build this frame's
+        // `Palette` - see `apply_frame_theme`'s own doc comment.
+        let palette = apply_frame_theme(&ctx, &mut self.state, &mut self.last_theme);
 
         // Bugs 1/2 of the post-T20 bug-fix round: the app-wide
         // `selectable_labels = false` style change (see `main.rs`'s
@@ -122,7 +137,7 @@ impl eframe::App for CommanderApp {
         if self.state.ops.is_visible(now) {
             let mut ops_action = None;
             egui::Panel::bottom("ops_strip").show(ui, |ui| {
-                ops_action = ops_strip::show(ui, &self.state.ops, now);
+                ops_action = ops_strip::show(ui, &self.state.ops, now, &palette);
             });
             match ops_action {
                 Some(ops_strip::OpsStripAction::Cancel(id)) => self.state.cancel_job(id),
@@ -207,8 +222,11 @@ impl eframe::App for CommanderApp {
                         Side::Left,
                         left_active,
                         left_scroll,
-                        left_search,
-                        mode,
+                        panel_view::PanelChrome {
+                            search: left_search,
+                            mode,
+                            palette: &palette,
+                        },
                     );
                     let right_out = panel_view::show(
                         &mut columns[1],
@@ -216,8 +234,11 @@ impl eframe::App for CommanderApp {
                         Side::Right,
                         right_active,
                         right_scroll,
-                        right_search,
-                        mode,
+                        panel_view::PanelChrome {
+                            search: right_search,
+                            mode,
+                            palette: &palette,
+                        },
                     );
                     (left_out, right_out)
                 })
@@ -254,11 +275,10 @@ impl eframe::App for CommanderApp {
         let just_opened = self.state.dialog.is_some() && !self.dialog_was_open;
         close_stray_popups_on_dialog_open(&ctx, just_opened);
         let active_path = self.state.active_panel().path.clone();
-        let dialog_outcome = self
-            .state
-            .dialog
-            .as_mut()
-            .and_then(|dialog| dialogs::show(&ctx, dialog, &active_path, just_opened));
+        let dialog_outcome =
+            self.state.dialog.as_mut().and_then(|dialog| {
+                dialogs::show(&ctx, dialog, &active_path, just_opened, &palette)
+            });
         match dialog_outcome {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
             Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
@@ -271,7 +291,77 @@ impl eframe::App for CommanderApp {
         // for `just_opened`'s purposes, so reopening the same dialog type on
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
+
+        // `apply_frame_theme` above ran near the top of this frame, before
+        // any of the panels/dialog were built - but the active theme can
+        // still change *later* in the very same frame, e.g. `confirm_dialog`/
+        // `cancel_dialog` just above (OK/Cancel on the Settings dialog
+        // applying or reverting a theme change) or any draft-colour editing
+        // `dialogs::show` did earlier this frame while building
+        // `Dialog::Settings`. Such a change is invisible to
+        // `apply_frame_theme` until the *next* frame's call - by which time
+        // `apply_frame_theme`'s `ctx.request_repaint()` fires, but everything this
+        // frame already painted from the ambient style is still the OLD
+        // theme with no repaint requested for it. Comparing against
+        // `last_theme` here, at the very end of the frame, catches exactly
+        // that case and asks for the repaint that makes the fix visible next
+        // frame rather than only on the user's next input.
+        if Some(self.state.current_theme()) != self.last_theme {
+            ctx.request_repaint();
+        }
     }
+}
+
+/// DESIGN.md section 5.2 "Colours (F9)": run once, at the very start of every
+/// frame, before anything else that uses the theme.
+///
+/// 1. Feeds `ctx.system_theme()` (`None` inside the `eframe` creation
+///    closure, filled once a frame actually starts - section 3 - so this
+///    must never be read from `main.rs`) into `state.os_theme` via
+///    [`palette::os_theme_from`] (F9.2/F9.11): `System` resolves through
+///    `os_theme` every frame, so an OS switch while `System` is shown
+///    (active, or selected in an open `Dialog::Settings`'s draft, F9.3) is
+///    picked up right here.
+/// 2. Resolves `state.current_theme()` - the theme actually being shown this
+///    frame - and, only when it differs from `*last_theme` (the last one
+///    actually applied), calls [`palette::apply_theme`] and updates
+///    `*last_theme`, so an unrelated frame doesn't rebuild/reapply a whole
+///    `egui::Visuals` for nothing.
+/// 3. Returns a [`palette::Palette`] built from that same resolved theme
+///    either way (applied this frame or not), for this frame's
+///    `panel_view`/`dialogs`/`ops_strip` calls.
+///
+/// A standalone function - not inlined into `CommanderApp::ui` - so it can be
+/// unit-tested directly through a real, headless `egui::Context` (feeding
+/// `egui::RawInput::system_theme`) without needing a full `eframe::Frame`,
+/// the same reasoning `handle_keyboard` above is already its own function
+/// for.
+fn apply_frame_theme(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    last_theme: &mut Option<ThemeColors>,
+) -> palette::Palette {
+    state.os_theme = palette::os_theme_from(ctx.system_theme());
+    let theme = state.current_theme();
+    if *last_theme != Some(theme) {
+        palette::apply_theme(ctx, &theme);
+        *last_theme = Some(theme);
+        // egui builds this frame's root `Ui` (and so the style every widget
+        // already drawn from `ui.visuals()`/the ambient style inherits) from
+        // `ctx.global_style()` *before* `App::ui` (and so this function) ever
+        // runs - `all_styles_mut` above changes the style for the *next*
+        // frame, not retroactively for widgets already painted this one, and
+        // doesn't request a repaint on its own. Without this, a theme change
+        // - most visibly an OS light/dark flip while `System` is active,
+        // which egui-winit's own `WindowEvent::ThemeChanged` only sets
+        // `repaint: true` for once - can leave the window visibly
+        // half-switched (only things painted directly from the `Palette`
+        // returned below reflect it) until the user's next mouse/keyboard
+        // input happens to trigger another frame, which breaks F9.11
+        // ("switches to the matching built-in theme on the next frame").
+        ctx.request_repaint();
+    }
+    palette::Palette::from(&theme)
 }
 
 /// Applies a panel's click/double-click/Ctrl+click result (if any) to
@@ -488,6 +578,15 @@ fn close_stray_popups_on_dialog_open(ctx: &egui::Context, just_opened: bool) {
     if just_opened {
         egui::Popup::close_all(ctx);
     }
+}
+
+/// A fixed `Palette` (built from the `LIGHT` built-in) for tests below that
+/// drive `dialogs::show`/`mkdir_with_focus_snapshot` through a real
+/// `egui::Context` but aren't themselves about theming (T29) - the same role
+/// `MatchMode::Prefix` plays for `panel_view::show`'s own tests.
+#[cfg(test)]
+fn test_palette() -> palette::Palette {
+    palette::Palette::from(&crate::theme::LIGHT)
 }
 
 #[cfg(test)]
@@ -782,7 +881,7 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -794,7 +893,7 @@ mod dialog_focus_tests {
         // so the dialog is actually enabled/visible for the first time.
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -867,13 +966,13 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -897,6 +996,7 @@ mod dialog_focus_tests {
                     error.as_deref(),
                     &active_path,
                     true,
+                    &test_palette(),
                 );
                 focused_at_build = focused;
             }
@@ -946,7 +1046,7 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -989,13 +1089,13 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, true);
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, &active_path, false);
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -1150,7 +1250,13 @@ mod settings_shortcut_tests {
             // `dialog_focus_tests` does for `Dialog::MkDir`/`ConfirmDelete`
             // above - `active_path` is unused by `Dialog::Settings`.
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, std::path::Path::new(""), true);
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    std::path::Path::new(""),
+                    true,
+                    &test_palette(),
+                );
             }
         });
         out.textures_delta.clear();
@@ -1292,7 +1398,13 @@ mod settings_shortcut_tests {
             let just_opened = state.dialog.is_some() && !dialog_was_open;
             close_stray_popups_on_dialog_open(&ctx, just_opened);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(&ctx, dialog, std::path::Path::new(""), just_opened);
+                let _ = dialogs::show(
+                    &ctx,
+                    dialog,
+                    std::path::Path::new(""),
+                    just_opened,
+                    &test_palette(),
+                );
             }
             dialog_was_open = state.dialog.is_some();
         });
@@ -2061,6 +2173,198 @@ mod quick_search_keyboard_tests {
         assert_eq!(
             state.left.cursor, 0,
             "opening a directory resets the cursor (F1.10)"
+        );
+    }
+}
+
+/// T29/F9.2/F9.11: drives the real [`apply_frame_theme`] through a headless
+/// `egui::Context`, feeding `egui::RawInput::system_theme` the way `eframe`
+/// itself does from `winit` - the exact end-to-end path DESIGN.md section
+/// 5.2's "Colours (F9)" rule describes, not just `palette::os_theme_from`/
+/// `current_theme`/`apply_theme` checked separately.
+#[cfg(test)]
+mod theme_feed_tests {
+    use super::*;
+    use crate::panel::PanelState;
+    use crate::theme::{DARK, LIGHT};
+
+    fn windowed_input(system_theme: Option<egui::Theme>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            system_theme,
+            ..Default::default()
+        }
+    }
+
+    fn fresh_state() -> AppState {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        AppState::new(left, right)
+    }
+
+    /// With the default `theme.active = "System"`: `Some(Dark)` applies
+    /// `DARK`, a later frame with `Some(Light)` applies `LIGHT`, and `None`
+    /// (no OS preference reported) also applies `LIGHT` (F9.2's "`Light`
+    /// while it reports light mode or reports nothing at all").
+    #[test]
+    fn system_active_follows_every_system_theme_report() {
+        let ctx = egui::Context::default();
+        let mut state = fresh_state();
+        assert_eq!(
+            state.settings.theme.active, "System",
+            "sanity: default active theme"
+        );
+        let mut last_theme = None;
+
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            egui::Color32::from_rgb(DARK.background.r, DARK.background.g, DARK.background.b),
+            "Some(Dark) should apply DARK"
+        );
+
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Light)), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
+            "a later frame reporting Some(Light) should apply LIGHT"
+        );
+
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
+            "no OS preference reported (None) should also apply LIGHT"
+        );
+    }
+
+    /// With `theme.active = "Light"`: `Some(Dark)` must still apply `LIGHT`
+    /// (F9.2/F9.11 - the OS only affects colours while `System` is the theme
+    /// being shown).
+    #[test]
+    fn light_active_ignores_the_system_theme_report() {
+        let ctx = egui::Context::default();
+        let mut state = fresh_state();
+        state.settings.theme.active = "Light".to_string();
+        let mut last_theme = None;
+
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
+            "with theme.active = \"Light\", Some(Dark) must still apply LIGHT"
+        );
+    }
+
+    /// Reviewer finding 1 of T29's review round: egui builds this frame's
+    /// root `Ui` (and so everything already painted from `ui.visuals()`/the
+    /// ambient style this frame - the menu bar, `CentralPanel` fill,
+    /// ordinary labels/buttons, ...) from `ctx.global_style()` *before*
+    /// `App::ui` (and so `apply_frame_theme`) ever runs; `all_styles_mut`
+    /// (inside `palette::apply_theme`) changes the style for later frames,
+    /// not retroactively for this one, and doesn't request a repaint on its
+    /// own. Without `apply_frame_theme` explicitly asking for one whenever it
+    /// actually applies a changed theme, an OS light/dark flip while
+    /// `System` is active - egui-winit's own `WindowEvent::ThemeChanged` only
+    /// sets `repaint: true` once - could leave the window visibly
+    /// half-switched until the user's next mouse/keyboard input, breaking
+    /// F9.11 ("switches to the matching built-in theme on the next frame").
+    #[test]
+    fn requests_a_repaint_when_it_applies_a_changed_theme() {
+        let ctx = egui::Context::default();
+        let mut state = fresh_state();
+        let mut last_theme = None;
+
+        // Settle egui's own initial "let's run a couple of frames at the
+        // start" repaint buffer (a fresh `egui::Context` starts with one
+        // already queued) before this test's own assertion - the same
+        // idle-frame-first pattern every other test in this module already
+        // uses.
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut requested = false;
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+            requested = ctx.has_requested_repaint();
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            requested,
+            "apply_frame_theme must request a repaint on the frame it \
+             actually applies a changed theme"
+        );
+    }
+
+    /// The other half: once a theme has already been applied (`last_theme`
+    /// already matches the resolved theme), a later frame that resolves to
+    /// the *same* theme must not itself ask for another repaint - only an
+    /// actual change should.
+    #[test]
+    fn does_not_request_a_repaint_when_the_theme_is_unchanged() {
+        let ctx = egui::Context::default();
+        let mut state = fresh_state();
+        state.settings.theme.active = "Light".to_string();
+        let mut last_theme = None;
+
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
+        out.textures_delta.clear();
+
+        // Pass 1: the first-ever apply, which legitimately requests a
+        // repaint (already covered by the test above) - not what's being
+        // checked here.
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        });
+        out.textures_delta.clear();
+
+        // Passes 2 and 3: egui's own "each request results in two repaints"
+        // buffering (`egui::Context::request_repaint`'s own doc comment)
+        // means a repaint stays pending for two full passes after pass 1's
+        // request - two idle passes to let that buffer fully drain before
+        // the real assertion below.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
+            out.textures_delta.clear();
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "sanity: no repaint should still be pending once the buffer \
+             above has fully drained"
+        );
+
+        // Pass 4: `apply_frame_theme` resolves the exact same theme
+        // `last_theme` already holds, so it must not touch `apply_theme` or
+        // request a repaint of its own.
+        let mut requested = false;
+        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
+            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+            requested = ctx.has_requested_repaint();
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !requested,
+            "apply_frame_theme must not request a repaint when the resolved \
+             theme hasn't changed since it was last applied"
         );
     }
 }

@@ -24,6 +24,7 @@ use crate::format::{format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::MatchMode;
+use crate::ui::palette::Palette;
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -70,6 +71,17 @@ pub struct PanelOutput {
     pub drive_selected: Option<PathBuf>,
 }
 
+/// [`show`]'s per-frame rendering context beyond the panel's own state,
+/// bundled into one parameter (mirroring `ui/dialogs.rs`'s `TextModalParams`)
+/// so `show` stays under clippy's `too_many_arguments` limit: `search`/`mode`
+/// (T27, F8.3/F8.12) and `palette` (T29, F9.1) are documented on `show`
+/// itself.
+pub struct PanelChrome<'a> {
+    pub search: Option<&'a QuickSearch>,
+    pub mode: MatchMode,
+    pub palette: &'a Palette,
+}
+
 /// Renders one panel (path header, table, status line) into `ui`. `side`
 /// says which of the two panels this is; `ui/mod.rs` calls `show` once per
 /// frame for each side with structurally identical code (same widgets built
@@ -92,20 +104,32 @@ pub struct PanelOutput {
 /// for the active side, `None` for the other - the search always belongs to
 /// the active panel, F8.13) - when it is, the status line below the table is
 /// replaced by the quick-search line instead (`quick_search_line_text`,
-/// F8.3), with the F8.6 no-match/invalid-pattern suffix appended in the
-/// current `error_fg_color` when `search.status` calls for one. `mode` is
-/// the current `quick_search.mode` setting (F8.12), used for the line's
+/// F8.3), with the F8.6 no-match/invalid-pattern suffix appended in
+/// `palette.error_text` when `search.status` calls for one. `mode` is the
+/// current `quick_search.mode` setting (F8.12), used for the line's
 /// `<Mode>:` prefix regardless of whether `search` is `Some` this frame.
+///
+/// `palette` (T29, F9.1/F9.9) is this frame's resolved theme colours, used
+/// directly for everything DESIGN.md section 5.2's "Colours (F9)" rule says
+/// this module paints itself rather than through `egui::Visuals` alone: the
+/// table area's `list_background`, the cursor row's `cursor_background`
+/// (inside the table's `Ui` only), cell text (`marked_text`/`cursor_text`/
+/// `text`), the path header (`active_header`/`muted_text`) and the F8 line
+/// (`text` plus the F8.6 suffix's `error_text`).
 pub fn show(
     ui: &mut Ui,
     panel: &PanelState,
     side: Side,
     active: bool,
     scroll_to_cursor: bool,
-    search: Option<&QuickSearch>,
-    mode: MatchMode,
+    chrome: PanelChrome,
 ) -> PanelOutput {
-    let drive_selected = path_header(ui, panel, side, active);
+    let PanelChrome {
+        search,
+        mode,
+        palette,
+    } = chrome;
+    let drive_selected = path_header(ui, panel, side, active, palette);
 
     // Solid (not floating) scroll bars take real layout space, so the Name
     // column shrinks to make room for the scrollbar instead of content
@@ -154,6 +178,17 @@ pub fn show(
         .size(Size::exact(status_h))
         .vertical(|mut strip| {
             strip.cell(|ui| {
+                // F9.1/DESIGN.md 5.2 "Colours (F9)": the table area (header
+                // and rows alike) is painted with `list_background`, distinct
+                // from the panel's own `background` (`visuals_for`'s
+                // `panel_fill`) - a plain rect fill behind everything else
+                // this cell builds below.
+                ui.painter().rect_filled(
+                    ui.available_rect_before_wrap(),
+                    0.0,
+                    palette.list_background,
+                );
+
                 // `builder.header(HEADER_HEIGHT, ..)` below allocates the
                 // header row via an internal `ui.allocate_rect`, which
                 // (like every widget) leaves one `item_spacing.y` gap after
@@ -181,6 +216,16 @@ pub fn show(
                     row_spacing,
                     table_body_height,
                 );
+
+                // DESIGN.md 5.2 "Colours (F9)": inside the table's `Ui` only,
+                // `selection.bg_fill` (what `egui_extras::TableBuilder` paints
+                // a `set_selected(true)` row's background with) becomes
+                // `cursor_background`, kept separate from `accent` (which
+                // `visuals_for` already put there for every other selection
+                // highlight, e.g. text-field selections). `Ui::visuals_mut`
+                // only affects this `Ui` and the widgets built inside it
+                // below, not the app-wide style.
+                ui.visuals_mut().selection.bg_fill = palette.cursor_background;
 
                 let mut builder = TableBuilder::new(ui)
                     // Distinct per side, so the left and right panels'
@@ -241,15 +286,38 @@ pub fn show(
                             return;
                         };
                         let marked = panel.is_marked(idx);
-                        row.set_selected(active && idx == panel.cursor);
+                        let is_cursor_row = active && idx == panel.cursor;
+                        row.set_selected(is_cursor_row);
 
-                        row.col(|ui| cell_label(ui, &row_name_text(entry), marked));
-                        row.col(|ui| centered(ui, |ui| cell_label(ui, entry.ext(), marked)));
                         row.col(|ui| {
-                            centered(ui, |ui| cell_label(ui, &row_size_text(entry), marked))
+                            cell_label(ui, &row_name_text(entry), marked, is_cursor_row, palette)
                         });
                         row.col(|ui| {
-                            centered(ui, |ui| cell_label(ui, &row_date_text(entry), marked))
+                            centered(ui, |ui| {
+                                cell_label(ui, entry.ext(), marked, is_cursor_row, palette)
+                            })
+                        });
+                        row.col(|ui| {
+                            centered(ui, |ui| {
+                                cell_label(
+                                    ui,
+                                    &row_size_text(entry),
+                                    marked,
+                                    is_cursor_row,
+                                    palette,
+                                )
+                            })
+                        });
+                        row.col(|ui| {
+                            centered(ui, |ui| {
+                                cell_label(
+                                    ui,
+                                    &row_date_text(entry),
+                                    marked,
+                                    is_cursor_row,
+                                    palette,
+                                )
+                            })
                         });
 
                         let resp = row.response();
@@ -266,7 +334,7 @@ pub fn show(
                 // panel's width - or, while this panel has an open quick
                 // search (F8.3), that line instead (T27).
                 centered(ui, |ui| match search {
-                    Some(search) => quick_search_line(ui, search, mode),
+                    Some(search) => quick_search_line(ui, search, mode, palette),
                     None => {
                         ui.label(format_status(&panel.summary()));
                     }
@@ -303,11 +371,17 @@ fn centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 /// network drive, Q7) is computed once when the popup opens and cached in
 /// `ui`'s per-frame data store for as long as it stays open, rather than on
 /// every frame the popup is shown.
-fn path_header(ui: &mut Ui, panel: &PanelState, side: Side, active: bool) -> Option<PathBuf> {
+fn path_header(
+    ui: &mut Ui,
+    panel: &PanelState,
+    side: Side,
+    active: bool,
+    palette: &Palette,
+) -> Option<PathBuf> {
     let color = if active {
-        ui.visuals().selection.stroke.color
+        palette.active_header
     } else {
-        ui.visuals().weak_text_color()
+        palette.muted_text
     };
     let current_drive = drive_root(&panel.path);
     let mut drive_selected = None;
@@ -465,17 +539,14 @@ pub fn quick_search_suffix(status: SearchStatus) -> Option<&'static str> {
 }
 
 /// Renders F8.3's quick-search line in place of the panel's normal status
-/// line: `<Mode>: <query>` in the ordinary text colour, immediately followed
-/// by F8.6's suffix, if any, in the current `error_fg_color` (section 5.2's
-/// "Colours" rule for F9 maps this egui field to the theme's `error_text`
-/// role; T29 wires that mapping in, so this reads the same field
-/// `ui/dialogs.rs`/`ui/settings_view.rs`'s own error lines already use
-/// today). Both sections are laid out as a single `LayoutJob` rendered by one
-/// `ui.label` call (rather than `ui.horizontal` with two labels) so the
+/// line: `<Mode>: <query>` in `palette.text`, immediately followed by F8.6's
+/// suffix, if any, in `palette.error_text` (section 5.2's "Colours (F9)"
+/// rule, T29). Both sections are laid out as a single `LayoutJob` rendered by
+/// one `ui.label` call (rather than `ui.horizontal` with two labels) so the
 /// surrounding `centered()` wrapper - which centers a `Ui`'s children, not
 /// the text within a single child that always claims the full row width -
 /// actually centers this line, matching the normal status line it replaces.
-fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode) {
+fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode, palette: &Palette) {
     let font_id = TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -483,7 +554,7 @@ fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode) {
         0.0,
         egui::TextFormat {
             font_id: font_id.clone(),
-            color: ui.visuals().text_color(),
+            color: palette.text,
             ..Default::default()
         },
     );
@@ -493,7 +564,7 @@ fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode) {
             0.0,
             egui::TextFormat {
                 font_id,
-                color: ui.visuals().error_fg_color,
+                color: palette.error_text,
                 ..Default::default()
             },
         );
@@ -501,14 +572,20 @@ fn quick_search_line(ui: &mut Ui, search: &QuickSearch, mode: MatchMode) {
     ui.label(job);
 }
 
-/// Renders one cell's text, in red when the row is marked (F1.12, section 5
-/// "Colours"), plain otherwise.
-fn cell_label(ui: &mut Ui, text: &str, marked: bool) {
-    if marked {
-        ui.label(RichText::new(text).color(Color32::RED));
+/// Renders one cell's text (section 5.2 "Colours (F9)"): `marked_text` when
+/// the row is marked (F1.12) - taking priority over the cursor row's own
+/// colour, matching the reference's marked-row styling staying visible on
+/// the cursor row too - `cursor_text` for the unmarked cursor row, `text`
+/// otherwise.
+fn cell_label(ui: &mut Ui, text: &str, marked: bool, is_cursor_row: bool, palette: &Palette) {
+    let color = if marked {
+        palette.marked_text
+    } else if is_cursor_row {
+        palette.cursor_text
     } else {
-        ui.label(text);
-    }
+        palette.text
+    };
+    ui.label(RichText::new(text).color(color));
 }
 
 /// Measures the pixel width of `text` in `font_id`, using the current
@@ -622,7 +699,15 @@ pub fn click_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{DARK, LIGHT};
     use std::time::{Duration, SystemTime};
+
+    /// A fixed `Palette` (built from the `LIGHT` built-in) for tests below
+    /// that drive `show`/`path_header` through a real `egui::Context` but
+    /// aren't themselves about theming (T29).
+    fn test_palette() -> Palette {
+        Palette::from(&LIGHT)
+    }
 
     fn file(name: &str, size: u64, modified: Option<SystemTime>) -> Entry {
         Entry {
@@ -876,7 +961,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(narrow_width, 100.0), |ui| {
-                let _ = path_header(ui, &panel, Side::Left, true);
+                let _ = path_header(ui, &panel, Side::Left, true, &test_palette());
                 ui_width_after = ui.min_rect().width();
             });
         });
@@ -918,7 +1003,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 100.0), |ui| {
-                let _ = path_header(ui, &panel, Side::Left, true);
+                let _ = path_header(ui, &panel, Side::Left, true, &test_palette());
                 ui_width_after = ui.min_rect().width();
             });
         });
@@ -1101,7 +1186,18 @@ mod tests {
         let mut consumed_height: f32 = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                let _ = show(ui, &panel, Side::Left, true, false, None, MatchMode::Prefix);
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        palette: &test_palette(),
+                    },
+                );
                 consumed_height = ui.min_rect().height();
             });
         });
@@ -1146,8 +1242,11 @@ mod tests {
                     Side::Left,
                     true,
                     false,
-                    Some(&search),
-                    MatchMode::Prefix,
+                    PanelChrome {
+                        search: Some(&search),
+                        mode: MatchMode::Prefix,
+                        palette: &test_palette(),
+                    },
                 );
             });
         });
@@ -1191,23 +1290,26 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        // Captured from inside the same `Ui` `show` itself paints into
-        // (rather than a separate `ctx.style_of(..)` call outside the
-        // closure), so this can't accidentally compare against the wrong
-        // theme/style if egui's default ever changes.
-        let mut expected_error_color = Color32::default();
+        // T29: the F8.6 suffix now comes from `Palette::error_text`
+        // directly, not `ui.visuals().error_fg_color` - the same `Palette`
+        // passed into `show` below, so this can't accidentally compare
+        // against some other colour if the mapping ever changes.
+        let palette = test_palette();
+        let expected_error_color = palette.error_text;
 
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
-                expected_error_color = ui.visuals().error_fg_color;
                 let _ = show(
                     ui,
                     &panel,
                     Side::Left,
                     true,
                     false,
-                    Some(&search),
-                    MatchMode::Prefix,
+                    PanelChrome {
+                        search: Some(&search),
+                        mode: MatchMode::Prefix,
+                        palette: &palette,
+                    },
                 );
             });
         });
@@ -1272,7 +1374,18 @@ mod tests {
             let mut page_rows = 0usize;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                    let out = show(ui, &panel, Side::Left, true, false, None, MatchMode::Prefix);
+                    let out = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            palette: &test_palette(),
+                        },
+                    );
                     page_rows = out.page_rows;
                 });
             });
@@ -1309,7 +1422,18 @@ mod tests {
             let mut consumed_height: f32 = 0.0;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.allocate_ui(egui::vec2(300.0, given_height), |ui| {
-                    let _ = show(ui, panel, Side::Left, true, false, None, MatchMode::Prefix);
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            palette: &test_palette(),
+                        },
+                    );
                     consumed_height = ui.min_rect().height();
                 });
             });
@@ -1320,6 +1444,140 @@ mod tests {
                 "{label}: a panel right at the scroll boundary should still \
                  fill the entire height it was given: consumed \
                  {consumed_height} of {given_height}"
+            );
+        }
+    }
+
+    /// T29/F9.1 ("the red marked text... [and] no hard-coded colours
+    /// remain"): real-rendering check that a marked row's cell text is
+    /// painted from `palette.marked_text` (taking priority over the cursor
+    /// row's own colour, per `cell_label`'s own doc comment) and an
+    /// unmarked cursor row's from `palette.cursor_text` - not a literal
+    /// `Color32::RED`/similar. Two different palettes (`LIGHT`/`DARK`, whose
+    /// `marked_text`/`cursor_text` values genuinely differ) so a colour
+    /// hard-coded to one of them by coincidence still fails the other.
+    #[test]
+    fn show_paints_marked_and_cursor_cell_text_in_palette_colours() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("alpha"), b"a").expect("write");
+        std::fs::write(dir.path().join("beta"), b"b").expect("write");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let marked_idx = panel
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha")
+            .expect("alpha present");
+        let cursor_idx = panel
+            .entries
+            .iter()
+            .position(|e| e.name == "beta")
+            .expect("beta present");
+        panel.toggle_mark_at(marked_idx);
+        panel.cursor = cursor_idx;
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            palette: &palette,
+                        },
+                    );
+                });
+            });
+            let texts: Vec<(String, egui::Color32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) => text_shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| (text_shape.galley.job.text.clone(), s.format.color)),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+
+            let marked_color = texts.iter().find(|(t, _)| t == "alpha").map(|(_, c)| *c);
+            assert_eq!(
+                marked_color,
+                Some(palette.marked_text),
+                "marked row's cell text should use palette.marked_text for \
+                 theme {theme:?}, got {texts:?}"
+            );
+
+            let cursor_color = texts.iter().find(|(t, _)| t == "beta").map(|(_, c)| *c);
+            assert_eq!(
+                cursor_color,
+                Some(palette.cursor_text),
+                "unmarked cursor row's cell text should use palette.cursor_text \
+                 for theme {theme:?}, got {texts:?}"
+            );
+        }
+    }
+
+    /// T29/F9.1: the path header's active/inactive text colour (F1.9) comes
+    /// from `palette.active_header`/`palette.muted_text` - real-rendering
+    /// check, the counterpart to `path_header_of_a_long_path_does_not_widen_
+    /// the_panel_ui` above (which only checks layout, not colour).
+    #[test]
+    fn path_header_paints_active_and_muted_text_colours() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(r"C:\src");
+
+        fn header_text_color(
+            panel: &PanelState,
+            active: bool,
+            palette: &Palette,
+        ) -> Option<egui::Color32> {
+            let ctx = egui::Context::default();
+            let mut color = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(250.0, 100.0), |ui| {
+                    let _ = path_header(ui, panel, Side::Left, active, palette);
+                });
+            });
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text_shape) = &clipped.shape {
+                    if text_shape.galley.job.text == r"C:\src" {
+                        color = text_shape
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color);
+                    }
+                }
+            }
+            output.textures_delta.clear();
+            color
+        }
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            assert_eq!(
+                header_text_color(&panel, true, &palette),
+                Some(palette.active_header),
+                "the active panel's path header should use palette.active_header \
+                 for theme {theme:?}"
+            );
+            assert_eq!(
+                header_text_color(&panel, false, &palette),
+                Some(palette.muted_text),
+                "the inactive panel's path header should use palette.muted_text \
+                 for theme {theme:?}"
             );
         }
     }

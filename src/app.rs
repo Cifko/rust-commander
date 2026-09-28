@@ -23,7 +23,7 @@ use crate::ops::{resolve_destination, validate, OpKind};
 use crate::panel::PanelState;
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{self, Settings, SettingsError, SettingsLocation};
-use crate::theme::{OsTheme, ThemeSel};
+use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 
 /// Which panel is active. The active panel receives navigation/marking
 /// commands and draws the cursor (F1.9).
@@ -381,6 +381,27 @@ impl AppState {
         match self.active {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
+        }
+    }
+
+    /// The theme colours the app should be showing *this frame* (T29,
+    /// DESIGN.md section 5.2 "Colours (F9)"): while `Dialog::Settings` is
+    /// open, the draft's own combo selection, resolved with `self.os_theme`
+    /// (F9.3's live preview - so `System` in the open dialog follows the OS
+    /// live too, F9.11); otherwise the saved, active theme
+    /// (`settings.theme.active_sel()`), resolved the same way. Both routes
+    /// go through `ThemeSettings::colors`, which is what actually resolves
+    /// `ThemeSel::System` against `os` (F9.2) - this method itself only
+    /// decides *which* selection to resolve.
+    pub fn current_theme(&self) -> ThemeColors {
+        match &self.dialog {
+            Some(Dialog::Settings(draft)) => {
+                draft.settings.theme.colors(draft.selected, self.os_theme)
+            }
+            _ => self
+                .settings
+                .theme
+                .colors(self.settings.theme.active_sel(), self.os_theme),
         }
     }
 
@@ -1299,6 +1320,7 @@ pub fn settings_load_error_message(path: &Path, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{DARK, LIGHT};
 
     #[test]
     fn mkdir_ok_enabled_examples() {
@@ -1322,6 +1344,86 @@ mod tests {
             result.is_err(),
             "AppState::new's default trasher_factory must refuse rather than \
              silently succeed (only main.rs may install the real SystemTrash)"
+        );
+    }
+
+    // ---- T29: `current_theme` (F9.3/F9.11) ----------------------------
+
+    /// F6.3/F9.3: `current_theme` reads `draft.selected` while `Dialog::
+    /// Settings` is open, not `self.settings.theme` - even after changing
+    /// the draft's selection to something the saved settings don't have -
+    /// and goes back to the saved, active theme once the dialog is
+    /// cancelled (F6.3: Cancel drops the draft without applying it).
+    #[test]
+    fn current_theme_uses_the_draft_selection_while_settings_is_open_then_the_saved_one_after_cancel(
+    ) {
+        let (_left, _right, mut state) = two_panel_state();
+        assert_eq!(
+            state.current_theme(),
+            LIGHT,
+            "fresh AppState: active System, Unknown os_theme -> LIGHT"
+        );
+
+        state.dispatch(Command::OpenSettings);
+        let Some(Dialog::Settings(draft)) = &mut state.dialog else {
+            panic!("OpenSettings should have opened Dialog::Settings");
+        };
+        draft.selected = ThemeSel::Builtin(1); // "Dark"
+        assert_eq!(
+            state.current_theme(),
+            DARK,
+            "current_theme should read the draft's own selection while \
+             Settings is open, not the saved settings"
+        );
+
+        state.cancel_dialog();
+        assert_eq!(
+            state.current_theme(),
+            LIGHT,
+            "Cancel drops the draft without applying it (F6.3), so \
+             current_theme goes back to the unchanged saved/active theme"
+        );
+    }
+
+    /// F9.11: with the draft's selection at `System`, `current_theme`
+    /// follows `os_theme` live while Settings stays open (the whole point of
+    /// F9.3's live preview); with the draft's selection pinned to a specific
+    /// built-in (`Light`), it does not.
+    #[test]
+    fn current_theme_system_draft_selection_follows_os_theme_but_a_pinned_one_does_not() {
+        let (_left, _right, mut state) = two_panel_state();
+        state.dispatch(Command::OpenSettings);
+
+        {
+            let Some(Dialog::Settings(draft)) = &mut state.dialog else {
+                panic!("OpenSettings should have opened Dialog::Settings");
+            };
+            draft.selected = ThemeSel::System;
+        }
+        state.os_theme = OsTheme::Light;
+        assert_eq!(state.current_theme(), LIGHT);
+        state.os_theme = OsTheme::Dark;
+        assert_eq!(
+            state.current_theme(),
+            DARK,
+            "a System draft selection should follow os_theme live while \
+             Settings is open"
+        );
+
+        {
+            let Some(Dialog::Settings(draft)) = &mut state.dialog else {
+                panic!("Dialog::Settings should still be open");
+            };
+            draft.selected = ThemeSel::Builtin(0); // "Light"
+        }
+        state.os_theme = OsTheme::Light;
+        assert_eq!(state.current_theme(), LIGHT);
+        state.os_theme = OsTheme::Dark;
+        assert_eq!(
+            state.current_theme(),
+            LIGHT,
+            "a draft selection pinned to a specific built-in (Light) must \
+             not change when os_theme changes"
         );
     }
 

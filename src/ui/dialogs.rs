@@ -33,6 +33,7 @@ use eframe::egui;
 
 use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
 use crate::ops::OpKind;
+use crate::ui::palette::Palette;
 use crate::ui::settings_view;
 
 /// What the user did with the dialog this frame, or `None` if nothing
@@ -68,18 +69,32 @@ pub fn show(
     dialog: &mut Dialog,
     active_path: &std::path::Path,
     just_opened: bool,
+    palette: &Palette,
 ) -> Option<DialogOutcome> {
     match dialog {
-        Dialog::Error { message } => show_error(ctx, message),
-        Dialog::MkDir { text, error } => {
-            show_mkdir(ctx, text, error.as_deref(), active_path, just_opened)
-        }
+        Dialog::Error { message } => show_error(ctx, message, palette),
+        Dialog::MkDir { text, error } => show_mkdir(
+            ctx,
+            text,
+            error.as_deref(),
+            active_path,
+            just_opened,
+            palette,
+        ),
         Dialog::Transfer {
             kind,
             sources,
             text,
             error,
-        } => show_transfer(ctx, *kind, sources, text, error.as_deref(), just_opened),
+        } => show_transfer(
+            ctx,
+            *kind,
+            sources,
+            text,
+            error.as_deref(),
+            just_opened,
+            palette,
+        ),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
         // F6.2's real rendering (quick-search radios, an empty Theme
         // placeholder for T30, the error line, OK/Cancel) lives in
@@ -87,20 +102,24 @@ pub fn show(
         // rendering lives in `panel_view` rather than in `ui/mod.rs` - both
         // are big enough, and `settings_view` will keep growing (T28-T31),
         // to warrant their own module. Deref-coerces `draft` (a `&mut
-        // Box<SettingsDraft>` here) to `&mut SettingsDraft`.
-        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened),
+        // Box<SettingsDraft>` here) to `&mut SettingsDraft`. DESIGN.md
+        // section 5.2 "Colours (F9)" names `settings_view` alongside
+        // `panel_view`/`dialogs`/`ops_strip` as one of the callers `Palette`
+        // is built for each frame, so its error line uses `palette.error_text`
+        // (F9.1) the same as every other dialog's, not a literal colour.
+        Dialog::Settings(draft) => settings_view::show(ctx, draft, just_opened, palette),
     }
 }
 
 /// The F1.11 error dialog: a centered, blocking modal with the message text
-/// and a single OK button that closes it.
-fn show_error(ctx: &egui::Context, message: &str) -> Option<DialogOutcome> {
+/// (in `palette.error_text`, F9.1) and a single OK button that closes it.
+fn show_error(ctx: &egui::Context, message: &str, palette: &Palette) -> Option<DialogOutcome> {
     let mut outcome = None;
     egui::Modal::new(egui::Id::new("error_dialog")).show(ctx, |ui| {
         ui.set_min_width(280.0);
         ui.heading("Error");
         ui.separator();
-        ui.label(message);
+        ui.colored_label(palette.error_text, message);
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
             if ui.button("OK").clicked() {
@@ -125,8 +144,9 @@ fn show_mkdir(
     error: Option<&str>,
     active_path: &std::path::Path,
     just_opened: bool,
+    palette: &Palette,
 ) -> Option<DialogOutcome> {
-    mkdir_with_focus_snapshot(ctx, text, error, active_path, just_opened).0
+    mkdir_with_focus_snapshot(ctx, text, error, active_path, just_opened, palette).0
 }
 
 /// Same as [`show_mkdir`], but also returns the field's build-time focus
@@ -142,6 +162,7 @@ pub(crate) fn mkdir_with_focus_snapshot(
     error: Option<&str>,
     active_path: &std::path::Path,
     just_opened: bool,
+    palette: &Palette,
 ) -> (Option<DialogOutcome>, bool) {
     let ok_enabled = mkdir_ok_enabled(text);
     let prompt = format!("New directory in {}:", active_path.display());
@@ -156,6 +177,7 @@ pub(crate) fn mkdir_with_focus_snapshot(
         },
         text,
         error,
+        palette,
     )
 }
 
@@ -174,6 +196,7 @@ fn show_transfer(
     text: &mut String,
     error: Option<&str>,
     just_opened: bool,
+    palette: &Palette,
 ) -> Option<DialogOutcome> {
     let ok_enabled = transfer_ok_enabled(text);
     let prompt = transfer_prompt(kind, sources);
@@ -188,6 +211,7 @@ fn show_transfer(
         },
         text,
         error,
+        palette,
     )
 }
 
@@ -267,8 +291,9 @@ fn text_input_modal(
     params: TextModalParams,
     text: &mut String,
     error: Option<&str>,
+    palette: &Palette,
 ) -> Option<DialogOutcome> {
-    text_input_modal_with_focus_snapshot(ctx, params, text, error).0
+    text_input_modal_with_focus_snapshot(ctx, params, text, error, palette).0
 }
 
 /// Same as [`text_input_modal`], but also returns whether the field's own
@@ -288,6 +313,7 @@ fn text_input_modal_with_focus_snapshot(
     params: TextModalParams,
     text: &mut String,
     error: Option<&str>,
+    palette: &Palette,
 ) -> (Option<DialogOutcome>, bool) {
     let TextModalParams {
         id,
@@ -326,7 +352,7 @@ fn text_input_modal_with_focus_snapshot(
 
         if let Some(message) = error {
             ui.add_space(4.0);
-            ui.colored_label(egui::Color32::RED, message);
+            ui.colored_label(palette.error_text, message);
         }
 
         ui.add_space(8.0);
@@ -503,4 +529,133 @@ pub(crate) fn confirm_modal_with_yes_id(
         });
     });
     (outcome, yes_id, focused_at_build)
+}
+
+/// T29/F9.1: real-rendering checks that every dialog's error text is
+/// actually painted from [`Palette::error_text`] rather than a hard-coded
+/// colour. This is the exact class of bug the post-T29-review fix-up round
+/// found for `settings_view` (which wasn't wired to a `&Palette` parameter
+/// at all originally, so its error line couldn't have used anything but a
+/// literal colour) - a code-reading review can miss that; only actually
+/// running `show`/`show_error`/`text_input_modal` through a headless
+/// `egui::Context` and inspecting the painted output can confirm it. Each
+/// check below uses two different palettes (`LIGHT`/`DARK`, whose
+/// `error_text` values genuinely differ - see the F9 table in DESIGN.md
+/// section 4) rather than just one, so a colour that happens to be
+/// hard-coded to one of them by coincidence still fails the other.
+#[cfg(test)]
+mod theme_wiring_tests {
+    use super::*;
+    use crate::theme::{DARK, LIGHT};
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Scans this frame's painted output for a text shape whose full text
+    /// equals `text`, returning its first section's colour - the same
+    /// `output.shapes`/`Shape::Text`/`galley.job` inspection
+    /// `ui/panel_view.rs`'s own F8.6 colour test already uses.
+    fn painted_text_color(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<egui::Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => text_shape
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|s| s.format.color),
+            _ => None,
+        })
+    }
+
+    /// Renders `dialog` through `show` twice on the same `egui::Context` and
+    /// returns the *second* pass's painted shapes: a brand-new
+    /// `egui::Modal`/`egui::Area` id's very first frame is egui's own
+    /// disabled "sizing pass" (used to learn the modal's size before ever
+    /// positioning/showing it for real - see `text_input_modal`'s own doc
+    /// comment for the full explanation, and `ui/mod.rs`'s
+    /// `dialog_focus_tests` module for the same two-pass need for focus), so
+    /// nothing meaningful is painted on the first pass to inspect a colour
+    /// from - only the second, now-visible pass reflects what a real user
+    /// would actually see on screen.
+    fn render_dialog_twice(dialog: &mut Dialog, palette: &Palette) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn error_dialog_message_uses_palette_error_text() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::Error {
+                message: "boom".to_string(),
+            };
+            let output = render_dialog_twice(&mut dialog, &palette);
+
+            assert_eq!(
+                painted_text_color(&output.shapes, "boom"),
+                Some(palette.error_text),
+                "Dialog::Error's message should be painted in palette.error_text \
+                 for theme {theme:?}, not a hard-coded colour"
+            );
+        }
+    }
+
+    #[test]
+    fn mkdir_dialog_inline_error_uses_palette_error_text() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::MkDir {
+                text: "new".to_string(),
+                error: Some("already exists".to_string()),
+            };
+            let output = render_dialog_twice(&mut dialog, &palette);
+
+            assert_eq!(
+                painted_text_color(&output.shapes, "already exists"),
+                Some(palette.error_text),
+                "Dialog::MkDir's inline error should be painted in palette.error_text \
+                 for theme {theme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_dialog_inline_error_uses_palette_error_text() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![PathBuf::from("a.txt")],
+                text: "dest".to_string(),
+                error: Some("bad target".to_string()),
+            };
+            let output = render_dialog_twice(&mut dialog, &palette);
+
+            assert_eq!(
+                painted_text_color(&output.shapes, "bad target"),
+                Some(palette.error_text),
+                "Dialog::Transfer's inline error should be painted in palette.error_text \
+                 for theme {theme:?}"
+            );
+        }
+    }
 }
