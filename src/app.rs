@@ -20,7 +20,7 @@ use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
-use crate::ops::{resolve_destination, validate, OpKind};
+use crate::ops::{resolve_destination, validate, Destination, OpKind};
 use crate::panel::PanelState;
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{self, Settings, SettingsError, SettingsLocation};
@@ -152,17 +152,35 @@ pub struct QuickSearch {
     pub status: SearchStatus,
 }
 
-/// What kind of job is running/queued and how many source items it has
-/// (F3.6: "Queued: Copy N item(s)"). Tracked here, alongside each
-/// [`JobId`], rather than inside `jobs::JobQueue`/[`JobEvent`] themselves,
-/// since `jobs.rs` deliberately stays a generic job runner with no
-/// `OpKind` of its own (see its module doc) - [`AppState::submit_job`] is
-/// the one place this is recorded, for T16/T18/T20 to call once they
-/// actually submit copy/move/delete jobs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What kind of job is running/queued, its source items and, for copy/move,
+/// where they are going (F3.6: "Queued: Copy N item(s)"; F15/F16's one-line
+/// strip and Queue window need the actual paths, not just a count). Tracked
+/// here, alongside each [`JobId`], rather than inside
+/// `jobs::JobQueue`/[`JobEvent`] themselves, since `jobs.rs` deliberately
+/// stays a generic job runner with no `OpKind` of its own (see its module
+/// doc) - [`AppState::submit_job`] is the one place this is recorded, for
+/// T16/T18/T20 to call once they actually submit copy/move/delete jobs.
+/// `destination` is the resolved target (5.4 "Job metadata"): `None` for a
+/// delete job (there is no destination - its target is always the Recycle
+/// Bin), and for copy/move the literal path `resolve_destination` picked -
+/// `Destination::IntoDir(d)` stored as `d`, `Destination::As(p)` as `p` -
+/// which `ui/queue_view.rs`'s `to_line` (T40) will show as `To: <path>`. No
+/// longer `Copy`, unlike most small state structs in this module: `sources`
+/// (`Vec<PathBuf>`) and `destination` (`Option<PathBuf>`) aren't `Copy`
+/// types.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobMeta {
     pub kind: OpKind,
-    pub item_count: usize,
+    pub sources: Vec<PathBuf>,
+    pub destination: Option<PathBuf>,
+}
+
+impl JobMeta {
+    /// The number of source items this job has (F3.6's "Copy N item(s)"),
+    /// used wherever the old `item_count` field used to be read directly.
+    pub fn item_count(&self) -> usize {
+        self.sources.len()
+    }
 }
 
 /// The job currently running (F3.6), with the latest progress reported for
@@ -356,6 +374,15 @@ pub struct AppState {
     /// again whenever a navigation actually fails. Empty from `new`/
     /// `new_with_repaint` until the first refresh.
     pub drives: Vec<PathBuf>,
+    /// F16.1: `Some` while the (not-yet-built, T40) Queue window should be
+    /// showing. T39 only needs `OpsStripAction::OpenQueue` (`Queue: N`,
+    /// F15.4, or an errored summary's `Details`, F15.2) to have somewhere to
+    /// record "please open the Queue window" - [`AppState::open_queue_window`]
+    /// just sets this flag; T40 gives it a real window
+    /// (`ui/queue_view.rs::show_window`) and its own focus-request/close
+    /// machinery, the same way `settings_window`/`settings_focus_request`
+    /// work for Settings (F10).
+    pub queue_window: bool,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -428,6 +455,7 @@ impl AppState {
             settings_focus_request: false,
             pending_errors: VecDeque::new(),
             drives: Vec::new(),
+            queue_window: false,
         }
     }
 
@@ -1001,7 +1029,17 @@ impl AppState {
                 match outcome {
                     Ok(dest) => {
                         self.dialog = None;
-                        let item_count = sources.len();
+                        // 5.4 "Job metadata": `Destination::IntoDir(d)` is
+                        // recorded as `d`, `Destination::As(p)` as `p`.
+                        let destination = Some(match &dest {
+                            Destination::IntoDir(d) => d.clone(),
+                            Destination::As(p) => p.clone(),
+                        });
+                        let meta = JobMeta {
+                            kind,
+                            sources: sources.clone(),
+                            destination,
+                        };
                         let run = match kind {
                             OpKind::Copy => copy_job(sources, dest),
                             // T18/F4.7: `ops::mv::move_job`, not the
@@ -1012,7 +1050,7 @@ impl AppState {
                                 unreachable!("Dialog::Transfer is never built with OpKind::Delete")
                             }
                         };
-                        self.submit_job(kind, item_count, run);
+                        self.submit_job(meta, run);
                     }
                     Err(e) => {
                         if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
@@ -1034,10 +1072,16 @@ impl AppState {
             Some(Dialog::ConfirmDelete { sources, .. }) => {
                 let sources = sources.clone();
                 self.dialog = None;
-                let item_count = sources.len();
+                // F16.2/5.4 "Job metadata": a delete has no destination (its
+                // target is always the Recycle Bin).
+                let meta = JobMeta {
+                    kind: OpKind::Delete,
+                    sources: sources.clone(),
+                    destination: None,
+                };
                 let trasher = (self.trasher_factory)();
                 let run = delete_job(sources, trasher);
-                self.submit_job(OpKind::Delete, item_count, run);
+                self.submit_job(meta, run);
             }
             Some(Dialog::Error { .. }) => self.dialog = None,
             None => {}
@@ -1214,18 +1258,29 @@ impl AppState {
         }
     }
 
-    /// Submits `run` as a new job of kind `kind` with `item_count` source
-    /// items (used for F3.6's "Queued: Copy N item(s)" text), recording its
-    /// metadata so `on_job_events`/`ui/ops_strip.rs` can render it once it
-    /// starts. This is the one entry point T16/T18/T20 use instead of
-    /// calling `self.jobs.submit` directly, since `jobs::JobQueue`
+    /// Submits `run` as a new job described by `meta` (its kind, source
+    /// items and, for copy/move, resolved destination - used for F3.6's
+    /// "Queued: Copy N item(s)" text and F15/F16's one-line strip/Queue
+    /// window), recording it so `on_job_events`/`ui/ops_strip.rs` can render
+    /// it once it starts. This is the one entry point T16/T18/T20 use instead
+    /// of calling `self.jobs.submit` directly, since `jobs::JobQueue`
     /// deliberately doesn't know about `OpKind` itself (see `jobs.rs`'s
     /// module doc) - something has to bridge that gap for the strip to
     /// render "Copying"/"Queued: Copy N item(s)", and this is that bridge.
-    pub fn submit_job(&mut self, kind: OpKind, item_count: usize, run: JobRun) -> JobId {
+    pub fn submit_job(&mut self, meta: JobMeta, run: JobRun) -> JobId {
         let id = self.jobs.submit(run);
-        self.ops.queued.push((id, JobMeta { kind, item_count }));
+        self.ops.queued.push((id, meta));
         id
+    }
+
+    /// F15.4/F16.1: opens the (not-yet-built, T40) Queue window - `Queue: N`
+    /// and an errored summary's `Details` in `ui/ops_strip.rs` both report
+    /// `OpsStripAction::OpenQueue`, which `ui/mod.rs` applies by calling this.
+    /// Until T40 gives `queue_window` a real viewport (mirroring
+    /// `settings_window`/`Command::OpenSettings`'s "already open ->
+    /// `settings_focus_request`" pattern, F10.3), this just sets the flag.
+    pub fn open_queue_window(&mut self) {
+        self.queue_window = true;
     }
 
     /// Cancels job `id` (F3.6's Cancel button, and F3.8's "Cancel job" at a
@@ -1310,7 +1365,8 @@ impl AppState {
                         // the strip still shows *something* running instead
                         // of silently showing nothing.
                         kind: OpKind::Copy,
-                        item_count: 0,
+                        sources: Vec::new(),
+                        destination: None,
                     });
                 self.ops.running = Some(RunningJob {
                     id,
@@ -1736,50 +1792,52 @@ mod tests {
         Box::new(|_ctx| empty_outcome())
     }
 
+    /// T15's tests don't care about the actual source paths or destination
+    /// (T39's own `JobMeta`/`submit_job` tests below do, and build a real
+    /// `JobMeta` themselves) - only `kind` and how many source items there
+    /// are, via `JobMeta::item_count`. This builds a `JobMeta` with
+    /// `item_count` placeholder sources and no destination, so those older
+    /// tests can keep asserting on `kind`/`item_count()` without caring what
+    /// the (unused) source paths actually are.
+    fn meta(kind: OpKind, item_count: usize) -> JobMeta {
+        JobMeta {
+            kind,
+            sources: (0..item_count)
+                .map(|i| PathBuf::from(format!("src-{i}")))
+                .collect(),
+            destination: None,
+        }
+    }
+
     #[test]
     fn submit_job_records_meta_and_queues_the_job() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Copy, 3, noop_run());
-        assert_eq!(
-            state.ops.queued,
-            vec![(
-                id,
-                JobMeta {
-                    kind: OpKind::Copy,
-                    item_count: 3
-                }
-            )]
-        );
+        let id = state.submit_job(meta(OpKind::Copy, 3), noop_run());
+        assert_eq!(state.ops.queued, vec![(id, meta(OpKind::Copy, 3))]);
         assert!(state.ops.running.is_none());
     }
 
     #[test]
     fn started_event_moves_the_job_from_queued_to_running() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Move, 2, noop_run());
+        let id = state.submit_job(meta(OpKind::Move, 2), noop_run());
 
         state.on_job_events(vec![JobEvent::Started(id)]);
 
         assert!(state.ops.queued.is_empty());
         let running = state.ops.running.as_ref().expect("expected a running job");
         assert_eq!(running.id, id);
-        assert_eq!(
-            running.meta,
-            JobMeta {
-                kind: OpKind::Move,
-                item_count: 2
-            }
-        );
+        assert_eq!(running.meta, meta(OpKind::Move, 2));
         assert!(running.progress.is_none());
     }
 
     #[test]
     fn progress_event_updates_progress_only_for_the_matching_running_job() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         // A second, never-started job, so there's another real `JobId` to
         // prove a mismatched id's Progress event is ignored.
-        let other_id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let other_id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         state.on_job_events(vec![JobEvent::Started(id)]);
 
         let progress = Progress {
@@ -1818,7 +1876,7 @@ mod tests {
     #[test]
     fn conflict_event_sets_the_pending_conflict() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         state.on_job_events(vec![JobEvent::Started(id)]);
 
         let dest = PathBuf::from(r"C:\dest\file.txt");
@@ -1845,7 +1903,7 @@ mod tests {
         let (_left, _right, mut state) = two_panel_state();
 
         // Job A runs to a clean finish.
-        let id_a = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id_a = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         state.on_job_events(vec![
             JobEvent::Started(id_a),
             JobEvent::Finished(id_a, empty_outcome()),
@@ -1856,8 +1914,7 @@ mod tests {
         // Job B is genuinely running and hits a real conflict via the real
         // queue.
         let id_b = state.submit_job(
-            OpKind::Move,
-            1,
+            meta(OpKind::Move, 1),
             Box::new(|ctx| {
                 let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\real.txt"));
                 JobOutcome {
@@ -1947,7 +2004,7 @@ mod tests {
         std::fs::write(left_dir.path().join("c.txt"), b"z").expect("write c.txt");
         std::fs::write(right_dir.path().join("d.txt"), b"z").expect("write d.txt");
 
-        let id = state.submit_job(OpKind::Copy, 2, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 2), noop_run());
         state.on_job_events(vec![JobEvent::Started(id)]);
 
         let outcome = JobOutcome {
@@ -1997,7 +2054,7 @@ mod tests {
     #[test]
     fn on_job_events_processes_a_whole_batch_in_order() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Delete, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Delete, 1), noop_run());
         let progress = Progress {
             current: PathBuf::from("x"),
             files_done: 1,
@@ -2023,8 +2080,7 @@ mod tests {
     fn cancel_job_delegates_to_the_real_job_queue() {
         let (_left, _right, mut state) = two_panel_state();
         let id = state.submit_job(
-            OpKind::Copy,
-            1,
+            meta(OpKind::Copy, 1),
             Box::new(|ctx| {
                 while !ctx.is_cancelled() {
                     std::thread::sleep(Duration::from_millis(5));
@@ -2055,8 +2111,7 @@ mod tests {
     fn answer_conflict_delegates_to_the_real_job_queue() {
         let (_left, _right, mut state) = two_panel_state();
         let id = state.submit_job(
-            OpKind::Copy,
-            1,
+            meta(OpKind::Copy, 1),
             Box::new(|ctx| {
                 let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
                 JobOutcome {
@@ -2089,8 +2144,7 @@ mod tests {
     fn answer_conflict_clears_the_stale_prompt_but_leaves_the_job_running() {
         let (_left, _right, mut state) = two_panel_state();
         let id = state.submit_job(
-            OpKind::Copy,
-            1,
+            meta(OpKind::Copy, 1),
             Box::new(|ctx| {
                 let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
                 JobOutcome {
@@ -2130,8 +2184,7 @@ mod tests {
     fn cancel_job_at_a_conflict_prompt_clears_it_immediately() {
         let (_left, _right, mut state) = two_panel_state();
         let id = state.submit_job(
-            OpKind::Copy,
-            1,
+            meta(OpKind::Copy, 1),
             Box::new(|ctx| {
                 let choice = ctx.ask_conflict(std::path::Path::new(r"C:\dest\file.txt"));
                 JobOutcome {
@@ -2163,14 +2216,13 @@ mod tests {
         // to still be queued (not running) while it's cancelled.
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let id_a = state.submit_job(
-            OpKind::Copy,
-            1,
+            meta(OpKind::Copy, 1),
             Box::new(move |_ctx| {
                 let _ = gate_rx.recv();
                 empty_outcome()
             }),
         );
-        let id_b = state.submit_job(OpKind::Move, 2, noop_run());
+        let id_b = state.submit_job(meta(OpKind::Move, 2), noop_run());
         assert!(
             state.ops.queued.iter().any(|(qid, _)| *qid == id_b),
             "B should be recorded as queued right after submit_job"
@@ -2273,7 +2325,7 @@ mod tests {
     #[test]
     fn dismiss_finished_summary_clears_it() {
         let (_left, _right, mut state) = two_panel_state();
-        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         state.on_job_events(vec![
             JobEvent::Started(id),
             JobEvent::Finished(id, empty_outcome()),
@@ -2384,7 +2436,7 @@ mod tests {
         let (_left, _right, mut state) = two_panel_state();
         let now = Instant::now();
 
-        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         assert!(state.ops.is_visible(now), "a queued job is visible");
 
         state.on_job_events(vec![JobEvent::Started(id)]);
@@ -2399,7 +2451,7 @@ mod tests {
         let (_left, _right, mut state) = two_panel_state();
         let now = Instant::now();
 
-        let id = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         state.on_job_events(vec![
             JobEvent::Started(id),
             JobEvent::Finished(id, empty_outcome()),
@@ -2425,7 +2477,7 @@ mod tests {
             "a clean finish auto-hides after ~3s (F3.10)"
         );
 
-        let id2 = state.submit_job(OpKind::Copy, 1, noop_run());
+        let id2 = state.submit_job(meta(OpKind::Copy, 1), noop_run());
         let erroring_outcome = JobOutcome {
             cancelled: false,
             errors: vec![(PathBuf::from("a.txt"), "boom".to_string())],

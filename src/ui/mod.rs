@@ -192,6 +192,7 @@ impl CommanderApp {
                 Some(ops_strip::OpsStripAction::DismissFinished) => {
                     self.state.dismiss_finished_summary()
                 }
+                Some(ops_strip::OpsStripAction::OpenQueue) => self.state.open_queue_window(),
                 None => {}
             }
         } else if self.state.ops.finished.is_some() {

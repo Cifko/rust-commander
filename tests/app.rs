@@ -1564,7 +1564,7 @@ fn copy_confirm_with_a_valid_target_closes_the_dialog_and_submits_a_job() {
         "confirming a valid Copy target submits exactly one job"
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Copy);
-    assert_eq!(state.ops.queued[0].1.item_count, 1);
+    assert_eq!(state.ops.queued[0].1.item_count(), 1);
 }
 
 #[test]
@@ -1800,7 +1800,7 @@ fn copy_confirm_with_the_right_panel_active_resolves_a_relative_target_against_t
         "confirming the valid relative target submits exactly one job"
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Copy);
-    assert_eq!(state.ops.queued[0].1.item_count, 2);
+    assert_eq!(state.ops.queued[0].1.item_count(), 2);
 }
 
 // ---- T18: F6 -> Dialog::Transfer{Move} wiring (F4.1, F4.2, F4.7) ----
@@ -2065,7 +2065,7 @@ fn move_confirm_with_a_valid_target_closes_the_dialog_and_submits_a_move_job() {
         "confirming a valid Move target submits exactly one job"
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
-    assert_eq!(state.ops.queued[0].1.item_count, 1);
+    assert_eq!(state.ops.queued[0].1.item_count(), 1);
 }
 
 #[test]
@@ -2436,7 +2436,7 @@ fn move_confirm_with_the_right_panel_active_resolves_a_relative_target_against_t
         "confirming the valid relative target submits exactly one job"
     );
     assert_eq!(state.ops.queued[0].1.kind, OpKind::Move);
-    assert_eq!(state.ops.queued[0].1.item_count, 2);
+    assert_eq!(state.ops.queued[0].1.item_count(), 2);
 }
 
 // ---- T20: F8/Delete -> Dialog::ConfirmDelete wiring (F5.1, F5.2, F5.5) ----
@@ -5701,4 +5701,122 @@ fn f14_4_invalid_settings_folder_error_switches_the_tab_to_general() {
         Some("Settings folder must be an absolute path on a drive, such as D:\\Settings"),
         "sanity: the F6.16 example 4 wording is unchanged"
     );
+}
+
+// ---- T39: `JobMeta::sources`/`destination` (F15, 5.4 "Job metadata") -----
+
+#[test]
+fn copy_into_a_directory_records_sources_and_destination_as_the_dir() {
+    // F3.3: a target that's an existing directory resolves to
+    // `Destination::IntoDir(d)` - 5.4 "Job metadata" says that's recorded in
+    // `JobMeta::destination` as `d` itself.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Copy);
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = right_dir.path().to_string_lossy().into_owned();
+    }
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    let meta = &state.ops.queued[0].1;
+    assert_eq!(meta.kind, OpKind::Copy);
+    assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
+    assert_eq!(
+        meta.destination.as_deref(),
+        Some(right_dir.path()),
+        "Destination::IntoDir(d) must be recorded as d"
+    );
+}
+
+#[test]
+fn copy_with_an_explicit_rename_records_destination_as_the_literal_target() {
+    // F3.3: a target that doesn't exist yet (with exactly one source)
+    // resolves to `Destination::As(p)` - 5.4 "Job metadata" says that's
+    // recorded in `JobMeta::destination` as `p` itself.
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Copy);
+    let renamed = right_dir.path().join("renamed.txt");
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = renamed.to_string_lossy().into_owned();
+    }
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    let meta = &state.ops.queued[0].1;
+    assert_eq!(meta.kind, OpKind::Copy);
+    assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
+    assert_eq!(
+        meta.destination.as_deref(),
+        Some(renamed.as_path()),
+        "Destination::As(p) must be recorded as p"
+    );
+}
+
+#[test]
+fn move_confirm_records_sources_and_destination() {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Move);
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = right_dir.path().to_string_lossy().into_owned();
+    }
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    let meta = &state.ops.queued[0].1;
+    assert_eq!(meta.kind, OpKind::Move);
+    assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
+    assert_eq!(meta.destination.as_deref(), Some(right_dir.path()));
+}
+
+#[test]
+fn delete_confirm_records_sources_with_no_destination() {
+    // F16.2/5.4 "Job metadata": a delete has no destination - its target is
+    // always the Recycle Bin, so `JobMeta::destination` is `None`.
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let (_calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Delete);
+
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert_eq!(state.ops.queued.len(), 1);
+    let meta = &state.ops.queued[0].1;
+    assert_eq!(meta.kind, OpKind::Delete);
+    assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
+    assert_eq!(meta.destination, None);
 }
