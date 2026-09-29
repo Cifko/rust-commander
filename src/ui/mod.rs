@@ -8,6 +8,7 @@ pub mod keys;
 pub mod ops_strip;
 pub mod palette;
 pub mod panel_view;
+pub mod queue_view;
 pub mod settings_view;
 
 use std::path::PathBuf;
@@ -357,6 +358,17 @@ impl CommanderApp {
         // is what closes the native window.
         if self.state.settings_window.is_some() {
             settings_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
+        }
+
+        // F16/T40: the Queue window, following exactly the same shape as
+        // Settings above (its own OS window, its own Enter/Esc/close-button
+        // handling, its own `ThemeSync::begin_pass`/`end_pass` pair) - see
+        // `ui/queue_view.rs::show_window`'s own doc comment for how it
+        // applies `Cancel`/`AnswerConflict`/`DismissFinished`/`Remove`
+        // directly rather than returning them here. Not calling it (because
+        // `queue_window` is `false`) is what closes the native window.
+        if self.state.queue_window {
+            queue_view::show_window(&ctx, &mut self.state, &mut self.theme_sync, now);
         }
 
         // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of

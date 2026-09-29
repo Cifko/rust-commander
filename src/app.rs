@@ -374,15 +374,21 @@ pub struct AppState {
     /// again whenever a navigation actually fails. Empty from `new`/
     /// `new_with_repaint` until the first refresh.
     pub drives: Vec<PathBuf>,
-    /// F16.1: `Some` while the (not-yet-built, T40) Queue window should be
-    /// showing. T39 only needs `OpsStripAction::OpenQueue` (`Queue: N`,
-    /// F15.4, or an errored summary's `Details`, F15.2) to have somewhere to
-    /// record "please open the Queue window" - [`AppState::open_queue_window`]
-    /// just sets this flag; T40 gives it a real window
-    /// (`ui/queue_view.rs::show_window`) and its own focus-request/close
-    /// machinery, the same way `settings_window`/`settings_focus_request`
-    /// work for Settings (F10).
+    /// F16.1: `true` while the Queue window should be showing. Unlike
+    /// `settings_window` there is no separate draft to hold - F16.2-F16.5's
+    /// whole content is read straight from `self.ops`/`self.jobs`, so a
+    /// plain flag (mirroring `settings_focus_request`'s own shape) is all
+    /// this needs. `ui/queue_view.rs::show_window` (T40) shows/hides the
+    /// real viewport from this flag exactly the way
+    /// `ui/settings_view.rs::show_window` does from `settings_window`.
     pub queue_window: bool,
+    /// F16.1: set by a second [`AppState::open_queue_window`] call while
+    /// `queue_window` is already `true`, asking the UI to bring the existing
+    /// window to the front and focus it (there is at most one Queue window).
+    /// `ui/queue_view.rs::show_window` sends `ViewportCommand::Focus` and
+    /// clears this back to `false`, mirroring `settings_focus_request`
+    /// (F10.3). `AppState::new`/`new_with_repaint` leave this `false`.
+    pub queue_focus_request: bool,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -456,6 +462,7 @@ impl AppState {
             pending_errors: VecDeque::new(),
             drives: Vec::new(),
             queue_window: false,
+            queue_focus_request: false,
         }
     }
 
@@ -1273,14 +1280,31 @@ impl AppState {
         id
     }
 
-    /// F15.4/F16.1: opens the (not-yet-built, T40) Queue window - `Queue: N`
-    /// and an errored summary's `Details` in `ui/ops_strip.rs` both report
-    /// `OpsStripAction::OpenQueue`, which `ui/mod.rs` applies by calling this.
-    /// Until T40 gives `queue_window` a real viewport (mirroring
-    /// `settings_window`/`Command::OpenSettings`'s "already open ->
-    /// `settings_focus_request`" pattern, F10.3), this just sets the flag.
+    /// F15.4/F16.1: opens the Queue window - `Queue: N` and an errored
+    /// summary's `Details` in `ui/ops_strip.rs` both report
+    /// `OpsStripAction::OpenQueue`, which `ui/mod.rs` applies by calling
+    /// this. There is at most one Queue window (F16.1): if it is already
+    /// open, this only asks the UI to bring it to the front
+    /// (`queue_focus_request`), mirroring `Command::OpenSettings`'s
+    /// "already open -> `settings_focus_request`" pattern (F10.3) - unlike
+    /// Settings there is no draft to keep untouched, since the Queue
+    /// window's whole content is read straight from `self.ops`.
     pub fn open_queue_window(&mut self) {
+        if self.queue_window {
+            self.queue_focus_request = true;
+            return;
+        }
         self.queue_window = true;
+    }
+
+    /// F16.7: closes the Queue window - `ui/queue_view.rs::show_window`
+    /// calls this for Esc and the native close button, the same way
+    /// `AppState::cancel_settings` closes the Settings window (F10.4). Never
+    /// asks for confirmation (F16.7/F17.10) and never touches `self.ops`:
+    /// closing the window only stops showing it, it never cancels or
+    /// otherwise controls any job (F16.8).
+    pub fn close_queue_window(&mut self) {
+        self.queue_window = false;
     }
 
     /// Cancels job `id` (F3.6's Cancel button, and F3.8's "Cancel job" at a

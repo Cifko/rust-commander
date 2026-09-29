@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
-    transfer_title, AppState, Dialog, QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
+    transfer_title, AppState, Dialog, JobMeta, QuickSearch, SearchStatus, SettingsDraft,
+    SettingsTab, Side,
 };
 use commander::command::Command;
+use commander::jobs::JobOutcome;
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
@@ -5819,4 +5821,187 @@ fn delete_confirm_records_sources_with_no_destination() {
     assert_eq!(meta.kind, OpKind::Delete);
     assert_eq!(meta.sources, vec![left_dir.path().join("a.txt")]);
     assert_eq!(meta.destination, None);
+}
+
+// ---- T40: Queue window (F16) ---------------------------------------------
+
+/// Mirrors `app.rs`'s own private test helper of the same name: only `kind`
+/// and how many source items there are matter for these tests, not the
+/// actual paths.
+fn job_meta(kind: OpKind, item_count: usize) -> JobMeta {
+    JobMeta {
+        kind,
+        sources: (0..item_count)
+            .map(|i| PathBuf::from(format!("src-{i}")))
+            .collect(),
+        destination: None,
+    }
+}
+
+/// A job that does nothing and finishes at once, for the queued (never
+/// actually run in these tests) jobs.
+fn noop_run() -> Box<dyn FnOnce(&commander::jobs::JobContext) -> JobOutcome + Send> {
+    Box::new(|_ctx| JobOutcome {
+        cancelled: false,
+        errors: Vec::new(),
+        completed: Vec::new(),
+    })
+}
+
+/// F16.3: with a job blocking (so guaranteed still running, not finished)
+/// and three more queued behind it, `AppState::cancel_job` on the *second*
+/// queued job's id - what the Queue window's `Remove` button calls (F16.3's
+/// wording: "Remove cancels that job before it starts") - removes exactly
+/// that one, leaving the other two (in their original order) and
+/// `ops.queued.len()` at 2.
+#[test]
+fn cancel_job_on_the_second_queued_job_removes_exactly_that_one() {
+    let (_left, _right, mut state) = two_panel_state();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let running_id = state.submit_job(
+        job_meta(OpKind::Copy, 1),
+        Box::new(move |_ctx| {
+            let _ = gate_rx.recv();
+            JobOutcome {
+                cancelled: false,
+                errors: Vec::new(),
+                completed: Vec::new(),
+            }
+        }),
+    );
+    let queued_a = state.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    let queued_b = state.submit_job(job_meta(OpKind::Move, 2), noop_run());
+    let queued_c = state.submit_job(job_meta(OpKind::Delete, 1), noop_run());
+
+    // Wait until the blocking job has actually started, so the other three
+    // are guaranteed to still be queued (not started) when cancel_job below
+    // runs.
+    let start = Instant::now();
+    loop {
+        let events = state.jobs.poll();
+        let had_events = !events.is_empty();
+        state.on_job_events(events);
+        if state
+            .ops
+            .running
+            .as_ref()
+            .is_some_and(|r| r.id == running_id)
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for the blocking job to start"
+        );
+        if !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(state.ops.queued.len(), 3, "sanity: all three still queued");
+
+    state.cancel_job(queued_b);
+
+    assert_eq!(
+        state.ops.queued.len(),
+        2,
+        "F16.3: removing one queued job must leave exactly the other two"
+    );
+    let remaining: Vec<_> = state.ops.queued.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        remaining,
+        vec![queued_a, queued_c],
+        "the untouched queued jobs must keep their original FIFO order"
+    );
+
+    // Let the blocking job finish so the worker thread isn't left hanging.
+    let _ = gate_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.ops.running.is_some() && Instant::now() < deadline {
+        let events = state.jobs.poll();
+        state.on_job_events(events);
+        if state.ops.running.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// F16.1: there is at most one Queue window. A second `open_queue_window`
+/// call while it is already open keeps it open and asks the UI to bring it
+/// to the front, mirroring `f10_3_opening_settings_again_keeps_the_draft_
+/// and_requests_focus`'s check of `settings_focus_request`.
+#[test]
+fn open_queue_window_twice_sets_queue_focus_request() {
+    let (_left, _right, mut state) = two_panel_state();
+    assert!(!state.queue_window);
+    assert!(!state.queue_focus_request);
+
+    state.open_queue_window();
+    assert!(state.queue_window, "the first call must open the window");
+    assert!(
+        !state.queue_focus_request,
+        "the first call must not request focus - there was nothing to bring forward yet"
+    );
+
+    state.open_queue_window();
+    assert!(state.queue_window, "the window must stay open");
+    assert!(
+        state.queue_focus_request,
+        "F16.1: a second open_queue_window call must set queue_focus_request"
+    );
+}
+
+/// F16.7: closing the Queue window only stops showing it - it never asks
+/// for confirmation and never touches any job.
+#[test]
+fn close_queue_window_clears_the_flag_without_touching_jobs() {
+    let (_left, _right, mut state) = two_panel_state();
+    let queued = state.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    state.open_queue_window();
+    assert!(state.queue_window);
+
+    state.close_queue_window();
+
+    assert!(!state.queue_window);
+    assert!(
+        state.ops.queued.iter().any(|(id, _)| *id == queued),
+        "closing the Queue window must not cancel or otherwise touch any job (F16.8)"
+    );
+}
+
+/// F16.1: the Queue window is non-modal, the same way Settings is (F10.2) -
+/// while `queue_window` is `true`, the main window works exactly as it does
+/// while the Queue window is closed. `Command::CursorDown` still moves the
+/// panel cursor, and `Command::MkDir` still opens `Dialog::MkDir`
+/// (`dispatch`'s dialog guard only ever looks at `state.dialog`, never
+/// `queue_window`), mirroring
+/// `f10_2_main_window_keeps_working_while_settings_window_is_open`.
+#[test]
+fn f16_1_main_window_keeps_working_while_queue_window_is_open() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.open_queue_window();
+    assert!(state.queue_window);
+    assert!(
+        state.dialog.is_none(),
+        "F16.1: opening the Queue window must not touch the modal dialog slot"
+    );
+
+    let cursor_before = state.left.cursor;
+    state.dispatch(Command::CursorDown);
+    assert_eq!(
+        state.left.cursor,
+        cursor_before + 1,
+        "F16.1: the main window's panels keep taking keyboard input while \
+         the Queue window is open"
+    );
+
+    state.dispatch(Command::MkDir);
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "F16.1: F7 (Create directory) still works while the Queue window is open"
+    );
+    assert!(
+        state.queue_window,
+        "F16.1: opening a modal dialog in the main window must not close \
+         the non-modal Queue window"
+    );
 }
