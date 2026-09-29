@@ -2223,7 +2223,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - `tests/settings.rs`: the defaults; a round trip; a file without `[general]` and `[panels]` loads the defaults; `drive_selector = "tiles"` and `confirm_exit = "yes"` make the file invalid (F18.7); the default settings write both tables;
     - `tests/app.rs`: OK after changing each of them writes the new values.
   - Deps: T36.
-- [ ] T38 (F18): Drive buttons.
+- [x] T38 (F18): Drive buttons.
   - `AppState` gets `drives` and `refresh_drives`. `select_drive` refreshes the list when it fails (F18.5).
   - `panel_view::PanelChrome` gets `drive_selector` and `drives`. Buttons mode draws the drive buttons in a `horizontal_wrapped` row above the path header (F18.2, F18.4), with the current drive's button selected and no other buttons in the row. A click is reported through `PanelOutput::drive_selected`, as the combo does. Combo mode is unchanged.
   - `ui/mod.rs` refreshes the list per 5.4 "Drive list", in buttons mode only.
