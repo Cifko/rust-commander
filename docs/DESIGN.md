@@ -2154,7 +2154,7 @@ Do these in the order listed. T32 (F13) comes first because the Settings and Que
 the features that add settings (T38, T41). The strip (T39) comes before the Queue window (T40).
 The command line (T42, T43) is last because it changes the keyboard routing the most.
 
-- [ ] T32 (F13): Atomic theme switching.
+- [x] T32 (F13): Atomic theme switching.
   - `ui/palette.rs` gets `ThemeSync` (`new`, `begin_pass`, `end_pass`) per 5.4 "Theme sync (F13)".
   - Move the body of `CommanderApp::ui` into `CommanderApp::frame(&mut self, ui: &mut egui::Ui)`, which takes no `eframe::Frame`. `ui` just calls it. This lets headless tests run whole frames with `ctx.run_ui(input, |ui| app.frame(ui))`.
   - `frame` feeds `os_theme`, calls `begin_pass` at the start and builds the `Palette` from its result, and calls `end_pass` as its last statement. Remove `last_theme`, the `request_repaint` in `apply_frame_theme`, and the end-of-frame "theme changed, repaint" check. `request_discard` replaces them.
