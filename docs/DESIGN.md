@@ -1026,7 +1026,15 @@ Acceptance criteria:
   without saving.
 - F10.9 If a second native window cannot be created (egui's embedded-viewport fallback, which is
   also the form headless tests use), the same content appears as a non-modal floating window
-  inside the main window. All other F10 rules still hold.
+  inside the main window. Known limitation of this fallback only (T35): because
+  `show_embedded_viewport` does not give Settings its own input stream, F10.2's "keys typed in
+  Settings never reach the panels" does not hold there - the root's `handle_keyboard` still runs
+  on the shared input, so arrows/Space/Delete/Backspace/Enter typed while a Settings field or
+  popup has focus can affect the main panels, and `Popup::is_any_open` sees the root's popups too.
+  This path is never taken by the shipped desktop build (eframe always disables viewport
+  embedding and installs the real wgpu renderer there, per Q42); it only affects headless tests
+  and any environment where a real second OS window genuinely cannot be created. Every other F10
+  rule still holds in both forms.
 
 ### F11 - Ctrl navigation keys: parent, open, drive root
 SPEC item 11 asks for Ctrl+PageUp. Ctrl+PageDown and Ctrl+\ were added at the user's request

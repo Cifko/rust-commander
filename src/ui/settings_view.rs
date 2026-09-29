@@ -1,133 +1,279 @@
-//! Renders the Settings window's content (F6.2, F10): in order, a
-//! `Quick search` section (F8.12's radio buttons, T23), the F9.3-F9.7
-//! `Theme` section (T30), an error line (hidden when empty) and OK/Cancel.
-//! The `Settings file` section (F6.12) is added by T31. Everything above the
-//! error line/buttons sits inside an `egui::ScrollArea` so OK/Cancel stay
+//! Renders the Settings window (F6.2, F10): in order, a `Quick search`
+//! section (F8.12's radio buttons, T23), the F9.3-F9.7 `Theme` section
+//! (T30), an error line (hidden when empty) and OK/Cancel. The `Settings
+//! file` section (F6.12) is added by T31. Everything above the error
+//! line/buttons sits inside an `egui::ScrollArea` so OK/Cancel stay
 //! reachable even once the theme editor makes the window taller than fits
 //! (F6.2: "When the dialog is taller than the window, its content scrolls
 //! and the OK/Cancel buttons stay visible").
 //!
-//! Like `ui/dialogs.rs`'s other `show_*` functions, this mutates the live
-//! `SettingsDraft` in place (F6.3: "edits a draft copy") - the radio buttons
-//! bind straight to `draft.settings.quick_search.mode`, live, as egui's own
-//! `radio_value` already does, and the Theme section's combo/name field/
-//! colour buttons bind straight to `draft.settings.theme`/`draft.selected`
-//! the same way (F9.3's live preview: `AppState::current_theme` reads
-//! `draft.selected` back every frame while the window is open, so a change
-//! here is visible on the very same frame it's made, with no separate
-//! "apply" step) - and reports OK/Cancel back as a `DialogOutcome` rather
-//! than applying anything itself. `AppState::confirm_settings`'s OK sequence
-//! (`src/app.rs`, T22/T28/T34) is still the only place that copies the draft
-//! into `AppState::settings` and saves it; this module never touches
-//! `AppState` at all.
+//! [`show_content`] mutates the live `SettingsDraft` in place (F6.3: "edits
+//! a draft copy") - the radio buttons bind straight to
+//! `draft.settings.quick_search.mode`, live, as egui's own `radio_value`
+//! already does, and the Theme section's combo/name field/colour buttons
+//! bind straight to `draft.settings.theme`/`draft.selected` the same way
+//! (F9.3's live preview: `AppState::current_theme` reads `draft.selected`
+//! back every frame while the window is open, so a change here is visible
+//! on the very same frame it's made, with no separate "apply" step) - and
+//! reports OK/Cancel back as a `DialogOutcome` for [`show_window`] to apply.
+//! `AppState::confirm_settings`'s OK sequence (`src/app.rs`, T22/T28/T34) is
+//! still the only place that copies the draft into `AppState::settings` and
+//! saves it.
 //!
-//! T34 (F10): the Settings window moved out of `Dialog` into
-//! `AppState::settings_window`, and is no longer modal. Until T35 gives it a
-//! real separate OS window, [`show`] draws it as a non-modal `egui::Window`
-//! floating inside the main window (F10.9) rather than `ui/dialogs.rs`'s
-//! `egui::Modal` - see [`show`]'s own doc comment. F6.4's popup exception
-//! (Enter/Esc going to egui instead of OK/Cancel while a colour-picker/theme-
-//! combo popup is open) no longer applies here: with no modal blocking the
-//! rest of the app, `ui/mod.rs::handle_keyboard`'s dialog-open branch never
-//! runs while this window is open in the first place (T35 gives the window
-//! its own Enter/Esc handling instead, from its own input).
+//! T34 (F10) moved the Settings window's *state* out of `Dialog` into
+//! `AppState::settings_window`, non-modal, but still rendered it as a
+//! floating `egui::Window` inside the main window (F10.9's fallback shape)
+//! for lack of real separate-window support yet. T35 (this module's
+//! [`show_window`]) gives it that real window: an egui immediate viewport
+//! (DESIGN.md section 5.4 "Windows"), with its own title bar, its own
+//! Enter/Esc/close-button handling read from its own input (F10.2, F6.4,
+//! F10.4), and its own `ThemeSync::begin_pass`/`end_pass` pair around its
+//! content (F10.5/F13) - see [`show_window`]'s own doc comment for the
+//! details. `show_content` (this module's former `show`, minus the window
+//! chrome `show_window` now supplies) is unchanged in shape and is what the
+//! `theme_wiring_tests` below still drive directly, through a plain
+//! `egui::Window` of their own, to check the painted content without the
+//! viewport machinery.
 
 use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::SettingsDraft;
+use crate::app::{AppState, SettingsDraft};
 use crate::settings::{self, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
-use crate::ui::palette::Palette;
+use crate::ui::palette::{Palette, ThemeSync};
 
-/// Renders `draft` (`AppState::settings_window`) as a non-modal `egui::Window`
-/// floating inside the main window (F10.2/F10.9 - see this module's doc
-/// comment), returning what the user did with it this frame (if anything) -
-/// mirrors `ui/dialogs.rs`'s other `show_*` functions' shape (`ctx`, the live
-/// draft state, then `just_opened`, `palette`, and - from T31 -
-/// `settings_location`). `just_opened` is still unused: unlike
-/// `Dialog::MkDir`/`Dialog::Transfer`'s field (F2.1/F3.1), F6.12 names no
-/// focus/select-all rule for the `Folder:` field, so it behaves like any
-/// other plain `egui::TextEdit` (the same as the Theme section's `Name:`
-/// field, T30) instead of the `text_input_modal`/focus-snapshot machinery
-/// those two dialogs use. `settings_location` mirrors
-/// `AppState::settings_location` (F6.9's disabled state, and F6.12's live
-/// `File:` line, both need `loc.app_dir`); `ui/mod.rs` passes
-/// `state.settings_location.as_ref()`.
+/// DESIGN.md section 5.4 "Windows": shows the Settings window as an egui
+/// immediate viewport (`ctx.show_viewport_immediate`) - a real, separate OS
+/// window on a backend that supports one (F10.1: title `Settings`, initial
+/// inner size 560x640, minimum 420x360, no window level - an ordinary
+/// top-level window, not always-on-top), or the `ViewportClass::
+/// EmbeddedWindow` fallback egui itself uses when it can't (F10.9, also what
+/// a headless `egui::Context::default()` in tests always hits, since its
+/// `embed_viewports()` is `true`).
 ///
-/// Unlike `ui/dialogs.rs`'s modals, the window itself supplies the `Settings`
-/// title (its own title bar), so the content here starts directly with the
-/// `Quick search` section rather than repeating a heading.
-pub fn show(
-    ctx: &egui::Context,
+/// Only ever called while `state.settings_window` is `Some`
+/// (`ui/mod.rs::CommanderApp::frame`); *not* calling it on a frame is what
+/// closes the native window (`show_viewport_immediate`'s own contract).
+///
+/// Runs `theme_sync`'s own `begin_pass`/`end_pass` pair around this
+/// viewport's content, exactly mirroring what `CommanderApp::frame` does for
+/// the root viewport (F10.5/F13, DESIGN.md 5.4 "Theme sync (F13)") - a live
+/// theme edit made in this very window therefore paints correctly *in this
+/// window* on the very same frame, and `end_pass` catches a change made
+/// during this pass itself (e.g. Cancel/Esc/the close button reverting a
+/// live preview, `ui/mod.rs::theme_frame_tests::settings_dialog_cancel_
+/// restores_the_old_theme_atomically`) even though `begin_pass` above
+/// already resolved the pass from the old theme.
+///
+/// Reads Enter/Esc from this viewport's own input (`ctx.input_mut`, scoped
+/// to whichever viewport is current while this callback runs - DESIGN.md
+/// section 3 "Separate native windows": "keyboard separation between
+/// windows comes for free"), with F6.4's popup exception (an open colour
+/// picker or the theme combo list swallows Enter/Esc, so only the popup
+/// closes and the window stays open) checked against this viewport's own
+/// `egui::Popup::is_any_open` (also viewport-scoped, via `egui::Memory`'s
+/// own `viewport_id`). On a real, separate OS window (`ViewportClass::
+/// Immediate`/`Deferred`), the native close button
+/// (`ctx.input(|i| i.viewport().close_requested())`) acts exactly like
+/// Cancel regardless of any open popup (F10.4: it's a one-shot viewport
+/// event, not a key, so F6.4's exception doesn't apply to it). On the
+/// `ViewportClass::EmbeddedWindow` fallback (F10.9) there is no such event to
+/// read: the `Ui` given to this callback then sits *inside the root
+/// viewport's own `egui::Window`*, not a separate one, so
+/// `close_requested()` there would read the ROOT window's own close request,
+/// misreading a close of the main window as a click on Settings' own close
+/// button (which the fallback doesn't even draw) and silently discarding the
+/// draft. This callback therefore only reads `close_requested()` for
+/// `Immediate`/`Deferred`, and wraps the content in `egui::CentralPanel` only
+/// then too; `EmbeddedWindow` draws just the content, matching DESIGN.md
+/// 5.4's "Windows" ("In the `ViewportClass::EmbeddedWindow` fallback the `Ui`
+/// is already inside an `egui::Window`, so only the content is drawn").
+///
+/// Unlike `ui/dialogs.rs`'s modal `show`, there is no `DialogOutcome` for
+/// `ui/mod.rs` to apply afterwards: `state.confirm_settings()`/
+/// `cancel_settings()` are called directly from here, since this window
+/// handles its own input end to end (F10.2).
+pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut ThemeSync) {
+    let viewport_id = egui::ViewportId::from_hash_of("settings_window");
+
+    // F10.3: bring the existing window to the front and clear the request -
+    // this is the one and only place that clears it, so a request never
+    // leaks into a later frame once handled.
+    if state.settings_focus_request {
+        ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+        state.settings_focus_request = false;
+    }
+
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Settings")
+        .with_inner_size([560.0, 640.0])
+        .with_min_inner_size([420.0, 360.0]);
+
+    ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
+        let child_ctx = ui.ctx().clone();
+
+        let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
+        let palette = Palette::from(&built_with);
+
+        // F6.4: while a popup that belongs to this window (a colour picker
+        // or the theme combo list) is open, Enter/Esc are left for egui -
+        // reflecting popups left open from the last frame this window was
+        // drawn, exactly the way `ui/dialogs.rs`'s pre-T34 handling of
+        // `Dialog::Settings` checked this before any of this frame's own
+        // widgets are built.
+        let popup_open = egui::Popup::is_any_open(&child_ctx);
+        let (enter, esc) = if popup_open {
+            (false, false)
+        } else {
+            child_ctx.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        };
+
+        // The `EmbeddedWindow` fallback (F10.9 - also what a headless
+        // `egui::Context::default()` always hits, since `embed_viewports()`
+        // defaults to `true`) never actually pushes a separate viewport:
+        // `ui` here sits inside the *root* window's own `egui::Window`, so
+        // `ctx.input(|i| i.viewport().close_requested())` would read the
+        // ROOT viewport's `ViewportInfo`, not a Settings-specific one -
+        // there is none, since the embedded fallback draws no close button
+        // of its own. Reading it in this branch would misread the main
+        // window's own close request as a click on Settings' close button
+        // (silently dropping the draft via `cancel_settings()`). Only ask
+        // for it on `Immediate`/`Deferred`, where it genuinely is this
+        // viewport's own close event (DESIGN.md 5.4 "Windows").
+        let close_clicked = matches!(
+            class,
+            egui::ViewportClass::Immediate | egui::ViewportClass::Deferred
+        ) && child_ctx.input(|i| i.viewport().close_requested());
+
+        let os_theme = state.os_theme;
+        let settings_location = state.settings_location.clone();
+        let mut draw_content = |ui: &mut egui::Ui| {
+            state.settings_window.as_deref_mut().and_then(|draft| {
+                show_content(ui, draft, os_theme, settings_location.as_ref(), &palette)
+            })
+        };
+        // DESIGN.md 5.4: "The callback wraps its content in
+        // `egui::CentralPanel`. In the `ViewportClass::EmbeddedWindow`
+        // fallback the `Ui` is already inside an `egui::Window`, so only
+        // the content is drawn" - wrapping it in another `CentralPanel`
+        // there would nest a redundant frame/fill/margin inside the
+        // embedding `egui::Window`.
+        let button_outcome = if class == egui::ViewportClass::EmbeddedWindow {
+            draw_content(ui)
+        } else {
+            egui::CentralPanel::default().show(ui, draw_content).inner
+        };
+
+        let outcome = button_outcome.or({
+            if enter {
+                Some(DialogOutcome::Confirm)
+            } else if esc || close_clicked {
+                Some(DialogOutcome::Cancel)
+            } else {
+                None
+            }
+        });
+        match outcome {
+            Some(DialogOutcome::Confirm) => state.confirm_settings(),
+            Some(DialogOutcome::Cancel) => state.cancel_settings(),
+            None => {}
+        }
+
+        // The very last statement of this viewport's pass, after everything
+        // above (including `confirm_settings`/`cancel_settings`, which -
+        // like OK applying a theme change or Cancel reverting a live
+        // preview - can itself have just changed the theme being shown) -
+        // see `ThemeSync::end_pass`'s own doc comment for why. Only while
+        // the window is still open: once OK/Cancel/Esc/the close button has
+        // just cleared `state.settings_window`, calling `end_pass` on a
+        // theme change would make egui repeat this viewport's pass with
+        // `settings_window` already `None`, painting one empty
+        // `CentralPanel` frame into the Settings window right before egui
+        // drops the viewport next frame (the root's own `end_pass` still
+        // applies the new theme correctly either way).
+        if state.settings_window.is_some() {
+            theme_sync.end_pass(&child_ctx, &built_with, &state.current_theme());
+        }
+    });
+}
+
+/// The Settings window's content (F6.2), unchanged since before T35 other
+/// than losing the outer `egui::Window`/`ctx` that [`show_window`] now
+/// supplies (its own OS-provided title bar and viewport, rather than a
+/// nested `egui::Window` of this function's own): the `Quick search`
+/// section (F8.12), the `Theme` section (F9.3-F9.7, T30), the `Settings
+/// file` section (F6.12, T31), the error line (hidden when empty) and
+/// OK/Cancel, returned as a `DialogOutcome` for the caller to apply rather
+/// than applied here. `settings_location` mirrors `AppState::
+/// settings_location` (F6.9's disabled state, and F6.12's live `File:`
+/// line, both need `loc.app_dir`).
+fn show_content(
+    ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
-    _just_opened: bool,
     os_theme: OsTheme,
     settings_location: Option<&SettingsLocation>,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     let mut outcome = None;
-    egui::Window::new("Settings")
-        .id(egui::Id::new("settings_window"))
-        .collapsible(false)
-        .resizable(true)
-        .default_size([420.0, 480.0])
-        .show(ctx, |ui| {
-            ui.set_min_width(360.0);
+    ui.set_min_width(360.0);
 
-            egui::ScrollArea::vertical()
-                .max_height(400.0)
-                .show(ui, |ui| {
-                    // F8.12: the quick-search match mode, chosen with three radio
-                    // buttons bound directly to the draft (live, no separate
-                    // "apply" step needed - that's what a draft already is, F6.3).
-                    ui.strong("Quick search");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut draft.settings.quick_search.mode,
-                            MatchMode::Prefix,
-                            "Prefix",
-                        );
-                        ui.radio_value(
-                            &mut draft.settings.quick_search.mode,
-                            MatchMode::Substring,
-                            "Substring",
-                        );
-                        ui.radio_value(
-                            &mut draft.settings.quick_search.mode,
-                            MatchMode::Regex,
-                            "Regular expression",
-                        );
-                    });
-
-                    ui.add_space(8.0);
-                    show_theme_section(ui, draft, os_theme, palette);
-
-                    ui.add_space(8.0);
-                    show_settings_file_section(ui, draft, settings_location, palette);
-                });
-
-            // F6.2: "an error line (hidden when empty)". Drawn outside the
-            // scroll area (like the OK/Cancel buttons below) so a long error
-            // message is never scrolled out of view along with the sections
-            // above it.
-            if let Some(message) = &draft.error {
-                ui.add_space(4.0);
-                ui.colored_label(palette.error_text, message);
-            }
+    egui::ScrollArea::vertical()
+        .max_height(400.0)
+        .show(ui, |ui| {
+            // F8.12: the quick-search match mode, chosen with three radio
+            // buttons bound directly to the draft (live, no separate
+            // "apply" step needed - that's what a draft already is, F6.3).
+            ui.strong("Quick search");
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut draft.settings.quick_search.mode,
+                    MatchMode::Prefix,
+                    "Prefix",
+                );
+                ui.radio_value(
+                    &mut draft.settings.quick_search.mode,
+                    MatchMode::Substring,
+                    "Substring",
+                );
+                ui.radio_value(
+                    &mut draft.settings.quick_search.mode,
+                    MatchMode::Regex,
+                    "Regular expression",
+                );
+            });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("OK").clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-                if ui.button("Cancel").clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-            });
+            show_theme_section(ui, draft, os_theme, palette);
+
+            ui.add_space(8.0);
+            show_settings_file_section(ui, draft, settings_location, palette);
         });
+
+    // F6.2: "an error line (hidden when empty)". Drawn outside the scroll
+    // area (like the OK/Cancel buttons below) so a long error message is
+    // never scrolled out of view along with the sections above it.
+    if let Some(message) = &draft.error {
+        ui.add_space(4.0);
+        ui.colored_label(palette.error_text, message);
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("OK").clicked() {
+            outcome = Some(DialogOutcome::Confirm);
+        }
+        if ui.button("Cancel").clicked() {
+            outcome = Some(DialogOutcome::Cancel);
+        }
+    });
     outcome
 }
 
@@ -342,13 +488,13 @@ fn theme_role_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb, editable: boo
 /// fix-up round found wired to no `&Palette` parameter at all (so its error
 /// line - `draft.error`, F6.9's location-move-failure text among others -
 /// couldn't have used anything but a hard-coded colour). A code-reading
-/// review can miss a whole missing parameter; only actually running `show`
-/// through a headless `egui::Context` and inspecting the painted output
-/// proves the fix, both that the wiring exists at all and that it tracks
-/// the given `Palette` rather than some other fixed colour. Checked against
-/// two different palettes (`LIGHT`/`DARK`, whose `error_text` values
-/// genuinely differ) so a colour hard-coded to one of them by coincidence
-/// still fails the other.
+/// review can miss a whole missing parameter; only actually running
+/// `show_content` through a headless `egui::Context` and inspecting the
+/// painted output proves the fix, both that the wiring exists at all and
+/// that it tracks the given `Palette` rather than some other fixed colour.
+/// Checked against two different palettes (`LIGHT`/`DARK`, whose
+/// `error_text` values genuinely differ) so a colour hard-coded to one of
+/// them by coincidence still fails the other.
 #[cfg(test)]
 mod theme_wiring_tests {
     use super::*;
@@ -364,6 +510,33 @@ mod theme_wiring_tests {
             )),
             ..Default::default()
         }
+    }
+
+    /// T35: these tests want to drive [`show_content`] directly (the
+    /// content-only rendering, with no `AppState`/viewport machinery
+    /// involved) through a real, headless `egui::Context`, the same way they
+    /// did through the pre-T35 `show` (which opened its own `egui::Window`).
+    /// A plain `egui::Window` of the test's own stands in for the real
+    /// `egui::Window`/native viewport [`show_window`] now supplies - close
+    /// enough for these tests' purposes (painted colours/text), since
+    /// `show_content` itself never knew about either.
+    fn show_in_window(
+        ctx: &egui::Context,
+        draft: &mut SettingsDraft,
+        os_theme: OsTheme,
+        settings_location: Option<&SettingsLocation>,
+        palette: &Palette,
+    ) -> Option<DialogOutcome> {
+        let mut outcome = None;
+        egui::Window::new("Settings")
+            .id(egui::Id::new("settings_view_test_window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([420.0, 480.0])
+            .show(ctx, |ui| {
+                outcome = show_content(ui, draft, os_theme, settings_location, palette);
+            });
+        outcome
     }
 
     fn painted_text_color(
@@ -397,12 +570,12 @@ mod theme_wiring_tests {
             // doc comment) - nothing meaningful is painted to inspect a
             // colour from until the second, now-visible pass.
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
             });
             warm_up.textures_delta.clear();
 
             let mut output = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
             });
             output.textures_delta.clear();
 
@@ -430,7 +603,7 @@ mod theme_wiring_tests {
             error: None,
         };
         let mut output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(&ctx, &mut draft, true, OsTheme::Unknown, None, &palette);
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
         });
         let has_error_colored_text = output.shapes.iter().any(|clipped| match &clipped.shape {
             egui::Shape::Text(text_shape) => text_shape
@@ -482,12 +655,12 @@ mod theme_wiring_tests {
                 error: None,
             };
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, os, None, &palette);
+                let _ = show_in_window(&ctx, &mut draft, os, None, &palette);
             });
             warm_up.textures_delta.clear();
 
             let mut output = ctx.run_ui(windowed_input(), |_ui| {
-                let _ = show(&ctx, &mut draft, true, os, None, &palette);
+                let _ = show_in_window(&ctx, &mut draft, os, None, &palette);
             });
             output.textures_delta.clear();
 
@@ -521,25 +694,11 @@ mod theme_wiring_tests {
             error: None,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(
-                &ctx,
-                &mut builtin_draft,
-                true,
-                OsTheme::Unknown,
-                None,
-                &palette,
-            );
+            let _ = show_in_window(&ctx, &mut builtin_draft, OsTheme::Unknown, None, &palette);
         });
         warm_up.textures_delta.clear();
         let mut builtin_output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(
-                &ctx,
-                &mut builtin_draft,
-                true,
-                OsTheme::Unknown,
-                None,
-                &palette,
-            );
+            let _ = show_in_window(&ctx, &mut builtin_draft, OsTheme::Unknown, None, &palette);
         });
         builtin_output.textures_delta.clear();
         assert!(
@@ -560,25 +719,11 @@ mod theme_wiring_tests {
             error: None,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(
-                &ctx,
-                &mut custom_draft,
-                true,
-                OsTheme::Unknown,
-                None,
-                &palette,
-            );
+            let _ = show_in_window(&ctx, &mut custom_draft, OsTheme::Unknown, None, &palette);
         });
         warm_up.textures_delta.clear();
         let mut custom_output = ctx.run_ui(windowed_input(), |_ui| {
-            let _ = show(
-                &ctx,
-                &mut custom_draft,
-                true,
-                OsTheme::Unknown,
-                None,
-                &palette,
-            );
+            let _ = show_in_window(&ctx, &mut custom_draft, OsTheme::Unknown, None, &palette);
         });
         custom_output.textures_delta.clear();
         assert!(
@@ -589,7 +734,7 @@ mod theme_wiring_tests {
 
     // A headless render-based test of `show_settings_file_section` (F6.9's
     // disabled message, F6.12's live `File:` line) was attempted here but
-    // dropped: that section sits below `show`'s `ScrollArea::vertical()
+    // dropped: that section sits below `show_content`'s `ScrollArea::vertical()
     // .max_height(400.0)` once the always-present 14-row Theme table is
     // above it, and egui's widgets skip painting text outside the current
     // clip rect - so nothing from that section ever appears in

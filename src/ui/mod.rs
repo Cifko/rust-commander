@@ -299,44 +299,37 @@ impl CommanderApp {
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
 
-        // F10/T34: until T35 gives Settings a real separate OS window, it is
-        // drawn here as a non-modal `egui::Window` floating inside the main
-        // window (F10.9) - unlike the dialog above, this never blocks the
-        // rest of the frame, and nothing above this point (panels, the
-        // strip, modal dialogs) is skipped or altered by
-        // `settings_window` being `Some`. `settings_location` is cloned
-        // (rather than referenced) so the closure below doesn't keep
-        // `self.state` borrowed, which would conflict with calling
-        // `confirm_settings`/`cancel_settings` on it just after.
-        let os_theme = self.state.os_theme;
-        let settings_location = self.state.settings_location.clone();
-        let settings_outcome = self.state.settings_window.as_deref_mut().and_then(|draft| {
-            settings_view::show(
-                &ctx,
-                draft,
-                false,
-                os_theme,
-                settings_location.as_ref(),
-                &palette,
-            )
-        });
-        match settings_outcome {
-            Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_settings(),
-            Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_settings(),
-            None => {}
+        // F10/T35: Settings gets a real (or, on a backend/headless test
+        // without multi-window support, egui's own `ViewportClass::
+        // EmbeddedWindow` fallback, F10.9) OS window of its own -
+        // `settings_view::show_window` opens the `settings_window` viewport
+        // itself (title, inner/minimum size, F10.1), reads that viewport's
+        // own Enter/Esc/close-button input (F10.2, F6.4, F10.4) and applies
+        // OK/Cancel directly via `confirm_settings`/`cancel_settings`, and
+        // runs its own `ThemeSync::begin_pass`/`end_pass` pair around its
+        // content (F10.5/F13) - unlike the dialog above, none of this blocks
+        // the rest of the frame, and nothing above this point (panels, the
+        // strip, modal dialogs) is skipped or altered by `settings_window`
+        // being `Some`. Not calling it (because `settings_window` is `None`)
+        // is what closes the native window.
+        if self.state.settings_window.is_some() {
+            settings_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
         }
 
         // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of
         // the pass, after everything above (including the dialog and the
         // Settings window, whose `confirm_dialog`/`cancel_dialog`/
-        // `confirm_settings`/`cancel_settings` just above - OK/Cancel
-        // applying or reverting a theme change - or any draft-colour editing
-        // `settings_view::show` did earlier this frame, can have changed the
-        // theme being shown *after* `begin_pass` above already built this
-        // pass from `built_with`). `end_pass` catches exactly that: when the
-        // theme resolved now differs from `built_with`, it applies the new
-        // one and requests a discard, so this whole pass is immediately
-        // re-run from it - see `palette::ThemeSync`'s own doc comment.
+        // `confirm_settings`/`cancel_settings`/any draft-colour editing
+        // `settings_view::show_window` did earlier this frame - via its own
+        // `begin_pass`/`end_pass` pair around the Settings viewport's own
+        // content - can have changed the theme being shown *after*
+        // `begin_pass` above already built this (root) pass from
+        // `built_with`). `end_pass` catches exactly that: when the theme
+        // resolved now differs from `built_with`, it applies the new one and
+        // requests a discard, so this whole (root) pass is immediately
+        // re-run from it - whose repeat pass also redraws the Settings
+        // window with the new theme, so both windows present it in the same
+        // event-loop iteration - see `palette::ThemeSync`'s own doc comment.
         self.theme_sync
             .end_pass(&ctx, &built_with, &self.state.current_theme());
     }
@@ -1188,19 +1181,20 @@ mod dialog_focus_tests {
 /// T34 (F10): Settings moved out of `Dialog` into `AppState::settings_window`
 /// and out of `handle_keyboard`'s dialog-open branch entirely - opening it no
 /// longer touches `state.dialog` at all, so `handle_keyboard` takes the
-/// "no dialog open" branch even while it's open (F10.2). This also means
-/// Esc/Enter are not wired to Settings any more in this interim state (T35
-/// gives the real separate window its own Enter/Esc handling from its own
-/// input) - `ctrl_comma_opens_settings_and_esc_closes_it_unchanged`'s old
-/// second half (Esc closing the dialog) is gone for the same reason;
-/// `settings_view`'s own T35 tests will cover Enter/Esc once that lands. The
-/// old `ctrl_comma_closes_a_stray_panel_popup_when_settings_opens` test (a
-/// T23 fix-up for `handle_keyboard`'s now-removed F6.4 popup exception, which
+/// "no dialog open" branch even while it's open (F10.2). Esc/Enter for
+/// Settings itself are no longer wired here either: T35's `settings_view::
+/// show_window` reads them from the Settings viewport's own input instead
+/// (see `settings_window_tests` below for the Esc/OK coverage that replaces
+/// this module's old `ctrl_comma_opens_settings_and_esc_closes_it_unchanged`
+/// second half, and the F6.4 popup exception, both from before T34). The old
+/// `ctrl_comma_closes_a_stray_panel_popup_when_settings_opens` test (a T23
+/// fix-up for `handle_keyboard`'s now-removed F6.4 popup exception, which
 /// only ever fired for `Dialog::Settings`) has no equivalent left to test
 /// here for the same reason: nothing in this module's dialog-open branch
 /// ever runs for Settings any more, so there is no stray-popup interaction
-/// with it left in `ui/mod.rs` to protect (T35 will need its own version of
-/// this check, scoped to the Settings viewport's own `Popup::is_any_open`).
+/// with it left in `ui/mod.rs` to protect (`settings_view::show_window`'s
+/// own `egui::Popup::is_any_open` check, scoped to the Settings viewport, is
+/// what replaces it).
 #[cfg(test)]
 mod settings_shortcut_tests {
     use super::*;
@@ -1361,6 +1355,913 @@ mod settings_shortcut_tests {
         assert!(
             state.dialog.is_none(),
             "Esc should still cancel MkDir normally after the ignored Ctrl+,"
+        );
+    }
+}
+
+/// T35 (F10): drives the real [`CommanderApp::frame`] end to end - unlike
+/// `settings_shortcut_tests` above (which only drives `handle_keyboard`
+/// directly), these tests exercise `settings_view::show_window` too, so they
+/// cover the whole path a real frame takes while the Settings window is
+/// open: opening it, the main panels still taking input while it's open
+/// (F10.2), and the window's own Esc/OK handling, read from its own input
+/// (F10.4) - all through the same headless, embedded-viewport fallback
+/// (`egui::Context::default()`) every other test in this crate uses
+/// (DESIGN.md section 3: "Tests therefore exercise the same content in its
+/// embedded form").
+#[cfg(test)]
+mod settings_window_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting, the same as `ui/
+    /// settings_view.rs`'s own `painted_text_color` test helper) - used here
+    /// to find a button's clickable position without hard-coding window
+    /// placement, which egui/eframe choose on its own.
+    fn text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    fn app_over_one_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        // At least one real entry below `..`, so ArrowDown from row 0 has
+        // somewhere to move the cursor to.
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// F10.2, driven through a real frame this time (`settings_shortcut_
+    /// tests::ctrl_comma_opens_the_settings_window_and_the_panel_keeps_
+    /// taking_input` above already covers the same thing through
+    /// `handle_keyboard` alone): opening Settings and rendering
+    /// `settings_view::show_window` on top of the main panels does not stop
+    /// a later ArrowDown from moving the active panel's cursor.
+    #[test]
+    fn ctrl_comma_opens_settings_and_arrow_down_still_moves_the_cursor_through_a_real_frame() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.settings_window.is_some(),
+            "Ctrl+, should have opened the Settings window"
+        );
+
+        let cursor_before = app.state.left.cursor;
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.left.cursor,
+            cursor_before + 1,
+            "F10.2: the main window's panels keep taking keyboard input \
+             while Settings is open, even once settings_view::show_window \
+             is actually rendering it every frame"
+        );
+        assert!(
+            app.state.settings_window.is_some(),
+            "moving the panel cursor must not close the Settings window"
+        );
+    }
+
+    /// The T23-era test (`ctrl_comma_opens_settings_and_esc_closes_it_
+    /// unchanged`, removed by T34 since Settings stopped being a modal
+    /// dialog), updated for T35's real window: Esc, read from the Settings
+    /// window's own input by `settings_view::show_window`, closes it without
+    /// changing `AppState::settings` at all (F6.3/F10.4) - not just the
+    /// theme (`theme_frame_tests::settings_dialog_cancel_restores_the_old_
+    /// theme_atomically` covers that one specifically), every field.
+    #[test]
+    fn esc_closes_settings_without_changing_settings() {
+        let (_dir, mut app) = app_over_one_dir();
+        let original_settings = app.state.settings.clone();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.settings_window.is_some(),
+            "Ctrl+, should have opened the Settings window"
+        );
+
+        // A second edit-bearing frame (the quick-search mode, unrelated to
+        // theme), so this test also proves Esc drops a non-theme edit too.
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "Esc pressed in the Settings window should close it (F10.4)"
+        );
+        assert_eq!(
+            app.state.settings, original_settings,
+            "Esc must drop the draft without changing the current settings \
+             (F6.3/F10.4), including the quick-search mode edited above"
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "Settings never touches the modal dialog slot"
+        );
+    }
+
+    /// OK, clicked for real on the Settings window's own "OK" button, saves
+    /// the draft to a (temporary-directory) settings location and closes the
+    /// window (F6.3/F6.5/F10.4) - the dedicated real-click counterpart to
+    /// `theme_frame_tests`' `confirm_settings()`-direct-call tests, which are
+    /// about F13's atomicity rather than the click/save mechanics.
+    #[test]
+    fn ok_click_saves_settings_and_closes_the_window() {
+        let (_dir, mut app) = app_over_one_dir();
+        let app_dir = tempfile::tempdir().unwrap();
+        app.state.settings_location = Some(crate::settings::SettingsLocation::in_app_dir(
+            app_dir.path().to_path_buf(),
+        ));
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Frame 1: Ctrl+, opens the window - a brand-new embedded-fallback
+        // `egui::Window` id's very first frame is egui's own disabled
+        // sizing pass (see `ui::dialog_focus_tests`'s module doc comment for
+        // the general mechanism), so it isn't interactive yet.
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(app.state.settings_window.is_some());
+
+        // Edit the draft directly (a real quick-search-mode change, so the
+        // saved file is checked against something other than the default),
+        // then render one more, now-visible frame to learn the "OK"
+        // button's painted rect.
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let ok_rect =
+            text_rect(&out, "OK").expect("the OK button should be visible by the second frame");
+        out.textures_delta.clear();
+
+        // Frame 3: click "OK".
+        let mut out = ctx.run_ui(click_input(ok_rect.center()), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "clicking OK should have closed the Settings window"
+        );
+        assert_eq!(
+            app.state.settings.quick_search.mode,
+            crate::settings::MatchMode::Regex,
+            "clicking OK should have saved the edited draft"
+        );
+
+        let loc = app
+            .state
+            .settings_location
+            .as_ref()
+            .expect("sanity: a settings location was set above");
+        match crate::settings::load_from(&loc.file()) {
+            crate::settings::LoadOutcome::Loaded(saved) => {
+                assert_eq!(
+                    saved.quick_search.mode,
+                    crate::settings::MatchMode::Regex,
+                    "the file written to the tempfile settings location \
+                     should reflect the OK'd draft"
+                );
+            }
+            other => panic!("expected the settings file to have been saved, got {other:?}"),
+        }
+    }
+
+    /// MAJOR fix (T35 review): the `ViewportClass::EmbeddedWindow` fallback
+    /// (F10.9 - what a headless `egui::Context::default()` always hits,
+    /// since `embed_viewports()` defaults to `true`) draws the Settings
+    /// window's content straight inside the *root* viewport's own
+    /// `egui::Window`, not a separate one - so a close request reported on
+    /// the ROOT viewport (`RawInput::viewports[ViewportId::ROOT]`, exactly
+    /// what a real native close on the main window would look like) must
+    /// never be misread by `settings_view::show_window` as a click on
+    /// Settings' own close button, which this fallback doesn't even draw.
+    /// Before the fix, `close_requested()` was read from whichever viewport
+    /// happened to be current without checking `ViewportClass`, so this
+    /// exact input silently ran `cancel_settings()` and dropped the draft.
+    #[test]
+    fn root_close_request_does_not_close_settings() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.settings_window.is_some(),
+            "Ctrl+, should have opened the Settings window"
+        );
+
+        // A second edit-bearing frame, so a false "close" reading would
+        // also be caught by a lost edit, not just `settings_window`
+        // flipping to `None`.
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Simulate the ROOT window itself being asked to close (e.g. the
+        // OS close button) - exactly what egui-winit reports a real native
+        // close request as, via `ViewportInfo::events`.
+        let mut raw_input = windowed_input();
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_some(),
+            "a close request on the ROOT window must not be misread as a \
+             click on Settings' own close button (F10.9's EmbeddedWindow \
+             fallback draws no such button at all)"
+        );
+        assert_eq!(
+            app.state
+                .settings_window
+                .as_deref()
+                .expect("still open")
+                .settings
+                .quick_search
+                .mode,
+            crate::settings::MatchMode::Regex,
+            "the draft edited above must survive the ROOT close request too"
+        );
+    }
+
+    /// F10.4: "The window closes on OK ..., on Cancel, on Esc or Enter ...,
+    /// and on the window's own close button." `ok_click_saves_settings_and_
+    /// closes_the_window` above and `esc_closes_settings_without_changing_
+    /// settings` cover OK and Esc; this is the dedicated real-click test for
+    /// the "Cancel" button specifically - a different code path than Esc:
+    /// `show_content`'s own `DialogOutcome::Cancel` (`button_outcome`),
+    /// checked by `show_window` *before* it ever reads this viewport's own
+    /// Enter/Esc/close-button input at all.
+    #[test]
+    fn cancel_click_closes_the_window_without_changing_settings() {
+        let (_dir, mut app) = app_over_one_dir();
+        let original_settings = app.state.settings.clone();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(app.state.settings_window.is_some());
+
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let cancel_rect = text_rect(&out, "Cancel")
+            .expect("the Cancel button should be visible by the second frame");
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(click_input(cancel_rect.center()), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "clicking Cancel should have closed the Settings window (F10.4)"
+        );
+        assert_eq!(
+            app.state.settings, original_settings,
+            "Cancel must drop the edited draft without changing settings \
+             (F6.3/F10.4), the same as Esc/the close button"
+        );
+    }
+
+    /// F6.4's popup exception, applied to `settings_view::show_window`'s own
+    /// `popup_open` guard for the first time (every other Settings test
+    /// above only covers the no-popup-open case): with a popup left open
+    /// going into this frame (standing in for the theme combo or an open
+    /// colour picker - opened here the same synthetic way
+    /// `close_stray_popups_on_dialog_open_tests` above already uses for the
+    /// equivalent modal-dialog exception, via `egui::Popup::open_id`
+    /// directly rather than actually opening a combo box), Esc must be left
+    /// for the popup - not close the Settings window. The real "which popup,
+    /// opened how" manual check (Esc in an open colour picker closes only
+    /// the picker) is left for the orchestrator per this task's own report,
+    /// since a headless test can't drive the OS-level popup dismissal a real
+    /// colour picker also depends on - this proves the `show_window`-level
+    /// wiring the manual check exercises end to end.
+    #[test]
+    fn esc_does_not_close_settings_while_a_popup_is_open() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(app.state.settings_window.is_some());
+
+        // A popup open going into the next frame.
+        egui::Popup::open_id(&ctx, egui::Id::new("settings_popup_stand_in"));
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "sanity: the stand-in popup should still be open"
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_some(),
+            "F6.4: Esc must be left for an open popup, not close the \
+             Settings window, while one is open"
+        );
+    }
+}
+
+/// T35 review, MINOR: every test above (and everywhere else in this file)
+/// runs the Settings window through `ViewportClass::EmbeddedWindow`
+/// (`egui::Context::default()`'s `embed_viewports()` defaults to `true`),
+/// where `settings_view::show_window`'s callback runs *inside the root
+/// viewport's own pass* - so it shares the root's `InputState` outright,
+/// rather than merely "behaving as if" isolated by construction. That is
+/// good enough to prove F10.2's outward behaviour, but not to prove the
+/// underlying per-viewport input separation DESIGN.md 5.4 and section 3
+/// ("keyboard separation between windows comes for free") actually rely on.
+///
+/// egui 0.36.2 exposes that machinery to a backend/integration -
+/// `Context::set_embed_viewports(false)` plus `Context::
+/// set_immediate_viewport_renderer` - and nothing stops a test from being
+/// that integration. `install_real_immediate_viewports` below installs a
+/// renderer modeled on eframe's own `render_immediate_viewport`
+/// (`eframe::native::wgpu_integration`, `render_immediate_viewport`,
+/// roughly lines 1139-1203 of 0.36.2's `wgpu_integration.rs`): it hands
+/// `settings_view::show_window`'s viewport callback a `RawInput` scoped to
+/// the Settings viewport's own id via a real, nested `ctx.run_ui` call, the
+/// same as a real multi-window backend would, giving the Settings window a
+/// genuinely separate `InputState`/`Memory::viewport_id` from the root for
+/// the rest of these tests to prove isolation against.
+#[cfg(test)]
+mod settings_viewport_isolation_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn app_over_one_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// Installs a real per-viewport immediate-viewport renderer on `ctx`
+    /// (see this module's own doc comment) and returns the `Rc<RefCell<Vec
+    /// <egui::Event>>>` a test uses to hand the *next* Settings-viewport
+    /// pass its own events - read and cleared exactly once per pass, the
+    /// same way a real backend's per-window event queue would be drained by
+    /// `egui_winit::State::take_egui_input`. Events left in the root
+    /// `RawInput` passed to `ctx.run_ui` for the outer (root) pass are, by
+    /// construction, never seen by this renderer at all: they go straight
+    /// to the root viewport's own `InputState`, exactly as they would on a
+    /// real multi-window backend.
+    fn install_real_immediate_viewports(ctx: &egui::Context) -> Rc<RefCell<Vec<egui::Event>>> {
+        ctx.set_embed_viewports(false);
+        let next_child_events: Rc<RefCell<Vec<egui::Event>>> = Rc::new(RefCell::new(Vec::new()));
+        let renderer_events = Rc::clone(&next_child_events);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 640.0),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .insert(ids.this, egui::ViewportInfo::default());
+            input.events = renderer_events.borrow_mut().drain(..).collect();
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+        next_child_events
+    }
+
+    /// Opens the Settings window through a real (non-embedded) immediate
+    /// viewport, warming it up (an `egui::Window`/viewport's very first
+    /// pass is a disabled sizing pass) so later frames are interactive.
+    fn open_settings(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        next_child_events: &Rc<RefCell<Vec<egui::Event>>>,
+    ) {
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.settings_window.is_some(),
+            "Ctrl+, should have opened the Settings window"
+        );
+
+        // A second, now-interactive pass through the Settings viewport, no
+        // events on either side.
+        next_child_events.borrow_mut().clear();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+    }
+
+    /// ArrowDown and Delete, sent only to the Settings viewport's own input
+    /// (never to the root's), leave the active panel's cursor and marked
+    /// set exactly as they were - proving the isolation is real, not just
+    /// "there happened to be no event to misroute" (the embedded-fallback
+    /// tests above can't tell the difference, since they never give the
+    /// root any competing input to begin with).
+    #[test]
+    fn settings_viewport_arrow_and_delete_do_not_reach_the_main_panel() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        let cursor_before = app.state.left.cursor;
+
+        *next_child_events.borrow_mut() = vec![
+            key_event(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            key_event(egui::Key::Delete, egui::Modifiers::NONE),
+        ];
+        // The root pass itself gets no events at all this frame.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "ArrowDown sent only to the Settings viewport must not move \
+             the main panel's cursor"
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "Delete sent only to the Settings viewport must not open the \
+             main window's Delete confirmation dialog"
+        );
+        assert!(
+            app.state.settings_window.is_some(),
+            "the Settings window should still be open"
+        );
+    }
+
+    /// Enter, sent only to the Settings viewport's own input, runs
+    /// Settings' own OK (closes it, saves the edited draft) - the positive
+    /// counterpart to the isolation test above, proving events sent to the
+    /// Settings viewport's own `RawInput` genuinely do reach it.
+    #[test]
+    fn enter_sent_only_to_the_settings_viewport_runs_its_own_ok() {
+        let (_dir, mut app) = app_over_one_dir();
+        let app_dir = tempfile::tempdir().unwrap();
+        app.state.settings_location = Some(crate::settings::SettingsLocation::in_app_dir(
+            app_dir.path().to_path_buf(),
+        ));
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+
+        *next_child_events.borrow_mut() = vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "Enter sent to the Settings viewport's own input should have \
+             run Settings' own OK and closed it"
+        );
+        assert_eq!(
+            app.state.settings.quick_search.mode,
+            crate::settings::MatchMode::Regex,
+            "OK should have saved the edited draft"
+        );
+    }
+
+    /// Esc, sent only to the ROOT viewport's own input (never to the
+    /// Settings viewport's), does not close Settings - the genuine,
+    /// real-viewport counterpart to `settings_window_tests::
+    /// root_close_request_does_not_close_settings`, which covers the
+    /// `EmbeddedWindow` fallback's `ViewportEvent::Close` reading; this one
+    /// covers the same misrouting risk for a plain key, under a real
+    /// separate `InputState` rather than a shared one.
+    #[test]
+    fn esc_sent_only_to_the_root_viewport_does_not_close_settings() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        // The Settings viewport gets no events this frame; only the root
+        // does.
+        next_child_events.borrow_mut().clear();
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_some(),
+            "Esc sent only to the ROOT viewport must not close Settings"
+        );
+    }
+
+    /// A variant of `install_real_immediate_viewports` that also lets a test
+    /// deliver a `ViewportEvent` (e.g. `Close`) on the Settings viewport's
+    /// own `ViewportInfo`, rather than only plain key/text `Event`s -
+    /// needed for `close_event_on_the_settings_viewport_itself_closes_it_
+    /// as_cancel` below, the genuine real-viewport counterpart to
+    /// `settings_window_tests::root_close_request_does_not_close_settings`
+    /// (which only proves the *negative*, that a close read on the wrong -
+    /// root - viewport under the `EmbeddedWindow` fallback must not be
+    /// misread as Settings' own close button). This proves the *positive*:
+    /// under a real, separate `ViewportClass::Immediate` viewport, where
+    /// `settings_view::show_window` does read `close_requested()` (its own
+    /// doc comment: only for `Immediate`/`Deferred`), a close event actually
+    /// delivered on the Settings viewport's own input reaches that read and
+    /// runs `cancel_settings()`.
+    type EventQueue = Rc<RefCell<Vec<egui::Event>>>;
+    type ViewportEventQueue = Rc<RefCell<Vec<egui::ViewportEvent>>>;
+
+    fn install_real_immediate_viewports_with_close(
+        ctx: &egui::Context,
+    ) -> (EventQueue, ViewportEventQueue) {
+        ctx.set_embed_viewports(false);
+        let next_child_events: Rc<RefCell<Vec<egui::Event>>> = Rc::new(RefCell::new(Vec::new()));
+        let next_child_viewport_events: Rc<RefCell<Vec<egui::ViewportEvent>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let renderer_events = Rc::clone(&next_child_events);
+        let renderer_viewport_events = Rc::clone(&next_child_viewport_events);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 640.0),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.insert(
+                ids.this,
+                egui::ViewportInfo {
+                    events: renderer_viewport_events.borrow_mut().drain(..).collect(),
+                    ..Default::default()
+                },
+            );
+            input.events = renderer_events.borrow_mut().drain(..).collect();
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+        (next_child_events, next_child_viewport_events)
+    }
+
+    /// F10.4's close-button rule ("acts exactly as Cancel: the draft is
+    /// dropped, the theme is restored and nothing is written"), proven under
+    /// a real, separate immediate viewport this time (see this test's own
+    /// helper's doc comment for how this differs from `settings_window_
+    /// tests::root_close_request_does_not_close_settings`): a
+    /// `ViewportEvent::Close` delivered on the Settings viewport's own
+    /// `ViewportInfo` (not the root's) closes it and drops the edited draft,
+    /// exactly as a real native close button would.
+    #[test]
+    fn close_event_on_the_settings_viewport_itself_closes_it_as_cancel() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let (next_child_events, next_child_viewport_events) =
+            install_real_immediate_viewports_with_close(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        let original_settings = app.state.settings.clone();
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+
+        *next_child_viewport_events.borrow_mut() = vec![egui::ViewportEvent::Close];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "a close event delivered on the Settings viewport's own input \
+             should act as Cancel and close it (F10.4)"
+        );
+        assert_eq!(
+            app.state.settings, original_settings,
+            "Cancel via the close button must drop the edited draft, not \
+             save it"
+        );
+    }
+
+    /// F10.1: title `Settings`, initial inner size 560x640, minimum
+    /// 420x360, and no window level (an ordinary top-level window, not
+    /// always-on-top) - checked directly against the `ViewportBuilder`
+    /// `settings_view::show_window` hands egui, via `FullOutput::
+    /// viewport_output`'s per-viewport `builder` field. This needs the real,
+    /// non-embedded immediate-viewport machinery this module installs, not
+    /// the plain `egui::Context::default()` every other Settings test uses:
+    /// under the `EmbeddedWindow` fallback, `Context::show_viewport_
+    /// immediate` never registers a real `self.viewports` entry at all (it
+    /// falls straight through to `show_embedded_viewport`, an ordinary
+    /// `egui::Window`), so `viewport_output` would never contain a
+    /// "settings_window" entry to inspect there. Everything else F10.1 asks
+    /// for (a real, separate, movable/resizable OS window with its own
+    /// taskbar button that can go behind the main window) is a manual check
+    /// (DESIGN.md T35's own task line) - this is the part of F10.1 that is a
+    /// plain code fact and needs no real window to prove.
+    #[test]
+    fn viewport_builder_matches_f10_1_size_title_and_level() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        next_child_events.borrow_mut().clear();
+        let out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+
+        let viewport_id = egui::ViewportId::from_hash_of("settings_window");
+        let viewport_output = out
+            .viewport_output
+            .get(&viewport_id)
+            .expect("settings_view::show_window should have shown its own viewport this frame");
+        let builder = &viewport_output.builder;
+
+        assert_eq!(
+            builder.title.as_deref(),
+            Some("Settings"),
+            "F10.1: the window's title must be exactly \"Settings\""
+        );
+        assert_eq!(
+            builder.inner_size,
+            Some(egui::vec2(560.0, 640.0)),
+            "F10.1: the window's initial size must be 560x640 logical pixels"
+        );
+        assert_eq!(
+            builder.min_inner_size,
+            Some(egui::vec2(420.0, 360.0)),
+            "F10.1: the window's minimum size must be 420x360 logical pixels"
+        );
+        assert_eq!(
+            builder.window_level, None,
+            "F10.1: Settings must be an ordinary top-level window - no \
+             window level set (e.g. not always-on-top)"
+        );
+    }
+
+    /// F10.3's UI-facing half, on top of `tests/app.rs::
+    /// f10_3_opening_settings_again_keeps_the_draft_and_requests_focus`
+    /// (which only proves `AppState::dispatch` sets `settings_focus_request`;
+    /// `AppState` alone has no `egui::Context` to send a viewport command
+    /// through): a second Ctrl+, while Settings is already open must, within
+    /// that very frame, make `settings_view::show_window` notice the flag,
+    /// clear it (DESIGN.md 5.4 "Windows": "send `ViewportCommand::Focus` to
+    /// that viewport ... and clear the flag" - the one and only place that
+    /// does, so it never leaks into a later frame) and send
+    /// `ViewportCommand::Focus` to the Settings viewport, read back here via
+    /// `FullOutput::viewport_output`'s per-viewport `commands`. Like the test
+    /// above, this needs the real, non-embedded immediate-viewport machinery
+    /// (`viewport_output` has no entry for Settings at all under the
+    /// `EmbeddedWindow` fallback - see that test's doc comment).
+    #[test]
+    fn second_open_clears_the_focus_request_and_sends_a_focus_command() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        // A second Ctrl+,, still through the real `handle_keyboard` ->
+        // `AppState::dispatch` path, sets `settings_focus_request` earlier
+        // in this same frame; `settings_view::show_window`, called later in
+        // the same `CommanderApp::frame`, is what reacts to it. The Settings
+        // viewport's own (nested) pass gets no events this frame either -
+        // only the root's Ctrl+, matters here.
+        next_child_events.borrow_mut().clear();
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(
+            egui::Key::Comma,
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        ));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(
+            !app.state.settings_focus_request,
+            "show_window should have cleared settings_focus_request once it \
+             acted on it, this same frame"
+        );
+        assert!(
+            app.state.settings_window.is_some(),
+            "the draft must still be open (and kept) after the second open"
+        );
+
+        let viewport_id = egui::ViewportId::from_hash_of("settings_window");
+        let viewport_output = out
+            .viewport_output
+            .get(&viewport_id)
+            .expect("the Settings viewport should have been shown this frame");
+        assert!(
+            viewport_output
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            "F10.3: a second OpenSettings should send ViewportCommand::Focus \
+             to the Settings viewport, to bring it to the front"
         );
     }
 }
@@ -2677,6 +3578,16 @@ mod theme_frame_tests {
         egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b)
     }
 
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     /// A fresh `CommanderApp` over two empty temporary directories, plus
     /// `names` as files under the left panel's directory (F7.5-style
     /// fixtures for the sweep test below; an empty slice for the tests that
@@ -3024,14 +3935,22 @@ mod theme_frame_tests {
     /// frame that paints anything after the combo change already shows the
     /// final, OK'd DARK, in a single atomic (two-pass) step.
     ///
-    /// T34 (F10): until T35 gives Settings a real separate window with its
-    /// own input, OK is a button click inside `settings_view::show`'s
-    /// content, applied by `frame()`'s own `confirm_settings` match arm -
-    /// there is no Enter-during-the-pass path left to drive this through
-    /// `handle_keyboard` any more (T35 restores one, from the Settings
-    /// viewport's own input). Calling `confirm_settings()` directly, right
-    /// after the draft edit and before the next frame, stands in for that
-    /// click.
+    /// T35 (F10): OK is a real button click inside `settings_view::
+    /// show_window`'s own content, applied from there via `state.
+    /// confirm_settings()` - not a key press (`ui/mod.rs::handle_keyboard`'s
+    /// own "no dialog" branch still maps a bare Enter to `Command::Enter`,
+    /// "open the item under the cursor", since Settings never touches
+    /// `state.dialog`; F10.2 keeps that working, but it does mean a literal
+    /// `Key::Enter` event can't stand in for OK from a test driving the
+    /// *root* window's input the way this one does - `settings_view::
+    /// show_window`'s own Enter handling only ever sees a real OS window's
+    /// own, separate input in the shipped app). Calling `confirm_settings()`
+    /// directly, right after the draft edit and before the next frame,
+    /// exercises the exact same OK sequence a real click runs, without the
+    /// added complexity of locating and clicking the OK button's painted
+    /// rect for a test that is about F13's atomicity, not about the click
+    /// itself (`settings_window_tests::ok_click_saves_settings_and_closes_
+    /// the_window` below is the dedicated real-click test for that).
     #[test]
     fn settings_dialog_combo_change_and_ok_in_the_same_frame_is_atomic() {
         let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
@@ -3131,13 +4050,9 @@ mod theme_frame_tests {
             "sanity: the live preview change is itself a change frame"
         );
 
-        // T34 (F10): OK is a button click inside `settings_view::show`'s
-        // content, applied by `frame()`'s own `confirm_settings` match arm -
-        // not Enter, which is no longer wired to it in this interim state
-        // (T35 restores it, from the Settings viewport's own input). Calling
-        // `confirm_settings()` directly, on this later frame (after the
-        // preview above already settled on its own), stands in for that
-        // click.
+        // See the sibling test above for why `confirm_settings()` is called
+        // directly here rather than through a real button click or key
+        // event.
         app.state.confirm_settings();
         let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
 
@@ -3153,25 +4068,27 @@ mod theme_frame_tests {
 
     /// F13.1's "Cancel, Esc or the close button restoring the old theme"
     /// (F6.3): a live preview is applied (settling on Dark, its own change
-    /// frame), then Cancel is applied and the very next frame must show the
-    /// reverted LIGHT atomically (no frame ever paints a mix of the two).
-    ///
-    /// T34 (F10): before T34, Esc closed `Dialog::Settings` *during* the
-    /// change frame's own pass (`handle_keyboard` ran between `begin_pass`
-    /// and `end_pass`), so `end_pass`'s own discard branch was what caught
-    /// the reversion within that same frame. Now that Settings is no longer
-    /// modal, Esc/Enter are not wired to it at all until T35 gives it a real
-    /// separate window with its own input - the only way to apply Cancel in
-    /// this interim state is the OK/Cancel buttons `settings_view::show`
-    /// draws inside `frame()` itself. `cancel_settings()` is called directly
-    /// here, between frames, as a stand-in for that button click; the
-    /// reversion is then caught by the *next* frame's `begin_pass` instead
-    /// (the same branch `settings_dialog_ok_after_a_settled_preview_takes_a_
-    /// single_pass` above exercises for OK) - `end_pass`'s discard branch
-    /// still has its own direct-`ThemeSync` coverage in
-    /// `palette::tests::end_pass_applies_a_theme_that_changed_during_the_
-    /// pass_and_requests_a_discard`; T35 should restore a frame-level test
-    /// that reaches it through real Settings-window Esc/close-button wiring.
+    /// frame), then a real Esc key event, pressed *within* the very frame
+    /// this test checks, must show the reverted LIGHT atomically in that
+    /// same frame (no frame ever paints a mix of the two) - this is T35's
+    /// own required test ("a theme change made in the Settings content
+    /// produces F13.2-conformant output in the same frame"): `settings_view::
+    /// show_window`'s `begin_pass` (at the very top of its callback) still
+    /// resolves this pass from the old, already-applied Dark (no mismatch of
+    /// its own there), and it's only *after* Esc is consumed and
+    /// `cancel_settings()` runs, later in the very same callback, that the
+    /// theme has moved to LIGHT - by then `cancel_settings()` has already
+    /// cleared `state.settings_window`, so `show_window`'s own `end_pass`
+    /// call is skipped (its guard against painting one empty `CentralPanel`
+    /// frame into a window that's about to be dropped), and it's the
+    /// *root* pass's own `end_pass`, in `CommanderApp::frame`, that sees
+    /// `current_theme()` has moved and discards-and-repeats the root pass -
+    /// exactly the `ThemeSync::end_pass` discard branch that T34's interim
+    /// (no Settings input at all) couldn't reach from a real key event, and
+    /// that `palette::tests::
+    /// end_pass_applies_a_theme_that_changed_during_the_pass_and_requests_a_
+    /// discard` only ever proved for `ThemeSync` in isolation, not through
+    /// real `AppState`/`settings_view` wiring.
     #[test]
     fn settings_dialog_cancel_restores_the_old_theme_atomically() {
         let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
@@ -3199,15 +4116,24 @@ mod theme_frame_tests {
         assert_atomically_switched(&out, &DARK, &LIGHT);
         out.textures_delta.clear();
 
-        // See this test's own doc comment for why `cancel_settings()` is
-        // called directly, rather than through a simulated Esc key event, in
-        // this interim (T34) state.
-        app.state.cancel_settings();
-        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        // A real Esc key event, read by `settings_view::show_window`'s own
+        // Enter/Esc handling from this (headless-fallback, so shared with
+        // the root's) input - not a direct `cancel_settings()` call. No
+        // dialog is open (Settings never touches `state.dialog`) and no
+        // quick search is open, so `handle_keyboard`'s own "no dialog"
+        // branch leaves a bare Esc completely unconsumed (`keys::map_key`
+        // has no mapping for it - see `keys::tests`), letting it reach
+        // `show_window`'s own consumption further down the very same pass.
+        let mut raw_input = windowed_input(None);
+        raw_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
 
         assert!(
             app.state.settings_window.is_none(),
-            "cancel_settings should have closed the Settings window"
+            "Esc, read from the Settings window's own input, should have \
+             closed it (F10.4)"
         );
         assert_eq!(
             app.state.settings.theme.active, "Light",
@@ -3215,9 +4141,10 @@ mod theme_frame_tests {
         );
         assert_eq!(
             out.platform_output.num_completed_passes, 2,
-            "F13.1: the frame Cancel restores the old theme on is itself \
-             a change frame (caught by begin_pass, since the reversion to \
-             LIGHT already happened before this frame was built)"
+            "F13.1/F13.2: end_pass, not begin_pass, must catch this - Esc \
+             is consumed and cancel_settings() applied *during* this pass, \
+             after begin_pass already resolved it from the still-applied \
+             Dark"
         );
         assert_atomically_switched(&out, &LIGHT, &DARK);
         out.textures_delta.clear();
