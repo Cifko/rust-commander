@@ -17,7 +17,6 @@ use eframe::egui;
 
 use crate::app::{AppState, Dialog, Side};
 use crate::command::Command;
-use crate::theme::ThemeColors;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
 /// every frame.
@@ -47,13 +46,11 @@ pub struct CommanderApp {
     /// track that itself - the same "only do this once" approach
     /// `left_scroll_key`/`right_scroll_key` already use for the cursor row.
     dialog_was_open: bool,
-    /// The `ThemeColors` last applied via `palette::apply_theme` (T29,
-    /// DESIGN.md section 5.2 "Colours (F9)"), or `None` before the first
-    /// frame has applied anything yet. Compared against `state.current_theme()`
-    /// every frame; `apply_theme` (and updating this field) only runs when
-    /// they differ, so an unrelated frame - most of them - doesn't rebuild
-    /// and reapply a whole `egui::Visuals` for nothing.
-    last_theme: Option<ThemeColors>,
+    /// DESIGN.md section 5.4 "Theme sync (F13)": the atomic-theme-switch
+    /// state shared by every viewport's `begin_pass`/`end_pass` calls (T32).
+    /// Replaces T29's `last_theme` field/`apply_frame_theme` function - see
+    /// `palette::ThemeSync`'s own doc comment.
+    theme_sync: palette::ThemeSync,
 }
 
 impl CommanderApp {
@@ -68,19 +65,29 @@ impl CommanderApp {
             right_scroll_key: None,
             startup_frames: 3,
             dialog_was_open: false,
-            last_theme: None,
+            theme_sync: palette::ThemeSync::new(),
         }
     }
-}
 
-impl eframe::App for CommanderApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// The body of `eframe::App::ui`, minus the `eframe::Frame` parameter
+    /// that method takes but this never needs - split out (T32) so headless
+    /// tests can drive a whole frame via `ctx.run_ui(input, |ui|
+    /// app.frame(ui))`, without needing a real `eframe::Frame` (which has no
+    /// public constructor).
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
 
-        // DESIGN.md section 5.2 "Colours (F9)": before anything else that
-        // uses the theme, feed/resolve/apply it, and build this frame's
-        // `Palette` - see `apply_frame_theme`'s own doc comment.
-        let palette = apply_frame_theme(&ctx, &mut self.state, &mut self.last_theme);
+        // DESIGN.md section 5.4 "Theme sync (F13)": before anything else
+        // that uses the theme, feed `os_theme` (F9.2/F9.11) and resolve/
+        // apply this pass's theme via `ThemeSync::begin_pass`, then build
+        // this pass's `Palette` from what it returns - see `ThemeSync`'s own
+        // doc comment for why this can discard-and-repeat the pass right
+        // here, before any `Ui` below is built from a possibly-stale style.
+        self.state.os_theme = palette::os_theme_from(ctx.system_theme());
+        let built_with = self
+            .theme_sync
+            .begin_pass(&ctx, &self.state.current_theme());
+        let palette = palette::Palette::from(&built_with);
 
         // Bugs 1/2 of the post-T20 bug-fix round: the app-wide
         // `selectable_labels = false` style change (see `main.rs`'s
@@ -306,76 +313,26 @@ impl eframe::App for CommanderApp {
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
 
-        // `apply_frame_theme` above ran near the top of this frame, before
-        // any of the panels/dialog were built - but the active theme can
-        // still change *later* in the very same frame, e.g. `confirm_dialog`/
-        // `cancel_dialog` just above (OK/Cancel on the Settings dialog
-        // applying or reverting a theme change) or any draft-colour editing
-        // `dialogs::show` did earlier this frame while building
-        // `Dialog::Settings`. Such a change is invisible to
-        // `apply_frame_theme` until the *next* frame's call - by which time
-        // `apply_frame_theme`'s `ctx.request_repaint()` fires, but everything this
-        // frame already painted from the ambient style is still the OLD
-        // theme with no repaint requested for it. Comparing against
-        // `last_theme` here, at the very end of the frame, catches exactly
-        // that case and asks for the repaint that makes the fix visible next
-        // frame rather than only on the user's next input.
-        if Some(self.state.current_theme()) != self.last_theme {
-            ctx.request_repaint();
-        }
+        // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of
+        // the pass, after everything above (including the dialog, whose
+        // `confirm_dialog`/`cancel_dialog` just above - OK/Cancel on the
+        // Settings dialog applying or reverting a theme change - or any
+        // draft-colour editing `dialogs::show` did earlier this frame while
+        // building `Dialog::Settings`, can have changed the theme being
+        // shown *after* `begin_pass` above already built this pass from
+        // `built_with`). `end_pass` catches exactly that: when the theme
+        // resolved now differs from `built_with`, it applies the new one and
+        // requests a discard, so this whole pass is immediately re-run from
+        // it - see `palette::ThemeSync`'s own doc comment.
+        self.theme_sync
+            .end_pass(&ctx, &built_with, &self.state.current_theme());
     }
 }
 
-/// DESIGN.md section 5.2 "Colours (F9)": run once, at the very start of every
-/// frame, before anything else that uses the theme.
-///
-/// 1. Feeds `ctx.system_theme()` (`None` inside the `eframe` creation
-///    closure, filled once a frame actually starts - section 3 - so this
-///    must never be read from `main.rs`) into `state.os_theme` via
-///    [`palette::os_theme_from`] (F9.2/F9.11): `System` resolves through
-///    `os_theme` every frame, so an OS switch while `System` is shown
-///    (active, or selected in an open `Dialog::Settings`'s draft, F9.3) is
-///    picked up right here.
-/// 2. Resolves `state.current_theme()` - the theme actually being shown this
-///    frame - and, only when it differs from `*last_theme` (the last one
-///    actually applied), calls [`palette::apply_theme`] and updates
-///    `*last_theme`, so an unrelated frame doesn't rebuild/reapply a whole
-///    `egui::Visuals` for nothing.
-/// 3. Returns a [`palette::Palette`] built from that same resolved theme
-///    either way (applied this frame or not), for this frame's
-///    `panel_view`/`dialogs`/`ops_strip` calls.
-///
-/// A standalone function - not inlined into `CommanderApp::ui` - so it can be
-/// unit-tested directly through a real, headless `egui::Context` (feeding
-/// `egui::RawInput::system_theme`) without needing a full `eframe::Frame`,
-/// the same reasoning `handle_keyboard` above is already its own function
-/// for.
-fn apply_frame_theme(
-    ctx: &egui::Context,
-    state: &mut AppState,
-    last_theme: &mut Option<ThemeColors>,
-) -> palette::Palette {
-    state.os_theme = palette::os_theme_from(ctx.system_theme());
-    let theme = state.current_theme();
-    if *last_theme != Some(theme) {
-        palette::apply_theme(ctx, &theme);
-        *last_theme = Some(theme);
-        // egui builds this frame's root `Ui` (and so the style every widget
-        // already drawn from `ui.visuals()`/the ambient style inherits) from
-        // `ctx.global_style()` *before* `App::ui` (and so this function) ever
-        // runs - `all_styles_mut` above changes the style for the *next*
-        // frame, not retroactively for widgets already painted this one, and
-        // doesn't request a repaint on its own. Without this, a theme change
-        // - most visibly an OS light/dark flip while `System` is active,
-        // which egui-winit's own `WindowEvent::ThemeChanged` only sets
-        // `repaint: true` for once - can leave the window visibly
-        // half-switched (only things painted directly from the `Palette`
-        // returned below reflect it) until the user's next mouse/keyboard
-        // input happens to trigger another frame, which breaks F9.11
-        // ("switches to the matching built-in theme on the next frame").
-        ctx.request_repaint();
+impl eframe::App for CommanderApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
     }
-    palette::Palette::from(&theme)
 }
 
 /// Applies a panel's click/double-click/Ctrl+click result (if any) to
@@ -437,7 +394,29 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// Alt+F4 still closes the window, handled entirely outside egui's own
 /// input queue - consuming its `Event::Key` here does not stop the OS/
 /// winit's own window-close handling) intact.
+///
+/// T32/DESIGN.md section 5.4 "Repeat passes (F13.4)": egui hands this
+/// frame's raw input events only to a pass's *first* run
+/// (`egui::RawInput::take`) - a repeat pass triggered by `ThemeSync`'s
+/// `request_discard` (e.g. a theme change) therefore carries no new events
+/// of its own. Returning at once on any pass after the first keeps every
+/// `AppState`-mutating decision this function makes from an input event -
+/// dispatching a `Command` above all - to exactly once per frame, per
+/// F13.4 ("keyboard and mouse input is handled exactly once per frame, even
+/// on a frame that is drawn twice"), the documented, forward-safe rule
+/// rather than a fix for one specific symptom: it is *not* because the
+/// F7.4 "Shift not held -> end the sweep" check below would otherwise
+/// misread Shift as released on the repeat pass - egui's own
+/// `InputState::begin_pass` carries `modifiers` forward from the previous
+/// pass on its own (egui 0.36.2's `input_state/mod.rs`), so that check
+/// alone would in fact still see Shift held correctly even without this
+/// guard. The guard still matters for anything here that reacts to an
+/// *event* (a key press dispatching a `Command`), which a repeat pass must
+/// never re-run.
 fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    if ctx.current_pass_index() > 0 {
+        return;
+    }
     if state.dialog.is_none() {
         // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
         // ends whatever sweep is in progress, even on a frame that dispatches
@@ -1691,6 +1670,85 @@ mod shift_sweep_keyboard_tests {
     }
 }
 
+/// T32/F13.4: proves `handle_keyboard`'s `current_pass_index() > 0` early
+/// return actually suppresses something, unlike `shift_sweep_keyboard_tests`'
+/// `shift_down_twice_while_held_marks_a_and_b` (with a theme-change frame
+/// grafted on, in `theme_frame_tests`) - a real `ThemeSync`-triggered repeat
+/// pass never carries a new key event of its own (`RawInput::take` hands
+/// this frame's events only to a pass's first run), so those tests still
+/// pass even with the guard deleted; there is normally nothing for it to
+/// suppress. The test below manufactures a repeat pass that *does* carry a
+/// key event - something a real repeat pass never actually does today, but
+/// exactly the situation the guard defends `AppState` against - so it fails
+/// if `if ctx.current_pass_index() > 0 { return; }` is removed from
+/// `handle_keyboard`.
+#[cfg(test)]
+mod handle_keyboard_repeat_pass_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeat_pass_guard_suppresses_key_event_processing() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(left_dir.path().join("a")).unwrap();
+        std::fs::File::create(left_dir.path().join("b")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.cursor = 0;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            if ctx.current_pass_index() == 0 {
+                // Pass 0: force a real repeat pass, exactly like a theme
+                // change would via `ThemeSync`.
+                ctx.request_discard("force a repeat pass for this test");
+                return;
+            }
+            // Pass 1 (the repeat pass): manually inject a fresh `ArrowDown`
+            // key event straight into `ctx`'s input queue - a real repeat
+            // pass never has one of its own (see the module doc comment
+            // above) - then run the real dispatcher on it.
+            ctx.input_mut(|i| {
+                i.events.push(egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            });
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the discard was actually honoured"
+        );
+        assert_eq!(
+            state.left.cursor, 0,
+            "the current_pass_index() > 0 guard should have suppressed this \
+             manually injected key event on the repeat pass"
+        );
+    }
+}
+
 /// T27 (F8): drives the real `handle_keyboard` through a headless
 /// `egui::Context`, the same way `shift_sweep_keyboard_tests`/
 /// `settings_shortcut_tests` above do, to check DESIGN.md section 5.2's
@@ -2251,16 +2309,19 @@ mod quick_search_keyboard_tests {
     }
 }
 
-/// T29/F9.2/F9.11: drives the real [`apply_frame_theme`] through a headless
-/// `egui::Context`, feeding `egui::RawInput::system_theme` the way `eframe`
-/// itself does from `winit` - the exact end-to-end path DESIGN.md section
-/// 5.2's "Colours (F9)" rule describes, not just `palette::os_theme_from`/
-/// `current_theme`/`apply_theme` checked separately.
+/// T32/F13: drives the real [`CommanderApp::frame`] through a headless
+/// `egui::Context`, the exact end-to-end path DESIGN.md section 5.4's
+/// "Theme sync (F13)" describes - not just `ThemeSync`/`palette::apply_theme`
+/// checked separately (`ui/palette.rs`'s own tests) - covering F13.2's test
+/// form, F13.3's "single pass unless the theme changed", and F13.4's
+/// "keyboard input handled exactly once per frame". Also carries forward
+/// T29's F9.2/F9.11 "OS theme feed" coverage, adapted from the pre-T32
+/// `apply_frame_theme` function (removed) to drive `frame` instead.
 #[cfg(test)]
-mod theme_feed_tests {
+mod theme_frame_tests {
     use super::*;
     use crate::panel::PanelState;
-    use crate::theme::{DARK, LIGHT};
+    use crate::theme::{Rgb, ThemeSel, DARK, LIGHT};
 
     fn windowed_input(system_theme: Option<egui::Theme>) -> egui::RawInput {
         egui::RawInput {
@@ -2273,172 +2334,550 @@ mod theme_feed_tests {
         }
     }
 
-    fn fresh_state() -> AppState {
-        let dir = tempfile::tempdir().unwrap();
-        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
-        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
-        AppState::new(left, right)
+    fn color32(rgb: Rgb) -> egui::Color32 {
+        egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b)
     }
 
-    /// With the default `theme.active = "System"`: `Some(Dark)` applies
-    /// `DARK`, a later frame with `Some(Light)` applies `LIGHT`, and `None`
-    /// (no OS preference reported) also applies `LIGHT` (F9.2's "`Light`
-    /// while it reports light mode or reports nothing at all").
+    /// A fresh `CommanderApp` over two empty temporary directories, plus
+    /// `names` as files under the left panel's directory (F7.5-style
+    /// fixtures for the sweep test below; an empty slice for the tests that
+    /// don't care about panel contents).
+    fn app_with_left_files(names: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::File::create(left_dir.path().join(name)).unwrap();
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// Every `Color32` any `Shape::Rect` in `out.shapes` (the root
+    /// viewport's painted output) is filled with, walking into `Shape::Vec`
+    /// nesting - F13.2's test form is stated in terms of exactly these
+    /// painted rectangles ("a rectangle filled with ...").
+    fn rect_fill_colors(out: &egui::FullOutput) -> Vec<egui::Color32> {
+        fn walk(shape: &egui::Shape, colors: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(r) => colors.push(r.fill),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, colors);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut colors = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut colors);
+        }
+        colors
+    }
+
+    /// F13.2's exact test form: `out`'s painted rectangles include `new`'s
+    /// `background` (`egui::Visuals::panel_fill`, painted by `CentralPanel`)
+    /// and `list_background` (painted directly from this frame's `Palette`
+    /// by `panel_view::show`), and none filled with `old`'s.
+    fn assert_atomically_switched(
+        out: &egui::FullOutput,
+        new: &crate::theme::ThemeColors,
+        old: &crate::theme::ThemeColors,
+    ) {
+        let colors = rect_fill_colors(out);
+        assert!(
+            colors.contains(&color32(new.background)),
+            "the change frame's output should contain a rectangle filled \
+             with the new theme's background"
+        );
+        assert!(
+            colors.contains(&color32(new.list_background)),
+            "the change frame's output should contain a rectangle filled \
+             with the new theme's list_background"
+        );
+        assert!(
+            !colors.contains(&color32(old.background)),
+            "the change frame's output should contain no rectangle filled \
+             with the old theme's background"
+        );
+        assert!(
+            !colors.contains(&color32(old.list_background)),
+            "the change frame's output should contain no rectangle filled \
+             with the old theme's list_background"
+        );
+    }
+
+    /// F13.2/F13.3, for a `settings.theme.active` change (OK in Settings, in
+    /// the real app - T32 doesn't yet have a Settings window of its own to
+    /// drive, so the draft/state change is made directly): the frame the
+    /// active theme changes on paints only the new theme's colours and took
+    /// two passes; the next, unchanged frame is back to one.
     #[test]
-    fn system_active_follows_every_system_theme_report() {
+    fn settings_theme_change_is_atomic_and_single_pass_otherwise() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
         let ctx = egui::Context::default();
-        let mut state = fresh_state();
+
+        // Frame 1: the very first frame the app's `ThemeSync` ever sees
+        // necessarily applies+discards once too (it has no "previously
+        // applied" theme yet to compare against) - not what F13.3 is about,
+        // so not asserted here.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Frame 2: LIGHT is now already applied, so resolving it again
+        // takes a single pass - the real "no change" sanity check.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
         assert_eq!(
-            state.settings.theme.active, "System",
+            out.platform_output.num_completed_passes, 1,
+            "sanity: settling on the already-active theme takes one pass"
+        );
+
+        // Frame 3: the change frame.
+        app.state.settings.theme.active = "Dark".to_string();
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "F13.3: the frame the theme actually changes on takes an extra pass"
+        );
+        assert_atomically_switched(&out, &DARK, &LIGHT);
+        out.textures_delta.clear();
+
+        // Frame 4: no change.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            out.platform_output.num_completed_passes, 1,
+            "F13.3: a frame with no theme change is back to a single pass"
+        );
+    }
+
+    /// F13.2/F13.3/F9.11, for an OS light/dark switch while `System` is
+    /// active: same shape, fed through `RawInput::system_theme` instead of a
+    /// `settings.theme.active` edit.
+    #[test]
+    fn os_theme_change_while_system_is_active_is_atomic_and_single_pass_otherwise() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        assert_eq!(
+            app.state.settings.theme.active, "System",
             "sanity: default active theme"
         );
-        let mut last_theme = None;
+        let ctx = egui::Context::default();
 
-        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-        });
+        // Frame 1: `ThemeSync`'s first-ever apply, not asserted (see the
+        // sibling test above for why).
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Light)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Frame 2: LIGHT (from `Some(Light)`) is already applied.
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Light)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(out.platform_output.num_completed_passes, 1);
+
+        // Frame 3: the OS reports Dark - the change frame.
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |ui| app.frame(ui));
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "F13.3: the frame the OS report actually changes on takes an extra pass"
+        );
+        assert_atomically_switched(&out, &DARK, &LIGHT);
+        out.textures_delta.clear();
+
+        // Frame 4: no change.
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(out.platform_output.num_completed_passes, 1);
+    }
+
+    /// F9.2/F9.11, carried over from T29's `theme_feed_tests` (formerly
+    /// `system_active_follows_every_system_theme_report`, driving
+    /// `apply_frame_theme` directly) and rewritten through
+    /// `CommanderApp::frame` now that theme resolution goes through
+    /// `ThemeSync` instead: with the default `theme.active = "System"`,
+    /// every frame's `RawInput::system_theme` report is followed -
+    /// `Some(Dark)` resolves to `DARK`, a later frame's `Some(Light)`
+    /// resolves to `LIGHT`, and a later frame's `None` (no OS preference
+    /// reported) also resolves to `LIGHT` (F9.2's "`Light` while it reports
+    /// light mode or reports nothing at all").
+    #[test]
+    fn system_active_follows_every_system_theme_report() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        assert_eq!(
+            app.state.settings.theme.active, "System",
+            "sanity: default active theme"
+        );
+        let ctx = egui::Context::default();
+
+        // Frame 1: `ThemeSync`'s first-ever apply, not asserted (see the
+        // sibling tests above for why).
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |ui| app.frame(ui));
         out.textures_delta.clear();
         assert_eq!(
             ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
-            egui::Color32::from_rgb(DARK.background.r, DARK.background.g, DARK.background.b),
-            "Some(Dark) should apply DARK"
+            color32(DARK.background),
+            "Some(Dark) should resolve to DARK"
         );
 
-        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Light)), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-        });
+        // Frame 2: the OS switches to Light - resolves to LIGHT.
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Light)), |ui| app.frame(ui));
         out.textures_delta.clear();
         assert_eq!(
             ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
-            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
-            "a later frame reporting Some(Light) should apply LIGHT"
+            color32(LIGHT.background),
+            "a later frame reporting Some(Light) should resolve to LIGHT"
         );
 
-        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-        });
+        // Frame 3: no OS preference reported at all - also resolves to
+        // LIGHT, per F9.2's documented fallback.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
         out.textures_delta.clear();
         assert_eq!(
             ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
-            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
-            "no OS preference reported (None) should also apply LIGHT"
+            color32(LIGHT.background),
+            "no OS preference reported (None) should also resolve to LIGHT"
         );
     }
 
-    /// With `theme.active = "Light"`: `Some(Dark)` must still apply `LIGHT`
-    /// (F9.2/F9.11 - the OS only affects colours while `System` is the theme
-    /// being shown).
+    /// F9.2/F9.11, carried over from T29's `theme_feed_tests` (formerly
+    /// `light_active_ignores_the_system_theme_report`) and rewritten through
+    /// `CommanderApp::frame`: with `theme.active = "Light"`, `Some(Dark)`
+    /// must still resolve to `LIGHT` - the OS report only affects the
+    /// colours actually shown while `System` is the active theme.
     #[test]
     fn light_active_ignores_the_system_theme_report() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
         let ctx = egui::Context::default();
-        let mut state = fresh_state();
-        state.settings.theme.active = "Light".to_string();
-        let mut last_theme = None;
 
-        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
+        let mut out = ctx.run_ui(windowed_input(Some(egui::Theme::Dark)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            color32(LIGHT.background),
+            "with theme.active = \"Light\", Some(Dark) must still resolve to LIGHT"
+        );
+    }
+
+    /// F13.4: an ArrowDown key event on a theme-change frame moves the
+    /// cursor by exactly one row - not zero (input lost to the discarded
+    /// pass) and not two (input processed again on the repeat pass).
+    #[test]
+    fn arrow_down_on_a_theme_change_frame_moves_the_cursor_by_one_row() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&["a", "b"]);
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let cursor_before = app.state.left.cursor;
+
+        app.state.settings.theme.active = "Dark".to_string();
+        let mut raw_input = windowed_input(None);
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
         });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
         out.textures_delta.clear();
 
         assert_eq!(
-            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
-            egui::Color32::from_rgb(LIGHT.background.r, LIGHT.background.g, LIGHT.background.b),
-            "with theme.active = \"Light\", Some(Dark) must still apply LIGHT"
+            out.platform_output.num_completed_passes, 2,
+            "sanity: this was a theme-change frame"
+        );
+        assert_eq!(
+            app.state.left.cursor,
+            cursor_before + 1,
+            "ArrowDown on a theme-change frame should move the cursor by \
+             exactly one row"
         );
     }
 
-    /// Reviewer finding 1 of T29's review round: egui builds this frame's
-    /// root `Ui` (and so everything already painted from `ui.visuals()`/the
-    /// ambient style this frame - the menu bar, `CentralPanel` fill,
-    /// ordinary labels/buttons, ...) from `ctx.global_style()` *before*
-    /// `App::ui` (and so `apply_frame_theme`) ever runs; `all_styles_mut`
-    /// (inside `palette::apply_theme`) changes the style for later frames,
-    /// not retroactively for this one, and doesn't request a repaint on its
-    /// own. Without `apply_frame_theme` explicitly asking for one whenever it
-    /// actually applies a changed theme, an OS light/dark flip while
-    /// `System` is active - egui-winit's own `WindowEvent::ThemeChanged` only
-    /// sets `repaint: true` once - could leave the window visibly
-    /// half-switched until the user's next mouse/keyboard input, breaking
-    /// F9.11 ("switches to the matching built-in theme on the next frame").
+    /// F13.4: a Shift sweep is not ended by a theme-change frame's extra
+    /// pass - modelled on `shift_sweep_keyboard_tests::
+    /// shift_down_twice_while_held_marks_a_and_b` (T24), but with the second
+    /// Shift+Down landing on a frame that also changes the theme. This is a
+    /// behaviour test, not a regression test for the
+    /// `current_pass_index() > 0` guard itself: egui's own
+    /// `InputState::begin_pass` already carries `modifiers` forward from the
+    /// previous pass, so the repeat pass still reads Shift as held with or
+    /// without the guard, and the sweep survives either way. See
+    /// `handle_keyboard_repeat_pass_tests::
+    /// repeat_pass_guard_suppresses_key_event_processing` above for a test
+    /// that actually fails without the guard.
     #[test]
-    fn requests_a_repaint_when_it_applies_a_changed_theme() {
+    fn shift_sweep_is_not_ended_by_a_theme_change_frames_extra_pass() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&["a", "b", "c", "d"]);
+        app.state.left.cursor = 1;
         let ctx = egui::Context::default();
-        let mut state = fresh_state();
-        let mut last_theme = None;
 
-        // Settle egui's own initial "let's run a couple of frames at the
-        // start" repaint buffer (a fresh `egui::Context` starts with one
-        // already queued) before this test's own assertion - the same
-        // idle-frame-first pattern every other test in this module already
-        // uses.
         let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
         out.textures_delta.clear();
 
-        let mut requested = false;
-        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-            requested = ctx.has_requested_repaint();
+        // Frame 1: Shift goes down alongside the first ArrowDown, no theme
+        // change - marks `a`, cursor lands on 2.
+        let mut raw_input = windowed_input(None);
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
         });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
         out.textures_delta.clear();
-
         assert!(
-            requested,
-            "apply_frame_theme must request a repaint on the frame it \
-             actually applies a changed theme"
+            app.state.left.is_marked(1),
+            "a should be marked after frame 1"
         );
+        assert_eq!(app.state.left.cursor, 2);
+
+        // Frame 2: Shift is still held (sticky, no `ModifiersChanged` this
+        // frame - matching a real winit integration), second ArrowDown -
+        // *and* the theme changes, so this frame takes an extra, input-less
+        // repeat pass.
+        app.state.settings.theme.active = "Dark".to_string();
+        let mut raw_input = windowed_input(None);
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: frame 2 was a theme-change frame"
+        );
+        assert!(app.state.left.is_marked(1), "a should still be marked");
+        assert!(
+            app.state.left.is_marked(2),
+            "b should be marked - the sweep must not have been ended by \
+             the extra pass"
+        );
+        assert_eq!(app.state.left.cursor, 3);
     }
 
-    /// The other half: once a theme has already been applied (`last_theme`
-    /// already matches the resolved theme), a later frame that resolves to
-    /// the *same* theme must not itself ask for another repaint - only an
-    /// actual change should.
+    /// F13.1's "every live-preview change in the Settings window: combo
+    /// selection" and "OK in Settings with another theme selected", driven
+    /// through the *real* `Dialog::Settings`/`AppState::confirm_dialog` path
+    /// (T30's `current_theme_uses_the_draft_selection_...` test pattern),
+    /// not just a direct `settings.theme.active` write like the sibling
+    /// `settings_theme_change_is_atomic_and_single_pass_otherwise` above -
+    /// this is the only frame-level test that exercises
+    /// `AppState::current_theme`'s `Some(Dialog::Settings(draft))` branch at
+    /// all. The combo change and the Enter press both land in the same
+    /// frame (an edge case beyond the realistic "preview settles, OK comes
+    /// later" sequence, which `settings_dialog_ok_after_a_settled_preview_
+    /// takes_a_single_pass` below covers): `begin_pass` catches the draft's
+    /// new selection before `handle_keyboard` even runs, so `confirm_dialog`
+    /// (which only changes *where* the same colour is read from, not the
+    /// colour itself) needs no further discard from `end_pass` - the frame
+    /// still ends up atomic and takes exactly the one extra pass.
     #[test]
-    fn does_not_request_a_repaint_when_the_theme_is_unchanged() {
+    fn settings_dialog_combo_change_and_ok_in_the_same_frame_is_atomic() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
+        // A real, writable settings location, so `confirm_dialog`'s F6.5
+        // save succeeds and it actually closes the dialog (F6.3) instead of
+        // replacing it with the F6.9 "no location" `Dialog::Error` - this
+        // test is about F13's atomicity, not F6's settings-location error
+        // handling.
+        let app_dir = tempfile::tempdir().unwrap();
+        app.state.settings_location = Some(crate::settings::SettingsLocation::in_app_dir(
+            app_dir.path().to_path_buf(),
+        ));
         let ctx = egui::Context::default();
-        let mut state = fresh_state();
-        state.settings.theme.active = "Light".to_string();
-        let mut last_theme = None;
 
-        let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
+        // Frame 1: settle at LIGHT, dialog closed.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
         out.textures_delta.clear();
 
-        // Pass 1: the first-ever apply, which legitimately requests a
-        // repaint (already covered by the test above) - not what's being
-        // checked here.
-        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-        });
+        // Frame 2: open Settings and settle with the draft mirroring the
+        // active theme (LIGHT) - not itself a change.
+        app.state.dispatch(Command::OpenSettings);
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
         out.textures_delta.clear();
+        assert_eq!(
+            out.platform_output.num_completed_passes, 1,
+            "sanity: opening Settings with the draft matching the active \
+             theme takes one pass"
+        );
 
-        // Passes 2 and 3: egui's own "each request results in two repaints"
-        // buffering (`egui::Context::request_repaint`'s own doc comment)
-        // means a repaint stays pending for two full passes after pass 1's
-        // request - two idle passes to let that buffer fully drain before
-        // the real assertion below.
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(windowed_input(None), |_ui| {});
-            out.textures_delta.clear();
+        // Frame 3: the combo is switched to Dark (simulated the same way
+        // T30's own `current_theme` tests do: mutating the open draft
+        // directly) and Enter (OK) is pressed in this very same frame.
+        {
+            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
+                panic!("Dialog::Settings should still be open");
+            };
+            draft.selected = ThemeSel::Builtin(1); // "Dark"
         }
-        assert!(
-            !ctx.has_requested_repaint(),
-            "sanity: no repaint should still be pending once the buffer \
-             above has fully drained"
-        );
-
-        // Pass 4: `apply_frame_theme` resolves the exact same theme
-        // `last_theme` already holds, so it must not touch `apply_theme` or
-        // request a repaint of its own.
-        let mut requested = false;
-        let mut out = ctx.run_ui(windowed_input(None), |_ui| {
-            apply_frame_theme(&ctx, &mut state, &mut last_theme);
-            requested = ctx.has_requested_repaint();
+        let mut raw_input = windowed_input(None);
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
         });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed Settings via confirm_dialog"
+        );
+        assert_eq!(
+            app.state.settings.theme.active, "Dark",
+            "OK should have saved the combo's Dark selection"
+        );
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "F13.3: the frame the combo selection actually changes on \
+             takes an extra pass"
+        );
+        assert_atomically_switched(&out, &DARK, &LIGHT);
+        out.textures_delta.clear();
+    }
+
+    /// The realistic counterpart to the test above: the live-preview change
+    /// settles on its own frame first (already covered atomic by the
+    /// combo-change half of the test above), and OK (Enter) only comes on a
+    /// later frame once Dark is already both previewed and applied - so OK
+    /// itself has no colour left to switch and closes Settings in a single
+    /// pass (F13.3: "frames in which the theme does not change are drawn in
+    /// a single pass").
+    #[test]
+    fn settings_dialog_ok_after_a_settled_preview_takes_a_single_pass() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
+        // See the sibling test above for why a real settings location is
+        // needed for OK to actually close the dialog.
+        let app_dir = tempfile::tempdir().unwrap();
+        app.state.settings_location = Some(crate::settings::SettingsLocation::in_app_dir(
+            app_dir.path().to_path_buf(),
+        ));
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
         out.textures_delta.clear();
 
-        assert!(
-            !requested,
-            "apply_frame_theme must not request a repaint when the resolved \
-             theme hasn't changed since it was last applied"
+        app.state.dispatch(Command::OpenSettings);
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        {
+            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
+                panic!("Dialog::Settings should still be open");
+            };
+            draft.selected = ThemeSel::Builtin(1); // "Dark"
+        }
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the live preview change is itself a change frame"
         );
+
+        let mut raw_input = windowed_input(None);
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(app.state.dialog.is_none());
+        assert_eq!(app.state.settings.theme.active, "Dark");
+        assert_eq!(
+            out.platform_output.num_completed_passes, 1,
+            "F13.3: OK after an already-settled preview shows no new \
+             colour, so it takes a single pass"
+        );
+        out.textures_delta.clear();
+    }
+
+    /// F13.1's "Cancel, Esc or the close button restoring the old theme"
+    /// (F6.3): a live preview is applied (settling on Dark, its own change
+    /// frame), then Esc is pressed - `handle_keyboard` calls
+    /// `AppState::cancel_dialog` for it *before* `end_pass` runs later in
+    /// the very same frame (`ui/mod.rs::frame`'s ordering), which is exactly
+    /// the "something later in the pass changed the theme" case
+    /// `ThemeSync::end_pass`'s own doc comment/unit tests describe - this is
+    /// the only frame-level test that reaches `end_pass`'s discard branch
+    /// through real `AppState`/`Dialog::Settings` wiring, rather than
+    /// `palette::tests::end_pass_applies_a_theme_that_changed_during_the_
+    /// pass_and_requests_a_discard`'s direct `ThemeSync` call.
+    #[test]
+    fn settings_dialog_cancel_restores_the_old_theme_atomically() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        app.state.dispatch(Command::OpenSettings);
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        {
+            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
+                panic!("Dialog::Settings should still be open");
+            };
+            draft.selected = ThemeSel::Builtin(1); // "Dark"
+        }
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the live preview to Dark is itself a change frame"
+        );
+        assert_atomically_switched(&out, &DARK, &LIGHT);
+        out.textures_delta.clear();
+
+        // Esc: cancels the dialog, dropping the Dark preview without ever
+        // touching `state.settings` - `end_pass` must catch the reversion
+        // to LIGHT within this same frame.
+        let mut raw_input = windowed_input(None);
+        raw_input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Esc should have closed Settings via cancel_dialog"
+        );
+        assert_eq!(
+            app.state.settings.theme.active, "Light",
+            "Cancel must never have written the Dark preview to settings"
+        );
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "F13.1: the frame Cancel restores the old theme on is itself \
+             a change frame (caught by end_pass, since begin_pass already \
+             built this pass from the still-open Dark preview)"
+        );
+        assert_atomically_switched(&out, &LIGHT, &DARK);
+        out.textures_delta.clear();
     }
 }

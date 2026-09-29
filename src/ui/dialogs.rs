@@ -69,8 +69,8 @@ pub enum DialogOutcome {
 ///
 /// `os_theme` is only used by `Dialog::Settings` (T30's Theme section: F9.5's
 /// "for `System`, the rows show the colours of the built-in it currently
-/// shows" needs `state.os_theme`, resolved once per frame by
-/// `apply_frame_theme` before this runs, DESIGN.md section 5.2 "Colours
+/// shows" needs `state.os_theme`, resolved once per frame in
+/// `CommanderApp::frame`, before this runs, DESIGN.md section 5.2 "Colours
 /// (F9)") - every other dialog ignores it. `settings_location` (T31) is also
 /// only used by `Dialog::Settings` (F6.9's disabled `Settings file` section,
 /// F6.12's live `File:` line); `ui/mod.rs` passes

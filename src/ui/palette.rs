@@ -1,20 +1,23 @@
-//! The `egui`-facing half of theming (F9), built on top of `theme.rs`'s
+//! The `egui`-facing half of theming (F9/F13), built on top of `theme.rs`'s
 //! `egui`-free [`ThemeColors`]/[`OsTheme`] (T28): [`Palette`] (one
 //! `egui::Color32` per role, for the handful of places `ui/panel_view.rs`/
 //! `ui/dialogs.rs`/`ui/ops_strip.rs` paint a role's colour directly, rather
 //! than through `egui::Visuals`), [`visuals_for`] (the F9.9 base plus the
 //! DESIGN.md section 5.2 "Colours (F9)" role-to-`egui::Visuals`-field
 //! mapping table), [`apply_theme`] (applies a `Visuals` app-wide, overriding
-//! egui's own light/dark style switching) and [`os_theme_from`] (turns
+//! egui's own light/dark style switching), [`os_theme_from`] (turns
 //! `egui::Context::system_theme()`'s `Option<egui::Theme>` into `theme.rs`'s
-//! `egui`-free [`OsTheme`]).
+//! `egui`-free [`OsTheme`]) and [`ThemeSync`] (DESIGN.md section 5.4 "Theme
+//! sync (F13)": the atomic-theme-switch mechanism built on `apply_theme`
+//! plus `egui::Context::request_discard`).
 //!
-//! `ui/mod.rs::CommanderApp::ui` is the one place that ties all four
-//! together, every frame: `os_theme_from` feeds `AppState::os_theme`, whose
-//! resolved colours (`AppState::current_theme`) are compared against the
-//! last-applied set and, only when they differ, hand `apply_theme` a fresh
-//! `Visuals` and a fresh [`Palette`] to this frame's `panel_view`/`dialogs`/
-//! `ops_strip` calls.
+//! `ui/mod.rs::CommanderApp::frame` is the one place that ties all of these
+//! together, every pass of every viewport: `os_theme_from` feeds
+//! `AppState::os_theme`, whose resolved colours (`AppState::current_theme`)
+//! are fed to `ThemeSync::begin_pass`/`end_pass`, which hand back a
+//! [`Palette`] built from whatever `egui::Visuals` is (or is about to be, on
+//! the discarded pass's repeat) actually applied - see `ThemeSync`'s own doc
+//! comment.
 
 use eframe::egui;
 
@@ -188,6 +191,84 @@ pub fn os_theme_from(theme: Option<egui::Theme>) -> OsTheme {
     }
 }
 
+/// DESIGN.md section 5.4 "Theme sync (F13)": the mechanism behind F13.1's
+/// "no painted frame ever mixes old and new colours". One `ThemeSync`
+/// belongs to `ui/mod.rs::CommanderApp`, shared by every viewport (the main
+/// window and, from T35 onward, the Settings/Queue windows), since
+/// [`apply_theme`] itself is already app-wide (`egui::Context::
+/// all_styles_mut`) rather than per-viewport.
+///
+/// Tracks the [`ThemeColors`] the currently-applied `egui::Visuals` was last
+/// built from. [`Self::begin_pass`] and [`Self::end_pass`] both compare that
+/// against a freshly resolved theme and, only when they differ, call
+/// [`apply_theme`] and `egui::Context::request_discard` together - so
+/// whichever pass sees the mismatch is immediately re-run (F13.1's "the
+/// first frame painted after the change shows only the new theme's colours
+/// in every open window"), rather than only taking full effect starting the
+/// *next* frame the way the pre-T32 `apply_theme`+`request_repaint`
+/// combination did. `egui::Options::max_passes`'s default of 2 is enough: a
+/// repeat pass gets no input (`RawInput::take` only ever hands events to a
+/// pass's first run), so it can never itself observe a further theme change
+/// and ask for a second discard.
+#[derive(Debug, Default)]
+pub struct ThemeSync {
+    /// The theme the currently-applied style was last built from, or `None`
+    /// before the first call to [`Self::begin_pass`]/[`Self::end_pass`].
+    applied: Option<ThemeColors>,
+}
+
+impl ThemeSync {
+    pub fn new() -> Self {
+        Self { applied: None }
+    }
+
+    /// Called once, at the very start of a pass, before any of that pass's
+    /// `Ui` is built. If `theme` (this pass's freshly resolved
+    /// `AppState::current_theme()`) differs from the theme the
+    /// currently-applied style was last built with, applies it right away
+    /// and requests a discard, so this pass is immediately re-run from the
+    /// new style (F13.1) rather than painting a mix of old (already-applied
+    /// `egui::Visuals`-derived widgets from before this call) and new (this
+    /// pass's own [`Palette`], built from the value this returns) colours.
+    /// Returns the theme this pass's `Ui`/[`Palette`] should actually be
+    /// built from - `*theme` either way, since a discarded pass is re-run
+    /// with the very style just applied, and an undiscarded one is already
+    /// showing it.
+    pub fn begin_pass(&mut self, ctx: &egui::Context, theme: &ThemeColors) -> ThemeColors {
+        if self.applied.as_ref() != Some(theme) {
+            apply_theme(ctx, theme);
+            self.applied = Some(*theme);
+            ctx.request_discard("theme changed");
+        }
+        *theme
+    }
+
+    /// Called once, as the very last statement of a pass (after everything
+    /// else the pass built, including any child viewport whose own content
+    /// could have changed the theme along the way, e.g. OK in a Settings
+    /// window). `built_with` is what [`Self::begin_pass`] returned earlier
+    /// in this same pass; `theme` is `AppState::current_theme()` resolved
+    /// again now. If they differ - something later in the pass changed the
+    /// theme being shown, after the pass had already been built from
+    /// `built_with` - applies `theme` and requests a discard, exactly like
+    /// `begin_pass`, so this pass's repeat (and so everything it painted) is
+    /// also built from the new style.
+    ///
+    /// Deliberately compares against the `built_with` the caller passes in,
+    /// not `self.applied`: because one `ThemeSync` is shared by every
+    /// viewport, `self.applied` can have already moved on to a *different*
+    /// change (applied by another viewport's own `begin_pass`/`end_pass`
+    /// pair earlier in the same event-loop iteration) by the time this call
+    /// happens - `built_with` is always this specific pass's own baseline.
+    pub fn end_pass(&mut self, ctx: &egui::Context, built_with: &ThemeColors, theme: &ThemeColors) {
+        if built_with != theme {
+            apply_theme(ctx, theme);
+            self.applied = Some(*theme);
+            ctx.request_discard("theme changed");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +419,125 @@ mod tests {
         );
         assert_eq!(
             ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+            color32(DARK.background)
+        );
+    }
+
+    /// T32/F13.2: a theme other than the one currently applied
+    /// (`ThemeSync::new`'s fresh `applied: None`) makes `begin_pass` apply
+    /// it right away and request a discard of this very pass. `run_ui` calls
+    /// its closure again for the repeat pass the discard triggers - guarded
+    /// out here (`current_pass_index() > 0`) the same way a real caller
+    /// (`ui/mod.rs::handle_keyboard`) guards its own pass-specific logic, so
+    /// this test's own `will_discard`/`built_with` capture isn't
+    /// overwritten by that second, uninteresting call.
+    #[test]
+    fn begin_pass_applies_a_different_theme_and_requests_a_discard() {
+        let ctx = egui::Context::default();
+        let mut sync = ThemeSync::new();
+
+        let mut will_discard = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if ui.current_pass_index() > 0 {
+                return;
+            }
+            let built_with = sync.begin_pass(ui.ctx(), &DARK);
+            assert_eq!(built_with, DARK);
+            will_discard = ui.will_discard();
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            will_discard,
+            "a theme other than the one already applied should request a discard"
+        );
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the discard was actually honoured"
+        );
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            color32(DARK.background)
+        );
+    }
+
+    /// The other half: once a theme has actually been applied, a later
+    /// pass's `begin_pass` call with that same theme must not request
+    /// another discard - only an actual change should (F13.3: "frames in
+    /// which the theme does not change are drawn in a single pass").
+    #[test]
+    fn begin_pass_with_the_already_applied_theme_does_not_request_a_discard() {
+        let ctx = egui::Context::default();
+        let mut sync = ThemeSync::new();
+
+        // Pass 1: applies DARK - not what's being checked here.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sync.begin_pass(ui.ctx(), &DARK);
+        });
+        out.textures_delta.clear();
+
+        // Pass 2 (a fresh top-level `run_ui` call, i.e. a new frame): DARK
+        // is already the applied theme, so resolving it again must not ask
+        // for a discard.
+        let mut will_discard = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sync.begin_pass(ui.ctx(), &DARK);
+            will_discard = ui.will_discard();
+        });
+        out.textures_delta.clear();
+
+        assert!(!will_discard);
+        assert_eq!(out.platform_output.num_completed_passes, 1);
+    }
+
+    /// A theme that changes *during* a pass - after `begin_pass` already
+    /// built it from the old one - is exactly what `end_pass` is for: it
+    /// must apply the new theme and request a discard just like
+    /// `begin_pass` would, even though `begin_pass` itself saw no change
+    /// this pass. Guarded to `current_pass_index() == 0` for the same reason
+    /// as `begin_pass_applies_a_different_theme_and_requests_a_discard`
+    /// above - `end_pass`'s own request is what triggers the repeat pass
+    /// being checked here, not something this test should re-run on it.
+    #[test]
+    fn end_pass_applies_a_theme_that_changed_during_the_pass_and_requests_a_discard() {
+        let ctx = egui::Context::default();
+        let mut sync = ThemeSync::new();
+
+        // Pass 1 (a separate top-level call): settle `sync`'s applied theme
+        // at LIGHT.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            sync.begin_pass(ui.ctx(), &LIGHT);
+        });
+        out.textures_delta.clear();
+
+        // Pass 2: `begin_pass` resolves the same LIGHT theme (no discard of
+        // its own), but something later in the pass (e.g. OK in a Settings
+        // window, in the real app) changes the theme being shown to DARK -
+        // `end_pass` must catch that.
+        let mut begin_will_discard = true;
+        let mut end_will_discard = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if ui.current_pass_index() > 0 {
+                return;
+            }
+            let built_with = sync.begin_pass(ui.ctx(), &LIGHT);
+            begin_will_discard = ui.will_discard();
+            sync.end_pass(ui.ctx(), &built_with, &DARK);
+            end_will_discard = ui.will_discard();
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !begin_will_discard,
+            "sanity: begin_pass alone saw no change (LIGHT is already applied)"
+        );
+        assert!(
+            end_will_discard,
+            "end_pass should request a discard when the theme changed during the pass"
+        );
+        assert_eq!(out.platform_output.num_completed_passes, 2);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
             color32(DARK.background)
         );
     }
