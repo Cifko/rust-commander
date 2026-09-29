@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
-    transfer_title, AppState, Dialog, QuickSearch, SearchStatus, SettingsDraft, Side,
+    transfer_title, AppState, Dialog, QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
 use commander::ops::delete::Trasher;
@@ -3210,6 +3210,7 @@ fn f10_6_settings_ok_errors_queue_behind_an_open_modal_dialog_and_appear_in_orde
         selected: state.settings.theme.active_sel(),
         folder_text: String::new(),
         error: None,
+        tab: SettingsTab::General,
     }));
     state.settings_location = None;
     state.confirm_settings();
@@ -5421,5 +5422,187 @@ fn f8_14_a_panel_refresh_leaves_an_open_search_untouched() {
         state.left.entries[state.left.cursor].name, "SPEC.md",
         "sanity: F1.16's index-clamped-since-name-is-gone rule, not the \
          search, is what moved the cursor here"
+    );
+}
+
+// ---- T36 (F14): Settings tabs --------------------------------------------
+
+/// F14.3: "The window opens on `General` every time it opens" - a fresh
+/// `Command::OpenSettings` always starts the draft on `SettingsTab::General`,
+/// regardless of `state.settings`/`state.settings_window` before the call
+/// (there is none here, this is the very first open).
+#[test]
+fn f14_3_opening_settings_starts_on_the_general_tab() {
+    let (_left, _right, mut state) = two_panel_state();
+
+    state.dispatch(Command::OpenSettings);
+
+    let draft = state
+        .settings_window
+        .as_ref()
+        .expect("OpenSettings should have opened the Settings window");
+    assert_eq!(
+        draft.tab,
+        SettingsTab::General,
+        "F14.3: a fresh Settings window must open on General"
+    );
+}
+
+/// F14.3: "an already open window keeps its tab, F10.3". The existing F10.3
+/// test (`f10_3_opening_settings_again_keeps_the_draft_and_requests_focus`)
+/// compares the whole draft for equality before/after a second
+/// `OpenSettings`, but never switches away from the default `General` tab
+/// first, so it can't tell a bug that quietly resets `draft.tab` on a
+/// second open apart from one that doesn't (both leave it on `General`).
+/// This drives the same `Command::OpenSettings` path with `draft.tab`
+/// already on `Panels` (a non-default tab) to confirm the tab itself - not
+/// just the rest of the draft - survives a second open untouched.
+#[test]
+fn f14_3_second_open_of_settings_keeps_a_non_default_tab() {
+    let (_left, _right, mut state) = two_panel_state();
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Panels;
+    }
+
+    state.dispatch(Command::OpenSettings);
+
+    let draft = state
+        .settings_window
+        .as_ref()
+        .expect("the Settings window must stay open on a second OpenSettings");
+    assert_eq!(
+        draft.tab,
+        SettingsTab::Panels,
+        "F14.3: an already open Settings window must keep its current tab, \
+         not reset to General, when OpenSettings is dispatched again"
+    );
+    assert!(
+        state.settings_focus_request,
+        "sanity (F10.3): a second OpenSettings must still request focus"
+    );
+}
+
+/// F14.3: "Edits made on any tab are kept while switching tabs. One OK
+/// applies the edits of all tabs." An edit made while `draft.tab` is
+/// `Panels` (the quick-search match mode) and a separate edit made while
+/// `draft.tab` is `Theme` (the active theme selection) are both applied and
+/// saved by a single OK - switching tabs in between loses neither.
+#[test]
+fn f14_3_edits_on_panels_and_theme_are_both_saved_by_a_single_ok() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+
+    // Switch to Panels and make an edit there.
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Panels;
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    // Switch to Theme and make a separate edit there - unrelated to the
+    // Panels edit above, and made after switching away from Panels.
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Theme;
+        draft.selected = ThemeSel::Builtin(1); // "Dark"
+    }
+
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "OK with no error must close the Settings window"
+    );
+    assert_eq!(
+        state.settings.quick_search.mode,
+        MatchMode::Regex,
+        "the edit made on Panels must be saved"
+    );
+    assert_eq!(
+        state.settings.theme.active, "Dark",
+        "the edit made on Theme must also be saved by the same OK"
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(
+            saved, state.settings,
+            "both edits must have been written to disk by the one OK"
+        ),
+        other => panic!("expected the saved settings.toml to load, got {other:?}"),
+    }
+}
+
+/// F14.4: "Theme name errors ... switch to `Theme`." A duplicate custom
+/// theme name error switches `draft.tab` to `Theme` even though the draft
+/// was left on a different tab (`Panels`) when OK was clicked.
+#[test]
+fn f14_4_duplicate_theme_name_error_switches_the_tab_to_theme() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    state.settings_location = Some(SettingsLocation::in_app_dir(
+        settings_dir.path().to_path_buf(),
+    ));
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Mine".to_string(),
+        colors: ThemeColors::default(),
+    });
+    state.settings.theme.custom.push(CustomTheme {
+        name: "Other".to_string(),
+        colors: ThemeColors::default(),
+    });
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.settings.theme.custom[1].name = "mine".to_string();
+        draft.selected = ThemeSel::Custom(1);
+        // The user was on Panels, not Theme, when they clicked OK.
+        draft.tab = SettingsTab::Panels;
+    }
+    state.confirm_settings();
+
+    let draft = state
+        .settings_window
+        .as_ref()
+        .expect("the Settings window must stay open on a validation error");
+    assert_eq!(
+        draft.tab,
+        SettingsTab::Theme,
+        "F14.4: a theme name error must switch the visible tab to Theme"
+    );
+    assert!(draft.error.is_some(), "sanity: the error line is set too");
+}
+
+/// F14.4: "Settings-folder errors (F6.15 steps 1-4) switch to `General`."
+/// An invalid settings folder (`cfg`, which fails the F6.15 step 1
+/// absolute-path check) switches `draft.tab` to `General` even though the
+/// draft was left on a different tab (`Theme`) when OK was clicked.
+#[test]
+fn f14_4_invalid_settings_folder_error_switches_the_tab_to_general() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    let _ = a;
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.folder_text = "cfg".to_string();
+        // The user was on Theme, not General, when they clicked OK.
+        draft.tab = SettingsTab::Theme;
+    }
+    state.confirm_settings();
+
+    let draft = state
+        .settings_window
+        .as_ref()
+        .expect("the Settings window must stay open on a folder error");
+    assert_eq!(
+        draft.tab,
+        SettingsTab::General,
+        "F14.4: a settings-folder error must switch the visible tab to General"
+    );
+    assert_eq!(
+        draft.error.as_deref(),
+        Some("Settings folder must be an absolute path on a drive, such as D:\\Settings"),
+        "sanity: the F6.16 example 4 wording is unchanged"
     );
 }

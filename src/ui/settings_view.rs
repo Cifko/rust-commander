@@ -1,11 +1,21 @@
-//! Renders the Settings window (F6.2, F10): in order, a `Quick search`
-//! section (F8.12's radio buttons, T23), the F9.3-F9.7 `Theme` section
-//! (T30), an error line (hidden when empty) and OK/Cancel. The `Settings
-//! file` section (F6.12) is added by T31. Everything above the error
-//! line/buttons sits inside an `egui::ScrollArea` so OK/Cancel stay
-//! reachable even once the theme editor makes the window taller than fits
-//! (F6.2: "When the dialog is taller than the window, its content scrolls
-//! and the OK/Cancel buttons stay visible").
+//! Renders the Settings window (F6.2, F10): in order, a row of three tabs
+//! (`General`, `Panels`, `Theme`, F14.1), the selected tab's content, an
+//! error line (hidden when empty) and OK/Cancel. Only the selected tab's
+//! content sits inside the `egui::ScrollArea`, so OK/Cancel stay reachable
+//! even once the theme editor makes the window taller than fits (F6.2:
+//! "When the dialog is taller than the window, its content scrolls and the
+//! OK/Cancel buttons stay visible"); the tab row, the error line and
+//! OK/Cancel are drawn outside it and so are identical on every tab (F14.1).
+//!
+//! T36 (F14) split what was one, always-visible column of sections into
+//! three tabs: `General` gets the `Settings file` section (F6.12, T31, plus
+//! the `On close` group T37 adds later); `Panels` gets the `Quick search`
+//! radio buttons (F8.12, T23, plus the `Drive selector` group T37 adds
+//! later); `Theme` gets the F9.3-F9.7 theme editor (T28-T30). `draft.tab`
+//! (`SettingsDraft::tab`, `app.rs`) is the only thing [`show_content`] reads
+//! to decide which one to draw - switching tabs is nothing more than
+//! changing that field, so edits made on any tab stay in the (still single)
+//! `draft.settings` regardless of which tab is currently shown (F14.3).
 //!
 //! [`show_content`] mutates the live `SettingsDraft` in place (F6.3: "edits
 //! a draft copy") - the radio buttons bind straight to
@@ -16,9 +26,12 @@
 //! back every frame while the window is open, so a change here is visible
 //! on the very same frame it's made, with no separate "apply" step) - and
 //! reports OK/Cancel back as a `DialogOutcome` for [`show_window`] to apply.
-//! `AppState::confirm_settings`'s OK sequence (`src/app.rs`, T22/T28/T34) is
-//! still the only place that copies the draft into `AppState::settings` and
-//! saves it.
+//! `AppState::confirm_settings`'s OK sequence (`src/app.rs`, T22/T28/T34/
+//! T36) is still the only place that copies the draft into
+//! `AppState::settings` and saves it, and (F14.4) the only place that ever
+//! changes `draft.tab` on its own (when OK fails, to the tab that holds the
+//! problem) - clicking a tab here never does anything but change what is
+//! shown (F14.3).
 //!
 //! T34 (F10) moved the Settings window's *state* out of `Dialog` into
 //! `AppState::settings_window`, non-modal, but still rendered it as a
@@ -30,16 +43,15 @@
 //! F10.4), and its own `ThemeSync::begin_pass`/`end_pass` pair around its
 //! content (F10.5/F13) - see [`show_window`]'s own doc comment for the
 //! details. `show_content` (this module's former `show`, minus the window
-//! chrome `show_window` now supplies) is unchanged in shape and is what the
-//! `theme_wiring_tests` below still drive directly, through a plain
-//! `egui::Window` of their own, to check the painted content without the
-//! viewport machinery.
+//! chrome `show_window` now supplies) is what the `theme_wiring_tests` below
+//! still drive directly, through a plain `egui::Window` of their own, to
+//! check the painted content without the viewport machinery.
 
 use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::{AppState, SettingsDraft};
+use crate::app::{AppState, SettingsDraft, SettingsTab};
 use crate::settings::{self, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
@@ -205,16 +217,15 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
     });
 }
 
-/// The Settings window's content (F6.2), unchanged since before T35 other
-/// than losing the outer `egui::Window`/`ctx` that [`show_window`] now
-/// supplies (its own OS-provided title bar and viewport, rather than a
-/// nested `egui::Window` of this function's own): the `Quick search`
-/// section (F8.12), the `Theme` section (F9.3-F9.7, T30), the `Settings
-/// file` section (F6.12, T31), the error line (hidden when empty) and
-/// OK/Cancel, returned as a `DialogOutcome` for the caller to apply rather
-/// than applied here. `settings_location` mirrors `AppState::
-/// settings_location` (F6.9's disabled state, and F6.12's live `File:`
-/// line, both need `loc.app_dir`).
+/// The Settings window's content (F6.2/F14.1), unchanged in overall shape
+/// since before T35 other than losing the outer `egui::Window`/`ctx` that
+/// [`show_window`] now supplies (its own OS-provided title bar and
+/// viewport, rather than a nested `egui::Window` of this function's own):
+/// the F14.1 tab row, the selected tab's content (F14.2), the error line
+/// (hidden when empty) and OK/Cancel, returned as a `DialogOutcome` for the
+/// caller to apply rather than applied here. `settings_location` mirrors
+/// `AppState::settings_location` (F6.9's disabled state, and F6.12's live
+/// `File:` line, both need `loc.app_dir`).
 fn show_content(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
@@ -225,41 +236,27 @@ fn show_content(
     let mut outcome = None;
     ui.set_min_width(360.0);
 
+    show_tab_row(ui, draft);
+    ui.add_space(4.0);
+
+    // F14.1: only the selected tab's content scrolls; the tab row above and
+    // the error line/OK/Cancel below are outside the `ScrollArea` and so
+    // look the same regardless of which tab is selected.
     egui::ScrollArea::vertical()
         .max_height(400.0)
-        .show(ui, |ui| {
-            // F8.12: the quick-search match mode, chosen with three radio
-            // buttons bound directly to the draft (live, no separate
-            // "apply" step needed - that's what a draft already is, F6.3).
-            ui.strong("Quick search");
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut draft.settings.quick_search.mode,
-                    MatchMode::Prefix,
-                    "Prefix",
-                );
-                ui.radio_value(
-                    &mut draft.settings.quick_search.mode,
-                    MatchMode::Substring,
-                    "Substring",
-                );
-                ui.radio_value(
-                    &mut draft.settings.quick_search.mode,
-                    MatchMode::Regex,
-                    "Regular expression",
-                );
-            });
-
-            ui.add_space(8.0);
-            show_theme_section(ui, draft, os_theme, palette);
-
-            ui.add_space(8.0);
-            show_settings_file_section(ui, draft, settings_location, palette);
+        .show(ui, |ui| match draft.tab {
+            SettingsTab::General => {
+                show_settings_file_section(ui, draft, settings_location, palette)
+            }
+            SettingsTab::Panels => show_quick_search_section(ui, draft),
+            SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
         });
 
     // F6.2: "an error line (hidden when empty)". Drawn outside the scroll
     // area (like the OK/Cancel buttons below) so a long error message is
-    // never scrolled out of view along with the sections above it.
+    // never scrolled out of view along with the tab's own content, and is
+    // the same on every tab (F14.1) - e.g. it stays visible on `Panels`
+    // even though nothing on that tab itself can produce an error.
     if let Some(message) = &draft.error {
         ui.add_space(4.0);
         ui.colored_label(palette.error_text, message);
@@ -277,9 +274,54 @@ fn show_content(
     outcome
 }
 
-/// F9.3-F9.7: the `Theme` section - a combo box (`System`, `Light`, `Dark`,
-/// then the custom themes in creation order, F9.3), `New`/`Delete` buttons,
-/// a name field and the 14 role rows.
+/// F14.1's tab row: `General`, `Panels`, `Theme`, with the selected one
+/// highlighted (`selectable_label`'s own selected styling). Clicking a tab
+/// only changes `draft.tab` (F14.3: "Clicking a tab only changes what is
+/// shown") - it never touches `draft.settings` or anything else, so edits
+/// made on any tab are kept while switching tabs, exactly as if `draft.tab`
+/// were just another draft field.
+fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    ui.horizontal(|ui| {
+        for (tab, label) in [
+            (SettingsTab::General, "General"),
+            (SettingsTab::Panels, "Panels"),
+            (SettingsTab::Theme, "Theme"),
+        ] {
+            if ui.selectable_label(draft.tab == tab, label).clicked() {
+                draft.tab = tab;
+            }
+        }
+    });
+}
+
+/// The `Panels` tab's `Quick search` section (F8.12, F14.2): three radio
+/// buttons for the match mode, bound directly to the draft (live, no
+/// separate "apply" step needed - that's what a draft already is, F6.3).
+/// The `Drive selector` group F14.2 also puts on this tab is added by T37.
+fn show_quick_search_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    ui.strong("Quick search");
+    ui.horizontal(|ui| {
+        ui.radio_value(
+            &mut draft.settings.quick_search.mode,
+            MatchMode::Prefix,
+            "Prefix",
+        );
+        ui.radio_value(
+            &mut draft.settings.quick_search.mode,
+            MatchMode::Substring,
+            "Substring",
+        );
+        ui.radio_value(
+            &mut draft.settings.quick_search.mode,
+            MatchMode::Regex,
+            "Regular expression",
+        );
+    });
+}
+
+/// The `Theme` tab's whole content (F14.2): F9.3-F9.7's theme editor - a
+/// combo box (`System`, `Light`, `Dark`, then the custom themes in creation
+/// order, F9.3), `New`/`Delete` buttons, a name field and the 14 role rows.
 ///
 /// `New` and `Delete` change `draft.settings.theme` through
 /// `ThemeSettings::duplicate`/`delete` and follow their returned selection
@@ -388,7 +430,8 @@ fn show_theme_section(
     }
 }
 
-/// F6.12's `Settings file` section: a `Folder:` text field bound live to
+/// The `General` tab's content (F14.2): F6.12's `Settings file` section - a
+/// `Folder:` text field bound live to
 /// `draft.folder_text`, and below it a read-only `File:` line that updates as
 /// the user types (F6.12: "which updates as the user types") - the text
 /// itself is never validated here (F6.15 step 1's absolute-path-with-a-drive
@@ -403,7 +446,9 @@ fn show_theme_section(
 /// With no `settings_location` at all (F6.9: `APPDATA` unset, so there is no
 /// app folder and so no settings location), the whole section collapses to a
 /// single disabled field showing the F6.9 explanation instead - there is no
-/// app folder for `Folder:`/`File:` to be relative to.
+/// app folder for `Folder:`/`File:` to be relative to. F14.2's `On close`
+/// group (F17.6), which sits above this section on `General`, is added by
+/// T37.
 fn show_settings_file_section(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
@@ -564,6 +609,8 @@ mod theme_wiring_tests {
                 selected: ThemeSel::System,
                 folder_text: String::new(),
                 error: Some("A theme named \"Dark\" already exists".to_string()),
+                // F14.4: a theme-name error switches to `Theme`.
+                tab: SettingsTab::Theme,
             };
             // A brand-new `egui::Modal` id's very first frame is egui's own
             // disabled "sizing pass" (see `ui/dialogs.rs::text_input_modal`'s
@@ -601,6 +648,7 @@ mod theme_wiring_tests {
             selected: ThemeSel::System,
             folder_text: String::new(),
             error: None,
+            tab: SettingsTab::Theme,
         };
         let mut output = ctx.run_ui(windowed_input(), |_ui| {
             let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
@@ -653,6 +701,7 @@ mod theme_wiring_tests {
                 selected: ThemeSel::System,
                 folder_text: String::new(),
                 error: None,
+                tab: SettingsTab::Theme,
             };
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
                 let _ = show_in_window(&ctx, &mut draft, os, None, &palette);
@@ -692,6 +741,7 @@ mod theme_wiring_tests {
             selected: ThemeSel::Builtin(0), // "Light"
             folder_text: String::new(),
             error: None,
+            tab: SettingsTab::Theme,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
             let _ = show_in_window(&ctx, &mut builtin_draft, OsTheme::Unknown, None, &palette);
@@ -717,6 +767,7 @@ mod theme_wiring_tests {
             selected: ThemeSel::Custom(0),
             folder_text: String::new(),
             error: None,
+            tab: SettingsTab::Theme,
         };
         let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
             let _ = show_in_window(&ctx, &mut custom_draft, OsTheme::Unknown, None, &palette);
@@ -732,19 +783,213 @@ mod theme_wiring_tests {
         );
     }
 
-    // A headless render-based test of `show_settings_file_section` (F6.9's
-    // disabled message, F6.12's live `File:` line) was attempted here but
-    // dropped: that section sits below `show_content`'s `ScrollArea::vertical()
-    // .max_height(400.0)` once the always-present 14-row Theme table is
-    // above it, and egui's widgets skip painting text outside the current
-    // clip rect - so nothing from that section ever appears in
-    // `ctx.run_ui`'s output shapes in a headless test, regardless of
-    // `draft`/`settings_location`. Scrolling it into view from a test would
-    // need either an unpredictable auto-generated `ScrollArea` id (egui
-    // 0.36's `Modal`/`Frame::show` nest content in an auto-id'd child `Ui`,
-    // not a fixed one derivable from `Id::new("settings_dialog")`) or a
-    // production-code seam (e.g. a `vertical_scroll_offset` call, or
-    // extracting the folder/file text computation into a pure, egui-free
-    // function) - both out of a tester's "tests only" remit. See this task's
-    // report for the resulting coverage gap and suggested follow-up.
+    // T36 (F14): before the tabs, a headless render-based test of
+    // `show_settings_file_section` (F6.9's disabled message, F6.12's live
+    // `File:` line) was attempted and dropped, because that section used to
+    // sit below `show_content`'s `ScrollArea::vertical().max_height(400.0)`
+    // once the always-present 14-row Theme table was above it, and egui's
+    // widgets skip painting text outside the current clip rect - so nothing
+    // from that section ever appeared in `ctx.run_ui`'s output shapes in a
+    // headless test. T36 removes the obstacle: each tab now draws only its
+    // own content, so `General`'s `Folder:` label is the very first thing in
+    // its `ScrollArea` and needs no scrolling into view. See the three tests
+    // below.
+
+    fn draft_with_tab(tab: SettingsTab) -> SettingsDraft {
+        SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::System,
+            folder_text: String::new(),
+            error: None,
+            tab,
+        }
+    }
+
+    fn painted(shapes: &[egui::epaint::ClippedShape], text: &str) -> bool {
+        painted_text_color(shapes, text).is_some()
+    }
+
+    /// F14.2: `General`'s content is the `Settings file` section (F6.12,
+    /// whose `Folder:` label is painted regardless of `settings_location`,
+    /// T31) and nothing from `Theme` (F9.3's `Theme:` combo label).
+    #[test]
+    fn general_tab_shows_folder_label_and_not_theme_label() {
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::General);
+
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            painted(&output.shapes, "Folder:"),
+            "General should show the Settings file section's Folder: label"
+        );
+        assert!(
+            !painted(&output.shapes, "Theme:"),
+            "General should not show the Theme tab's Theme: label"
+        );
+    }
+
+    /// F14.2: `Theme`'s content is the theme editor (F9.3's `Theme:` combo
+    /// label) and nothing from `General`'s `Settings file` section (F6.12's
+    /// `Folder:` label).
+    #[test]
+    fn theme_tab_shows_theme_label_and_not_folder_label() {
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Theme);
+
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            painted(&output.shapes, "Theme:"),
+            "Theme should show the theme editor's Theme: label"
+        );
+        assert!(
+            !painted(&output.shapes, "Folder:"),
+            "Theme should not show the General tab's Folder: label"
+        );
+    }
+
+    /// F14.1: "The error line ... [is] the same on every tab" - it stays
+    /// visible/painted even while `Panels` is selected, although nothing on
+    /// `Panels` itself (the `Quick search` radio buttons) can produce an
+    /// error.
+    #[test]
+    fn error_line_stays_visible_while_panels_tab_is_selected() {
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            error: Some("Settings could not be saved: example".to_string()),
+            ..draft_with_tab(SettingsTab::Panels)
+        };
+
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(
+            painted_text_color(&output.shapes, "Settings could not be saved: example"),
+            Some(palette.error_text),
+            "the error line should stay visible, in palette.error_text, \
+             while Panels is selected"
+        );
+    }
+
+    /// Finds the on-screen rect of the first shape that painted `text`
+    /// exactly (the same lookup `painted`/`painted_text_color` use above),
+    /// so a test can click on it.
+    fn painted_text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> egui::Rect {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.rect.size()),
+                ),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text:?} should have painted somewhere"))
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// The T36 review's noted gap: the tests above all drive tab switching
+    /// by setting `draft.tab` directly, never by clicking `show_tab_row`'s
+    /// own `selectable_label`s. This drives a real synthetic click instead,
+    /// following the same two-pass pattern
+    /// `ui/mod.rs::row_click_through_label_tests` documents (egui hit-tests
+    /// a pass's pointer events against the *previous* pass's rects, `egui::
+    /// Context::read_response`'s own contract): a layout pass records where
+    /// the "Panels" label painted on `General`, then a synthetic
+    /// press-and-release lands squarely on it.
+    ///
+    /// Also checks F14.3's "Clicking a tab only changes what is shown": an
+    /// edit already made to `draft.settings` (on `Panels`, before ever
+    /// switching away from it) is still there after the click, confirming a
+    /// real click - not just a direct `draft.tab` assignment - leaves
+    /// `draft.settings` alone.
+    #[test]
+    fn clicking_the_panels_tab_label_switches_to_it_and_keeps_its_edit() {
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::General);
+        // An edit made on Panels before this test ever switches away from
+        // it - the click below must leave it alone.
+        draft.settings.quick_search.mode = MatchMode::Regex;
+
+        // Two settling passes, as the other tests in this module use, then
+        // a third, layout-only pass whose rects the click is hit-tested
+        // against.
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut warm_up_2 = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up_2.textures_delta.clear();
+        let mut layout = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        layout.textures_delta.clear();
+
+        let panels_rect = painted_text_rect(&layout.shapes, "Panels");
+        assert_eq!(
+            draft.tab,
+            SettingsTab::General,
+            "sanity: still on General right before the click"
+        );
+
+        let mut clicked = ctx.run_ui(click_input(panels_rect.center()), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        clicked.textures_delta.clear();
+
+        assert_eq!(
+            draft.tab,
+            SettingsTab::Panels,
+            "a real click landing on the Panels tab label must switch \
+             draft.tab to Panels"
+        );
+        assert_eq!(
+            draft.settings.quick_search.mode,
+            MatchMode::Regex,
+            "F14.3: clicking a tab must not touch draft.settings - the \
+             edit made on Panels before the click must survive it"
+        );
+    }
 }

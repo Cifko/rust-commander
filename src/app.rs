@@ -102,6 +102,25 @@ pub struct SettingsDraft {
     pub selected: ThemeSel,
     pub folder_text: String,
     pub error: Option<String>,
+    pub tab: SettingsTab,
+}
+
+/// The Settings window's three tabs (F14.1/F14.2, T36): `General` (the
+/// `Settings file` section, T31, plus the `On close` group added by T37),
+/// `Panels` (the `Quick search` radio buttons, T23, plus the `Drive
+/// selector` group added by T37) and `Theme` (the theme editor,
+/// T28-T30). `#[default] General` backs `SettingsDraft::tab`'s F14.3 reset -
+/// every fresh `Command::OpenSettings` starts here, never on whichever tab a
+/// previous session happened to leave selected (there is no previous
+/// session: `settings_window` is dropped on Cancel/OK/close, F6.3). An
+/// already-open window keeps its current tab (F10.3) simply by never
+/// reconstructing its draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Panels,
+    Theme,
 }
 
 /// The outcome of the most recent quick-search query change or
@@ -631,6 +650,8 @@ impl AppState {
                     selected: self.settings.theme.active_sel(),
                     folder_text,
                     error: None,
+                    // F14.3: every fresh open starts on `General`.
+                    tab: SettingsTab::General,
                 }));
             }
             // F7.1/F7.2: Shift+Up/Down apply one row's worth of the sweep
@@ -1025,7 +1046,11 @@ impl AppState {
     /// the dialog" means `settings_window = None`; "open `Dialog::Error`"
     /// means `self.show_error`, which opens it at once in the main window or
     /// queues it (F10.6) depending on whether a modal dialog is already open
-    /// there. A no-op if the window isn't open.
+    /// there. A no-op if the window isn't open. F14.4: a step 1 (theme name)
+    /// error also sets `draft.tab = SettingsTab::Theme`, and a step 3
+    /// (settings-folder) error also sets `draft.tab = SettingsTab::General`,
+    /// both regardless of whichever tab was selected when OK was clicked, so
+    /// the offending section is what the user sees the error line next to.
     pub fn confirm_settings(&mut self) {
         let Some(draft) = &self.settings_window else {
             return;
@@ -1036,6 +1061,9 @@ impl AppState {
         if let Err(e) = draft.settings.theme.validate_names() {
             if let Some(draft) = &mut self.settings_window {
                 draft.error = Some(e);
+                // F14.4: a theme name error switches to `Theme`, even if the
+                // user was on a different tab when they clicked OK.
+                draft.tab = SettingsTab::Theme;
             }
             return;
         }
@@ -1078,6 +1106,9 @@ impl AppState {
                         Err(message) => {
                             if let Some(draft) = &mut self.settings_window {
                                 draft.error = Some(message);
+                                // F14.4: a settings-folder error switches to
+                                // `General`.
+                                draft.tab = SettingsTab::General;
                             }
                             return;
                         }
@@ -1090,6 +1121,9 @@ impl AppState {
                 Err(message) => {
                     if let Some(draft) = &mut self.settings_window {
                         draft.error = Some(message);
+                        // F14.4: a settings-folder error switches to
+                        // `General`.
+                        draft.tab = SettingsTab::General;
                     }
                     return;
                 }
