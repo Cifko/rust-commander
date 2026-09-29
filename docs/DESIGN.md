@@ -2204,7 +2204,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - F6.3 through `cancel_settings`;
     - F10.7: `OpenSettings` is still ignored while a modal dialog is open.
   - Deps: T31.
-- [ ] T35 (F10): Settings as a native window.
+- [x] T35 (F10): Settings as a native window.
   - `settings_view::show_window` shows the Settings viewport per 5.4 "Windows": the `settings_window` id, title `Settings`, inner size 560×640 and minimum 420×360, no window level (an ordinary top-level window, F10.1); content in a `CentralPanel`; `ThemeSync` `begin_pass`/`end_pass` in the callback; Enter/Esc from this viewport's own input, with the F6.4 popup exception using this viewport's `Popup::is_any_open`; the close button calls `cancel_settings`; `settings_focus_request` sends `ViewportCommand::Focus`.
   - Headless tests (embedded fallback): Ctrl+, opens Settings and a later ArrowDown event still moves the panel cursor (F10.2); Esc closes Settings without changing settings (the T23 test, updated); OK saves to a tempfile location and closes the window; a theme change made in the Settings content produces F13.2-conformant output in the same frame.
   - Manual checks, recorded in the task report: a real separate window that can be moved outside the main window, with its own taskbar button, that can go behind the main window (F10.1); typing and F-keys in the main window while Settings is open (F10.2); Ctrl+, brings Settings to the front with the draft kept (F10.3); the close button acts as Cancel, including the theme revert (F10.4); the live preview shows in both windows (F10.5); Esc in an open colour picker closes only the picker (F6.4); closing the main window closes Settings (F10.8; there is no confirmation before T41).
