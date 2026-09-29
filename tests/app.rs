@@ -317,6 +317,9 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
         Command::SwitchPanel,
         Command::Enter,
         Command::GoUp,
+        // F11.3/T33: GoRoot is an ordinary command too, blocked by the same
+        // top-of-dispatch dialog guard as GoUp/Enter.
+        Command::GoRoot,
         Command::ToggleMark,
         Command::ToggleMarkAndDown,
         Command::MkDir,

@@ -104,6 +104,27 @@ impl PanelState {
         Ok(())
     }
 
+    /// Goes to the root of the panel's drive (F11.6, Ctrl+\), exactly as
+    /// `cd \` does: a no-op at a drive root (no error); `go_up`'s "cursor on
+    /// the directory just left" landing when the root is the direct parent
+    /// of the current directory; otherwise `change_dir(root)`'s
+    /// cursor-on-row-0 landing. Marks are cleared either way (via `go_up`/
+    /// `change_dir`). On failure (F1.11) `self` is left untouched, like
+    /// `go_up`/`change_dir`.
+    pub fn go_root(&mut self) -> Result<(), ListError> {
+        let Some(root) = self.path.ancestors().last().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        if self.path == root {
+            return Ok(());
+        }
+        if self.path.parent() == Some(root.as_path()) {
+            self.go_up()
+        } else {
+            self.change_dir(root)
+        }
+    }
+
     /// Navigates directly to `path` (used by `enter`/`go_up`, and later by
     /// T8's drive selector). On success the cursor goes to row 0 and marks
     /// are cleared, like `open`. On failure (F1.11) `self` is left

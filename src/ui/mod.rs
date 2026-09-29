@@ -2309,6 +2309,454 @@ mod quick_search_keyboard_tests {
     }
 }
 
+/// F11/T33 (Q53): drives the real `handle_keyboard` through a headless
+/// `egui::Context`, the same way `settings_shortcut_tests`/
+/// `shift_sweep_keyboard_tests`/`quick_search_keyboard_tests` above do, to
+/// check the three Ctrl navigation keys (Ctrl+PageUp -> `GoUp`, Ctrl+PageDown
+/// -> `Enter`, Ctrl+\ -> `GoRoot`) end to end: `map_key`'s new Ctrl-only
+/// cases, the F11.3 "ends a sweep / closes a search first / ignored while a
+/// dialog is open" ordinary-command rules, and F11.5's Enter-on-the-cursor-
+/// row distinctions for Ctrl+PageDown.
+#[cfg(test)]
+mod ctrl_navigation_keyboard_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, QuickSearch, SearchStatus};
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// The real Windows modifier combination a Ctrl+key event carries
+    /// (egui-winit mirrors ctrl into command on non-macOS platforms), the
+    /// same form `settings_shortcut_tests` pins for Ctrl+,.
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn press(
+        state: &mut AppState,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(key, modifiers));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(ctx, state);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A `<tmp>\sub` tree: the active (left) panel starts in `sub`, its
+    /// parent `<tmp>` has another entry (`zzz_after`) so `sub`'s row in it
+    /// isn't trivially row 0 by coincidence.
+    fn tmp_and_sub() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(left_dir.path().join("zzz_after")).unwrap();
+        let left = PanelState::open(sub.clone()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, sub, AppState::new(left, right))
+    }
+
+    /// F11.1: Ctrl+PageUp in `<tmp>\sub` shows `<tmp>` with the cursor on
+    /// `[sub]`, the same as Backspace (F1.10).
+    #[test]
+    fn ctrl_page_up_goes_to_parent_with_cursor_on_directory_just_left() {
+        let (left_dir, _right_dir, _sub, mut state) = tmp_and_sub();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageUp, ctrl());
+
+        assert_eq!(state.left.path, left_dir.path());
+        assert_eq!(state.left.entries[state.left.cursor].name, "sub");
+    }
+
+    /// F11.3/F8.11: with a quick search open, Ctrl+PageUp closes the search
+    /// first and then goes up, in the same `handle_keyboard` call.
+    #[test]
+    fn ctrl_page_up_closes_an_open_search_first_then_goes_up() {
+        let (left_dir, _right_dir, _sub, mut state) = tmp_and_sub();
+        state.search = Some(QuickSearch {
+            query: "s".to_string(),
+            status: SearchStatus::Found,
+        });
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageUp, ctrl());
+
+        assert!(state.search.is_none(), "the search must be closed");
+        assert_eq!(state.left.path, left_dir.path());
+        assert_eq!(state.left.entries[state.left.cursor].name, "sub");
+    }
+
+    /// F11.5: Ctrl+PageDown with the cursor on `[sub]` in `<tmp>` shows
+    /// `<tmp>\sub` with the cursor on row 0 and the marks cleared - the same
+    /// as Enter on a directory row.
+    #[test]
+    fn ctrl_page_down_on_directory_row_opens_it_with_marks_cleared() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.focus_name("sub");
+        left.toggle_mark();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert_eq!(state.left.path, sub);
+        assert_eq!(state.left.cursor, 0);
+        assert!((0..state.left.entries.len()).all(|i| !state.left.is_marked(i)));
+    }
+
+    /// F11.5: Ctrl+PageDown on a file row does nothing, the same as Enter.
+    #[test]
+    fn ctrl_page_down_on_file_row_does_nothing() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(left_dir.path().join("a.txt")).unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.focus_name("a.txt");
+        let cursor_before = left.cursor;
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert_eq!(state.left.path, left_dir.path());
+        assert_eq!(state.left.cursor, cursor_before);
+    }
+
+    /// F11.5: Ctrl+PageDown on `[..]` goes to the parent, the cursor landing
+    /// on the directory just left - the same as Enter on `..`.
+    #[test]
+    fn ctrl_page_down_on_parent_row_goes_up() {
+        let (left_dir, _right_dir, sub, mut state) = tmp_and_sub();
+        assert_eq!(state.left.path, sub);
+        assert_eq!(state.left.entries[state.left.cursor].name, "..");
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert_eq!(state.left.path, left_dir.path());
+        assert_eq!(state.left.entries[state.left.cursor].name, "sub");
+    }
+
+    /// F11.5/F8.10: with a quick search open on `[sub]`, Ctrl+PageDown
+    /// closes the search and then opens `sub`, the same result as Enter.
+    #[test]
+    fn ctrl_page_down_closes_an_open_search_then_opens_the_match() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.focus_name("sub");
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.search = Some(QuickSearch {
+            query: "s".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert!(state.search.is_none(), "the search must be closed");
+        assert_eq!(state.left.path, sub);
+        assert_eq!(state.left.cursor, 0);
+    }
+
+    /// F11.6: Ctrl+\ in `<tmp>\sub` shows the drive root.
+    #[test]
+    fn ctrl_backslash_goes_to_the_drive_root() {
+        let (_left_dir, _right_dir, sub, mut state) = tmp_and_sub();
+        let root: PathBuf = sub.components().take(2).collect();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::Backslash, ctrl());
+
+        assert_eq!(state.left.path, root);
+    }
+
+    /// F11.3: with `Dialog::MkDir` open, Ctrl+PageUp, Ctrl+PageDown and
+    /// Ctrl+\ change nothing - `handle_keyboard`'s dialog-open branch only
+    /// ever consumes Enter/Esc while a dialog is open, never reaching
+    /// `map_key` at all.
+    #[test]
+    fn all_three_keys_do_nothing_while_a_dialog_is_open() {
+        let (_left_dir, _right_dir, sub, mut state) = tmp_and_sub();
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        for key in [egui::Key::PageUp, egui::Key::PageDown, egui::Key::Backslash] {
+            press(&mut state, &ctx, key, ctrl());
+            assert_eq!(state.left.path, sub, "the panel must not move");
+            assert!(
+                matches!(state.dialog, Some(Dialog::MkDir { .. })),
+                "the dialog must stay open and untouched"
+            );
+        }
+    }
+
+    /// F11.3/F7.4: Ctrl+PageDown ends an in-progress Shift sweep, checked
+    /// while the cursor sits on a file row so the key press itself is a
+    /// guaranteed no-op (F11.5) and never disturbs the panel or its marks by
+    /// itself - isolating the "ends the sweep" dispatch-order rule from any
+    /// side effect of the command it ends up running. Modelled on
+    /// `shift_sweep_keyboard_tests::releasing_shift_with_no_command_still_ends_the_sweep`:
+    /// row 1 starts pre-marked so the first sweep's own `s` comes out
+    /// `false` (unmark), which a fresh, correctly-recomputed sweep afterward
+    /// (`s = true`, since row 1 is unmarked by then) can be told apart from a
+    /// stale, not-ended `s`, which would still be `false` and leave row 1
+    /// unmarked instead.
+    #[test]
+    fn ctrl_page_down_ends_an_in_progress_shift_sweep() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::File::create(left_dir.path().join(name)).unwrap();
+        }
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.cursor = 1; // "a.txt"
+        left.toggle_mark_at(1);
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        assert!(state.left.is_marked(1), "sanity: pre-marked");
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // First sweep: row 1 is marked, so s = false; Shift+Down unmarks it
+        // and moves the cursor to row 2 ("b.txt", also a file row).
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(!state.left.is_marked(1), "sanity: first sweep unmarked it");
+        assert_eq!(state.left.cursor, 2);
+
+        // Ctrl+PageDown on the file row at cursor 2: a no-op for `Enter`
+        // itself (F11.5), but must still end the sweep as an ordinary
+        // command (F11.3).
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+        assert_eq!(state.left.path, left_dir.path(), "no navigation happened");
+
+        // Cursor moves back onto row 1 without Shift, then a fresh sweep
+        // starts from it.
+        state.left.cursor = 1;
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.left.is_marked(1),
+            "Ctrl+PageDown must have ended the sweep, so this new \
+             Shift+Down recomputes s fresh (row 1 unmarked -> s = true) \
+             instead of reusing the previous sweep's stale s = false"
+        );
+    }
+
+    /// F11.3/F7.4: Ctrl+PageUp ends an in-progress Shift sweep, checked at a
+    /// real drive root, where `go_up` is a true no-op (F11.2) that never
+    /// even re-reads the directory - so, like
+    /// `ctrl_page_down_ends_an_in_progress_shift_sweep` above, only the
+    /// "ends the sweep" dispatch-order rule is being exercised, nothing the
+    /// command itself does. Reads the real drive root (never writes to it),
+    /// the same allowance `tests/panel.rs`'s `go_root` tests use.
+    #[test]
+    fn ctrl_page_up_ends_an_in_progress_shift_sweep_at_a_drive_root() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let mut left = PanelState::open(root.clone()).unwrap();
+        assert!(
+            left.entries.len() >= 2,
+            "sanity: the drive root has at least two entries to sweep over"
+        );
+        left.cursor = 0;
+        left.toggle_mark_at(0);
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        assert!(state.left.is_marked(0), "sanity: pre-marked");
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // First sweep: row 0 is marked, so s = false; Shift+Down unmarks it
+        // and moves the cursor to row 1.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(!state.left.is_marked(0), "sanity: first sweep unmarked it");
+        assert_eq!(state.left.cursor, 1);
+
+        // Ctrl+PageUp at the drive root: a no-op for `GoUp` itself (F11.2),
+        // but must still end the sweep as an ordinary command (F11.3).
+        press(&mut state, &ctx, egui::Key::PageUp, ctrl());
+        assert_eq!(state.left.path, root, "no navigation happened");
+
+        state.left.cursor = 0;
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.left.is_marked(0),
+            "Ctrl+PageUp must have ended the sweep, so this new Shift+Down \
+             recomputes s fresh (row 0 unmarked -> s = true) instead of \
+             reusing the previous sweep's stale s = false"
+        );
+    }
+
+    /// F11.3/F7.4: Ctrl+\ ends an in-progress Shift sweep, checked at a real
+    /// drive root, where `go_root` is a true no-op (F11.2/F11.6) - the same
+    /// approach and reasoning as
+    /// `ctrl_page_up_ends_an_in_progress_shift_sweep_at_a_drive_root` above.
+    #[test]
+    fn ctrl_backslash_ends_an_in_progress_shift_sweep_at_a_drive_root() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let root: PathBuf = left_dir.path().components().take(2).collect();
+        let mut left = PanelState::open(root.clone()).unwrap();
+        assert!(
+            left.entries.len() >= 2,
+            "sanity: the drive root has at least two entries to sweep over"
+        );
+        left.cursor = 0;
+        left.toggle_mark_at(0);
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        assert!(state.left.is_marked(0), "sanity: pre-marked");
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(!state.left.is_marked(0), "sanity: first sweep unmarked it");
+        assert_eq!(state.left.cursor, 1);
+
+        // Ctrl+\ at the drive root: a no-op for `GoRoot` itself (F11.2/
+        // F11.6), but must still end the sweep as an ordinary command
+        // (F11.3).
+        press(&mut state, &ctx, egui::Key::Backslash, ctrl());
+        assert_eq!(state.left.path, root, "no navigation happened");
+
+        state.left.cursor = 0;
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        raw_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::SHIFT));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(&ctx, &mut state);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.left.is_marked(0),
+            "Ctrl+\\ must have ended the sweep, so this new Shift+Down \
+             recomputes s fresh (row 0 unmarked -> s = true) instead of \
+             reusing the previous sweep's stale s = false"
+        );
+    }
+}
+
 /// T32/F13: drives the real [`CommanderApp::frame`] through a headless
 /// `egui::Context`, the exact end-to-end path DESIGN.md section 5.4's
 /// "Theme sync (F13)" describes - not just `ThemeSync`/`palette::apply_theme`

@@ -480,6 +480,15 @@ impl AppState {
                     });
                 }
             }
+            // F11.6: `Command::Enter` (reused for Ctrl+PageDown) already
+            // covers F11.5, so this is the only new dispatch arm T33 adds.
+            Command::GoRoot => {
+                if let Err(e) = self.active_panel_mut().go_root() {
+                    self.dialog = Some(Dialog::Error {
+                        message: e.to_string(),
+                    });
+                }
+            }
             Command::ToggleMark => self.active_panel_mut().toggle_mark(),
             Command::ToggleMarkAndDown => {
                 let panel = self.active_panel_mut();

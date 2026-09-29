@@ -1,10 +1,10 @@
-//! `map_key`: the keyboard scheme (Q2, extended by F6.1/Q20) as a pure
-//! function from an `egui` key event to a [`Command`], with no dependency on
-//! an open window or any other egui context. `ui/mod.rs` (T7, extended by
-//! T23) is responsible for consuming these keys from `egui::InputState`
-//! before building widgets, per the "Keyboard" rule in DESIGN.md section 5,
-//! now passing the *real* modifiers through instead of forcing
-//! `Modifiers::NONE` (T23).
+//! `map_key`: the keyboard scheme (Q2, extended by F6.1/Q20 and F11/Q53) as
+//! a pure function from an `egui` key event to a [`Command`], with no
+//! dependency on an open window or any other egui context. `ui/mod.rs` (T7,
+//! extended by T23) is responsible for consuming these keys from
+//! `egui::InputState` before building widgets, per the "Keyboard" rule in
+//! DESIGN.md section 5, now passing the *real* modifiers through instead of
+//! forcing `Modifiers::NONE` (T23).
 
 use egui::{Key, Modifiers};
 
@@ -13,12 +13,14 @@ use crate::command::Command;
 /// Maps one key press to a [`Command`], or `None` if the key has no meaning
 /// in the app for the given `mods`. Per DESIGN.md section 5.1's updated
 /// signature comment: `Modifiers::NONE` keeps every mapping below unchanged
-/// (Q2); **Ctrl (only) + Comma** opens Settings (F6.1, Q20); **Shift (only)**
-/// together with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7,
-/// T24); every other modifier combination (Alt, Ctrl+Shift,
-/// Ctrl+anything-but-Comma, Shift+anything-but-the-four-movement-keys, ...)
-/// maps to `None` here - quick search's own key handling (F8) lives in
-/// `map_search_key`/`handle_keyboard`, not here.
+/// (Q2); **Ctrl (only) + Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
+/// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
+/// goes to the drive root respectively (F11, Q53); **Shift (only)** together
+/// with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7, T24); every
+/// other modifier combination (Alt, Ctrl+Shift, Ctrl+anything-else,
+/// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
+/// quick search's own key handling (F8) lives in `map_search_key`/
+/// `handle_keyboard`, not here.
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     // Ctrl (only), regardless of what egui also mirrors into `command` on
     // this platform (`Modifiers::matches_exact` accounts for that) - F6.1's
@@ -26,6 +28,12 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
             Key::Comma => Some(Command::OpenSettings),
+            // F11: Ctrl+PageUp/Ctrl+PageDown/Ctrl+\ (Q53). AltGr arrives as
+            // Ctrl+Alt on Windows, so a `\` typed with AltGr (Slovak, Czech)
+            // never reaches this exact-Ctrl branch (F11.4).
+            Key::PageUp => Some(Command::GoUp),
+            Key::PageDown => Some(Command::Enter),
+            Key::Backslash => Some(Command::GoRoot),
             _ => None,
         };
     }
@@ -199,6 +207,72 @@ mod tests {
     fn ctrl_comma_opens_settings_with_mirrored_command_modifier() {
         assert_eq!(
             map_key(Key::Comma, Modifiers::CTRL | Modifiers::COMMAND),
+            Some(Command::OpenSettings)
+        );
+    }
+
+    /// F11/T33/Q53: Ctrl (only) + PageUp/PageDown/\ map to `GoUp`/`Enter`/
+    /// `GoRoot` respectively.
+    #[test]
+    fn ctrl_navigation_keys() {
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(map_key(Key::PageUp, ctrl), Some(Command::GoUp));
+        assert_eq!(map_key(Key::PageDown, ctrl), Some(Command::Enter));
+        assert_eq!(map_key(Key::Backslash, ctrl), Some(Command::GoRoot));
+    }
+
+    /// Same as `ctrl_navigation_keys`, but with the mirrored Windows form
+    /// (`CTRL | COMMAND`) real key events carry, matching
+    /// `ctrl_comma_opens_settings_with_mirrored_command_modifier`'s style.
+    #[test]
+    fn ctrl_navigation_keys_with_mirrored_command_modifier() {
+        let mods = Modifiers::CTRL | Modifiers::COMMAND;
+        assert_eq!(map_key(Key::PageUp, mods), Some(Command::GoUp));
+        assert_eq!(map_key(Key::PageDown, mods), Some(Command::Enter));
+        assert_eq!(map_key(Key::Backslash, mods), Some(Command::GoRoot));
+    }
+
+    /// F11.4: Ctrl+Shift+PageUp/PageDown/\, Ctrl+Alt+\ (AltGr, Q26/F11.4)
+    /// and Alt+PageUp/PageDown/\ do nothing new - none of these is the
+    /// exact-Ctrl or exact-Shift combination `map_key` assigns a meaning to.
+    #[test]
+    fn ctrl_shift_and_alt_navigation_keys_give_none() {
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(map_key(Key::PageUp, ctrl_shift), None);
+        assert_eq!(map_key(Key::PageDown, ctrl_shift), None);
+        assert_eq!(map_key(Key::Backslash, ctrl_shift), None);
+        // AltGr is reported as Ctrl+Alt on Windows (Q26).
+        assert_eq!(
+            map_key(Key::Backslash, Modifiers::CTRL | Modifiers::ALT),
+            None
+        );
+        assert_eq!(map_key(Key::PageUp, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::PageDown, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::Backslash, Modifiers::ALT), None);
+    }
+
+    /// F11.4: unchanged mappings - a plain `\` is ordinary text (`None`
+    /// here, so `handle_keyboard` starts the command line, F12.2); PageUp,
+    /// PageDown, Shift+PageUp and Shift+PageDown keep their pre-F11 meaning;
+    /// Ctrl+Comma still opens Settings.
+    #[test]
+    fn f11_4_unchanged_mappings() {
+        assert_eq!(map_key(Key::Backslash, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::PageUp, Modifiers::NONE), Some(Command::PageUp));
+        assert_eq!(
+            map_key(Key::PageDown, Modifiers::NONE),
+            Some(Command::PageDown)
+        );
+        assert_eq!(
+            map_key(Key::PageUp, Modifiers::SHIFT),
+            Some(Command::SelectPageUp)
+        );
+        assert_eq!(
+            map_key(Key::PageDown, Modifiers::SHIFT),
+            Some(Command::SelectPageDown)
+        );
+        assert_eq!(
+            map_key(Key::Comma, Modifiers::CTRL),
             Some(Command::OpenSettings)
         );
     }

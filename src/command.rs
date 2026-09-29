@@ -16,6 +16,12 @@ pub enum Command {
     SwitchPanel,
     Enter,
     GoUp,
+    /// F11.6: Ctrl+\. Goes to the root of the active panel's drive, exactly
+    /// as `cd \` does (F12.6, F12.7): a no-op at a drive root, `GoUp`'s
+    /// "cursor on the directory just left" landing when the root is the
+    /// parent, otherwise `PanelState::change_dir`'s cursor-on-row-0 landing.
+    /// `ui/keys.rs::map_key` maps Ctrl+\ to this from T33 onward.
+    GoRoot,
     ToggleMark,
     ToggleMarkAndDown,
     MkDir,

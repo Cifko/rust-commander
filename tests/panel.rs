@@ -14,6 +14,22 @@ fn drive_root(path: &std::path::Path) -> PathBuf {
     path.components().take(2).collect()
 }
 
+/// The first-level directory on `path`'s drive that `path` descends from,
+/// e.g. `C:\Users` for `C:\Users\cifko\AppData\...`. Used by the `go_root`
+/// tests below, which read this real, pre-existing ancestor directory (never
+/// writing to it) alongside the tempdir tree (T33, F11.6).
+fn first_level_dir(path: &std::path::Path) -> PathBuf {
+    let root = drive_root(path);
+    let mut rest = path
+        .strip_prefix(&root)
+        .expect("path must be under its own drive root")
+        .components();
+    let first = rest
+        .next()
+        .expect("a tempdir path has at least one component below the drive root");
+    root.join(first)
+}
+
 #[test]
 fn open_lists_the_directory_with_cursor_on_row_0() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -223,6 +239,85 @@ fn go_up_falls_back_to_row_0_when_left_directory_is_gone_from_parent() {
     panel.go_up().expect("go_up must still succeed");
     assert_eq!(panel.path, root);
     assert_eq!(panel.cursor, 0);
+}
+
+/// F11.6/T33: `go_root` from a subdirectory reaches the drive root, with the
+/// cursor on row 0 and every mark cleared.
+#[test]
+fn go_root_from_subdirectory_lands_on_row_0_with_marks_cleared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).expect("create sub");
+    File::create(sub.join("a.txt")).expect("create file");
+
+    let mut panel = PanelState::open(sub.clone()).expect("open sub");
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    assert!(panel.is_marked(panel.cursor), "sanity: mark was set");
+
+    panel.go_root().expect("go_root");
+
+    assert_eq!(panel.path, drive_root(root));
+    assert_eq!(panel.cursor, 0);
+    assert!(
+        (0..panel.entries.len()).all(|i| !panel.is_marked(i)),
+        "no row should be marked after go_root"
+    );
+}
+
+/// F11.6/T33: `go_root` from a directory that is a direct child of the
+/// drive root (e.g. `C:\Users`) lands the cursor on that directory's own row
+/// at the root, the same "directory just left" rule `go_up` uses. This reads
+/// a real, pre-existing first-level directory of the host drive (never
+/// writing to it) alongside the tempdir tree, per the task's allowance.
+#[test]
+fn go_root_from_first_level_directory_places_cursor_on_directory_just_left() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first_level = first_level_dir(dir.path());
+
+    let mut panel = PanelState::open(first_level.clone()).expect("open first-level dir");
+    panel.go_root().expect("go_root");
+
+    assert_eq!(panel.path, drive_root(dir.path()));
+    let expected_name = first_level
+        .file_name()
+        .expect("first-level dir has a name")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        panel.entries[panel.cursor].name, expected_name,
+        "cursor should land on the directory just left"
+    );
+}
+
+/// F11.2/F11.6: `go_root` at a drive root is a no-op (already at the root).
+#[test]
+fn go_root_at_drive_root_is_a_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = drive_root(dir.path());
+
+    let mut panel = PanelState::open(root.clone()).expect("open drive root");
+    assert!(
+        panel.entries.len() > 1,
+        "sanity: the drive root must have at least one real entry besides [..]"
+    );
+    panel.cursor = 1;
+    panel.toggle_mark();
+    assert!(panel.is_marked(1), "sanity: mark was set");
+    let entries_before = panel.entries.len();
+
+    panel.go_root().expect("go_root at root must not error");
+    assert_eq!(panel.path, root);
+    assert_eq!(
+        panel.cursor, 1,
+        "a true no-op must leave the cursor exactly where it was"
+    );
+    assert!(
+        panel.is_marked(1),
+        "a true no-op must not clear marks (unlike change_dir/go_up)"
+    );
+    assert_eq!(panel.entries.len(), entries_before);
 }
 
 /// `change_dir` navigates directly to an arbitrary path.
