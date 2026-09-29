@@ -2233,7 +2233,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - after a drive-button click, a Tab event still switches panels (F18.6).
   - Manual checks: real drives in both modes; plugging in a USB stick while another app is focused and then returning (F18.5); switching modes in Settings (F18.1).
   - Deps: T37, T8.
-- [ ] T39 (F15): One-line operations strip.
+- [x] T39 (F15): One-line operations strip.
   - `JobMeta` gets `sources` and `destination` and is no longer `Copy`. `submit_job` takes a `JobMeta`, and the T16/T18/T20 call sites pass the dialog's sources and the resolved destination (5.4 "Job metadata").
   - `ops_strip::show` draws F15.2 as one row: the conflict prompt, else the running job, else the finished summary, then the `Queue: N` button at the right end, with ellipsized names. Add `OpsStripAction::OpenQueue` for `Queue: N` and for `Details`, wired to `state.open_queue_window()` (which only sets the flag until T40). Remove the strip's queued list and its collapsing error list.
   - Tests:
