@@ -2216,7 +2216,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - `tests/app.rs` for F14.3 (a fresh open is on `General`; an edit on `Panels` and one on `Theme` are both saved by one OK) and F14.4 (a duplicate theme name switches to `Theme`; folder `cfg` switches to `General`);
     - headless render tests: `General` shows `Folder:` and no `Theme:` label; `Theme` shows `Theme:` and no `Folder:`; the error line is visible while `Panels` is selected.
   - Deps: T35.
-- [ ] T37 (F17, F18): The new settings.
+- [x] T37 (F17, F18): The new settings.
   - `settings.rs` gets `GeneralSettings` (`confirm_exit`, default `true`), `DriveSelector` (default `Combo`) and `PanelSettings`, as `Settings::general` and `Settings::panels` (5.3 schema).
   - `settings_view`: the `General` tab gets the `On close` checkbox (F17.6), and the `Panels` tab gets the `Drive selector` radios (F18.1), both bound to the draft.
   - Tests:
