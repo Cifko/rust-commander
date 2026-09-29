@@ -684,6 +684,35 @@ fn select_drive_with_a_nonexistent_root_leaves_the_panel_unchanged_and_shows_an_
     assert_eq!(state.left.cursor, cursor_before);
 }
 
+/// F18.5's "If a drive has disappeared when its button is clicked, ... the
+/// list is read again": `select_drive`'s failure path calls
+/// `AppState::refresh_drives`, so `state.drives` ends up holding a fresh
+/// `list_drives()` probe, not whatever (possibly stale) value it held
+/// before the failed navigation. `state.drives` is deliberately seeded with
+/// an obviously-fake value first, so a real refresh is directly observable
+/// (it must end up exactly matching a fresh `list_drives()` call) rather
+/// than indistinguishable from "left untouched".
+#[test]
+fn select_drive_with_a_nonexistent_root_refreshes_the_cached_drive_list() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let path_before = state.left.path.clone();
+    state.drives = vec![PathBuf::from(r"Z:\this-is-not-a-real-drive\")];
+
+    let missing = path_before.join("this-does-not-exist-anywhere");
+    state.select_drive(Side::Left, missing);
+
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "sanity: a failed navigation must show an error dialog"
+    );
+    assert_eq!(
+        state.drives,
+        commander::fs::list_drives(),
+        "a failed drive navigation should re-probe the drive list (F18.5), \
+         not leave the stale seeded value in place"
+    );
+}
+
 #[test]
 fn select_drive_is_a_noop_while_a_dialog_is_open() {
     let (left_dir, _right_dir, mut state) = two_panel_state();

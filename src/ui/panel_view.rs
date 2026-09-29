@@ -23,7 +23,7 @@ use crate::app::{QuickSearch, SearchStatus, Side};
 use crate::format::{format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
-use crate::settings::MatchMode;
+use crate::settings::{DriveSelector, MatchMode};
 use crate::ui::palette::Palette;
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
@@ -75,11 +75,19 @@ pub struct PanelOutput {
 /// bundled into one parameter (mirroring `ui/dialogs.rs`'s `TextModalParams`)
 /// so `show` stays under clippy's `too_many_arguments` limit: `search`/`mode`
 /// (T27, F8.3/F8.12) and `palette` (T29, F9.1) are documented on `show`
-/// itself.
+/// itself. `drive_selector` and `drives` (T38, F18) pick the path header's
+/// F1.15 combo box (`DriveSelector::Combo`, unchanged) or F18.2's one-
+/// button-per-drive row (`DriveSelector::Buttons`) - `drives` is only read
+/// in the latter mode (the combo still lists drives lazily itself, DESIGN.md
+/// 5.4 "Drive list"), and is expected to already be in drive-letter order,
+/// same as `crate::fs::list_drives`'s own result (which is what
+/// `ui/mod.rs` caches into `AppState::drives` for this).
 pub struct PanelChrome<'a> {
     pub search: Option<&'a QuickSearch>,
     pub mode: MatchMode,
     pub palette: &'a Palette,
+    pub drive_selector: DriveSelector,
+    pub drives: &'a [PathBuf],
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -128,8 +136,10 @@ pub fn show(
         search,
         mode,
         palette,
+        drive_selector,
+        drives,
     } = chrome;
-    let drive_selected = path_header(ui, panel, side, active, palette);
+    let drive_selected = path_header(ui, panel, side, active, drive_selector, drives, palette);
 
     // Solid (not floating) scroll bars take real layout space, so the Name
     // column shrinks to make room for the scrollbar instead of content
@@ -361,21 +371,30 @@ fn centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 }
 
 /// Draws the path header line, highlighted with the accent colour when this
-/// panel is active and muted otherwise (F1.9, section 5 "Colours"), plus a
-/// drive-selector combo box (F1.15) showing the current drive letter next to
-/// the full path text. Returns the drive root the user picked this frame, if
-/// any; `ui/mod.rs` applies it by calling `AppState::select_drive`, the same
-/// "report, don't mutate" pattern `click_outcome` uses for row clicks. The
-/// combo's drive list ([`list_drives`], which probes every letter `A:` to
-/// `Z:` with `Path::exists` and can stall for seconds on a disconnected
-/// network drive, Q7) is computed once when the popup opens and cached in
-/// `ui`'s per-frame data store for as long as it stays open, rather than on
-/// every frame the popup is shown.
+/// panel is active and muted otherwise (F1.9, section 5 "Colours"), plus,
+/// in `DriveSelector::Combo` mode (F1.15, unchanged by T38), a drive-
+/// selector combo box showing the current drive letter next to the full
+/// path text. In `DriveSelector::Buttons` mode (F18.2/T38) the combo box is
+/// not shown at all; instead [`drive_buttons_row`] draws one button per
+/// drive in `drives` in its own row directly above this one. Returns the
+/// drive root the user picked this frame, if any (from whichever of the two
+/// is active) - `ui/mod.rs` applies it by calling `AppState::select_drive`,
+/// the same "report, don't mutate" pattern `click_outcome` uses for row
+/// clicks. The combo's own drive list ([`list_drives`], which probes every
+/// letter `A:` to `Z:` with `Path::exists` and can stall for seconds on a
+/// disconnected network drive, Q7) is computed once when the popup opens and
+/// cached in `ui`'s per-frame data store for as long as it stays open,
+/// rather than on every frame the popup is shown - buttons mode instead
+/// reads the already-computed `drives` (`AppState::drives`, kept fresh by
+/// `ui/mod.rs`/`AppState::refresh_drives`, F18.5), since there is no popup
+/// to gate a probe on.
 fn path_header(
     ui: &mut Ui,
     panel: &PanelState,
     side: Side,
     active: bool,
+    drive_selector: DriveSelector,
+    drives: &[PathBuf],
     palette: &Palette,
 ) -> Option<PathBuf> {
     let color = if active {
@@ -384,9 +403,18 @@ fn path_header(
         palette.muted_text
     };
     let current_drive = drive_root(&panel.path);
-    let mut drive_selected = None;
+
+    // F18.2/F18.4: the buttons row is its own line, above the combo/path
+    // line below - drawn first so it ends up visually on top.
+    let mut drive_selected = if drive_selector == DriveSelector::Buttons {
+        drive_buttons_row(ui, panel, current_drive.as_deref(), drives)
+    } else {
+        None
+    };
+
     // Keys used to cache the drive list across frames while the combo popup
-    // stays open (see the comment where `drives` is computed below).
+    // stays open (see the comment where `drives` is computed below). Only
+    // read/written in `DriveSelector::Combo` mode.
     let (cache_key, was_open_key) = match side {
         Side::Left => (
             egui::Id::new("panel_left_drive_cache"),
@@ -397,45 +425,47 @@ fn path_header(
             egui::Id::new("panel_right_drive_was_open"),
         ),
     };
-    let was_open = ui
-        .data(|d| d.get_temp::<bool>(was_open_key))
-        .unwrap_or(false);
     ui.horizontal(|ui| {
-        let response = egui::ComboBox::from_id_salt(match side {
-            Side::Left => "panel_left_drive_combo",
-            Side::Right => "panel_right_drive_combo",
-        })
-        .selected_text(drive_combo_label(current_drive.as_deref()))
-        .show_ui(ui, |ui| {
-            // Only re-probe every drive letter's `.exists()` (list_drives,
-            // which can stall on a disconnected network drive, Q7) on the
-            // frame the popup actually opens, not on every frame it merely
-            // stays open (which would otherwise re-run on every mouse
-            // movement over the popup).
-            let drives = if was_open {
-                ui.data(|d| d.get_temp::<Vec<PathBuf>>(cache_key))
-                    .unwrap_or_default()
-            } else {
-                let fresh = list_drives();
-                ui.data_mut(|d| d.insert_temp(cache_key, fresh.clone()));
-                fresh
-            };
-            for drive in drives {
-                let is_selected = current_drive.as_deref() == Some(drive.as_path());
-                let text = drive_combo_label(Some(&drive));
-                // Report the click whenever it would change the panel's
-                // folder, including a click on the panel's *current* drive
-                // (F1.15: "Choosing one moves that panel to the drive
-                // root"), which the old `!is_selected` guard wrongly
-                // dropped, e.g. clicking `C:` from `C:\Code\new-project`
-                // must still navigate to `C:\`.
-                if ui.selectable_label(is_selected, text).clicked() && panel.path != drive {
-                    drive_selected = Some(drive);
+        if drive_selector == DriveSelector::Combo {
+            let was_open = ui
+                .data(|d| d.get_temp::<bool>(was_open_key))
+                .unwrap_or(false);
+            let response = egui::ComboBox::from_id_salt(match side {
+                Side::Left => "panel_left_drive_combo",
+                Side::Right => "panel_right_drive_combo",
+            })
+            .selected_text(drive_combo_label(current_drive.as_deref()))
+            .show_ui(ui, |ui| {
+                // Only re-probe every drive letter's `.exists()` (list_drives,
+                // which can stall on a disconnected network drive, Q7) on the
+                // frame the popup actually opens, not on every frame it merely
+                // stays open (which would otherwise re-run on every mouse
+                // movement over the popup).
+                let drives = if was_open {
+                    ui.data(|d| d.get_temp::<Vec<PathBuf>>(cache_key))
+                        .unwrap_or_default()
+                } else {
+                    let fresh = list_drives();
+                    ui.data_mut(|d| d.insert_temp(cache_key, fresh.clone()));
+                    fresh
+                };
+                for drive in drives {
+                    let is_selected = current_drive.as_deref() == Some(drive.as_path());
+                    let text = drive_combo_label(Some(&drive));
+                    // Report the click whenever it would change the panel's
+                    // folder, including a click on the panel's *current* drive
+                    // (F1.15: "Choosing one moves that panel to the drive
+                    // root"), which the old `!is_selected` guard wrongly
+                    // dropped, e.g. clicking `C:` from `C:\Code\new-project`
+                    // must still navigate to `C:\`.
+                    if ui.selectable_label(is_selected, text).clicked() && panel.path != drive {
+                        drive_selected = Some(drive);
+                    }
                 }
-            }
-        });
-        let is_open_now = response.inner.is_some();
-        ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
+            });
+            let is_open_now = response.inner.is_some();
+            ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
+        }
         // `.truncate()` (F1.7's Name column already cuts long names off with
         // an ellipsis the same way) is essential, not cosmetic: a plain
         // `ui.label` here has no wrap and no clip, so `Ui::wrap_mode`
@@ -477,6 +507,53 @@ fn path_header(
         );
     });
     ui.separator();
+    drive_selected
+}
+
+/// F18.2/F18.4's drive-buttons row (`DriveSelector::Buttons`), drawn by
+/// [`path_header`] in place of the F1.15 combo box: one button per drive in
+/// `drives` (already in drive-letter order, the same order
+/// [`crate::fs::list_drives`] returns and the combo box lists them in),
+/// labelled the same way the combo's own items are ([`drive_combo_label`],
+/// e.g. `C:`). `Ui::horizontal_wrapped` lays widgets out left to right and
+/// wraps onto a new row once it runs out of the `Ui`'s available width
+/// (rather than clipping or scrolling, F18.4) - since [`show`] renders this
+/// inside the panel's own column `Ui`, that width is exactly the panel's
+/// width, so the row wraps exactly when the buttons don't fit the panel.
+/// `current_drive`'s button (if present in `drives`) is drawn selected via
+/// `ui.selectable_label`, the same widget - and so the same `accent`
+/// highlight (`palette::visuals_for`'s `selection.bg_fill`) - the combo's
+/// own drive items already use; every other button in the row is never
+/// selected (F18.2: "There are no other buttons in the row"). Returns the
+/// drive root the user clicked this frame, if any, skipping the report only
+/// when the panel is already exactly at that root (F18.3 still reports a
+/// click on the *current* drive's own button when the panel is somewhere
+/// under it, not at its root - the same "report unless it would be a true
+/// no-op" rule `path_header`'s combo loop uses). Like every clickable
+/// widget in this app besides text fields, a button here never holds
+/// keyboard focus (F18.6): egui 0.36 doesn't give a widget focus on a
+/// click, only `TextEdit` requests it, so a drive button clicked with the
+/// mouse never becomes egui's focused widget in the first place; separately,
+/// `ui/mod.rs::handle_keyboard` maps Tab through `map_key` regardless of
+/// what egui's own focus currently is, and clears any Tab-driven focus move
+/// every frame no dialog is open, the same generic mechanism that already
+/// covers the menu bar's `Settings` button.
+fn drive_buttons_row(
+    ui: &mut Ui,
+    panel: &PanelState,
+    current_drive: Option<&Path>,
+    drives: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut drive_selected = None;
+    ui.horizontal_wrapped(|ui| {
+        for drive in drives {
+            let is_selected = current_drive == Some(drive.as_path());
+            let text = drive_combo_label(Some(drive));
+            if ui.selectable_label(is_selected, text).clicked() && panel.path != *drive {
+                drive_selected = Some(drive.clone());
+            }
+        }
+    });
     drive_selected
 }
 
@@ -961,7 +1038,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(narrow_width, 100.0), |ui| {
-                let _ = path_header(ui, &panel, Side::Left, true, &test_palette());
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    &test_palette(),
+                );
                 ui_width_after = ui.min_rect().width();
             });
         });
@@ -1003,7 +1088,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 100.0), |ui| {
-                let _ = path_header(ui, &panel, Side::Left, true, &test_palette());
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    &test_palette(),
+                );
                 ui_width_after = ui.min_rect().width();
             });
         });
@@ -1195,6 +1288,8 @@ mod tests {
                     PanelChrome {
                         search: None,
                         mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
                         palette: &test_palette(),
                     },
                 );
@@ -1245,6 +1340,8 @@ mod tests {
                     PanelChrome {
                         search: Some(&search),
                         mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
                         palette: &test_palette(),
                     },
                 );
@@ -1308,6 +1405,8 @@ mod tests {
                     PanelChrome {
                         search: Some(&search),
                         mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
                         palette: &palette,
                     },
                 );
@@ -1383,6 +1482,8 @@ mod tests {
                         PanelChrome {
                             search: None,
                             mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
                             palette: &test_palette(),
                         },
                     );
@@ -1431,6 +1532,8 @@ mod tests {
                         PanelChrome {
                             search: None,
                             mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
                             palette: &test_palette(),
                         },
                     );
@@ -1489,6 +1592,8 @@ mod tests {
                         PanelChrome {
                             search: None,
                             mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
                             palette: &palette,
                         },
                     );
@@ -1546,7 +1651,15 @@ mod tests {
             let mut color = None;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.allocate_ui(egui::vec2(250.0, 100.0), |ui| {
-                    let _ = path_header(ui, panel, Side::Left, active, palette);
+                    let _ = path_header(
+                        ui,
+                        panel,
+                        Side::Left,
+                        active,
+                        DriveSelector::Combo,
+                        &[],
+                        palette,
+                    );
                 });
             });
             for clipped in &output.shapes {
@@ -1580,5 +1693,402 @@ mod tests {
                  for theme {theme:?}"
             );
         }
+    }
+
+    // T38/F18: `DriveSelector::Buttons`'s one-button-per-drive row.
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// Every string painted by a `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting, the same as `path_header_paints_active_and_
+    /// muted_text_colours` above does for a single string).
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => out.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The screen-space rect of the first `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting) whose text is exactly `text`, or `None`.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
+    /// fully contains `inner`, together with its fill colour - used to find
+    /// a drive button's own painted frame from its label text's rect, and
+    /// to read whether it was drawn "selected" (F18.2's `accent` highlight).
+    /// `egui::Frame::paint` always emits a `Shape::Rect` for a button's
+    /// frame, even when its fill is fully transparent (an unselected drive
+    /// button, since `Button::selectable`'s `frame_when_inactive` is only
+    /// `true` for the selected one) - so this finds every button's frame,
+    /// not just the selected one's.
+    fn tightest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner) {
+                        let better = match best {
+                            Some((b, _)) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some((candidate, rect_shape.fill));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// A tempdir's `PanelState` plus a sanity check that it really is on
+    /// `C:` on this machine (every Windows dev/CI box this runs on has
+    /// `TEMP`/`TMP` under `C:\Users\...`), so the fake `[C:\, D:\]` drive
+    /// list the tests below use actually exercises "the current drive" vs.
+    /// "the other drive" the way T38's task line describes.
+    fn panel_on_drive_c() -> (tempfile::TempDir, PanelState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        assert_eq!(
+            drive_root(&panel.path),
+            Some(PathBuf::from(r"C:\")),
+            "sanity: this test's fake drive list assumes the tempdir is on C:"
+        );
+        (dir, panel)
+    }
+
+    /// F18.2: buttons mode paints one button per drive in `drives`
+    /// (`C:`/`D:`, not just the current one), with the panel's actual
+    /// current drive (`C:`) drawn selected (the `accent` highlight, checked
+    /// here via `Style::visuals.selection.bg_fill`'s propagation into
+    /// `Button::selectable`'s frame fill - see `widget_style.rs`'s
+    /// `SELECTED_CLASS` handling) and no other button in the row selected -
+    /// each label appearing exactly once rules out a stray extra widget
+    /// (e.g. the combo box) also drawing a `C:`.
+    #[test]
+    fn buttons_mode_shows_one_button_per_drive_with_the_current_one_selected() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        let ctx = egui::Context::default();
+        let mut expected_selected_fill = egui::Color32::TRANSPARENT;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            expected_selected_fill = ui.visuals().selection.bg_fill;
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &test_palette(),
+            );
+        });
+
+        let texts = collect_texts(&output.shapes);
+        assert_eq!(
+            texts.iter().filter(|t| *t == "C:").count(),
+            1,
+            "expected exactly one 'C:' (the drive button, no separate combo \
+             also showing it), got {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|t| *t == "D:").count(),
+            1,
+            "expected exactly one 'D:' button, got {texts:?}"
+        );
+
+        let c_text_rect = text_rect(&output.shapes, "C:").expect("C: button painted");
+        let d_text_rect = text_rect(&output.shapes, "D:").expect("D: button painted");
+        let (_, c_fill) =
+            tightest_containing_rect(&output.shapes, c_text_rect).expect("C: button's frame rect");
+        let (_, d_fill) =
+            tightest_containing_rect(&output.shapes, d_text_rect).expect("D: button's frame rect");
+        output.textures_delta.clear();
+
+        assert_eq!(
+            c_fill, expected_selected_fill,
+            "the panel's current drive (C:) should be drawn selected (F18.2)"
+        );
+        assert_ne!(
+            d_fill, expected_selected_fill,
+            "no other button in the row (D:) should be drawn selected (F18.2)"
+        );
+    }
+
+    /// F18.3, the buttons-mode counterpart to the combo's own click
+    /// handling: clicking a drive button other than the panel's current one
+    /// reports it through the same `Option<PathBuf>` return `path_header`'s
+    /// combo already uses (`PanelOutput::drive_selected` once wired through
+    /// `show`).
+    #[test]
+    fn buttons_mode_click_on_the_other_drive_button_reports_drive_selected() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let ctx = egui::Context::default();
+
+        // Pass 1: pure layout, just to learn where the "D:" button landed.
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &test_palette(),
+            );
+        });
+        let d_rect = text_rect(&output.shapes, "D:").expect("D: button painted");
+        output.textures_delta.clear();
+
+        // Pass 2: a synthetic click squarely on the "D:" button.
+        let mut drive_selected = None;
+        let mut output = ctx.run_ui(click_input(d_rect.center()), |ui| {
+            drive_selected = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &test_palette(),
+            );
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(
+            drive_selected,
+            Some(PathBuf::from(r"D:\")),
+            "clicking the other drive's button should report it (F18.3), \
+             the same way the combo already does"
+        );
+    }
+
+    /// F18.2's "The combo box is not shown" in buttons mode, and its mirror
+    /// image: combo mode must not draw a drive-buttons row either (the two
+    /// modes are mutually exclusive). Passes the same fake `[C:\, D:\]` list
+    /// buttons mode uses, even though combo mode ignores `drives` entirely
+    /// (it lists lazily on its own popup, DESIGN.md 5.4 "Drive list") - so
+    /// this would also catch a regression that made combo mode start
+    /// reading it.
+    #[test]
+    fn combo_mode_shows_no_drive_buttons_row() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &test_palette(),
+            );
+        });
+        let texts = collect_texts(&output.shapes);
+        output.textures_delta.clear();
+
+        assert!(
+            !texts.iter().any(|t| t == "D:"),
+            "combo mode must not paint a button for a drive other than the \
+             one the closed combo box already shows, got {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|t| *t == "C:").count(),
+            1,
+            "combo mode should show exactly one 'C:' - the closed combo \
+             box's own selected-text button, not also a separate drive \
+             button - got {texts:?}"
+        );
+    }
+
+    /// F18.4: with far more drives than fit on one line of a narrow panel,
+    /// the buttons wrap onto more than one row (`Ui::horizontal_wrapped`),
+    /// and every single one still lands fully inside the panel - none cut
+    /// off, hidden, or spilling past the panel's edge (and no horizontal
+    /// scrolling, which this app never adds a `ScrollArea` for here at all).
+    #[test]
+    fn buttons_mode_wraps_many_drives_and_keeps_every_button_inside_the_panel() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives: Vec<PathBuf> = ('A'..='Z')
+            .map(|c| PathBuf::from(format!("{c}:\\")))
+            .collect();
+        assert_eq!(drives.len(), 26, "sanity: 26 fake drives, A: through Z:");
+
+        let panel_width: f32 = 300.0;
+        let ctx = egui::Context::default();
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            ui.allocate_ui(egui::vec2(panel_width, 600.0), |ui| {
+                panel_rect = ui.max_rect();
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &drives,
+                    &test_palette(),
+                );
+            });
+        });
+
+        let mut button_rects = Vec::new();
+        for letter in 'A'..='Z' {
+            let label = format!("{letter}:");
+            let text_rect =
+                text_rect(&output.shapes, &label).unwrap_or_else(|| panic!("{label} painted"));
+            let (button_rect, _) = tightest_containing_rect(&output.shapes, text_rect)
+                .unwrap_or_else(|| panic!("{label} button's frame rect"));
+            button_rects.push(button_rect);
+        }
+        output.textures_delta.clear();
+
+        // F18.4: wraps onto more than one row - bucket each button's top
+        // edge to a whole pixel to sidestep meaningless float noise between
+        // buttons on what's visually the same row.
+        let distinct_rows = button_rects
+            .iter()
+            .map(|r| r.top().round() as i32)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(
+            distinct_rows > 1,
+            "26 drive buttons in a {panel_width}px-wide panel should wrap \
+             onto more than one row, got {distinct_rows} distinct row(s): \
+             {button_rects:?}"
+        );
+
+        // F18.4: no button is cut off, hidden or spills outside the panel.
+        let panel_bounds = panel_rect.expand(0.5); // float rounding slack
+        for (letter, rect) in ('A'..='Z').zip(&button_rects) {
+            assert!(
+                panel_bounds.contains_rect(*rect),
+                "the '{letter}:' button's rect {rect:?} does not fit fully \
+                 inside the panel bounds {panel_bounds:?}"
+            );
+        }
+    }
+
+    /// F18.4's "The file table takes the remaining height", driven through
+    /// the real `show` (not just `path_header` in isolation, unlike the
+    /// wrap/no-clipping test above): the same "always fills its given
+    /// height" guarantee `show_fills_its_given_height_with_zero_entries`
+    /// already proves for combo mode's single-line header, this time with
+    /// `DriveSelector::Buttons` and enough fake drives (the same 26-drive,
+    /// 300px-wide setup as the test above) to force the buttons row onto
+    /// several lines - so the table/status strip below it has visibly less
+    /// room than a one-line combo header would leave, and this checks that
+    /// `show`'s `StripBuilder` (built *after* `path_header` returns, so it
+    /// only ever sees `ui.available_height()` once the buttons row has
+    /// already claimed its own space) still consumes exactly whatever is
+    /// left, not a stale/precomputed amount that would either leave a gap
+    /// above the status line or overflow the panel.
+    #[test]
+    fn show_in_buttons_mode_still_fills_its_given_height_with_a_wrapped_button_strip() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives: Vec<PathBuf> = ('A'..='Z')
+            .map(|c| PathBuf::from(format!("{c}:\\")))
+            .collect();
+
+        let ctx = egui::Context::default();
+        let given_height: f32 = 600.0;
+        let panel_width: f32 = 300.0;
+        let mut consumed_height: f32 = 0.0;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            ui.allocate_ui(egui::vec2(panel_width, given_height), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Buttons,
+                        drives: &drives,
+                        palette: &test_palette(),
+                    },
+                );
+                consumed_height = ui.min_rect().height();
+            });
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            (consumed_height - given_height).abs() < 1.0,
+            "a panel in buttons mode, with a wrapped multi-row drive-button \
+             strip above it, should still fill the entire height it was \
+             given - i.e. the file table takes whatever height the buttons \
+             row left over (F18.4), not a gap-leaving or overflowing fixed \
+             amount: consumed {consumed_height} of {given_height}"
+        );
     }
 }

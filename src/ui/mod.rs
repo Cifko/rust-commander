@@ -51,6 +51,24 @@ pub struct CommanderApp {
     /// Replaces T29's `last_theme` field/`apply_frame_theme` function - see
     /// `palette::ThemeSync`'s own doc comment.
     theme_sync: palette::ThemeSync,
+    /// F18.5/T38: whether `settings.panels.drive_selector` was
+    /// `DriveSelector::Buttons` on the *previous* frame, so `frame` can spot
+    /// the frame buttons mode is switched on (`false` -> `true`, including
+    /// the very first frame when a loaded settings file already has it on,
+    /// since this starts `false`) and refresh `state.drives` exactly then -
+    /// DESIGN.md 5.4 "Drive list": "on the first frame of buttons mode (at
+    /// startup, or after OK switched to it)".
+    drive_buttons_was_active: bool,
+    /// F18.5/T38: the main viewport's `focused` state
+    /// (`ctx.input(|i| i.viewport().focused)`) on the *previous* frame, so
+    /// `frame` can spot it going from `Some(false)` to `Some(true)` (the
+    /// window regaining focus, e.g. after plugging in a USB drive while
+    /// another window was active) and refresh `state.drives` then, per
+    /// DESIGN.md 5.4 "Drive list". Tracked every frame regardless of mode,
+    /// so a focus change that happens while in combo mode doesn't get
+    /// mistaken for one happening on the very next frame after switching to
+    /// buttons mode.
+    viewport_was_focused: Option<bool>,
 }
 
 impl CommanderApp {
@@ -66,6 +84,8 @@ impl CommanderApp {
             startup_frames: 3,
             dialog_was_open: false,
             theme_sync: palette::ThemeSync::new(),
+            drive_buttons_was_active: false,
+            viewport_was_focused: None,
         }
     }
 
@@ -101,6 +121,24 @@ impl CommanderApp {
             self.startup_frames -= 1;
             ctx.request_repaint();
         }
+
+        // DESIGN.md 5.4 "Drive list" (F18.5): in buttons mode only, refresh
+        // `state.drives` on the first frame buttons mode is active (at
+        // startup, or right after `confirm_settings` switched it on) and on
+        // a frame where the main viewport regains focus (e.g. after
+        // plugging in a USB drive while another window was active) - never
+        // on every frame (no background polling). Combo mode keeps its own
+        // lazy list (`ui/panel_view.rs`'s `path_header`), unchanged.
+        let drive_selector = self.state.settings.panels.drive_selector;
+        let drive_buttons_active = drive_selector == crate::settings::DriveSelector::Buttons;
+        let viewport_focused = ctx.input(|i| i.viewport().focused);
+        let regained_focus =
+            viewport_focused == Some(true) && self.viewport_was_focused == Some(false);
+        if drive_buttons_active && (!self.drive_buttons_was_active || regained_focus) {
+            self.state.refresh_drives();
+        }
+        self.drive_buttons_was_active = drive_buttons_active;
+        self.viewport_was_focused = viewport_focused;
 
         handle_keyboard(&ctx, &mut self.state);
 
@@ -233,6 +271,8 @@ impl CommanderApp {
                             search: left_search,
                             mode,
                             palette: &palette,
+                            drive_selector,
+                            drives: &self.state.drives,
                         },
                     );
                     let right_out = panel_view::show(
@@ -245,6 +285,8 @@ impl CommanderApp {
                             search: right_search,
                             mode,
                             palette: &palette,
+                            drive_selector,
+                            drives: &self.state.drives,
                         },
                     );
                     (left_out, right_out)
@@ -4148,5 +4190,329 @@ mod theme_frame_tests {
         );
         assert_atomically_switched(&out, &LIGHT, &DARK);
         out.textures_delta.clear();
+    }
+}
+
+/// T38/F18.6: a real click on a drive button, driven through the full
+/// `CommanderApp::frame` (not just `panel_view::path_header` in isolation,
+/// unlike `ui/panel_view.rs`'s own T38 tests), must not leave any stray
+/// keyboard focus behind that would break the ordinary Tab-switches-panels
+/// behaviour (F1.9).
+#[cfg(test)]
+mod drive_buttons_tab_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+    use crate::settings::DriveSelector;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring `settings_
+    /// window_tests`'s own `text_rect` helper above.
+    fn text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// A `CommanderApp` over one real tempdir (on `C:` - see `ui/
+    /// panel_view.rs`'s own `panel_on_drive_c` for why this holds on every
+    /// machine this runs on), in F18.1's buttons mode, with a fake `[C:\,
+    /// D:\]` drive list injected directly into `AppState::drives` (rather
+    /// than a real `refresh_drives()` probe, which this test has no need
+    /// to exercise).
+    fn app_in_buttons_mode() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings.panels.drive_selector = DriveSelector::Buttons;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        (dir, CommanderApp::new(state))
+    }
+
+    #[test]
+    fn tab_after_a_drive_button_click_still_switches_the_active_panel() {
+        let (_dir, mut app) = app_in_buttons_mode();
+        assert_eq!(app.state.active, Side::Left, "sanity: starts on Left");
+        let ctx = egui::Context::default();
+
+        // Frame 1: plain layout, just to find the left panel's own "C:"
+        // button (F18.3: clicking it still reports a click, and navigates
+        // that panel to the drive root, even though it's already there).
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let c_rect = text_rect(&out, "C:").expect("C: button painted");
+        out.textures_delta.clear();
+
+        // Frame 2: click it for real.
+        let mut out = ctx.run_ui(click_input(c_rect.center()), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "sanity: clicking the left panel's own drive button should \
+             (re)activate it, same as any other mouse action on it"
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "sanity: navigating to the drive root the panel is already \
+             under should not fail"
+        );
+        assert_eq!(
+            app.state.left.path,
+            PathBuf::from(r"C:\"),
+            "sanity: the click must have actually landed on the C: button \
+             (not, say, missed onto the file table), otherwise the Tab \
+             check below would pass even if the button were never hit"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "sanity: clicking a drive button must not give it keyboard \
+             focus - egui 0.36 doesn't focus on click, but this pins that \
+             down explicitly rather than relying on it as an accident"
+        );
+
+        // Frame 3: a bare Tab keypress right after the click above.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "Tab must still switch the active panel right after a drive- \
+             button click (F18.6)"
+        );
+    }
+}
+
+/// T38/F18.5: `CommanderApp::frame` refreshes `state.drives` at exactly the
+/// points DESIGN.md 5.4 "Drive list" calls for - the first frame buttons
+/// mode is active (startup or a mode switch) and a frame where the main
+/// viewport regains focus - and never otherwise, driven through the real
+/// `CommanderApp::frame` (not `AppState::refresh_drives` called directly),
+/// since what's actually under test is `frame`'s own `drive_buttons_was_
+/// active`/`viewport_was_focused` bookkeeping, not `refresh_drives` itself
+/// (already covered on its own by `src/app.rs`'s `refresh_drives`/
+/// `select_drive` tests).
+#[cfg(test)]
+mod drive_list_refresh_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+    use crate::settings::DriveSelector;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// `windowed_input` plus an explicit `ViewportInfo::focused` on the root
+    /// viewport (`None` by default otherwise, per egui's own
+    /// `ViewportInfo::default()`), the same way `settings_shortcut_tests`'s
+    /// `root_close_request_does_not_close_settings` sets other root
+    /// `ViewportInfo` fields - this is what `frame`'s own `ctx.input(|i|
+    /// i.viewport().focused)` reads, *not* `RawInput::focused` (a different,
+    /// unrelated top-level field).
+    fn focus_input(focused: Option<bool>) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                focused,
+                ..Default::default()
+            },
+        );
+        input
+    }
+
+    fn app_over_one_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let state = AppState::new(left, right);
+        (dir, CommanderApp::new(state))
+    }
+
+    /// F18.5 "read at startup": an app that already starts in buttons mode
+    /// (e.g. loaded from a settings file with `drive_selector = "buttons"`)
+    /// has an empty `drives` list until the very first frame runs -
+    /// `AppState::new`/`new_with_repaint` never probe the filesystem
+    /// themselves (see `AppState::drives`'s own doc comment) - and it is
+    /// populated by that first frame.
+    #[test]
+    fn buttons_mode_from_the_start_refreshes_drives_on_the_first_frame() {
+        let (_dir, mut app) = app_over_one_dir();
+        app.state.settings.panels.drive_selector = DriveSelector::Buttons;
+        assert!(
+            app.state.drives.is_empty(),
+            "sanity: nothing has refreshed the drive list yet"
+        );
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.state.drives.is_empty(),
+            "the drive list should have been read on the very first frame \
+             buttons mode is active (F18.5's \"at startup\") - this \
+             machine's own C: drive, at least, should always be found"
+        );
+    }
+
+    /// F18.5 "when buttons mode is switched on", plus its combo-mode mirror
+    /// (5.4 \"Drive list\": \"Combo mode keeps its own lazy list,
+    /// unchanged\"): combo mode never populates `state.drives` on its own,
+    /// but switching to buttons mode (as `confirm_settings` does on OK,
+    /// F18.1) refreshes it on the very next frame.
+    #[test]
+    fn switching_to_buttons_mode_refreshes_drives_but_combo_mode_never_does() {
+        let (_dir, mut app) = app_over_one_dir();
+        assert_eq!(
+            app.state.settings.panels.drive_selector,
+            DriveSelector::Combo,
+            "sanity: starts in combo mode"
+        );
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.drives.is_empty(),
+            "combo mode must never probe the drive list into state.drives - \
+             it lists lazily on its own popup instead (DESIGN.md 5.4 \
+             \"Drive list\")"
+        );
+
+        app.state.settings.panels.drive_selector = DriveSelector::Buttons;
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            !app.state.drives.is_empty(),
+            "switching to buttons mode should refresh the drive list on the \
+             very next frame (F18.5's \"when buttons mode is switched on\")"
+        );
+    }
+
+    /// F18.5 "each time the main window regains focus": with buttons mode
+    /// already active (so the startup refresh above is not what's being
+    /// measured here), a frame where the root viewport's `focused` goes
+    /// from `Some(false)` to `Some(true)` refreshes the list again; losing
+    /// focus does not. `state.drives` is deliberately cleared right after
+    /// the startup refresh so a later refresh is directly observable
+    /// (populated again) rather than indistinguishable from "never
+    /// changed".
+    #[test]
+    fn regaining_main_window_focus_in_buttons_mode_refreshes_drives_again() {
+        let (_dir, mut app) = app_over_one_dir();
+        app.state.settings.panels.drive_selector = DriveSelector::Buttons;
+        let ctx = egui::Context::default();
+
+        // Frame 1: the startup refresh (covered on its own above) - just
+        // needed here to get `drive_buttons_was_active` past its initial
+        // transition, with the window focused throughout.
+        let mut out = ctx.run_ui(focus_input(Some(true)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            !app.state.drives.is_empty(),
+            "sanity: the startup refresh happened"
+        );
+        app.state.drives.clear();
+
+        // Frame 2: the window loses focus - buttons mode is already active
+        // and this isn't a focus *gain*, so no refresh happens.
+        let mut out = ctx.run_ui(focus_input(Some(false)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.drives.is_empty(),
+            "losing focus must not refresh the drive list"
+        );
+
+        // Frame 3: the window regains focus (e.g. after plugging in a USB
+        // drive while another window was active, F18.5's worked example) -
+        // exactly the transition under test.
+        let mut out = ctx.run_ui(focus_input(Some(true)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            !app.state.drives.is_empty(),
+            "regaining focus while in buttons mode should refresh the \
+             drive list again (F18.5)"
+        );
+    }
+
+    /// The combo-mode counterpart of the focus-regain test above: 5.4
+    /// "Drive list" scopes the whole focus-regain refresh to buttons mode
+    /// only ("In buttons mode only, ... state.refresh_drives() ...") - a
+    /// focus regain while still in combo mode must not start populating
+    /// `state.drives` either.
+    #[test]
+    fn regaining_focus_in_combo_mode_never_refreshes_drives() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(focus_input(Some(false)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(focus_input(Some(true)), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.drives.is_empty(),
+            "combo mode must never populate AppState::drives, even across a \
+             focus regain"
+        );
     }
 }

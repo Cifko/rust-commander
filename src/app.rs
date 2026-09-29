@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::command::Command;
-use crate::fs::EntryKind;
+use crate::fs::{list_drives, EntryKind};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
@@ -347,6 +347,15 @@ pub struct AppState {
     /// error is guaranteed to have gone through the same "open now or queue"
     /// decision.
     pending_errors: VecDeque<String>,
+    /// F18's cached drive list, used by `ui/panel_view.rs`'s buttons mode
+    /// (F18.2) - unlike the combo box (F1.15), which still lists drives
+    /// lazily and caches them only for as long as its popup stays open
+    /// (DESIGN.md 5.4 "Drive list"), buttons mode has no popup to gate a
+    /// probe on, so `ui/mod.rs` refreshes this explicitly (`refresh_drives`)
+    /// at the few points F18.5 calls for, and `select_drive` refreshes it
+    /// again whenever a navigation actually fails. Empty from `new`/
+    /// `new_with_repaint` until the first refresh.
+    pub drives: Vec<PathBuf>,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -418,6 +427,7 @@ impl AppState {
             settings_window: None,
             settings_focus_request: false,
             pending_errors: VecDeque::new(),
+            drives: Vec::new(),
         }
     }
 
@@ -876,15 +886,17 @@ impl AppState {
         }
     }
 
-    /// Drive-combo selection on `side`'s panel (F1.15, `ui/panel_view.rs`'s
-    /// `PanelOutput::drive_selected`): activates that panel (like a row
-    /// click, Q3) and navigates it to `root` via `PanelState::change_dir`,
-    /// the same method regular directory navigation (`enter`/`go_up`)
-    /// already uses. A failed navigation (for example, a removable drive
-    /// that was ejected between listing the combo and picking it) shows
-    /// `Dialog::Error`, consistent with how `dispatch`'s `Enter`/`GoUp` and
-    /// `double_click_row` already report F1.11 errors. Ignored while a
-    /// dialog is open, like all other mouse input (`click_row`,
+    /// Drive-combo/buttons selection on `side`'s panel (F1.15/F18.3,
+    /// `ui/panel_view.rs`'s `PanelOutput::drive_selected`): activates that
+    /// panel (like a row click, Q3) and navigates it to `root` via
+    /// `PanelState::change_dir`, the same method regular directory
+    /// navigation (`enter`/`go_up`) already uses. A failed navigation (for
+    /// example, a removable drive that was ejected between listing the
+    /// combo/buttons and picking it) shows `Dialog::Error`, consistent with
+    /// how `dispatch`'s `Enter`/`GoUp` and `double_click_row` already report
+    /// F1.11 errors, and refreshes `self.drives` (F18.5: "the list is read
+    /// again") so a stale, now-gone drive stops being offered. Ignored while
+    /// a dialog is open, like all other mouse input (`click_row`,
     /// `ctrl_click_row`, `double_click_row`).
     pub fn select_drive(&mut self, side: Side, root: PathBuf) {
         if self.dialog.is_some() {
@@ -895,10 +907,22 @@ impl AppState {
         self.active = side;
         let panel = self.panel_mut(side);
         if let Err(e) = panel.change_dir(root) {
+            self.refresh_drives();
             self.dialog = Some(Dialog::Error {
                 message: e.to_string(),
             });
         }
+    }
+
+    /// F18.5: re-probes the drive list (`crate::fs::list_drives`, the same
+    /// probe the F1.15 combo box already runs lazily) into `self.drives`,
+    /// used by buttons mode (F18.2). `ui/mod.rs` calls this at the points
+    /// F18.5 lists (startup/mode-switch and window-focus-regained, DESIGN.md
+    /// 5.4 "Drive list"); `select_drive` above also calls it whenever a
+    /// drive navigation fails, so a removed drive's button disappears by the
+    /// next frame instead of staying clickable and failing again.
+    pub fn refresh_drives(&mut self) {
+        self.drives = list_drives();
     }
 
     /// OK / Yes on the current dialog. A no-op if none is open. For
