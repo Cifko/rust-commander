@@ -2166,7 +2166,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - The T29 tests still pass. Adapt the ones that used `last_theme` or `apply_frame_theme`'s repaint.
   - Manual check: record the screen at 60 fps (for example with the Xbox Game Bar) while switching `Light`/`Dark` with Settings OK, changing the theme combo (live preview), editing a colour, pressing Cancel after a preview, and switching the Windows mode with `System` active. Step through the recording frame by frame: no frame mixes colours.
   - Deps: T30.
-- [ ] T33 (F11): Ctrl navigation keys: Ctrl+PageUp (parent), Ctrl+PageDown (open the cursor's directory) and Ctrl+\ (drive root). Scope extended by the user's decision on Q53.
+- [x] T33 (F11): Ctrl navigation keys: Ctrl+PageUp (parent), Ctrl+PageDown (open the cursor's directory) and Ctrl+\ (drive root). Scope extended by the user's decision on Q53.
   - `command.rs` gets `Command::GoRoot`. `panel.rs` gets `go_root` (F11.6, 5.3). `AppState::dispatch` runs `GoRoot` on the active panel and shows the F1.11 error on failure (5.4 "Ctrl navigation keys").
   - `map_key`'s Ctrl-only branch maps PageUp -> `GoUp`, PageDown -> `Enter` and Backslash -> `GoRoot`, next to the existing Comma -> `OpenSettings`. The Shift-only and plain branches do not change.
   - `map_key` unit tests (`src/ui/keys.rs`):
