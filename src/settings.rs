@@ -43,6 +43,47 @@ pub struct QuickSearchSettings {
     pub mode: MatchMode,
 }
 
+/// The `[general]` section of the settings file (F17.6). `#[serde(default)]`
+/// on the struct means a file missing this section entirely loads with
+/// `confirm_exit` at its default; the `Default` impl below (rather than a
+/// derived one, which would give `false`) is what makes that default `true`
+/// (F17.6: "The setting is `general.confirm_exit` (default `true`)").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralSettings {
+    pub confirm_exit: bool,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self { confirm_exit: true }
+    }
+}
+
+/// F18.1's drive-selector mode: the F1.15 combo box (`Combo`, the default) or
+/// one button per drive (`Buttons`). Serialized as lowercase strings
+/// (`"combo"`/`"buttons"`, F18.7), the same `#[serde(rename_all =
+/// "lowercase")]` pattern [`MatchMode`] uses. Any other string (e.g.
+/// `"tiles"`) fails to deserialize, which - like an invalid `MatchMode` -
+/// makes the whole settings file invalid (F18.7, F6.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveSelector {
+    #[default]
+    Combo,
+    Buttons,
+}
+
+/// The `[panels]` section of the settings file (F18.7). `#[serde(default)]`
+/// means a file missing this section, or missing `drive_selector` within it,
+/// loads with `drive_selector` at its default (`Combo`, F18.7: "A file
+/// without it loads as `\"combo\"`").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSettings {
+    pub drive_selector: DriveSelector,
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -51,12 +92,15 @@ pub struct QuickSearchSettings {
 /// no extra attribute is needed for that half of F6.6.
 ///
 /// `theme` (F9, `ThemeSettings`) holds the `[theme]` section: the active
-/// theme's name (F9.8) and the user's custom themes.
+/// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
+/// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub quick_search: QuickSearchSettings,
     pub theme: ThemeSettings,
+    pub general: GeneralSettings,
+    pub panels: PanelSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).
@@ -537,6 +581,26 @@ mod tests {
     #[test]
     fn default_settings_has_prefix_mode() {
         assert_eq!(Settings::default().quick_search.mode, MatchMode::Prefix);
+    }
+
+    /// F17.6: the default settings ask for a close confirmation.
+    #[test]
+    fn default_settings_has_confirm_exit_true() {
+        assert!(Settings::default().general.confirm_exit);
+        assert!(GeneralSettings::default().confirm_exit);
+    }
+
+    /// F18.7: the default settings use the combo box.
+    #[test]
+    fn default_settings_has_combo_drive_selector() {
+        assert_eq!(
+            Settings::default().panels.drive_selector,
+            DriveSelector::Combo
+        );
+        assert_eq!(
+            PanelSettings::default().drive_selector,
+            DriveSelector::Combo
+        );
     }
 
     #[test]

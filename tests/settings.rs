@@ -9,9 +9,9 @@ use std::sync::Mutex;
 
 use commander::settings::{
     default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
-    read_location_file, same_folder, save_to, sync_location_file, to_toml_string, LoadOutcome,
-    LocationOutcome, MatchMode, QuickSearchSettings, Settings, SettingsLocation,
-    LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
+    read_location_file, same_folder, save_to, sync_location_file, to_toml_string, DriveSelector,
+    GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings, QuickSearchSettings,
+    Settings, SettingsLocation, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -883,4 +883,115 @@ fn sync_location_file_removes_the_file_for_the_default_location() {
 
     sync_location_file(&loc).expect("sync_location_file is a no-op when already default");
     assert_eq!(read_location_file(a.path()), LocationOutcome::Default);
+}
+
+// ---- T37 (F17, F18): GeneralSettings/PanelSettings/DriveSelector ---------
+
+/// F17.6/F18.7: the defaults are `confirm_exit == true` and
+/// `drive_selector == Combo`, both directly and through `Settings::default`.
+#[test]
+fn general_and_panel_settings_defaults() {
+    assert!(GeneralSettings::default().confirm_exit);
+    assert_eq!(
+        PanelSettings::default().drive_selector,
+        DriveSelector::Combo
+    );
+
+    let settings = Settings::default();
+    assert!(settings.general.confirm_exit);
+    assert_eq!(settings.panels.drive_selector, DriveSelector::Combo);
+}
+
+/// A full round trip (save then load) through `general`/`panels` gives an
+/// equal `Settings` back, for every combination of the two new fields.
+#[test]
+fn round_trip_save_then_load_covers_general_and_panels() {
+    for confirm_exit in [true, false] {
+        for drive_selector in [DriveSelector::Combo, DriveSelector::Buttons] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("settings.toml");
+            let settings = Settings {
+                general: GeneralSettings { confirm_exit },
+                panels: PanelSettings { drive_selector },
+                ..Default::default()
+            };
+
+            save_to(&path, &settings).expect("save_to");
+
+            match load_from(&path) {
+                LoadOutcome::Loaded(loaded) => assert_eq!(
+                    loaded, settings,
+                    "confirm_exit={confirm_exit} drive_selector={drive_selector:?}"
+                ),
+                other => panic!(
+                    "expected Loaded, got {other:?} for confirm_exit={confirm_exit} \
+                     drive_selector={drive_selector:?}"
+                ),
+            }
+        }
+    }
+}
+
+/// A settings file missing both `[general]` and `[panels]` entirely (only an
+/// unrelated section present) loads with both at their defaults, not an
+/// error - the same `#[serde(default)]` pattern as every other section.
+#[test]
+fn file_missing_general_and_panels_tables_loads_defaults() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    fs::write(&path, "[quick_search]\nmode = \"regex\"\n").expect("write");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(settings) => {
+            assert!(settings.general.confirm_exit);
+            assert_eq!(settings.panels.drive_selector, DriveSelector::Combo);
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F18.7: `drive_selector = "tiles"` (an unknown enum value) makes the whole
+/// settings file invalid, the same as an unknown `quick_search.mode`.
+#[test]
+fn drive_selector_unknown_value_is_invalid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    fs::write(&path, "[panels]\ndrive_selector = \"tiles\"\n").expect("write");
+
+    match load_from(&path) {
+        LoadOutcome::Invalid { reason } => assert!(!reason.is_empty()),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+/// F18.7 (by way of F6.6's general "invalid value" convention):
+/// `confirm_exit = "yes"` (a string where a bool is expected) also makes the
+/// whole file invalid.
+#[test]
+fn confirm_exit_wrong_type_is_invalid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    fs::write(&path, "[general]\nconfirm_exit = \"yes\"\n").expect("write");
+
+    match load_from(&path) {
+        LoadOutcome::Invalid { reason } => assert!(!reason.is_empty()),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+/// The default settings, when saved, write both a `[general]` and a
+/// `[panels]` table (not just the pre-T37 `[quick_search]`/`[theme]`).
+#[test]
+fn default_settings_write_both_general_and_panels_tables() {
+    let text = to_toml_string(&Settings::default());
+    assert!(
+        text.contains("[general]"),
+        "expected a [general] table in:\n{text}"
+    );
+    assert!(
+        text.contains("[panels]"),
+        "expected a [panels] table in:\n{text}"
+    );
+    assert!(text.contains("confirm_exit = true"), "in:\n{text}");
+    assert!(text.contains("drive_selector = \"combo\""), "in:\n{text}");
 }

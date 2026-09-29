@@ -23,7 +23,7 @@ use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::settings::{
-    self, same_folder, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
+    self, same_folder, DriveSelector, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
 };
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel};
 
@@ -3368,6 +3368,73 @@ fn confirm_settings_saves_to_the_configured_location_on_success() {
     assert_eq!(state.settings.quick_search.mode, MatchMode::Substring);
     match settings::load_from(&loc.file()) {
         LoadOutcome::Loaded(saved) => assert_eq!(saved, state.settings),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+// ---- T37 (F17, F18): the On close checkbox / Drive selector radios ------
+
+/// F17.6: unticking the `General` tab's `On close` checkbox (default `true`,
+/// so this sets `confirm_exit` to `false`) and pressing OK persists it to the
+/// tempfile settings location.
+#[test]
+fn confirm_settings_after_unchecking_confirm_exit_persists_it() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        assert!(
+            draft.settings.general.confirm_exit,
+            "sanity: a fresh draft starts with confirm_exit true"
+        );
+        draft.settings.general.confirm_exit = false;
+    }
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert!(!state.settings.general.confirm_exit);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert!(!saved.general.confirm_exit),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F18.1: switching the `Panels` tab's `Drive selector` radios from the
+/// default `Drop-down list` (`Combo`) to `Buttons` and pressing OK persists
+/// it to the tempfile settings location.
+#[test]
+fn confirm_settings_after_selecting_buttons_drive_selector_persists_it() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        assert_eq!(
+            draft.settings.panels.drive_selector,
+            DriveSelector::Combo,
+            "sanity: a fresh draft starts with the combo box"
+        );
+        draft.settings.panels.drive_selector = DriveSelector::Buttons;
+    }
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert_eq!(state.settings.panels.drive_selector, DriveSelector::Buttons);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.panels.drive_selector, DriveSelector::Buttons)
+        }
         other => panic!("expected the settings file to load back, got {other:?}"),
     }
 }

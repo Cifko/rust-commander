@@ -8,10 +8,10 @@
 //! OK/Cancel are drawn outside it and so are identical on every tab (F14.1).
 //!
 //! T36 (F14) split what was one, always-visible column of sections into
-//! three tabs: `General` gets the `Settings file` section (F6.12, T31, plus
-//! the `On close` group T37 adds later); `Panels` gets the `Quick search`
-//! radio buttons (F8.12, T23, plus the `Drive selector` group T37 adds
-//! later); `Theme` gets the F9.3-F9.7 theme editor (T28-T30). `draft.tab`
+//! three tabs: `General` gets the `On close` group (F17.6, T37) above the
+//! `Settings file` section (F6.12, T31); `Panels` gets the `Drive selector`
+//! group (F18.1, T37) above the `Quick search` radio buttons (F8.12, T23);
+//! `Theme` gets the F9.3-F9.7 theme editor (T28-T30). `draft.tab`
 //! (`SettingsDraft::tab`, `app.rs`) is the only thing [`show_content`] reads
 //! to decide which one to draw - switching tabs is nothing more than
 //! changing that field, so edits made on any tab stay in the (still single)
@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::app::{AppState, SettingsDraft, SettingsTab};
-use crate::settings::{self, MatchMode, SettingsLocation};
+use crate::settings::{self, DriveSelector, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
 use crate::ui::palette::{Palette, ThemeSync};
@@ -246,9 +246,15 @@ fn show_content(
         .max_height(400.0)
         .show(ui, |ui| match draft.tab {
             SettingsTab::General => {
+                show_close_confirmation_section(ui, draft);
+                ui.add_space(8.0);
                 show_settings_file_section(ui, draft, settings_location, palette)
             }
-            SettingsTab::Panels => show_quick_search_section(ui, draft),
+            SettingsTab::Panels => {
+                show_drive_selector_section(ui, draft);
+                ui.add_space(8.0);
+                show_quick_search_section(ui, draft)
+            }
             SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
         });
 
@@ -294,10 +300,35 @@ fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     });
 }
 
+/// The `Panels` tab's `Drive selector` group (F18.1, F14.2): two radio
+/// buttons choosing `DriveSelector::Combo`/`Buttons`, bound directly to the
+/// draft the same way the `Quick search` radios below are - live, with no
+/// separate "apply" step (F6.3). F18.1 says this "takes effect on OK, with no
+/// live preview" - that is true of the *drive buttons themselves* (T38 draws
+/// those; nothing in this window renders a live drive-button preview to begin
+/// with), not of the draft: like every other Settings control, the radio here
+/// still writes straight into `draft.settings.panels.drive_selector` as soon
+/// as it's clicked, exactly as `AppState::confirm_settings`'s OK sequence
+/// expects to find it.
+fn show_drive_selector_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    ui.strong("Drive selector");
+    ui.horizontal(|ui| {
+        ui.radio_value(
+            &mut draft.settings.panels.drive_selector,
+            DriveSelector::Combo,
+            "Drop-down list",
+        );
+        ui.radio_value(
+            &mut draft.settings.panels.drive_selector,
+            DriveSelector::Buttons,
+            "Buttons",
+        );
+    });
+}
+
 /// The `Panels` tab's `Quick search` section (F8.12, F14.2): three radio
 /// buttons for the match mode, bound directly to the draft (live, no
 /// separate "apply" step needed - that's what a draft already is, F6.3).
-/// The `Drive selector` group F14.2 also puts on this tab is added by T37.
 fn show_quick_search_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     ui.strong("Quick search");
     ui.horizontal(|ui| {
@@ -430,6 +461,20 @@ fn show_theme_section(
     }
 }
 
+/// The `General` tab's `On close` group (F17.6, F14.2): a single checkbox,
+/// bound live to `draft.settings.general.confirm_exit`, the same way the
+/// `Drive selector`/`Quick search` radios bind to their own draft fields
+/// (F6.3: no separate "apply" step). T41's close-confirmation dialog is the
+/// only thing that reads `AppState::settings.general.confirm_exit`
+/// afterwards; this function only ever writes the draft copy.
+fn show_close_confirmation_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    ui.strong("On close");
+    ui.checkbox(
+        &mut draft.settings.general.confirm_exit,
+        "Ask for confirmation before closing when no operation is running",
+    );
+}
+
 /// The `General` tab's content (F14.2): F6.12's `Settings file` section - a
 /// `Folder:` text field bound live to
 /// `draft.folder_text`, and below it a read-only `File:` line that updates as
@@ -447,8 +492,8 @@ fn show_theme_section(
 /// app folder and so no settings location), the whole section collapses to a
 /// single disabled field showing the F6.9 explanation instead - there is no
 /// app folder for `Folder:`/`File:` to be relative to. F14.2's `On close`
-/// group (F17.6), which sits above this section on `General`, is added by
-/// T37.
+/// group (F17.6, [`show_close_confirmation_section`]) sits above this
+/// section on `General`.
 fn show_settings_file_section(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
