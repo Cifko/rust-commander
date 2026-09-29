@@ -2184,7 +2184,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - a Shift sweep is ended by each of the three keys (F11.3).
   - Manual checks, recorded in the task report: all three keys on a US layout and on a Slovak or Czech layout, where `\` is typed with AltGr. On those layouts, check which key (if any) gives Ctrl+\ (section 3 expects the key in the US `\` position) and that AltGr+`\` typed into the command line or a quick search is not taken as Ctrl+\. If no key gives Ctrl+\ on a layout, record it as a known limitation (the Q26 pattern); `cd \` still reaches the root.
   - Deps: T27.
-- [ ] T34 (F10): Settings state moves out of the modal dialog slot (egui-free part).
+- [x] T34 (F10): Settings state moves out of the modal dialog slot (egui-free part).
   - `AppState` gets `settings_window`, `settings_focus_request`, `pending_errors` and `show_error` (F10.6). `Dialog::Settings` is removed.
   - `Command::OpenSettings`, `confirm_settings`, `cancel_settings`, `current_theme` and `dispatch` follow 5.4 "Settings OK (F10, F14)". `confirm_dialog`/`cancel_dialog` open the next pending error when they leave no dialog open (5.4 "Errors from windows").
   - Until T35, `ui/mod.rs` shows `state.settings_window` as a non-modal `egui::Window` inside the main window (the F10.9 form), with the existing Settings content and its OK/Cancel buttons wired to `confirm_settings`/`cancel_settings`. Enter/Esc for Settings are not handled in this interim state. The Settings branch of `handle_keyboard`'s dialog path is removed.
