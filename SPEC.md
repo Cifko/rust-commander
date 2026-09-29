@@ -30,6 +30,15 @@ Rust re-implementation of Total Commander, but only with basic functionality.
 7. user should be able to (de)select files when holding shift and up/down arrow or page up/down same as the original app
 8. user should be able to press alt and type and the cursor/selection box should go to a file/directory which has the text, in the settings choose an option, if it's a regex search, if it's substring or prefix
 9. add themes, fully customizable in settings
+10. Settings should become a new window, not an inner window, it should not be a modal window, so user can still interact with the app while having the settings window open
+11. ctrl+page up should go to the parent directory
+12. use should be able to type "cd <path>" command to change the directory of the active panel
+13. switching the theme should change it at once, currently the app changes the colors one by one which is seen by the user and it looks unprofessional
+14. settings should have tabs, the settings should be group, e.g. theme is one of the tabs, I will leave the splitting up to you
+15. copying should be single line, the queue size should be single number in that line as well. Now it's add a line for each queued item with 30 items I don't see anything anymore
+16. when user clicks on the queue, there should be a new window (again non-modal) where the user can see the details of the queue
+17. when closing application with running task, always ask the user, when no running task ask the user and add a possibility not to ask again (only applies when no tasks is running)
+18. currently drive is combobox, user should be able to change it in the settings to have buttons instead of combobox. single button for each drive
 
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.

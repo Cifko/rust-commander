@@ -5,8 +5,8 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 ## 1. Summary
 
 We are building a small Windows desktop app in Rust. It is a dual-panel ("orthodox") file
-manager modelled on the observed behavior of Total Commander, limited to nine things (items 6-9
-were added in the second pass, see F6-F9):
+manager modelled on the observed behavior of Total Commander, limited to eighteen things (items
+6-9 were added in the second pass, see F6-F9, and items 10-18 in the third pass, see F10-F18):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -25,17 +25,34 @@ were added in the second pass, see F6-F9):
    managed in Settings. A third built-in entry, `System`, follows the Windows light/dark setting
    live and is the default. Picking `Light`, `Dark` or a user theme fixes the colours, and
    picking `System` again goes back to following Windows (user decisions on Q33 and Q39).
+10. Settings opens in its own OS window instead of a modal dialog. The main window stays fully
+    usable while Settings is open.
+11. Ctrl+PageUp goes to the parent directory. At the user's request (Q53), Ctrl+PageDown also
+    opens the directory under the cursor, and Ctrl+\ goes to the drive root.
+12. A one-line command line under the panels, where `cd <path>` changes the active panel's
+    directory.
+13. A theme change appears in one step: no painted frame mixes old and new colours.
+14. The Settings window groups its settings on tabs: `General`, `Panels` and `Theme`.
+15. The operations strip is always one line, and the number of queued jobs is shown there as a
+    single number.
+16. Clicking that number opens a separate, non-modal `Queue` window with the details of the
+    running and queued operations.
+17. Closing the app asks for confirmation. It always asks while an operation is running or
+    queued. Otherwise it asks with a "Don't ask again" option.
+18. A setting chooses between the drive combo box and one button per drive.
 
 It works on local drives only.
 
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
 - Menu bar (**changed by F6:** except the single `Settings` entry that F6 adds; there are
-  no other menus and no Alt-letter menu mnemonics, see Q20), button bar, drive button bar,
-  free-space display, command line, tabs, quick view, file viewer/editor, opening files with their
-  associated application, rename-in-place, search (meaning the find-files dialog; the in-panel
-  quick search is F8), file-type filter ("Only files of this type"), NTFS-permission copy,
-  verify-after-copy, "F2 Queue", "Tree" and "Options >>" buttons from the copy/move dialog.
+  no other menus and no Alt-letter menu mnemonics, see Q20), button bar, drive button bar
+  (**changed by F18:** available as a setting), free-space display, command line (**changed by
+  F12:** except a minimal command line that only understands `cd`), tabs, quick view, file
+  viewer/editor, opening files with their associated application, rename-in-place, search
+  (meaning the find-files dialog; the in-panel quick search is F8), file-type filter ("Only files
+  of this type"), NTFS-permission copy, verify-after-copy, "F2 Queue", "Tree" and "Options >>"
+  buttons from the copy/move dialog.
 - Attributes column (SPEC says no attributes).
 - Calculating directory sizes when a directory is marked (observed in the reference, see
   Open question Q9).
@@ -43,7 +60,7 @@ It works on local drives only.
 - ~~Configuration file or persisted settings.~~ **Design change (F6):** SPEC item 6 now asks for
   settings, and items 8 and 9 say their choices live there, so a settings file is added (F6.5).
   Only the settings listed in F6-F9 are stored. Panel paths, window size and anything else are
-  still not persisted (Q17 stands).
+  still not persisted (Q17 stands). *(F17 and F18 add two more settings, see F17.6 and F18.1.)*
 - Branding: the "Total Commander" name, its icons, and the "NOT REGISTERED" title must not be
   copied. The window title is our own (`Commander`).
 
@@ -58,6 +75,22 @@ It works on local drives only.
 - Case-sensitive quick search, wildcard (`*`/`?`) quick search, and quick search across both
   panels (Q27, Q32).
 - Reading or writing the reference app's own configuration files or formats.
+
+**Non-goals added with F10-F18:**
+- Command-line commands other than `cd`: no running programs, no command history, no tab
+  completion, no environment variables (`%USERPROFILE%`) and no `~` (Q47, Q48).
+- Remembering the position or size of the Settings and Queue windows, or the last Settings tab,
+  between runs (Q42, Q46).
+- Keeping the Settings and Queue windows always on top (Q42).
+- Reordering, pausing or prioritising queued jobs, running jobs in parallel, a history of
+  finished jobs beyond the latest summary, and a menu entry for the Queue window (Q11 stands,
+  Q50).
+- The reference drive bar's extras: free space, volume label, and the `\` and `..` buttons next
+  to the drive buttons (Q52).
+- Ctrl navigation keys other than Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ (Q53).
+- A confirmation on Windows log-off or shutdown. F17 covers the window's close button, Alt+F4
+  and Close from the taskbar (Q51).
+- Theming the native title bars. Windows draws them (Q45).
 
 ## 2. Reference analysis
 
@@ -98,7 +131,8 @@ Observed:
   directories add 0 to the byte total (f3: `[reference]` is marked but the status shows `0 k`).
   The `, x / y dir(s)` part is left out when the folder has no subdirectories (f2/f4/f5).
 - A drive bar (`c d e f g h`) and free-space text sit above each panel. These are out of scope
-  except that you must be able to reach other local drives (see Q7).
+  except that you must be able to reach other local drives (see Q7). *(F18 adds optional drive
+  buttons, see 2.17.)*
 
 Not observed / under-documented: the keys used for marking, how you enter a directory, where
 the cursor lands after going up, PageUp/PageDown/Home/End, and mouse behavior. See Q2 and Q3.
@@ -226,6 +260,119 @@ Not observed: the wording for several items or for directories, a permanent-dele
   `Dark` or a custom theme fixes the colours, so OS changes no longer affect them (F9.2, F9.11,
   F9.13). The OS preference comes from what egui already reports (section 3).
 
+### 2.11 Settings window and tabs (F10, F14). Source: SPEC.md only
+
+- SPEC item 10: "Settings should become a new window, not an inner window, it should not be a
+  modal window, so user can still interact with the app while having the settings window open".
+  SPEC item 14: "settings should have tabs, the settings should be group, e.g. theme is one of
+  the tabs, I will leave the splitting up to you".
+- **No artifact** shows the reference's configuration dialog. (In the reference it is a modal
+  dialog with a tree of pages. SPEC explicitly asks for a different, non-modal model, so nothing
+  of the reference's layout is copied.)
+- Inputs and outputs are unchanged from F6: the same draft, OK/Cancel and file behaviour. What
+  changes is *where* it is shown (its own OS window), that the main window keeps working
+  meanwhile, and that the controls are grouped on tabs.
+- The tab breakdown is our own choice, confirmed by the user (Q46): `General` (settings file,
+  exit confirmation), `Panels` (drive selector, quick search) and `Theme`.
+- "Not an inner window" rules out an `egui::Window` floating inside the main window. The
+  technical route (native egui viewports, as ordinary top-level windows) is in section 3 and
+  Q42.
+- New edge cases that the modal design did not have: opening Settings again while it is open,
+  closing it with the window's own close button, errors that need a dialog after the window has
+  closed while the main window is busy with another dialog, and the app closing while Settings
+  is open. These are covered by F10.3-F10.8, as decided with the user (Q42-Q44).
+
+### 2.12 Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ (F11). Source: SPEC.md, plus the user's answer to Q53
+
+- SPEC item 11: "ctrl+page up should go to the parent directory". This matches the existing
+  Backspace/`[..]` behaviour (F1.10), so F11 reuses it, including where the cursor lands.
+- Not documented, and decided as for Backspace: nothing happens at a drive root.
+- Ctrl+PageDown and Ctrl+\ are not in SPEC. The user asked for them when answering Q53:
+  Ctrl+PageDown does what Enter does on the cursor row (F1.10), and Ctrl+\ goes to the active
+  panel's drive root, the same as `cd \` (F12.6). Both are conventional for this type of
+  software. No artifact shows the reference's behaviour for either key.
+
+### 2.13 `cd` command (F12). Source: SPEC.md only
+
+- SPEC item 12: "use should be able to type "cd <path>" command to change the directory of the
+  active panel".
+- The reference app has a command line under the panels, but **f1-screenshot.png does not show
+  one** (it is hidden in the captured configuration). So there is no artifact for its look,
+  focus rules or `cd` semantics.
+- Our design: a one-line command line under the panels. As is conventional for this type of
+  software, plain typing goes into it while Alt+typing stays the quick search (F8). The `cd`
+  rules follow cmd.exe, except that there is no per-drive current directory. All of this is our
+  own design, confirmed by the user (Q47, Q48).
+- The first-pass non-goals listed "command line". F12 adds a minimal one (section 1).
+
+### 2.14 Atomic theme switching (F13). Source: SPEC.md, plus our own T29 code and egui 0.36.2's documented behaviour
+
+- SPEC item 13: "switching the theme should change it at once, currently the app changes the
+  colors one by one which is seen by the user and it looks unprofessional".
+- This is a defect in our own implementation, not a reference behaviour. The diagnosis below
+  comes from reading our code (`ui/mod.rs`, T29) and the pinned egui 0.36.2 API docs and source
+  for our dependency. It does not come from the reference binary.
+  - `egui::Context::run_ui` creates the pass's root `Ui` from the current global style, and only
+    then calls `eframe::App::ui`. A style change made inside `App::ui` (T29's
+    `palette::apply_theme` in `apply_frame_theme`) only affects `Ui`s built later. In practice
+    that is the next pass.
+  - So on the frame of a change, everything painted from the `Palette` built this frame already
+    has the new colours: list background, stripes, cursor row, marked and cursor text, path
+    headers, error text. Everything egui paints from the style still has the old colours: panel
+    and window fill, buttons, text fields, labels, separators, scrollbars. T29 then requests a
+    repaint, so the next frame is fully new. The user sees one frame with mixed colours.
+  - For a live-preview change in Settings, the change happens while the dialog is being built,
+    after the `Palette` was made. That frame shows only the edited widget changed. The next frame
+    shows the `Palette` parts changed. The frame after that is fully new. That is up to two mixed
+    frames, which matches "one by one".
+- The fix uses egui 0.36.2's `Context::request_discard(reason)`. It throws away the visual output
+  of the current pass and runs the pass again at once, before anything is painted, up to
+  `Options::max_passes` (default 2). Input events are handed only to the first pass, so commands
+  never run twice. The design is in 5.4 "Theme sync (F13)".
+- "Atomic" is defined in F13.1 as "no painted frame mixes old and new colours". The user
+  accepted this definition, and that the native title bars are not themed (Q45).
+
+### 2.15 One-line operations strip and Queue window (F15, F16). Source: SPEC.md only
+
+- SPEC item 15: "copying should be single line, the queue size should be single number in that
+  line as well. Now it's add a line for each queued item with 30 items I don't see anything
+  anymore". This describes our own T15 strip (F3.6 lists each queued job as
+  `Queued: Copy N item(s)`, and F3.10's error list expands inside the strip).
+- SPEC item 16: "when user clicks on the queue, there should be a new window (again non-modal)
+  where the user can see the details of the queue".
+- The reference's background-transfer queue window is **not captured**, and the copy dialog's
+  "F2 Queue" button is out of scope (2.3). So the strip layout, what the number counts, the
+  content of the Queue window and its actions are our own design, confirmed by the user (Q49,
+  Q50).
+- The Queue window uses the same native-window mechanism as Settings (F10, section 3).
+
+### 2.16 Close confirmation (F17). Source: SPEC.md only
+
+- SPEC item 17: "when closing application with running task, always ask the user, when no running
+  task ask the user and add a possibility not to ask again (only applies when no tasks is
+  running)".
+- No artifact. The wording, whether queued or conflict-paused jobs count as "running", which
+  button Enter picks, where "don't ask again" is stored, and how the user can turn the question
+  back on are our own design, decided with the user (Q51). Queued and conflict-paused jobs count
+  as running, and while an operation is in progress Enter picks No. The preference is stored as
+  a normal setting (F17.6), so the user can undo it in Settings.
+- Closing with a running job cancels it the normal way (F3.9). `JobQueue`'s existing `Drop`
+  already cancels every job and waits for the worker, so a partly written file is removed.
+
+### 2.17 Drive buttons (F18). Source: SPEC.md, and the drive bar in f1-screenshot.png
+
+- SPEC item 18: "currently drive is combobox, user should be able to change it in the settings to
+  have buttons instead of combobox. single button for each drive".
+- Observed in f1: above each panel the reference shows a row of small drive buttons (an icon plus
+  a lowercase letter: `c d e f g h`). The current drive (`d`) is drawn pressed/highlighted. The
+  row continues with `\` and `..` buttons, the volume label `[Data]` and the free space.
+- We keep the idea (one button per drive in each panel, current drive highlighted), but not the
+  look (icons, lowercase) and not the extras (`\`, `..`, label, free space). Labels are `C:`,
+  `D:` (Q52).
+- Not observed: what happens with many drives in a narrow panel, and when the list is refreshed
+  (for example after plugging in a USB drive). Both are our own design, confirmed by the user
+  (F18.4, F18.5, Q52).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -262,6 +409,41 @@ egui-winit fills it from winit when the window is created and updates it on
 unknown, and F9.2 then uses `Light`. The value is only filled once a frame starts, so it reads
 `None` inside the `eframe::run_native` creation closure. It is therefore read every frame in
 `ui/mod.rs` (5.2 "Colours (F9)"), never in `main.rs`. No Windows-API or registry crate is added.
+
+**F10-F18 add no new crates.** Everything they need is in the pinned eframe/egui 0.36.2:
+- **Separate native windows (F10, F16): egui immediate viewports.**
+  `egui::Context::show_viewport_immediate(ViewportId, ViewportBuilder, |ui, class| ..)` opens a
+  real OS window with its own title bar. eframe's native integration sets
+  `Context::embed_viewports() == false` and supports multiple viewports on both its wgpu backend
+  (our default feature set) and glow.
+  - The callback runs synchronously on the UI thread, inside the main window's frame, with
+    ordinary `&mut` access to `AppState`. So no `Arc<Mutex<..>>` is needed.
+  - Inside the callback, `ctx.input(..)` is that window's own input. Keyboard separation between
+    windows (F10.2) therefore comes for free.
+  - egui's style lives in the shared `Context`, so every window uses the same theme (F10.5).
+  - The cost is that the main window and a child window repaint together. That is fine for this
+    app.
+  - The windows are ordinary top-level windows: no `WindowLevel::AlwaysOnTop` (Q42).
+  - The alternative, `show_viewport_deferred`, needs `Send + Sync + 'static` callbacks and
+    `Arc<Mutex<AppState>>`. `AppState` holds the `JobQueue` channels and the trasher factory,
+    which are not `Sync`, so it is not used.
+  - When no multi-window backend is present, egui falls back to an embedded, non-modal
+    `egui::Window` (`ViewportClass::EmbeddedWindow`). A headless `egui::Context::default()` in
+    tests is such a case (its `embed_viewports()` is `true`). Tests therefore exercise the same
+    content in its embedded form, and the real separate window is a manual check (Q42).
+  - `ViewportCommand::Focus` brings an existing window to the front (F10.3, F16.1).
+- **Atomic theme switching (F13):** `Context::request_discard(reason)`, `Context::will_discard()`
+  and `Context::current_pass_index()`, all in 0.36.2 (see 2.14 and 5.4).
+- **Close confirmation (F17):** `ctx.input(|i| i.viewport().close_requested())` plus
+  `ViewportCommand::CancelClose`, which eframe checks for the root viewport, and
+  `ViewportCommand::Close` to close after the user confirms.
+- **Tabs (F14):** a row of `selectable_value` buttons. egui has no tab widget, and no tab crate is
+  needed for three tabs.
+- **Ctrl+\ (F11.6):** egui 0.36.2 has `Key::Backslash`. egui-winit 0.36.2 reports a key press as
+  its logical key, falling back to the physical key when the logical key has no egui `Key`
+  (`logical_key.or(physical_key)`). So on a layout where the key in the US `\` position types
+  another letter, Ctrl+that key is still expected to arrive as `Key::Backslash`. T33 checks this
+  by hand.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -308,7 +490,7 @@ Acceptance criteria:
   cleared). Enter on `[..]`, or Backspace anywhere, goes to the parent, and the cursor lands on the
   directory you just left (e.g. going up from `D:\x\sub` puts the cursor on `[sub]` in `D:\x`).
   Enter on a file does nothing. Mouse double-click acts like Enter. A single click moves the cursor
-  and activates that panel.
+  and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
@@ -324,7 +506,8 @@ Acceptance criteria:
   marked, 2 dirs -> `0 k / 4 k in 0 / 2 file(s), 0 / 2 dir(s)`. Files 141,117 / 140,568 / 93,413 B
   with the 140,568 one marked and no dirs -> `137 k / 366 k in 1 / 3 file(s)`.
 - F1.15 A drive selector (a combo box in the path header) lists the existing local drive roots
-  (`C:\`, `D:\`, …). Choosing one moves that panel to the drive root.
+  (`C:\`, `D:\`, …). Choosing one moves that panel to the drive root. *(F18: a setting can show
+  one button per drive instead.)*
 - F1.16 After any file operation finishes, both panels re-read their directories. The cursor stays
   on the same name if it still exists, otherwise on the same index clamped to the list length.
   Marks on items that were processed successfully are cleared, and marks on names that no longer
@@ -375,20 +558,25 @@ Acceptance criteria:
   source file name, `files done / files total`, bytes done / total as a progress bar with a
   percentage, and a Cancel button. Queued jobs are listed as `Queued: Copy N item(s)`. The strip
   updates at least 10 times per second while bytes are moving, and is hidden when no jobs exist.
+  *(Changed by F15: the strip is always one line, queued jobs are counted as `Queue: N` instead
+  of being listed, and the list moves to the Queue window, F16.)*
 - F3.7 Directories are copied recursively and keep their structure. Empty directories are created
   too. File contents are identical byte for byte. The destination file's modification time equals
   the source's, and the read-only attribute is kept.
 - F3.8 Conflict: when a destination **file** already exists, the job pauses and the operations
   strip shows `"<dest path>" already exists` with the buttons Overwrite, Skip, Overwrite all, Skip
   all and Cancel job. The UI stays usable while this is waiting. When a destination directory
-  already exists, the contents are merged into it (no prompt).
+  already exists, the contents are merged into it (no prompt). *(F15.2: the prompt fits on the
+  strip's one line. F16.2: it is also shown in the Queue window.)*
 - F3.9 Cancel (during the copy or at a conflict prompt) stops the job before the next chunk
   (at most 1 MiB later). The partly written destination file is removed. Files already completed
   are kept.
 - F3.10 Per-file errors (for example, a source file that can't be read) do not stop the job. They
   are collected, and when the job ends the strip shows `Copy finished with N error(s)` and an
   expandable list of `path: error`, which stays until dismissed. A clean finish is shown briefly as
-  `Copy finished` and then removed from the strip after about 3 s.
+  `Copy finished` and then removed from the strip after about 3 s. *(Changed by F15.2/F16.5: the
+  error list is no longer expanded inside the strip. The strip's `Details` button opens the Queue
+  window, which lists the errors.)*
 - F3.11 When a job ends (success, error or cancel), both panels refresh (F1.16).
 - F3.12 Jobs run one at a time in FIFO order *(assumed, Q11)*.
 
@@ -437,6 +625,11 @@ The general settings infrastructure: a way to open Settings, a modal dialog that
 copy, and a settings file whose folder is itself a setting. Today the dialog holds F8's match
 mode, F9's themes and the settings folder. Later features add their own sections.
 
+**Changed by F10:** Settings is no longer a modal dialog. It is a separate, non-modal OS window
+(F10) with tabs (F14). Wherever F6 and F9 say "the Settings dialog" or "the dialog", read "the
+Settings window". Everything else in F6 (draft, OK/Cancel, storage, moving the file) is
+unchanged unless a criterion below says otherwise.
+
 Terms used below:
 - **App folder:** `%APPDATA%\Commander`.
 - **Settings folder:** the folder that holds `settings.toml`. By default it is the app folder,
@@ -449,7 +642,8 @@ Acceptance criteria:
   `Settings`. Clicking it opens the modal Settings dialog. With no dialog open, **Ctrl+,**
   (Ctrl+Comma) does the same *(assumed, Q20)*. While another dialog is open, neither opens
   Settings. The menu bar never takes keyboard focus away from the panels: Tab still switches
-  panels (F1.9).
+  panels (F1.9). *(Changed by F10: it opens the Settings window, F10.1. If that window is already
+  open, it is brought to the front, F10.3.)*
 - F6.2 The dialog is titled `Settings` and has, in order:
   - a `Quick search` section (F8.12);
   - a `Theme` section (F9.3-F9.7);
@@ -457,16 +651,19 @@ Acceptance criteria:
   - an error line (hidden when empty);
   - OK and Cancel buttons.
   When the dialog is taller than the window, its content scrolls and the OK/Cancel buttons stay
-  visible.
+  visible. *(Replaced by F14.1/F14.2: the sections are grouped on tabs.)*
 - F6.3 The dialog edits a **draft** copy of the current settings. OK makes the draft the current
   settings, closes the dialog and saves the file (F6.5, or F6.15 when the folder changed). Cancel
   or Esc drops the draft. After Cancel, the current settings and the on-screen colours are exactly
   as they were before the dialog opened, including after a live theme preview (F9.3). Nothing on
   disk changes either (settings file, settings folder, location file), even if the folder field
-  was edited.
+  was edited. *(F10.4: closing the Settings window with its own close button is the same as
+  Cancel.)*
 - F6.4 Enter = OK and Esc = Cancel, as for every dialog (section 5 "Keyboard"). One exception:
   while a popup inside the Settings dialog is open (a colour picker or the theme combo list),
-  Enter and Esc go to egui, so Esc only closes that popup and the dialog stays open.
+  Enter and Esc go to egui, so Esc only closes that popup and the dialog stays open. *(F10: this
+  applies to Enter and Esc pressed in the Settings window. Keys pressed in the main window never
+  reach Settings.)*
 - F6.5 Storage: the settings file is `<settings folder>\settings.toml`. By default that is
   `%APPDATA%\Commander\settings.toml`. The folder is created on the first save. The format is
   TOML (schema in section 5.1). A save writes `settings.toml.tmp` in the same directory and then
@@ -497,7 +694,7 @@ Acceptance criteria:
 - F6.7 Save failure (for example, access denied): the new settings still apply for this session,
   the dialog closes, and an Error dialog says `Settings could not be saved: <reason>`. This
   applies when the settings folder is unchanged. A failure while *changing* the folder keeps the
-  dialog open instead (F6.15).
+  dialog open instead (F6.15). *(F10.6: the Error dialog appears in the main window.)*
 - F6.8 Round trip: saving any `Settings` value and loading it back gives an equal value.
 - F6.9 If `APPDATA` is not set, there is no app folder and so no settings location:
   - no location file is read and nothing is loaded (defaults are used silently);
@@ -508,9 +705,11 @@ Acceptance criteria:
   tests never read or write the user's real settings file or location file.
 - F6.10 Defaults: quick-search mode `Prefix` (F8.12); `theme.active = "System"`, so the built-in
   theme that matches the OS is shown and follows it live (F9.2); no custom themes; the settings
-  folder is the app folder.
+  folder is the app folder. *(F17.6 and F18.1 add `general.confirm_exit = true` and
+  `panels.drive_selector = "combo"`.)*
 - F6.11 While the dialog is open, jobs keep running and the operations strip keeps updating
-  (F3.5). The panels get no keyboard input (the existing dialog rule).
+  (F3.5). ~~The panels get no keyboard input (the existing dialog rule).~~ *(Changed by F10.2:
+  while the Settings window is open, the main window gets keyboard and mouse input as usual.)*
 - F6.12 The `Settings file` section has:
   - a text field labelled `Folder:`, prefilled with the current settings folder as an absolute
     path (for example `C:\Users\me\AppData\Roaming\Commander`);
@@ -631,7 +830,8 @@ Acceptance criteria:
   nothing and keeps its normal meaning (Alt+F4 still closes the window). Alt+Space is a
   deliberate exception (Q26): even though Space produces a character, it also starts nothing, so
   it still opens the window's system menu instead of the quick search. Pressing and releasing Alt
-  alone does nothing visible.
+  alone does nothing visible. *(F17: Alt+F4 now closes the window only after the F17
+  confirmation. F12.3: no quick search starts while the command line has focus.)*
 - F8.2 While the search is open, every typed character is added to the end of the query and the
   search runs again. This applies with or without Alt held, and includes space and characters
   typed with AltGr (Q25, Q26). Typed characters are never handled as commands while the search is
@@ -680,7 +880,7 @@ Acceptance criteria:
 - F8.12 The match mode is the setting `quick_search.mode` (F6), chosen in the Settings dialog's
   `Quick search` section with the radio buttons `Prefix`, `Substring` and `Regular expression`.
   The default is Prefix. A changed mode applies from the next search. Opening Settings closes any
-  open search (F8.11).
+  open search (F8.11). *(F14.2: the section is on the `Panels` tab.)*
 - F8.13 The search only moves the active panel's cursor. It never changes marks, never touches the
   file system, and never moves the inactive panel's cursor.
 - F8.14 If a finished job refreshes the panels (F3.11) while the search is open, the search stays
@@ -731,7 +931,8 @@ Acceptance criteria:
   (F9.13). **Live preview:** while the Settings dialog is open, the whole window (panels, strip
   and the dialog itself) is drawn with the selected theme's colours as they are being edited.
   With `System` selected, that is the OS-matching built-in (F9.2). Cancel/Esc restores the
-  previous theme (F6.3).
+  previous theme (F6.3). *(F10.5: the preview applies to every open window: the main window, the
+  Settings window and the Queue window. F13: every preview change appears in one step.)*
 - F9.4 `New` duplicates the selected theme into a new custom theme called `<name> copy`. For
   `System`, the theme duplicated is the built-in that `System` currently shows (F9.2), and
   `<name>` is that built-in's name. If that name is taken (case-insensitive), it is
@@ -787,6 +988,329 @@ Acceptance criteria:
     same now, but a later OS switch to light mode changes nothing;
   - then selecting `System` and pressing OK: the file has `active = "System"` again, and the app
     follows the OS again.
+
+### F10 - Settings in its own, non-modal window
+Settings (F6) moves out of the main window into a separate native OS window. The draft,
+OK/Cancel and storage rules of F6 are unchanged. The window mechanism is egui's immediate
+viewports, as an ordinary top-level window (section 3, Q42).
+
+Acceptance criteria:
+- F10.1 The `Settings` menu entry and Ctrl+, (F6.1) open Settings in a separate native OS window
+  titled `Settings`. It has its own title bar and can be moved (also outside the main window),
+  resized and closed on its own. It opens at about 560×640 logical pixels, with a minimum size of
+  about 420×360. Its content is the tabs of F14. It is an ordinary top-level window: it is not
+  kept on top, so it can end up behind the main window, and on Windows it gets its own taskbar
+  button (Q42). Its position and size are not remembered between runs.
+- F10.2 The Settings window is not modal. While it is open, the main window works exactly as it
+  does when Settings is closed: all keyboard commands (navigation, Tab, marking, F5-F8, quick
+  search, Ctrl+PageUp, Ctrl+PageDown, Ctrl+\, the command line), mouse actions, drive selection,
+  the operations strip and modal dialogs. Keyboard input goes to whichever window has OS focus.
+  Keys pressed in the Settings window never reach the panels, and keys pressed in the main
+  window never reach Settings.
+- F10.3 There is at most one Settings window. Opening Settings again while it is open (menu entry
+  or Ctrl+,) brings the existing window to the front and gives it focus. Its draft (unsaved
+  edits and the selected tab) is kept.
+- F10.4 The window closes on OK when F6.3/F6.15 succeed, on Cancel, on Esc or Enter (F6.4)
+  pressed in the Settings window, and on the window's own close button. The close button acts
+  exactly as Cancel: the draft is dropped, the theme is restored and nothing is written.
+- F10.5 While the window is open, the live theme preview (F9.3) applies to every open window:
+  the main window, the Settings window and the Queue window (F16).
+- F10.6 Errors that F6 shows in an Error dialog after the Settings window has closed (F6.7,
+  F6.9's OK error, F6.15 step 6) appear as an Error dialog in the main window. If another dialog
+  is already open there, the error waits and appears as soon as that dialog closes. Several
+  waiting errors appear one after another, in the order they happened.
+- F10.7 A modal dialog in the main window (for example Create directory) does not block the
+  Settings window, and the Settings window does not block the dialog. As before, Settings cannot
+  be opened while a modal dialog is open in the main window (F6.1).
+- F10.8 When the app closes (F17), the Settings window closes with it and its draft is dropped
+  without saving.
+- F10.9 If a second native window cannot be created (egui's embedded-viewport fallback, which is
+  also the form headless tests use), the same content appears as a non-modal floating window
+  inside the main window. All other F10 rules still hold.
+
+### F11 - Ctrl navigation keys: parent, open, drive root
+SPEC item 11 asks for Ctrl+PageUp. Ctrl+PageDown and Ctrl+\ were added at the user's request
+(Q53).
+
+Acceptance criteria:
+- F11.1 In the active panel, Ctrl+PageUp does exactly what Backspace does (F1.10). It goes to the
+  parent directory, the cursor lands on the directory just left, and the marks are cleared.
+  Example: in `D:\x\sub`, Ctrl+PageUp shows `D:\x` with the cursor on `[sub]`.
+- F11.2 At a drive root Ctrl+PageUp does nothing and shows no error.
+- F11.3 Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ are ordinary commands: each ends a Shift sweep
+  (F7.4), closes an open quick search first (F8.11), and is ignored while a modal dialog is open.
+  Each also works while the command line has focus (F12.3); the field keeps its text and its
+  focus. They act on the main window's active panel only. Pressed in the Settings or Queue window
+  they do nothing (F10.2).
+- F11.4 Unchanged: PageUp and PageDown (F1.8), Shift+PageUp and Shift+PageDown (F7.3), and Ctrl+,
+  (F6.1). Ctrl+Shift+PageUp, Ctrl+Shift+PageDown, Ctrl+Shift+\, Alt+PageUp, Alt+PageDown and
+  Alt+\ do nothing new. A `\` typed without Ctrl is ordinary text and starts the command line
+  (F12.2). AltGr is reported as Ctrl+Alt on Windows, so a `\` typed with AltGr (for example on a
+  Slovak or Czech layout) is never taken as Ctrl+\.
+- F11.5 Ctrl+PageDown does exactly what Enter does on the cursor row (F1.10):
+  - on a directory row it opens that directory, with the cursor on row 0 and the marks cleared;
+  - on `[..]` it goes to the parent, with the cursor on the directory just left;
+  - on a file, or in an empty panel, it does nothing.
+  Examples: in `D:\x` with the cursor on `[sub]`, Ctrl+PageDown shows `D:\x\sub` with the cursor
+  on row 0; with the cursor on `a.txt`, nothing changes. With a quick search open, it closes the
+  search and then opens the cursor's directory, the same result as Enter (F8.10).
+- F11.6 Ctrl+\ goes to the root of the active panel's drive, exactly as `cd \` does (F12.6,
+  F12.7): the marks are cleared, and if the current directory is a direct child of the root, the
+  cursor lands on the directory just left, otherwise on row 0. At a drive root it does nothing and
+  shows no error. If the root cannot be read, the panel stays where it is and the F1.11 error is
+  shown. Examples: in `D:\x\sub`, Ctrl+\ shows `D:\` with the cursor on row 0; in `D:\x`, it
+  shows `D:\` with the cursor on `[x]`.
+
+### F12 - `cd` command line
+A one-line command line in the main window that understands one command, `cd`. The trigger, key
+routing and `cd` rules are our own design, confirmed by the user (Q47, Q48).
+
+Acceptance criteria:
+- F12.1 A command line runs across the full width of the main window, below both panels and
+  above the operations strip. It is always visible and one line high. It shows the prompt
+  `<active panel path>>` (for example `D:\Code\proj>`) followed by a text field that fills the
+  rest of the width. The prompt follows the active panel, so after Tab it shows the other
+  panel's path.
+- F12.2 Starting to type: while no modal dialog and no quick search is open and the command line
+  does not have focus, typing a character that is not whitespace, without Ctrl or Alt held,
+  gives the command line keyboard focus and adds the character to the end of its text. Shift
+  and AltGr characters count. The text cursor goes to the end, and the rest of that frame's
+  typing also goes into the field. Space alone still toggles the mark (F1.12), and Alt+typing
+  still starts a quick search (F8.1). Clicking the field also gives it focus. Example: with the
+  panels focused, typing `cd src` fills the field with `cd src`.
+- F12.3 While the field has focus, keys go to the field and never to the panels. This covers
+  typing, Backspace, Delete, the arrows, Home/End, Space, Insert and the F-keys, so for example
+  Delete never deletes files and Backspace never goes up. The exceptions keep their panel
+  meaning: Tab (F1.9; the field keeps its text and its focus), Ctrl+PageUp, Ctrl+PageDown and
+  Ctrl+\ (F11; they act on the active panel's cursor and path, not on the field), and Ctrl+,
+  (F6.1). Enter and Esc work as in F12.4 and F12.5. No quick search starts while the field has
+  focus. Clicking a panel row gives focus back to the panels and keeps the text.
+- F12.4 Esc clears the field and gives focus back to the panels. Enter on an empty or
+  whitespace-only field gives focus back to the panels and does nothing else.
+- F12.5 Enter runs the command and gives focus back to the panels. After trimming, the text must
+  start with the word `cd`, in any letter case. Accepted forms:
+  - `cd <path>`;
+  - `cd..` and `cd\…` written without a space, as in cmd.exe (`cd..` = `cd ..`, `cd\x` =
+    `cd \x`);
+  - `cd /d <path>`: the `/d` switch, in any case, is accepted and ignored;
+  - `cd` alone: does nothing, and the field is cleared.
+  Any other text gives an Error dialog
+  `Unknown command "<first word>". Only "cd <path>" is supported.` and the text stays.
+- F12.6 The path is trimmed, one pair of surrounding double quotes is removed, and `/` counts as
+  `\`. It is resolved against the active panel's path, like cmd.exe but with no per-drive
+  current directory:
+  - `D:\x\y` (absolute): used as is;
+  - `D:` or `D:\`: the drive root `D:\`;
+  - `D:x`: `D:\x` (drive-relative paths start at the drive root);
+  - `\x`: `x` on the active panel's drive, and `\` alone is that drive's root;
+  - `x\y`, `.`, `..`, `..\..`: relative to the active panel's path;
+  - `.` and `..` components are resolved without touching the disk, and `..` at a root stays at
+    the root;
+  - `\\server\share\…` (UNC): error `Network paths are not supported.`
+  A trailing `\` is dropped except on a drive root. The resolved path keeps the letter case the
+  user typed.
+- F12.7 Success: the active panel shows the resolved directory. If that is the parent of the
+  current directory, the cursor lands on the directory just left (as in F1.10). Otherwise it is
+  on row 0. Marks are cleared, an open quick search is closed, a Shift sweep ends, and the field
+  is cleared.
+- F12.8 Failure: the active panel does not change, the text stays in the field, and an Error
+  dialog says:
+  - `The directory "<path>" does not exist.` when nothing exists at the resolved path;
+  - `"<path>" is not a directory.` when it is a file;
+  - `Cannot open "<path>": <reason>` when it exists but cannot be read (F1.11).
+- F12.9 Examples, with `D:\Code\proj` active, containing the directory `src` and the file
+  `a.txt`, and with `C:\Program Files` existing:
+  - `cd src` -> `D:\Code\proj\src`, cursor on row 0;
+  - `CD ..` and `cd..` -> `D:\Code`, cursor on `[proj]`;
+  - `cd \` -> `D:\`; `cd\Code` -> `D:\Code`;
+  - `cd "C:\Program Files"`, `cd C:/Program Files` and `cd /d C:\Program Files` -> `C:\Program Files`;
+  - `cd c:` -> `c:\`;
+  - `cd ..\..\..\..` -> `D:\`;
+  - `cd nosuch` -> `The directory "D:\Code\proj\nosuch" does not exist.`;
+  - `cd a.txt` -> `"D:\Code\proj\a.txt" is not a directory.`;
+  - `cd \\srv\share` -> `Network paths are not supported.`;
+  - `dir` -> `Unknown command "dir". Only "cd <path>" is supported.`; `cdx` -> the same message
+    with `"cdx"`.
+- F12.10 The command line exists only in the main window and uses the theme's colours (F9.1). It
+  cannot be used while a modal dialog is open.
+
+### F13 - Atomic theme switching
+Acceptance criteria:
+- F13.1 A theme change becomes visible in one step. The first frame painted after the change
+  shows only the new theme's colours in every open window, and no painted frame ever mixes old
+  and new colours. This covers every way the theme being shown can change:
+  - OK in Settings with another theme selected;
+  - every live-preview change in the Settings window: combo selection, New, Delete and colour
+    edits (F9.3-F9.7);
+  - Cancel, Esc or the close button restoring the old theme (F6.3, F10.4);
+  - an OS light/dark switch while `System` is shown (F9.11).
+  The main window and the Settings window are updated in the same event-loop iteration. They are
+  two OS windows, so they are not guaranteed to reach the screen on the same display refresh
+  (Q45).
+- F13.2 Test form: in a headless frame in which the theme being shown changes from `Light` to
+  `Dark`, the frame's final output contains a rectangle filled with `Dark`'s `background` and one
+  filled with `Dark`'s `list_background`. It contains no rectangle filled with `Light`'s
+  `background` or `list_background`.
+- F13.3 Frames in which the theme does not change are drawn in a single pass, as today. The
+  extra pass only happens on the frame of a change.
+- F13.4 Keyboard and mouse input is handled exactly once per frame, even on a frame that is
+  drawn twice. For example, ArrowDown pressed in the same frame as an OS theme switch moves the
+  cursor by exactly one row, and a Shift sweep (F7.4) is not ended by the second pass.
+- F13.5 Theme behaviour is otherwise unchanged (F9.1-F9.13). The native title bars are drawn by
+  Windows and follow the Windows setting, not the app theme (Q45).
+
+### F14 - Settings tabs
+Acceptance criteria:
+- F14.1 The Settings window has, top to bottom:
+  - a row of three tabs, `General`, `Panels` and `Theme`, with the selected tab highlighted;
+  - the selected tab's content, which scrolls when it is taller than the window;
+  - the error line (hidden when empty);
+  - OK and Cancel.
+  The error line and the buttons are outside the scrolling area and are the same on every tab.
+- F14.2 Tab contents:
+  - `General`: an `On close` group with the checkbox
+    `Ask for confirmation before closing when no operation is running` (F17.6), then the
+    `Settings file` section (F6.12).
+  - `Panels`: a `Drive selector` group with the radio buttons `Drop-down list` and `Buttons`
+    (F18.1), then the `Quick search` radio buttons (F8.12).
+  - `Theme`: the theme editor (F9.3-F9.7).
+- F14.3 The window opens on `General` every time it opens (an already open window keeps its tab,
+  F10.3). Clicking a tab only changes what is shown. Edits made on any tab are kept while
+  switching tabs. One OK applies the edits of all tabs, and Cancel drops them all (F6.3). There is
+  no keyboard shortcut for switching tabs.
+- F14.4 When OK fails, the window switches to the tab that holds the problem and shows the
+  message in the error line. Theme name errors (F9.6) switch to `Theme`. Settings-folder errors
+  (F6.15 steps 1-4) switch to `General`.
+- F14.5 The tabs only group the controls. The settings file layout does not change: for example,
+  `[quick_search]` stays its own table even though it is shown on `Panels`.
+
+### F15 - One-line operations strip
+Acceptance criteria:
+- F15.1 The operations strip (F3.5) is always exactly one line high, whatever the number of
+  queued jobs. It never lists queued jobs one per line. It is still hidden when there is nothing
+  to show (F3.6).
+- F15.2 The line shows, from left to right:
+  - with a job running and no conflict pending: the operation (`Copying`, `Moving`, `Deleting`),
+    the current file name, `<done> / <total> files` (`items` for delete), a progress bar with the
+    percentage (F3.6) and `Cancel`. Before the first progress report it shows
+    `<operation> starting...` and `Cancel`;
+  - with a conflict pending (F3.8): `"<dest path>" already exists` and the buttons Overwrite,
+    Skip, Overwrite all, Skip all and Cancel job, in place of the progress part;
+  - with no job running: the latest finished summary (F3.10), either `Copy finished` (hidden
+    after about 3 s), or `Copy finished with N error(s)` in the `error_text` colour followed by
+    `Details` (opens the Queue window, F16.1) and `Dismiss`. The error list is not expanded
+    inside the strip; the Queue window shows it (F16.5). While a job runs, the running job takes
+    the line, and an older errored summary is still shown in the Queue window until dismissed;
+  - at the right end, always: the button `Queue: N` (F15.3).
+  A file or destination name that does not fit is cut off with an ellipsis. The buttons and the
+  queue count always stay visible.
+- F15.3 `N` is the number of jobs waiting to start. The running job is not counted, and
+  `Queue: 0` is shown when nothing is waiting. Example: with one copy running and 30 more
+  waiting, the strip shows `Queue: 30`, and it is the same height as with `Queue: 0`. Removing
+  a queued job (F16.3), or the next job starting, lowers N at once.
+- F15.4 Clicking `Queue: N` opens the Queue window (F16.1).
+- F15.5 Updates as in F3.6: at least 10 times per second while bytes are moving.
+
+### F16 - Queue window
+Acceptance criteria:
+- F16.1 Clicking `Queue: N` or `Details` in the strip opens a separate native OS window titled
+  `Queue`. These two buttons are the only way to open it; there is no menu entry (Q50). It is
+  non-modal in the same way as Settings (F10.2): the main window keeps working, and keys pressed
+  in one window never reach the other. It is an ordinary top-level window like Settings (F10.1).
+  There is at most one Queue window, and clicking again brings it to the front. It opens at about
+  640×480 and can be moved and resized. In the embedded fallback it is a floating window inside
+  the main window (as F10.9).
+- F16.2 A `Running` section, while a job runs, shows:
+  - `<Operation> <N> item(s)`, for example `Copy 3 item(s)`;
+  - `From: <source folder>` and then the source names, one per line;
+  - `To: <destination>` (copy and move only);
+  - `Current: <full path of the current file>`;
+  - `<done> / <total> files` (`items` for delete);
+  - `<bytes done> / <bytes total> bytes`, with thousands separators (copy and move only);
+  - a progress bar with the percentage, and `Cancel`.
+  With a conflict pending, the F3.8 text and its five buttons are shown here too. Answering in
+  either window clears the prompt in both.
+- F16.3 A `Queued (N)` section lists every waiting job in FIFO order, numbered from 1. Each entry
+  has the same `<Operation> <N> item(s)`, `From:`, source-name and `To:` lines, and a `Remove`
+  button. `Remove` cancels that job before it starts: it leaves the list, never runs, and N drops
+  by one here and in the strip.
+- F16.4 With nothing running, nothing queued and no finished summary, the window shows
+  `No operations are running or queued.` The window stays open when the queue becomes empty.
+- F16.5 A `Last finished` section, while a finished summary exists (F3.10), shows the summary text
+  and, for a job with errors, every error as `<path>: <error>`, one per line, then `Dismiss`.
+  `Dismiss` removes the summary here and in the strip.
+- F16.6 The content scrolls, so every queued job can be seen (for example all 30 of 30). It
+  updates live at the strip's rate (F15.5).
+- F16.7 The window closes with its close button or with Esc pressed in it. It also closes with
+  the app (F17), without asking.
+- F16.8 The window only shows and controls existing jobs. It never starts new ones.
+
+### F17 - Close confirmation
+Acceptance criteria:
+- F17.1 A request to close the main window (its close button, Alt+F4, or Close from the taskbar)
+  goes through F17.2-F17.4 instead of closing at once. An **operation is in progress** when a
+  job is running (including one waiting at a conflict prompt) or at least one job is queued.
+- F17.2 Operation in progress: a modal dialog titled `Close` always asks
+  `A file operation is still in progress. Closing now cancels it and all queued operations. Close anyway?`
+  with `Yes` and `No`. It has no "don't ask again" option, and the setting (F17.6) does not
+  affect it.
+- F17.3 No operation in progress and the setting on (the default): a modal dialog titled `Close`
+  asks `Do you really want to close Commander?`, with a `Don't ask again` checkbox (unticked)
+  and `Yes` and `No`.
+- F17.4 No operation in progress and the setting off: the app closes at once, with no dialog.
+- F17.5 Esc = No in both dialogs. Enter picks the dialog's default button, which is also the
+  focused button when the dialog opens:
+  - in F17.2's dialog (operation in progress) the default is **No**, so Enter closes the dialog
+    and the app keeps running;
+  - in F17.3's dialog the default is Yes, as for every other dialog.
+  No closes the dialog and the app keeps running unchanged. Yes closes the app. After F17.2's
+  Yes, the running job is cancelled as in F3.9 (its partly written file is removed), and queued
+  jobs never start. Completed files are kept.
+- F17.6 The setting is `general.confirm_exit` (default `true`). It is shown on the Settings
+  `General` tab (F14.2). Yes with `Don't ask again` ticked sets it to `false` and saves the
+  settings file (F6.5) before closing. Ticking the checkbox and then pressing No (or Esc) changes
+  nothing. Ticking the setting again in Settings brings the question back.
+- F17.7 If that save fails, the app still closes, and the question is asked again next time. A
+  settings-save failure never blocks the exit (Q51).
+- F17.8 A close request while another modal dialog is open in the main window cancels that dialog
+  (as Esc would) and shows the confirmation instead, or closes at once under F17.4. A close
+  request while the confirmation is already open changes nothing.
+- F17.9 Whether an operation is in progress is decided when the close is requested. If the job
+  ends while F17.2's dialog is open, the dialog stays as it is.
+- F17.10 Closing the Settings or Queue window never asks, and it only closes that window (F10.4,
+  F16.7). When the app closes, both windows close with it, and an open Settings draft is dropped
+  (F10.8).
+- F17.11 Examples (`tests/app.rs`, with a tempfile settings location):
+  - no jobs and default settings: a close request opens the F17.3 dialog. Yes with
+    `Don't ask again` ticked approves the close, and the saved file has `confirm_exit = false`;
+  - then a close request with no jobs closes at once;
+  - with `confirm_exit = false` and one queued job: the F17.2 dialog opens;
+  - No in either dialog: the app keeps running and nothing is saved.
+
+### F18 - Drive buttons instead of the drive combo box
+Acceptance criteria:
+- F18.1 The setting `panels.drive_selector` is `"combo"` (the default: the F1.15 combo box,
+  unchanged) or `"buttons"`. It is chosen on the Settings `Panels` tab with the radio buttons
+  `Drop-down list` and `Buttons`. It takes effect on OK, with no live preview, in both panels at
+  once.
+- F18.2 In buttons mode, each panel shows one button per local drive above its path header. The
+  drives are the same list as F1.15, in drive-letter order, and each button is labelled with the
+  letter and a colon (`C:`, `D:`). The combo box is not shown. The button of the drive the panel
+  is on is drawn selected (the `accent` highlight). There are no other buttons in the row: no
+  `\`, no `..`, no volume label and no free space (Q52).
+- F18.3 Clicking a drive button does what choosing that drive in the combo box does (F1.15): that
+  panel goes to the drive root. This includes the current drive's button.
+- F18.4 When the buttons do not fit on one line of the panel's width, they wrap onto more lines.
+  No button is cut off or hidden, and there is no horizontal scrolling. The file table takes the
+  remaining height.
+- F18.5 The drive list is read at startup, when buttons mode is switched on, and each time the
+  main window regains focus (for example after plugging in a USB drive while another window was
+  active). If a drive has disappeared when its button is clicked, the F1.11 error is shown, the
+  panel stays where it is, and the list is read again.
+- F18.6 The buttons never take keyboard focus: after clicking one, Tab still switches panels
+  (F1.9).
+- F18.7 Storage: `[panels]` with `drive_selector = "buttons"`. Any other value makes the file
+  invalid (F6.6). A file without it loads as `"combo"`.
 
 ## 5. Architecture
 
@@ -944,7 +1468,7 @@ impl AppState {
   Insert, Backspace, Delete, F5-F8, PgUp/PgDn and Home/End with `ctx.input_mut(|i| i.consume_key(..))`
   **before** it builds widgets, so egui never uses Tab for focus traversal. While a dialog is
   open, only the dialog gets input (Enter = OK/Yes, Esc = Cancel). *(Extended for F6-F8 in
-  section 5.2 "Keyboard (F6-F8)".)*
+  section 5.2 "Keyboard (F6-F8)", and for F10-F12 in section 5.4 "Keyboard (F10-F12)".)*
 - **Table layout:** `egui_extras::TableBuilder` with `Column::remainder()` for Name and
   `Column::exact(w)` for Ext/Size/Date. The widths are measured once from the font (F1.7). The
   scroll style must be **solid, not floating** (`ctx.style_mut(|s| s.spacing.scroll = ScrollStyle::solid())`)
@@ -1166,7 +1690,9 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   `os_theme = OsTheme::Unknown`, and use `Settings::default()`. This is the same "safe default"
   pattern as `trasher_factory`/`NoTrasher`, so a test can never read or overwrite the user's real
   settings or location file. Tests that need real files set `settings_location` with both
-  `app_dir` and `folder` inside a `tempfile` directory.
+  `app_dir` and `folder` inside a `tempfile` directory. *(Changed by F10/F17: the Settings OK
+  path is now `AppState::confirm_settings`, and F17.6's "Don't ask again" also saves the settings
+  file, from `confirm_dialog` for `Dialog::ConfirmExit`. See 5.4.)*
 - **Settings dialog OK sequence:**
   1. `validate_names()` on the draft. On error, set `draft.error` and keep the dialog open
      (F9.6).
@@ -1185,7 +1711,8 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
      followed by `sync_location_file(loc)`. On an error, or when the location is `None`, open
      `Dialog::Error` with the F6.7 text.
   Until T28, step 1 always passes and step 2 is a plain clone. Until T31, step 3 is skipped and
-  step 4 does not call `sync_location_file`.
+  step 4 does not call `sync_location_file`. *(From T34 this sequence runs in
+  `confirm_settings`, with the changes listed in 5.4 "Settings OK (F10, F14)".)*
 - **Dispatch order (F7/F8):** at the top of `dispatch`, after the dialog check:
   - if `cmd` is not a `Select*` command, end the shift sweep;
   - if `self.search.is_some()` and `cmd` is not a `QuickSearch*` command, close the search
@@ -1215,7 +1742,9 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   The `move_focus(FocusDirection::None)` step stays. While a dialog is open, Enter and Esc are
   consumed as before, **except** for `Dialog::Settings` when an egui popup is open (colour
   picker or combo list). In that case Enter and Esc are left to egui (F6.4). Use egui 0.36's
-  "is any popup open" query.
+  "is any popup open" query. *(Changed by F10/F12: Settings is no longer a dialog, so its
+  Enter/Esc handling moves into the Settings window, and the command line adds its own steps.
+  See 5.4 "Keyboard (F10-F12)".)*
 - **Colours (F9):** at the start of every frame, before anything that uses the theme,
   `CommanderApp` sets `state.os_theme = palette::os_theme_from(ctx.system_theme())`. egui fills
   `system_theme()` from winit. It is `None` inside the eframe creation closure, so it must not be
@@ -1228,6 +1757,8 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   affects colours only through `os_theme`, and only while the theme being shown is `System`
   (F9.2, F9.11). Nothing else in the style changes (F9.10). `CommanderApp` then builds a
   `Palette` for this frame's `panel_view`/`dialogs`/`ops_strip`/`settings_view` calls.
+  *(Changed by F13: applying the theme is now done by `ThemeSync` with a discarded repeat pass
+  instead of a repaint request. See 5.4 "Theme sync (F13)". The mapping below is unchanged.)*
   `visuals_for` mapping:
 
   | egui field | Role |
@@ -1252,6 +1783,278 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
 - **Regex safety (F8):** build the regex with `RegexBuilder::case_insensitive(true)` and a
   `size_limit` of about 1 MiB. A build error of any kind counts as `InvalidPattern` (F8.6). The
   regex is rebuilt on every query change (it is short), and never on the worker thread.
+
+### 5.3 Additions for F10-F18
+
+New and changed files (everything above stays in place):
+
+```
+src/
+  cmdline.rs               # (F12) parse(), resolve_cd_target() - egui-free, no disk access
+  command.rs               # + GoRoot (F11.6)
+  panel.rs                 # + go_root() (F11.6)
+  settings.rs              # + GeneralSettings (confirm_exit), PanelSettings, DriveSelector
+  app.rs                   # + settings_window (replaces Dialog::Settings), SettingsTab,
+                           #   pending errors / show_error(), queue window flags, JobMeta sources and
+                           #   destination, Dialog::ConfirmExit, on_close_requested(), command_line,
+                           #   run_command_line(), drives / refresh_drives(), GoRoot dispatch
+  ui/
+    mod.rs                 # + CommanderApp::frame(), ThemeSync per pass, child viewports,
+                           #   close handling, command-line keyboard steps, drive-list refresh
+    keys.rs                # + Ctrl+PageUp -> GoUp, Ctrl+PageDown -> Enter, Ctrl+\ -> GoRoot (F11)
+    palette.rs             # + ThemeSync (F13)
+    settings_view.rs       # now the Settings viewport with tabs (F10, F14)
+    queue_view.rs          # (F16) the Queue viewport
+    command_line.rs        # (F12) the command-line bar
+    ops_strip.rs           # single line + Queue: N button (F15)
+    panel_view.rs          # + drive buttons mode (F18)
+    dialogs.rs             # - Dialog::Settings; + Dialog::ConfirmExit (F17)
+tests/
+  cmdline.rs               # new; app.rs and settings.rs get F10-F18 cases
+```
+
+Settings file schema additions (every key optional, F6.6; older files load with the defaults):
+
+```toml
+[general]
+confirm_exit = true             # F17.6: ask before closing when no operation is in progress
+
+[panels]
+drive_selector = "combo"        # F18.1: "combo" | "buttons"
+```
+
+Key interfaces added or changed (signatures; programmers may add private helpers):
+
+```rust
+// settings.rs additions
+#[serde(default)] pub struct GeneralSettings { pub confirm_exit: bool }   // Default: true
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveSelector { #[default] Combo, Buttons }
+#[serde(default)] pub struct PanelSettings { pub drive_selector: DriveSelector }
+#[serde(default)] pub struct Settings { pub quick_search: QuickSearchSettings, pub theme: ThemeSettings,
+                                        pub general: GeneralSettings, pub panels: PanelSettings }
+
+// command.rs additions (F11)
+pub enum Command { /* ...existing... */ GoRoot }                         // F11.6: Ctrl+\
+
+// panel.rs additions (F11)
+impl PanelState {
+    /// F11.6: no-op at a drive root; go_up() when the root is the parent (cursor on the dir
+    /// just left); otherwise change_dir(root) (cursor on row 0). Marks are cleared either way.
+    pub fn go_root(&mut self) -> Result<(), ListError>;
+}
+
+// cmdline.rs (egui-free, no disk access)
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandLine { Empty, Cd(Option<String>) /* None: bare `cd` */ }
+pub fn parse(text: &str) -> Result<CommandLine, String>;          // F12.4/F12.5; Err = F12.5 unknown-command message
+pub fn resolve_cd_target(current: &Path, arg: &str) -> Result<PathBuf, String>; // F12.6; Err = UNC message
+
+// app.rs changes
+pub enum Dialog { MkDir{..}, Transfer{..}, ConfirmDelete{..}, Error{..},  // Settings(..) removed (F10)
+                  ConfirmExit { in_progress: bool, dont_ask: bool } }    // F17.2/F17.3
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SettingsTab { #[default] General, Panels, Theme }               // F14
+pub struct SettingsDraft { /* ...existing... */ pub tab: SettingsTab }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobMeta { pub kind: OpKind, pub sources: Vec<PathBuf>,
+                     pub destination: Option<PathBuf> }                  // None for delete (F16.2)
+impl JobMeta { pub fn item_count(&self) -> usize; }
+pub enum CloseDecision { Close, Wait }                                   // F17
+pub struct AppState { /* ...existing... */
+    pub settings_window: Option<Box<SettingsDraft>>,  // F10: Some while the Settings window is open
+    pub settings_focus_request: bool,                 // F10.3: UI sends ViewportCommand::Focus, then clears
+    pending_errors: VecDeque<String>,                 // F10.6
+    pub queue_window: bool,                           // F16
+    pub queue_focus_request: bool,                    // F16.1
+    pub exit_approved: bool,                          // F17: set by ConfirmExit Yes or by F17.4
+    pub command_line: String,                         // F12
+    pub drives: Vec<PathBuf>,                         // F18: cached list_drives(); empty from new()
+}
+impl AppState {
+    pub fn confirm_settings(&mut self);               // 5.2 OK sequence with the 5.4 changes
+    pub fn cancel_settings(&mut self);                // F6.3/F10.4
+    pub fn show_error(&mut self, message: String);    // F10.6: open Dialog::Error now, or queue it
+    pub fn submit_job(&mut self, meta: JobMeta, run: JobRun) -> JobId;   // replaces (kind, item_count, run)
+    pub fn open_queue_window(&mut self);              // F16.1: open, or set queue_focus_request
+    pub fn close_queue_window(&mut self);             // F16.7
+    pub fn has_work_in_progress(&self) -> bool;       // F17.1: running, conflict pending, or queued
+    pub fn on_close_requested(&mut self) -> CloseDecision; // F17.1-F17.4, F17.8
+    pub fn run_command_line(&mut self);               // F12.4-F12.8
+    pub fn refresh_drives(&mut self);                 // F18.5: drives = list_drives()
+}
+pub fn confirm_exit_message(in_progress: bool) -> &'static str;          // F17.2/F17.3 text
+
+// ui/keys.rs: map_key's CTRL (only) branch additionally maps PageUp -> Command::GoUp,
+//   PageDown -> Command::Enter and Backslash -> Command::GoRoot (F11), next to
+//   Comma -> OpenSettings. Every other Ctrl combination stays None.
+
+// ui/palette.rs additions (F13)
+pub struct ThemeSync { applied: Option<ThemeColors> }
+impl ThemeSync {
+    pub fn new() -> Self;
+    /// Start of a viewport pass. If `theme` differs from the applied one: apply_theme,
+    /// remember it, and ctx.request_discard(..). Returns `theme` (what this pass is built with).
+    pub fn begin_pass(&mut self, ctx: &egui::Context, theme: &ThemeColors) -> ThemeColors;
+    /// End of a viewport pass. If `theme` differs from `built_with`: apply it (if not yet
+    /// applied) and ctx.request_discard(..).
+    pub fn end_pass(&mut self, ctx: &egui::Context, built_with: &ThemeColors, theme: &ThemeColors);
+}
+
+// ui/mod.rs
+impl CommanderApp { pub fn frame(&mut self, ui: &mut egui::Ui); }     // body of App::ui, no eframe::Frame,
+                                                                      // so tests can run whole frames
+
+// ui/settings_view.rs
+pub fn show_window(ctx: &egui::Context, state: &mut AppState, sync: &mut ThemeSync);   // F10, F14
+// ui/queue_view.rs
+pub fn show_window(ctx: &egui::Context, state: &mut AppState, sync: &mut ThemeSync);   // F16
+pub fn job_title(meta: &JobMeta) -> String;       // "Copy 3 item(s)"
+pub fn from_line(meta: &JobMeta) -> String;       // "From: D:\x"
+pub fn to_line(meta: &JobMeta) -> Option<String>; // "To: E:\y\"; None for delete
+pub fn bytes_line(p: &Progress) -> String;        // "1,234 / 5,678 bytes"
+// ui/ops_strip.rs
+pub enum OpsStripAction { /* ...existing... */ OpenQueue }              // F15.4, Details
+pub fn queue_button_text(waiting: usize) -> String;                     // "Queue: 30"
+// ui/command_line.rs
+pub fn command_line_id() -> egui::Id;
+pub fn show(ui: &mut egui::Ui, text: &mut String, prompt: &str, palette: &Palette);
+// ui/panel_view.rs: PanelChrome gains `drive_selector: DriveSelector` and `drives: &'a [PathBuf]`.
+```
+
+### 5.4 Rules for F10-F18 (in addition to the rules above)
+
+- **Windows (F10, F16):** Settings and Queue are egui *immediate viewports* (section 3).
+  - `CommanderApp::frame` builds the main window (menu bar, panels, command line, strip, modal
+    dialog). Then it calls `settings_view::show_window` while `state.settings_window` is `Some`,
+    and `queue_view::show_window` while `state.queue_window` is true. Each calls
+    `ctx.show_viewport_immediate` with a fixed id
+    (`ViewportId::from_hash_of("settings_window")` / `("queue_window")`) and a `ViewportBuilder`
+    with the title, the initial inner size and the minimum size (F10.1, F16.1). Not calling it on
+    a frame closes the native window. The builder sets no window level, so both are ordinary
+    top-level windows (Q42).
+  - The callback wraps its content in `egui::CentralPanel`. In the `ViewportClass::EmbeddedWindow`
+    fallback the `Ui` is already inside an `egui::Window`, so only the content is drawn.
+  - Inside the callback, `ctx.input(..)` is that window's own input. Each window therefore
+    handles its own Enter/Esc (Settings: F6.4; Queue: Esc closes) and its own close button:
+    `ctx.input(|i| i.viewport().close_requested())` means `cancel_settings()` or
+    `close_queue_window()`.
+  - When `settings_focus_request` or `queue_focus_request` is set, send
+    `ViewportCommand::Focus` to that viewport (`ctx.send_viewport_cmd_to`) and clear the flag.
+  - F6.4's popup exception uses `egui::Popup::is_any_open(ctx)` inside the Settings callback.
+    egui scopes that query to the current viewport. `close_stray_popups_on_dialog_open` stays as
+    it is. Because `Popup::close_all` is global, opening a main-window dialog also closes a popup
+    that is open in the Settings window. This is accepted.
+  - Actions in the Queue window (Cancel, conflict answers, Remove, Dismiss) are returned as
+    `OpsStripAction` values and applied the same way as the strip's. Remove is
+    `AppState::cancel_job` on a queued id, which already removes it from `ops.queued`.
+  - Deferred viewports are not used (section 3).
+- **Theme sync (F13):** replaces "keeps the last applied `ThemeColors` … calls
+  `palette::apply_theme`" and every theme-related `request_repaint` in 5.2 "Colours (F9)".
+  - `CommanderApp` owns one `ThemeSync`, shared by every viewport.
+  - Root pass start: feed `os_theme` (as before), then
+    `let built_with = sync.begin_pass(ctx, &state.current_theme())`, and build the `Palette` from
+    `built_with`.
+  - Root pass end (the last statement of `frame`, after the child windows):
+    `sync.end_pass(ctx, &built_with, &state.current_theme())`.
+  - Each child viewport callback does the same `begin_pass`/`end_pass` pair around its content.
+  - `request_discard` makes egui run the same viewport's pass again before painting. The root
+    `Ui` of that repeat pass is built from the style that is now applied, so the painted output
+    is all new colours (F13.1). The default `Options::max_passes` (2) is enough: the repeat pass
+    has no input, so it cannot change the theme again.
+  - A change made in the Settings window discards the Settings pass. Then the root's `end_pass`
+    sees `current_theme() != built_with` and discards the main window's pass, whose repeat pass
+    also redraws the Settings window. Both windows therefore present the new theme in the same
+    event-loop iteration.
+- **Repeat passes (F13.4):** egui hands input events only to the first pass of a frame
+  (`RawInput::take`). Code that changes `AppState` from input must not run in a repeat pass:
+  `handle_keyboard` and the F17 close-request check return at once when
+  `ctx.current_pass_index() > 0`. Without that guard, a repeat pass would re-dispatch a `Command`
+  from the same key event a second time (egui carries `modifiers` forward between passes, so this
+  is about not re-running event-driven state changes, not about Shift misreading as released).
+  Clicks, strip actions and `jobs.poll()` need no guard: a repeat pass has no pointer events, and
+  polling only drains what is there.
+- **Keyboard (F10-F12):** `handle_keyboard` only ever sees the main window's input.
+  1. Repeat pass: return (above).
+  2. While a modal dialog is open: Enter/Esc as before. The Settings exception is gone, because
+     Settings has its own window. One new exception: in `Dialog::ConfirmExit { in_progress: true,
+     .. }`, Enter calls `cancel_dialog()` instead of `confirm_dialog()`, because No is that
+     dialog's default (F17.5).
+  3. While no dialog is open and the command line has focus
+     (`ctx.memory(|m| m.has_focus(command_line_id()))`):
+     - end the Shift sweep;
+     - Tab with no modifiers -> `SwitchPanel`, and exactly these Ctrl-only keys: Ctrl+PageUp ->
+       `GoUp`, Ctrl+PageDown -> `Enter`, Ctrl+\ -> `GoRoot`, Ctrl+Comma -> `OpenSettings`:
+       dispatch and consume. The field keeps its text and its focus (F11.3, F12.3). Every other
+       Ctrl key (Ctrl+A, Ctrl+C, Ctrl+V and so on) is left for the field;
+     - Enter with no modifiers: consume, call `run_command_line()`, and surrender the field's
+       focus;
+     - Esc: consume, clear `command_line`, and surrender focus;
+     - every other event is left for the `TextEdit` (F12.3). There is no Alt arming and no text
+       routing.
+  4. While no dialog is open and the command line does not have focus: the 5.2 steps, plus one
+     more event case after the existing ones. An `Event::Text` with no search open and nothing
+     armed, containing at least one non-whitespace character: append it to
+     `state.command_line`, consume it, request focus for `command_line_id()`, put the field's
+     text cursor at the end, and stop walking the events. The rest of the frame's events are
+     then left to the field, which has focus by the time it is built (F12.2). A text event that
+     is only spaces (the Space key's own text) is left alone, so Space still marks. The F11 Ctrl
+     keys reach `map_key` through the existing "all other cases" step. With a quick search open,
+     `map_search_key` returns `None` for them (Ctrl held), so they fall through to `map_key`,
+     and the dispatch order closes the search first (F11.3).
+  5. `move_focus(FocusDirection::None)` stays.
+- **Settings OK (F10, F14):** `confirm_settings` runs the 5.2 OK sequence with these changes:
+  "keep the dialog open" means keep the window open; "close the dialog" means
+  `settings_window = None`; "open `Dialog::Error`" means `show_error`. A step 1 error sets
+  `draft.tab = Theme`, and a step 3 error sets `draft.tab = General` (F14.4). `cancel_settings`
+  sets `settings_window = None`. `current_theme()` reads `settings_window` where it used to read
+  `Dialog::Settings`. `dispatch` no longer ignores commands because of Settings; it still ignores
+  them while `dialog` is `Some`. `Command::OpenSettings` opens the window with a fresh draft
+  (`tab = General`) or, if it is already open, only sets `settings_focus_request` (F10.3).
+- **Errors from windows (F10.6):** `show_error(message)` sets `dialog = Some(Dialog::Error)` when
+  `dialog` is `None`. Otherwise it pushes to `pending_errors`. Whenever `confirm_dialog` or
+  `cancel_dialog` leaves `dialog == None`, the oldest pending error is opened. The F17 close
+  paths do not do this: they approve the exit instead.
+- **Close handling (F17):**
+  1. In pass 0 of the root viewport, if `ctx.input(|i| i.viewport().close_requested())`, call
+     `state.on_close_requested()`. On `Wait`, send `ViewportCommand::CancelClose`. On `Close`,
+     do nothing, and eframe closes the window.
+  2. `on_close_requested`:
+     - if `exit_approved`: `Close`;
+     - if `dialog` is `ConfirmExit`: `Wait`;
+     - if `has_work_in_progress()`: drop any open dialog (no side effects, like Esc), open
+       `ConfirmExit { in_progress: true, dont_ask: false }`, `Wait`;
+     - else if `settings.general.confirm_exit`: the same with `in_progress: false`, `Wait`;
+     - else set `exit_approved = true`, `Close`.
+  3. `confirm_dialog` for `ConfirmExit` (the Yes button, or Enter when `in_progress` is false):
+     if `!in_progress && dont_ask`, set `settings.general.confirm_exit = false` and, when
+     `settings_location` is `Some`, call `save_to` and ignore an error (F17.7). Then set
+     `exit_approved = true` and close the dialog. `cancel_dialog` (No, Esc, or Enter when
+     `in_progress` is true) just closes it, whatever `dont_ask` says.
+  4. `dialogs.rs` draws `ConfirmExit` with No as the default, focused button when `in_progress`
+     is true, and Yes otherwise (F17.5). Enter is handled by `handle_keyboard` (Keyboard step 2
+     above), so the focused button and the Enter action always agree.
+  5. After the dialog outcome is applied, if `exit_approved` became true this frame,
+     `frame` sends `ViewportCommand::Close`. The next frame's close request then returns `Close`.
+  6. When eframe exits, it drops `CommanderApp`, and so `AppState` and its `JobQueue`. The
+     existing `Drop` cancels the running job (partial file removed, F3.9), drops queued jobs and
+     joins the worker (F17.5). Child viewports close with the app (F10.8, F16.7).
+- **Job metadata (F15, F16):** `submit_job` takes a `JobMeta` with the sources (the dialog's
+  `sources`) and, for copy and move, the resolved destination: `IntoDir(d)` is stored as `d`, and
+  `As(p)` as `p`. `from_line` uses the parent folder of the first source (all sources of one job
+  come from one panel folder).
+- **Drive list (F18):** `list_drives` still runs on the UI thread, as the combo box does today
+  (Q7). In buttons mode only, `ui/mod.rs` calls `state.refresh_drives()` on the first frame of
+  buttons mode (at startup, or after OK switched to it), and on a frame where the main window's
+  `ctx.input(|i| i.viewport().focused)` changes from `Some(false)` to `Some(true)`.
+  `AppState::select_drive` calls `refresh_drives()` when `change_dir` fails (F18.5). Combo mode
+  keeps its own lazy list, unchanged.
+- **Ctrl navigation keys (F11):** `Command::GoRoot` runs `PanelState::go_root` on the active
+  panel. On `Err`, the panel stays where it is and the F1.11 error is shown, as for `GoUp`.
+  `Command::Enter` is reused for Ctrl+PageDown unchanged, so F11.5 needs no new `AppState` code.
+  `run_command_line` (T43) may reuse `go_root`'s "parent -> `go_up`, else `change_dir`" rule for
+  F12.7.
 
 ## 6. Tasks
 
@@ -1342,6 +2145,123 @@ infrastructure, and it keeps the next free number so that existing task IDs stay
   - Manual checks: both presets; a first start with Windows in dark mode and in light mode; an OS switch while running with `System` active and with `Light` active; switching back to `System` in Settings and then switching the OS (F9.11, F9.13).
   - Deps: T28, T27.
 - [x] T30 (F9): The `Theme` section of `settings_view`: a theme combo (`System`, `Light`, `Dark`, then custom themes), `New` and `Delete` buttons, a name field for custom themes, and 14 role rows (label, `color_edit_button_srgb`, hex text). For `System`, `Light` and `Dark`, the colour buttons, the name field and `Delete` are disabled, with the F9.5 hint; for `System` the rows show the colours it currently resolves to (`colors(System, state.os_theme)`). The buttons change the draft through the `ThemeSettings` methods (`duplicate` gets `state.os_theme`, F9.4; `delete` moves the selection to `System`, F9.7), and `draft.selected` follows them. `tests/app.rs` cases (egui-free, changing `SettingsDraft` directly): OK with a duplicate or empty name, or a custom theme named `System`, keeps the dialog open with the F9.6 message; OK with `selected` set to a custom theme saves `theme.active` as its name and writes it to the tempfile settings location; Delete of the selected custom theme moves the selection to `System`, and OK then saves `active = "System"`; New with `System` selected and `os_theme = Dark` creates and selects `Dark copy`; Cancel after New/edit/Delete leaves `settings` unchanged. Manually check the live preview (F9.3/F9.5), including an OS switch while `System` is selected in the open dialog, and Esc in an open colour picker (F6.4). Deps: T29, T23.
+
+### Tasks for F10-F18
+
+Do these in the order listed. T32 (F13) comes first because the Settings and Queue windows
+(T35, T40) and the whole-frame tests of T41 use its `ThemeSync` and `CommanderApp::frame`. T33
+(F11) is independent of the other new features. The settings-related tasks (T34-T37) come before
+the features that add settings (T38, T41). The strip (T39) comes before the Queue window (T40).
+The command line (T42, T43) is last because it changes the keyboard routing the most.
+
+- [ ] T32 (F13): Atomic theme switching.
+  - `ui/palette.rs` gets `ThemeSync` (`new`, `begin_pass`, `end_pass`) per 5.4 "Theme sync (F13)".
+  - Move the body of `CommanderApp::ui` into `CommanderApp::frame(&mut self, ui: &mut egui::Ui)`, which takes no `eframe::Frame`. `ui` just calls it. This lets headless tests run whole frames with `ctx.run_ui(input, |ui| app.frame(ui))`.
+  - `frame` feeds `os_theme`, calls `begin_pass` at the start and builds the `Palette` from its result, and calls `end_pass` as its last statement. Remove `last_theme`, the `request_repaint` in `apply_frame_theme`, and the end-of-frame "theme changed, repaint" check. `request_discard` replaces them.
+  - `handle_keyboard` returns at once when `ctx.current_pass_index() > 0` (5.4 "Repeat passes").
+  - Tests:
+    - `ThemeSync` unit tests on a headless context, inside a `run_ui` pass: `begin_pass` with a theme other than the applied one applies it, and `ctx.will_discard()` is true; `begin_pass` with the applied theme leaves `will_discard()` false; `end_pass` with a theme other than `built_with` applies it and requests a discard.
+    - Frame tests through `frame`, checking F13.2 on the output of the change frame, for (a) `settings.theme.active` changed from `Light` to `Dark` between two frames, and (b) `RawInput::system_theme` switching from `Some(Light)` to `Some(Dark)` with `System` active. The change frame has `num_completed_passes == 2`, and the next frame with no change has 1 (F13.3).
+    - F13.4: an ArrowDown key event on a theme-change frame moves the cursor by exactly one row, and a Shift sweep (T24's sweep-test pattern) is not ended on a theme-change frame.
+    - The T29 tests still pass. Adapt the ones that used `last_theme` or `apply_frame_theme`'s repaint.
+  - Manual check: record the screen at 60 fps (for example with the Xbox Game Bar) while switching `Light`/`Dark` with Settings OK, changing the theme combo (live preview), editing a colour, pressing Cancel after a preview, and switching the Windows mode with `System` active. Step through the recording frame by frame: no frame mixes colours.
+  - Deps: T30.
+- [ ] T33 (F11): Ctrl navigation keys: Ctrl+PageUp (parent), Ctrl+PageDown (open the cursor's directory) and Ctrl+\ (drive root). Scope extended by the user's decision on Q53.
+  - `command.rs` gets `Command::GoRoot`. `panel.rs` gets `go_root` (F11.6, 5.3). `AppState::dispatch` runs `GoRoot` on the active panel and shows the F1.11 error on failure (5.4 "Ctrl navigation keys").
+  - `map_key`'s Ctrl-only branch maps PageUp -> `GoUp`, PageDown -> `Enter` and Backslash -> `GoRoot`, next to the existing Comma -> `OpenSettings`. The Shift-only and plain branches do not change.
+  - `map_key` unit tests (`src/ui/keys.rs`):
+    - Ctrl+PageUp gives `GoUp`, Ctrl+PageDown gives `Enter`, Ctrl+Backslash gives `GoRoot`, each with `Modifiers::CTRL` and with `CTRL | COMMAND` (the mirrored Windows form, as the existing Ctrl+, test does);
+    - Ctrl+Shift+PageUp, Ctrl+Shift+PageDown, Ctrl+Shift+Backslash, Ctrl+Alt+Backslash (AltGr), Alt+PageUp, Alt+PageDown and Alt+Backslash give `None`;
+    - plain Backslash gives `None`; PageUp, PageDown, Shift+PageUp and Shift+PageDown are unchanged; Ctrl+Comma still gives `OpenSettings` (F11.4).
+  - `tests/panel.rs` for `go_root`: from `<tmp>\sub` it lands on the tempdir's drive root with the cursor on row 0 and no marks; from `<root>\<first component of tmp>` (for example `C:\Users`) the cursor lands on that component's row (for example `[Users]`); at the drive root it changes nothing. These only list real directories and never write outside the tempdir.
+  - Headless `handle_keyboard` tests in a tempdir tree:
+    - Ctrl+PageUp in `<tmp>\sub` shows `<tmp>` with the cursor on `[sub]` (F11.1);
+    - with a quick search open, Ctrl+PageUp closes the search and goes up (F11.3);
+    - Ctrl+PageDown with the cursor on `[sub]` in `<tmp>` shows `<tmp>\sub` with the cursor on row 0 and the marks cleared; on a file row it changes nothing; on `[..]` it goes to the parent (F11.5);
+    - with a quick search open on `[sub]`, Ctrl+PageDown closes the search and opens `sub` (F11.5);
+    - Ctrl+\ in `<tmp>\sub` shows the drive root (F11.6);
+    - with `Dialog::MkDir` open, Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ change nothing (F11.3);
+    - a Shift sweep is ended by each of the three keys (F11.3).
+  - Manual checks, recorded in the task report: all three keys on a US layout and on a Slovak or Czech layout, where `\` is typed with AltGr. On those layouts, check which key (if any) gives Ctrl+\ (section 3 expects the key in the US `\` position) and that AltGr+`\` typed into the command line or a quick search is not taken as Ctrl+\. If no key gives Ctrl+\ on a layout, record it as a known limitation (the Q26 pattern); `cd \` still reaches the root.
+  - Deps: T27.
+- [ ] T34 (F10): Settings state moves out of the modal dialog slot (egui-free part).
+  - `AppState` gets `settings_window`, `settings_focus_request`, `pending_errors` and `show_error` (F10.6). `Dialog::Settings` is removed.
+  - `Command::OpenSettings`, `confirm_settings`, `cancel_settings`, `current_theme` and `dispatch` follow 5.4 "Settings OK (F10, F14)". `confirm_dialog`/`cancel_dialog` open the next pending error when they leave no dialog open (5.4 "Errors from windows").
+  - Until T35, `ui/mod.rs` shows `state.settings_window` as a non-modal `egui::Window` inside the main window (the F10.9 form), with the existing Settings content and its OK/Cancel buttons wired to `confirm_settings`/`cancel_settings`. Enter/Esc for Settings are not handled in this interim state. The Settings branch of `handle_keyboard`'s dialog path is removed.
+  - Migrate every existing `Dialog::Settings` test in `tests/app.rs` and `src/ui/` to the new API, keeping the same assertions.
+  - New `tests/app.rs` cases:
+    - F10.2: `CursorDown` and F7 (`MkDir`) work while `settings_window` is `Some`;
+    - F10.3: a second `OpenSettings` keeps the edited draft and sets `settings_focus_request`;
+    - F10.6: with `Dialog::MkDir` open, a Settings OK whose save fails (settings folder under a file) shows its error only after MkDir is cancelled; two queued errors appear in order;
+    - F6.3 through `cancel_settings`;
+    - F10.7: `OpenSettings` is still ignored while a modal dialog is open.
+  - Deps: T31.
+- [ ] T35 (F10): Settings as a native window.
+  - `settings_view::show_window` shows the Settings viewport per 5.4 "Windows": the `settings_window` id, title `Settings`, inner size 560×640 and minimum 420×360, no window level (an ordinary top-level window, F10.1); content in a `CentralPanel`; `ThemeSync` `begin_pass`/`end_pass` in the callback; Enter/Esc from this viewport's own input, with the F6.4 popup exception using this viewport's `Popup::is_any_open`; the close button calls `cancel_settings`; `settings_focus_request` sends `ViewportCommand::Focus`.
+  - Headless tests (embedded fallback): Ctrl+, opens Settings and a later ArrowDown event still moves the panel cursor (F10.2); Esc closes Settings without changing settings (the T23 test, updated); OK saves to a tempfile location and closes the window; a theme change made in the Settings content produces F13.2-conformant output in the same frame.
+  - Manual checks, recorded in the task report: a real separate window that can be moved outside the main window, with its own taskbar button, that can go behind the main window (F10.1); typing and F-keys in the main window while Settings is open (F10.2); Ctrl+, brings Settings to the front with the draft kept (F10.3); the close button acts as Cancel, including the theme revert (F10.4); the live preview shows in both windows (F10.5); Esc in an open colour picker closes only the picker (F6.4); closing the main window closes Settings (F10.8; there is no confirmation before T41).
+  - Deps: T34, T32.
+- [ ] T36 (F14): Settings tabs.
+  - `app.rs` gets `SettingsTab` and `SettingsDraft::tab`, set to `General` when the window opens (F14.3). `confirm_settings` sets `tab` per F14.4.
+  - `settings_view` gets the tab row and splits the content per F14.2. `General` gets the Settings file section (the `On close` group is added in T37). `Panels` gets Quick search (the `Drive selector` group is added in T37). `Theme` gets the theme editor. The error line and OK/Cancel sit below the scroll area on every tab (F14.1).
+  - Tests:
+    - `tests/app.rs` for F14.3 (a fresh open is on `General`; an edit on `Panels` and one on `Theme` are both saved by one OK) and F14.4 (a duplicate theme name switches to `Theme`; folder `cfg` switches to `General`);
+    - headless render tests: `General` shows `Folder:` and no `Theme:` label; `Theme` shows `Theme:` and no `Folder:`; the error line is visible while `Panels` is selected.
+  - Deps: T35.
+- [ ] T37 (F17, F18): The new settings.
+  - `settings.rs` gets `GeneralSettings` (`confirm_exit`, default `true`), `DriveSelector` (default `Combo`) and `PanelSettings`, as `Settings::general` and `Settings::panels` (5.3 schema).
+  - `settings_view`: the `General` tab gets the `On close` checkbox (F17.6), and the `Panels` tab gets the `Drive selector` radios (F18.1), both bound to the draft.
+  - Tests:
+    - `tests/settings.rs`: the defaults; a round trip; a file without `[general]` and `[panels]` loads the defaults; `drive_selector = "tiles"` and `confirm_exit = "yes"` make the file invalid (F18.7); the default settings write both tables;
+    - `tests/app.rs`: OK after changing each of them writes the new values.
+  - Deps: T36.
+- [ ] T38 (F18): Drive buttons.
+  - `AppState` gets `drives` and `refresh_drives`. `select_drive` refreshes the list when it fails (F18.5).
+  - `panel_view::PanelChrome` gets `drive_selector` and `drives`. Buttons mode draws the drive buttons in a `horizontal_wrapped` row above the path header (F18.2, F18.4), with the current drive's button selected and no other buttons in the row. A click is reported through `PanelOutput::drive_selected`, as the combo does. Combo mode is unchanged.
+  - `ui/mod.rs` refreshes the list per 5.4 "Drive list", in buttons mode only.
+  - Tests:
+    - headless `panel_view` with a fake drive list `[C:\, D:\]`: buttons mode shows `C:` and `D:` and no combo; the button of the tempdir's drive is drawn selected; clicking the other button reports it in `drive_selected`; combo mode shows no buttons;
+    - 26 fake drives in a panel about 300 px wide: the buttons use more than one row, and every button rect lies inside the panel (F18.4);
+    - after a drive-button click, a Tab event still switches panels (F18.6).
+  - Manual checks: real drives in both modes; plugging in a USB stick while another app is focused and then returning (F18.5); switching modes in Settings (F18.1).
+  - Deps: T37, T8.
+- [ ] T39 (F15): One-line operations strip.
+  - `JobMeta` gets `sources` and `destination` and is no longer `Copy`. `submit_job` takes a `JobMeta`, and the T16/T18/T20 call sites pass the dialog's sources and the resolved destination (5.4 "Job metadata").
+  - `ops_strip::show` draws F15.2 as one row: the conflict prompt, else the running job, else the finished summary, then the `Queue: N` button at the right end, with ellipsized names. Add `OpsStripAction::OpenQueue` for `Queue: N` and for `Details`, wired to `state.open_queue_window()` (which only sets the flag until T40). Remove the strip's queued list and its collapsing error list.
+  - Tests:
+    - `queue_button_text(30) == "Queue: 30"` and `queue_button_text(0) == "Queue: 0"`;
+    - headless: the strip's height with 0 queued jobs equals its height with 30 queued, and is one row (F15.1); with one job running and none waiting, the strip shows `Queue: 0` (F15.3); a pending conflict renders on one row; an errored summary shows `Details`, and clicking it returns `OpenQueue`;
+    - `tests/app.rs`: `JobMeta` records sources and destination for copy (`IntoDir` and `As`), move, and delete (`destination` is `None`).
+  - Deps: T20.
+- [ ] T40 (F16): Queue window.
+  - `AppState` gets `queue_window`, `queue_focus_request`, `open_queue_window` and `close_queue_window`.
+  - `ui/queue_view.rs`: the Queue viewport per 5.4 "Windows" (title `Queue`, 640×480, no window level), with the F16.2-F16.5 sections in a scroll area. Actions come back as `OpsStripAction` values and are applied like the strip's (Cancel, conflict answers, Remove = `cancel_job` on a queued id, Dismiss). Esc and the close button call `close_queue_window`. `ThemeSync` `begin_pass`/`end_pass` in the callback. No menu entry is added (F16.1).
+  - Text helpers `job_title`, `from_line`, `to_line`, `bytes_line`, with unit tests: a copy with a destination, a delete with no `To:` line, and bytes with thousands separators.
+  - Tests:
+    - `tests/app.rs`: with a blocking dummy job running and three queued, `cancel_job` on the second queued id removes exactly that one, and `ops.queued.len()` becomes 2 (F16.3); `open_queue_window` twice sets `queue_focus_request`;
+    - headless (embedded) render: 30 queued jobs give entries `1.` to `30.` in the window's content (F16.6); the empty-state text (F16.4); an errored summary lists every error (F16.5).
+  - Manual checks: the separate window next to the main window during a large copy; live progress; answering a conflict in the Queue window clears it in the strip; Remove a queued job; the main window stays usable (F16.1).
+  - Deps: T39, T35.
+- [ ] T41 (F17): Close confirmation.
+  - `app.rs`: `Dialog::ConfirmExit`, `has_work_in_progress`, `on_close_requested`, `exit_approved`, `confirm_exit_message`, and `confirm_dialog`/`cancel_dialog` for `ConfirmExit`, per 5.4 "Close handling".
+  - `dialogs.rs` renders `ConfirmExit`: title `Close`, the F17.2 or F17.3 text, the `Don't ask again` checkbox only when `in_progress` is false, and Yes and No. The default, focused button is No when `in_progress` is true and Yes otherwise (F17.5, 5.4 "Close handling" step 4).
+  - `ui/mod.rs` does steps 1 and 5 of 5.4 "Close handling", and `handle_keyboard` gets the `ConfirmExit { in_progress: true }` Enter exception (5.4 "Keyboard (F10-F12)" step 2).
+  - Tests:
+    - `tests/app.rs`: every F17.11 example; F17.1 (a job paused at a conflict prompt, and a queued job with nothing running, both give the F17.2 dialog); F17.6 (`Don't ask again` ticked, then No: nothing is saved and the next close request asks again); F17.8 (a close request with `Dialog::MkDir` open replaces it); F17.9; F17.7 (a settings folder under a file makes the save fail, and the close is still approved);
+    - headless: a frame whose `RawInput` carries a close request for the root viewport yields `ViewportCommand::CancelClose` in the output and opens the F17.3 dialog; a following Enter yields `ViewportCommand::Close`;
+    - headless (F17.5): with a blocking dummy job running, a close request opens the F17.2 dialog; a following Enter closes the dialog, yields no `ViewportCommand::Close`, leaves `exit_approved` false and the job still running; a later Yes click approves the close.
+  - Manual checks: the close button, Alt+F4 and taskbar Close, with and without a running copy; Enter in the "operation in progress" dialog keeps the app open; after closing during a large copy, the partly written destination file is gone (F17.5); `Don't ask again` survives a restart, and re-ticking it in Settings brings the question back (F17.6).
+  - Deps: T37, T34, T32.
+- [ ] T42 (F12): `cmdline.rs` (egui-free): `parse` (the F12.4/F12.5 forms and the unknown-command message) and `resolve_cd_target` (F12.6, no disk access). Tests in `tests/cmdline.rs` for every F12.5 form and every F12.6/F12.9 path example that needs no disk: `cd..`, `cd\x`, `cd /D x`, quotes, `/`, `D:`, `D:x`, `..` past the root, the UNC error, the trailing `\`, the case kept as typed, and `cdx` and `dir` as unknown commands. Deps: T1.
+- [ ] T43 (F12): The command line.
+  - `AppState` gets `command_line` and `run_command_line` (F12.4-F12.8: parse, resolve, check that the path exists and is a directory, then `change_dir`, or `go_up` when the target is the parent; errors through the Error dialog, with the text kept).
+  - `ui/command_line.rs` draws the bar (prompt plus a `TextEdit` with id `command_line_id()`) between the panels and the strip (F12.1).
+  - `handle_keyboard` gets the command-line steps from 5.4 "Keyboard (F10-F12)".
+  - Tests:
+    - `tests/app.rs`: F12.7, F12.8 and the disk-based F12.9 examples in a tempdir tree;
+    - headless `handle_keyboard` tests: typing `c` with the panels focused focuses the field with the text `c` (F12.2); Space alone still marks and does not start it; Alt+C still starts a quick search; with the field focused, Delete opens no delete dialog and Backspace does not go up (F12.3); Tab switches panels and keeps the field's focus and text; Ctrl+PageUp goes up, Ctrl+PageDown opens the directory under the panel cursor, and Ctrl+\ goes to the drive root, each keeping the field's text and focus (F11.3, F12.3); Ctrl+A with the field focused is left to the field and dispatches nothing; Esc clears the field and removes its focus (F12.4); Enter with `cd sub` changes directory and clears the text.
+  - Manual checks: AltGr `\` starts the command line on a Slovak/Czech layout; `cd` across drives; the error dialogs; the prompt follows Tab.
+  - Deps: T42, T33.
 
 ## 7. Open questions (resolved)
 
@@ -1608,3 +2528,158 @@ All of Q36-Q40 have been reviewed with the user:
   drive that is not connected). *Assumption:* defaults are used and an Error dialog explains it.
   The custom folder stays the settings folder, so the next OK tries to save there (F6.6). The
   alternative is to fall back to the default folder for this session.
+
+## 9. Open questions - F10-F18 (resolved)
+
+All of Q41-Q53 have been reviewed with the user. Each entry below states the decision.
+- Q42-Q50 and Q52 were confirmed to match the assumption or proposal already written into the
+  F10-F18 criteria. They are settled decisions now. Only wording changed in sections 1-6 (the
+  "assumed" markers became decisions), plus small clarifications that the decisions imply: F10.1
+  and F16.1 (ordinary top-level windows, no Queue menu entry), F13.1 (same event-loop
+  iteration), F14.3 (no tab shortcut) and F18.2 (no extra buttons).
+- Q41 is a fact established while analysing `reference/`, not a choice (like Q18 and Q19).
+- Q51 was confirmed except for one point: the default button of the close dialog while an
+  operation is in progress. The earlier text had Enter = Yes there; the decision is No. F17.5,
+  sections 2.16 and 5.4, and T41 were changed to match.
+- The user decided **Q53 differently** from the original assumption: Ctrl+PageDown and Ctrl+\
+  are added. Sections 1, 2.12, 3, F10.2, F11, F12.3, 5.3 and 5.4 and tasks T33 and T43 were
+  changed to match. No task was added: T33's scope grew to cover all three keys.
+
+- **Q41 - No artifacts for F10-F18.** This was established as a fact while going through
+  `reference/`; it needed no decision. `reference/` has nothing new. Only `f1-screenshot.png`
+  bears on these features: its drive bar (2.17). It shows no command line, configuration dialog,
+  queue window or close prompt, and there is still no `notes.md`. Everything in F10-F18 beyond
+  the SPEC sentences is therefore our own design, and the user's answers to Q42-Q53 settle it in
+  place of a `notes.md` walkthrough.
+- **Q42 - The separate-window mechanism (F10, F16).**
+  - **Decision:** Settings and Queue are real native OS windows, built with egui **immediate
+    viewports** (section 3), and they are **ordinary top-level windows**, not always-on-top.
+    They can end up behind the main window; the menu entry, Ctrl+, or `Queue: N` brings them
+    back to the front (F10.1, F10.3, F16.1). This needs no new crate and no `unsafe` code.
+  - Consequences accepted with that choice: on Windows each window gets its own taskbar button;
+    window positions and sizes are not remembered between runs; the separate window itself is
+    checked by hand, and automated tests cover the same content in its embedded form (F10.9).
+  - Rejected: deferred viewports (they need `Arc<Mutex<AppState>>` and a large refactor, because
+    `AppState` is not `Sync`); a non-modal `egui::Window` inside the main window (SPEC says "not
+    an inner window"; it remains only as egui's automatic fallback and the headless-test form);
+    `WindowLevel::AlwaysOnTop` (it would float above every other app too).
+- **Q43 - Live theme preview with a non-modal Settings window (F10.5).**
+  - **Decision:** while Settings is open, every open window (the main window the user keeps
+    working in, the Settings window and the Queue window) shows the draft's theme, as F9.3
+    already did for the single window.
+  - Rejected: previewing only inside the Settings window. egui keeps one style for all windows
+    of the app, so that would mean re-applying styles per window on every frame, which undoes
+    F13.3's "one pass unless the theme changed".
+- **Q44 - Errors after Settings OK while the main window is busy (F10.6).**
+  - **Decision:** the Settings window closes as before (F6.7: the new settings still apply), and
+    the Error dialog waits until the main window's current dialog closes. Several waiting errors
+    appear one after another, in order.
+  - Rejected: keeping the Settings window open and showing the error in its error line, which
+    would change F6.7.
+- **Q45 - What "atomic" means for themes (F13).**
+  - **Decision:** "atomic" means that no painted frame ever mixes old and new colours in any
+    window (F13.1). The fix is the discarded repeat pass of 2.14 and 5.4 "Theme sync (F13)". The
+    main and Settings windows are updated in the same event-loop iteration; as two OS windows
+    they are not guaranteed to reach the screen on the same display refresh, and that is
+    accepted. The user confirmed that this matches the problem they saw.
+  - **Decision:** the native title bars are not themed. They follow the Windows light/dark
+    setting, not the app theme, so with a custom dark theme on light Windows the title bar stays
+    light (F13.5). No `DwmSetWindowAttribute` call, `unsafe` code or new crate is added.
+- **Q46 - Settings tab breakdown (F14).**
+  - **Decision:** three tabs: `General` (exit confirmation, then the settings-file folder),
+    `Panels` (drive selector, then quick-search mode) and `Theme` (the theme editor) (F14.2). The
+    window opens on `General` every time it opens; an already open window keeps its tab (F14.3).
+  - Not done: a tab per feature, reopening on the last-used tab, and a keyboard shortcut for
+    switching tabs.
+- **Q47 - How the `cd` command is typed (F12).**
+  - **Decision:** a permanent one-line command line under the panels (F12.1). Plain typing (no
+    Ctrl or Alt) starts it, and Alt+typing stays the quick search (F12.2). While it has focus it
+    gets every key except Tab, the F11 Ctrl navigation keys (Ctrl+PageUp, Ctrl+PageDown,
+    Ctrl+\) and Ctrl+,. So Delete, Backspace and the F-keys never act on files while the user is
+    typing a command (F12.3).
+  - The Ctrl+PageDown and Ctrl+\ exceptions follow from the Q53 decision. They were added on the
+    same footing as Ctrl+PageUp, because they have no meaning inside a text field.
+  - Rejected: (a) a field that only a shortcut (for example Ctrl+E) or a click focuses; (b) a
+    popup instead of a permanent bar; (c) Up/Down/PageUp/PageDown and the F-keys keeping their
+    panel meaning while the field has focus.
+- **Q48 - `cd` semantics (F12.5, F12.6).**
+  - **Decision:** cmd.exe rules, with these differences:
+    - there is no per-drive current directory, so `D:` goes to `D:\` and `D:x` to `D:\x`;
+    - `cd /d` is accepted and the switch is ignored;
+    - `cd` alone does nothing and clears the field (cmd.exe would print the current directory);
+    - no environment variables, no `~` and no UNC paths (`Network paths are not supported.`);
+    - the path keeps the letter case the user typed (`cd c:\users` shows `c:\users`), instead of
+      being looked up in the on-disk case;
+    - any other command gives the `Unknown command` error (F12.5).
+- **Q49 - The one-line strip (F15).**
+  - **Decision:** `N` counts only jobs waiting to start; the running job is not counted.
+    `Queue: 0` is shown whenever the strip is visible, so the Queue window can always be opened
+    from it (F15.3). The line shows, in priority order, a conflict, then the running job, then
+    the latest finished summary (F15.2). The per-file error list moves out of the strip into the
+    Queue window, reached with `Details` (F16.5).
+  - Rejected: counting the running job in `N`; hiding the count at 0.
+- **Q50 - The Queue window (F16).**
+  - **Decision:** a window titled `Queue` that shows the running job, the waiting jobs (with
+    sources and destination), and the latest finished summary with its errors. Its actions are
+    Cancel the running job, answer a conflict, Remove a waiting job, and Dismiss the summary.
+    Esc closes it, and it stays open when the queue empties. It is opened only from the strip
+    (`Queue: N` or `Details`), with no menu-bar entry, so not while the strip is hidden (F16.1).
+  - Not done: a history of older finished jobs, reordering or pausing jobs.
+- **Q51 - Close confirmation (F17).**
+  - **Decisions confirmed as written:**
+    - an operation counts as in progress (the "always ask" case) when a job is running, is
+      paused at a conflict prompt, or is queued without having started (F17.1);
+    - the wording of F17.2 and F17.3, with the title `Close`;
+    - `Don't ask again` only takes effect on Yes, never on No or Esc (F17.6);
+    - it is stored as the normal setting `general.confirm_exit`, shown on the `General` tab so it
+      can be turned back on (F17.6);
+    - if saving that choice fails while closing, the app closes anyway and asks again next time.
+      A settings-save failure never blocks the exit (F17.7);
+    - a close request replaces any open modal dialog (F17.8);
+    - Windows log-off or shutdown is not intercepted.
+  - *Original assumption for the default button:* Enter = Yes in both dialogs, the same rule as
+    every other dialog.
+  - **Decision:** while an operation is in progress, **No** is the default. In F17.2's dialog No
+    is the focused button and Enter closes the dialog, so the app keeps running. F17.3's dialog
+    (nothing in progress) keeps Yes as the default, as every other dialog does (F17.5, 5.4
+    "Keyboard (F10-F12)" step 2 and "Close handling" steps 3-4, T41).
+- **Q52 - Drive buttons (F18).**
+  - **Decision:** one button per local drive, labelled `C:`, `D:` (the reference uses an icon and
+    a lowercase letter) (F18.2), in a row above each panel's path header that wraps onto more
+    lines when it does not fit (F18.4). The list is read at startup, when the mode is switched
+    on, and when the main window regains focus, with no background polling (F18.5). The mode
+    takes effect on OK, with no live preview (F18.1).
+  - **Decision:** the reference's `\` (root) and `..` (parent) buttons, volume label and free
+    space are not added. The row holds only the drive buttons. Root and parent stay reachable by
+    keyboard (Ctrl+\ and Ctrl+PageUp, F11).
+- **Q53 - Other Ctrl navigation keys (F11).**
+  - *Original assumption:* only Ctrl+PageUp (SPEC item 11) is added. Ctrl+PageDown and Ctrl+\
+    were listed as out of scope.
+  - **Decision (user):** add both. Ctrl+PageDown opens the directory under the cursor, the same
+    as Enter on that row (F11.5). Ctrl+\ goes to the active panel's drive root (F11.6).
+  - How this is built:
+    - `map_key`'s Ctrl-only branch maps PageDown to the existing `Command::Enter` and Backslash
+      to a new `Command::GoRoot`, next to Comma (`OpenSettings`) and PageUp (`GoUp`, F11.1).
+      `PanelState::go_root` does the navigation (5.3, 5.4 "Ctrl navigation keys").
+    - No collision: before this, the Ctrl-only branch mapped only Comma, the Shift-only branch
+      maps only the four movement keys, and the plain branch needs no modifiers at all. So
+      neither Ctrl+PageDown nor Ctrl+Backslash had a meaning. AltGr arrives as Ctrl+Alt, so an
+      AltGr `\` never matches the Ctrl-only branch, and it never arms a quick search either
+      (that needs Ctrl not held). egui's `TextEdit` gives neither key a meaning, so taking them
+      while the command line has focus loses nothing.
+    - Like Ctrl+PageUp, both are ordinary commands (F11.3) and also work while the command line
+      has focus (F12.3).
+    - T33 covers all three keys (the task was renamed and its tests extended); T43's command-line
+      tests check all three with the field focused.
+  - **Interpretation used** (details the decision did not name):
+    - Ctrl+PageDown is Enter itself, so it acts on every row the way Enter does (F1.10): on `[..]`
+      it goes to the parent, and on a file it does nothing. With a quick search open it closes
+      the search and then opens, the same result as Enter (F8.10).
+    - Ctrl+\ behaves exactly as `cd \` (F12.6, F12.7): if the current directory is a direct
+      child of the root, the cursor lands on the directory just left, otherwise on row 0. At a
+      drive root it does nothing and shows no error, like Ctrl+PageUp (F11.2).
+    - Ctrl+\ is matched on egui's `Key::Backslash`. On layouts where `\` is typed with AltGr
+      (Slovak, Czech), the key in the US `\` position is expected to arrive as `Key::Backslash`
+      through egui-winit's physical-key fallback (section 3). T33 checks this by hand. If no key
+      produces it on some layout, that is recorded as a known limitation, as for Q26, and `cd \`
+      remains the way to reach the root.
