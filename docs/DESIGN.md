@@ -2209,7 +2209,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
   - Headless tests (embedded fallback): Ctrl+, opens Settings and a later ArrowDown event still moves the panel cursor (F10.2); Esc closes Settings without changing settings (the T23 test, updated); OK saves to a tempfile location and closes the window; a theme change made in the Settings content produces F13.2-conformant output in the same frame.
   - Manual checks, recorded in the task report: a real separate window that can be moved outside the main window, with its own taskbar button, that can go behind the main window (F10.1); typing and F-keys in the main window while Settings is open (F10.2); Ctrl+, brings Settings to the front with the draft kept (F10.3); the close button acts as Cancel, including the theme revert (F10.4); the live preview shows in both windows (F10.5); Esc in an open colour picker closes only the picker (F6.4); closing the main window closes Settings (F10.8; there is no confirmation before T41).
   - Deps: T34, T32.
-- [ ] T36 (F14): Settings tabs.
+- [x] T36 (F14): Settings tabs.
   - `app.rs` gets `SettingsTab` and `SettingsDraft::tab`, set to `General` when the window opens (F14.3). `confirm_settings` sets `tab` per F14.4.
   - `settings_view` gets the tab row and splits the content per F14.2. `General` gets the Settings file section (the `On close` group is added in T37). `Panels` gets Quick search (the `Drive selector` group is added in T37). `Theme` gets the theme editor. The error line and OK/Cancel sit below the scroll area on every tab (F14.1).
   - Tests:
