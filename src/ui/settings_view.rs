@@ -1,11 +1,11 @@
-//! Renders `Dialog::Settings` (F6.2): a modal titled `Settings` with, in
-//! order, a `Quick search` section (F8.12's radio buttons, T23), the F9.3-F9.7
-//! `Theme` section (this task, T30), an error line (hidden when empty) and
-//! OK/Cancel. The `Settings file` section (F6.12) is added by T31. Everything
-//! above the error line/buttons sits inside an `egui::ScrollArea` so OK/Cancel
-//! stay reachable even once the theme editor makes the dialog taller than the
-//! window (F6.2: "When the dialog is taller than the window, its content
-//! scrolls and the OK/Cancel buttons stay visible").
+//! Renders the Settings window's content (F6.2, F10): in order, a
+//! `Quick search` section (F8.12's radio buttons, T23), the F9.3-F9.7
+//! `Theme` section (T30), an error line (hidden when empty) and OK/Cancel.
+//! The `Settings file` section (F6.12) is added by T31. Everything above the
+//! error line/buttons sits inside an `egui::ScrollArea` so OK/Cancel stay
+//! reachable even once the theme editor makes the window taller than fits
+//! (F6.2: "When the dialog is taller than the window, its content scrolls
+//! and the OK/Cancel buttons stay visible").
 //!
 //! Like `ui/dialogs.rs`'s other `show_*` functions, this mutates the live
 //! `SettingsDraft` in place (F6.3: "edits a draft copy") - the radio buttons
@@ -13,20 +13,24 @@
 //! `radio_value` already does, and the Theme section's combo/name field/
 //! colour buttons bind straight to `draft.settings.theme`/`draft.selected`
 //! the same way (F9.3's live preview: `AppState::current_theme` reads
-//! `draft.selected` back every frame while this dialog is open, so a change
+//! `draft.selected` back every frame while the window is open, so a change
 //! here is visible on the very same frame it's made, with no separate
 //! "apply" step) - and reports OK/Cancel back as a `DialogOutcome` rather
-//! than applying anything itself. `AppState::confirm_dialog`'s Settings OK
-//! sequence (`src/app.rs`, T22/T28) is still the only place that copies the
-//! draft into `AppState::settings` and saves it; this module never touches
+//! than applying anything itself. `AppState::confirm_settings`'s OK sequence
+//! (`src/app.rs`, T22/T28/T34) is still the only place that copies the draft
+//! into `AppState::settings` and saves it; this module never touches
 //! `AppState` at all.
 //!
-//! F6.4's exception (Enter/Esc going to egui instead of OK/Cancel while a
-//! popup inside this dialog is open) is decided in `ui/mod.rs::handle_keyboard`,
-//! not here - it already covers *any* open popup generically
-//! (`egui::Popup::is_any_open`), so the theme combo and each role's
-//! `color_edit_button_srgb` popup (both added by this task) need no changes
-//! there.
+//! T34 (F10): the Settings window moved out of `Dialog` into
+//! `AppState::settings_window`, and is no longer modal. Until T35 gives it a
+//! real separate OS window, [`show`] draws it as a non-modal `egui::Window`
+//! floating inside the main window (F10.9) rather than `ui/dialogs.rs`'s
+//! `egui::Modal` - see [`show`]'s own doc comment. F6.4's popup exception
+//! (Enter/Esc going to egui instead of OK/Cancel while a colour-picker/theme-
+//! combo popup is open) no longer applies here: with no modal blocking the
+//! rest of the app, `ui/mod.rs::handle_keyboard`'s dialog-open branch never
+//! runs while this window is open in the first place (T35 gives the window
+//! its own Enter/Esc handling instead, from its own input).
 
 use std::path::PathBuf;
 
@@ -38,18 +42,24 @@ use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_T
 use crate::ui::dialogs::DialogOutcome;
 use crate::ui::palette::Palette;
 
-/// Renders `Dialog::Settings`'s `draft` as a modal overlay, returning what
-/// the user did with it this frame (if anything) - mirrors `ui/dialogs.rs`'s
-/// other `show_*` functions' shape (`ctx`, the live dialog state, then
-/// `just_opened`, `palette`, and - from T31 - `settings_location`).
-/// `just_opened` is still unused: unlike `Dialog::MkDir`/`Dialog::Transfer`'s
-/// field (F2.1/F3.1), F6.12 names no focus/select-all rule for the `Folder:`
-/// field, so it behaves like any other plain `egui::TextEdit` (the same as
-/// the Theme section's `Name:` field, T30) instead of the
-/// `text_input_modal`/focus-snapshot machinery those two dialogs use.
-/// `settings_location` mirrors `AppState::settings_location` (F6.9's
-/// disabled state, and F6.12's live `File:` line, both need `loc.app_dir`);
-/// `ui/mod.rs` passes `state.settings_location.as_ref()`.
+/// Renders `draft` (`AppState::settings_window`) as a non-modal `egui::Window`
+/// floating inside the main window (F10.2/F10.9 - see this module's doc
+/// comment), returning what the user did with it this frame (if anything) -
+/// mirrors `ui/dialogs.rs`'s other `show_*` functions' shape (`ctx`, the live
+/// draft state, then `just_opened`, `palette`, and - from T31 -
+/// `settings_location`). `just_opened` is still unused: unlike
+/// `Dialog::MkDir`/`Dialog::Transfer`'s field (F2.1/F3.1), F6.12 names no
+/// focus/select-all rule for the `Folder:` field, so it behaves like any
+/// other plain `egui::TextEdit` (the same as the Theme section's `Name:`
+/// field, T30) instead of the `text_input_modal`/focus-snapshot machinery
+/// those two dialogs use. `settings_location` mirrors
+/// `AppState::settings_location` (F6.9's disabled state, and F6.12's live
+/// `File:` line, both need `loc.app_dir`); `ui/mod.rs` passes
+/// `state.settings_location.as_ref()`.
+///
+/// Unlike `ui/dialogs.rs`'s modals, the window itself supplies the `Settings`
+/// title (its own title bar), so the content here starts directly with the
+/// `Quick search` section rather than repeating a heading.
 pub fn show(
     ctx: &egui::Context,
     draft: &mut SettingsDraft,
@@ -59,62 +69,65 @@ pub fn show(
     palette: &Palette,
 ) -> Option<DialogOutcome> {
     let mut outcome = None;
-    egui::Modal::new(egui::Id::new("settings_dialog")).show(ctx, |ui| {
-        ui.set_min_width(360.0);
-        ui.heading("Settings");
-        ui.separator();
+    egui::Window::new("Settings")
+        .id(egui::Id::new("settings_window"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([420.0, 480.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
 
-        egui::ScrollArea::vertical()
-            .max_height(400.0)
-            .show(ui, |ui| {
-                // F8.12: the quick-search match mode, chosen with three radio
-                // buttons bound directly to the draft (live, no separate
-                // "apply" step needed - that's what a draft already is, F6.3).
-                ui.strong("Quick search");
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut draft.settings.quick_search.mode,
-                        MatchMode::Prefix,
-                        "Prefix",
-                    );
-                    ui.radio_value(
-                        &mut draft.settings.quick_search.mode,
-                        MatchMode::Substring,
-                        "Substring",
-                    );
-                    ui.radio_value(
-                        &mut draft.settings.quick_search.mode,
-                        MatchMode::Regex,
-                        "Regular expression",
-                    );
+            egui::ScrollArea::vertical()
+                .max_height(400.0)
+                .show(ui, |ui| {
+                    // F8.12: the quick-search match mode, chosen with three radio
+                    // buttons bound directly to the draft (live, no separate
+                    // "apply" step needed - that's what a draft already is, F6.3).
+                    ui.strong("Quick search");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut draft.settings.quick_search.mode,
+                            MatchMode::Prefix,
+                            "Prefix",
+                        );
+                        ui.radio_value(
+                            &mut draft.settings.quick_search.mode,
+                            MatchMode::Substring,
+                            "Substring",
+                        );
+                        ui.radio_value(
+                            &mut draft.settings.quick_search.mode,
+                            MatchMode::Regex,
+                            "Regular expression",
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    show_theme_section(ui, draft, os_theme, palette);
+
+                    ui.add_space(8.0);
+                    show_settings_file_section(ui, draft, settings_location, palette);
                 });
 
-                ui.add_space(8.0);
-                show_theme_section(ui, draft, os_theme, palette);
+            // F6.2: "an error line (hidden when empty)". Drawn outside the
+            // scroll area (like the OK/Cancel buttons below) so a long error
+            // message is never scrolled out of view along with the sections
+            // above it.
+            if let Some(message) = &draft.error {
+                ui.add_space(4.0);
+                ui.colored_label(palette.error_text, message);
+            }
 
-                ui.add_space(8.0);
-                show_settings_file_section(ui, draft, settings_location, palette);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
             });
-
-        // F6.2: "an error line (hidden when empty)". Drawn outside the
-        // scroll area (like the OK/Cancel buttons below) so a long error
-        // message is never scrolled out of view along with the sections
-        // above it.
-        if let Some(message) = &draft.error {
-            ui.add_space(4.0);
-            ui.colored_label(palette.error_text, message);
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("OK").clicked() {
-                outcome = Some(DialogOutcome::Confirm);
-            }
-            if ui.button("Cancel").clicked() {
-                outcome = Some(DialogOutcome::Cancel);
-            }
         });
-    });
     outcome
 }
 
@@ -396,7 +409,7 @@ mod theme_wiring_tests {
             assert_eq!(
                 painted_text_color(&output.shapes, "A theme named \"Dark\" already exists"),
                 Some(palette.error_text),
-                "Dialog::Settings's error line should be painted in \
+                "the Settings window's error line should be painted in \
                  palette.error_text for theme {theme:?}, not a hard-coded colour"
             );
         }

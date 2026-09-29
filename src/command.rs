@@ -28,9 +28,12 @@ pub enum Command {
     Copy,
     Move,
     Delete,
-    /// F6.1: opens `Dialog::Settings` with a draft copy of the current
-    /// settings. `ui/keys.rs::map_key` maps Ctrl+, to this from T23 onward;
-    /// nothing produces it yet.
+    /// F6.1/F10.1/F10.3: opens the (non-modal) Settings window
+    /// (`AppState::settings_window`) with a draft copy of the current
+    /// settings, or - if it is already open - brings it to the front
+    /// (`AppState::settings_focus_request`) and keeps its draft. `ui/keys.rs::
+    /// map_key` maps Ctrl+, to this from T23 onward; nothing else produces
+    /// it yet.
     OpenSettings,
     /// F7: Shift+Up/Down/PageUp/PageDown. `ui/keys.rs::map_key` maps these
     /// from T24 onward. `AppState::dispatch` applies each one to the active

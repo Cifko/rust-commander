@@ -360,8 +360,8 @@ impl ThemeSettings {
     /// the message. Returns the first failure found, in `self.custom`'s
     /// order. This only checks; trimming the *stored* names (so what's saved
     /// matches what was validated, F9.6) happens in step 2 of `AppState::
-    /// confirm_dialog`'s `Dialog::Settings` OK-sequence (`app.rs`) - a `&self`
-    /// method can't rewrite the draft it's validating.
+    /// confirm_settings`'s OK-sequence (`app.rs`) - a `&self` method can't
+    /// rewrite the draft it's validating.
     pub fn validate_names(&self) -> Result<(), String> {
         for (i, theme) in self.custom.iter().enumerate() {
             let name = theme.name.trim();

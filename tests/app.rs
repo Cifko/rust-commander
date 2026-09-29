@@ -353,8 +353,12 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
     );
     assert!(
         matches!(state.dialog, Some(Dialog::Error { .. })),
-        "F6.1: while another dialog is open, OpenSettings must not replace it \
-         with Dialog::Settings"
+        "F6.1: while another dialog is open, OpenSettings must not replace it"
+    );
+    assert!(
+        state.settings_window.is_none(),
+        "F10.7: OpenSettings must not open the (non-modal) Settings window \
+         either while a modal dialog is open"
     );
     assert!(
         !state.left.is_marked(state.left.cursor),
@@ -2913,11 +2917,12 @@ fn delete_confirm_with_the_default_trasher_factory_records_a_per_item_refusal_er
 }
 
 // ---- T22 (F6): AppState::settings/settings_location, SettingsDraft,
-// Dialog::Settings, Command::OpenSettings --------------------------------
+// settings_window, Command::OpenSettings (T34: moved out of Dialog) ------
 
-/// F6.3: `Command::OpenSettings` opens `Dialog::Settings` with a draft copy
-/// of the current settings; editing the draft and then cancelling leaves
-/// `AppState::settings` (and the closed dialog) exactly as they were.
+/// F6.3: `Command::OpenSettings` opens the Settings window
+/// (`settings_window`) with a draft copy of the current settings; editing
+/// the draft and then cancelling leaves `AppState::settings` (and the closed
+/// window) exactly as they were.
 #[test]
 fn open_settings_opens_dialog_with_a_draft_and_cancel_leaves_settings_unchanged() {
     let (_left, _right, mut state) = two_panel_state();
@@ -2929,18 +2934,21 @@ fn open_settings_opens_dialog_with_a_draft_and_cancel_leaves_settings_unchanged(
     );
 
     state.dispatch(Command::OpenSettings);
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => assert_eq!(draft.settings, original),
-        other => panic!("expected Dialog::Settings, got {other:?}"),
+    match &state.settings_window {
+        Some(draft) => assert_eq!(draft.settings, original),
+        None => panic!("expected settings_window to be open"),
     }
 
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
 
-    state.cancel_dialog();
+    state.cancel_settings();
 
-    assert!(state.dialog.is_none(), "Cancel must close the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "Cancel must close the dialog"
+    );
     assert_eq!(
         state.settings, original,
         "F6.3: after Cancel, the current settings must be exactly as they were \
@@ -2948,44 +2956,82 @@ fn open_settings_opens_dialog_with_a_draft_and_cancel_leaves_settings_unchanged(
     );
 }
 
-/// F6.11: while `Dialog::Settings` is open, `dispatch` is a no-op for every
-/// other command - the panels get no keyboard input, and (per F6.1) a second
-/// `OpenSettings` doesn't replace the open dialog either, since `dispatch`'s
-/// dialog-open guard is dialog-type-agnostic.
+/// F10.2: the Settings window is not modal - while `settings_window` is
+/// `Some`, the main window works exactly as it does when Settings is closed.
+/// `Command::CursorDown` still moves the panel cursor, and `Command::MkDir`
+/// still opens `Dialog::MkDir` (F7's `dispatch`-level dialog guard only ever
+/// looks at `state.dialog`, never `settings_window`).
 #[test]
-fn dispatch_is_ignored_while_settings_dialog_is_open() {
+fn f10_2_main_window_keeps_working_while_settings_window_is_open() {
     let (_left, _right, mut state) = two_panel_state();
     state.dispatch(Command::OpenSettings);
-    assert!(state.dialog.is_some());
+    assert!(state.settings_window.is_some());
+    assert!(
+        state.dialog.is_none(),
+        "F10: opening Settings must not touch the modal dialog slot"
+    );
 
     let cursor_before = state.left.cursor;
     state.dispatch(Command::CursorDown);
     assert_eq!(
-        state.left.cursor, cursor_before,
-        "F6.11: the panels get no keyboard input while Settings is open"
+        state.left.cursor,
+        cursor_before + 1,
+        "F10.2: the main window's panels keep taking keyboard input while \
+         Settings is open"
     );
 
-    let draft_before: Box<SettingsDraft> = match &state.dialog {
-        Some(Dialog::Settings(draft)) => draft.clone(),
-        other => panic!("expected Dialog::Settings, got {other:?}"),
-    };
+    state.dispatch(Command::MkDir);
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "F10.2: F7 (Create directory) still works while Settings is open"
+    );
+    assert!(
+        state.settings_window.is_some(),
+        "F10.2: opening a modal dialog in the main window must not close \
+         the non-modal Settings window"
+    );
+}
+
+/// F10.3: there is at most one Settings window. Opening Settings again while
+/// it is open keeps its draft (unsaved edits) and asks the UI to bring it to
+/// front via `settings_focus_request`, instead of replacing it with a fresh
+/// draft.
+#[test]
+fn f10_3_opening_settings_again_keeps_the_draft_and_requests_focus() {
+    let (_left, _right, mut state) = two_panel_state();
     state.dispatch(Command::OpenSettings);
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => assert_eq!(
-            *draft, draft_before,
-            "a second OpenSettings must not replace the already-open dialog/draft"
-        ),
-        other => panic!("expected Dialog::Settings, got {other:?}"),
+    assert!(!state.settings_focus_request);
+
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Regex;
     }
+    let draft_before: Box<SettingsDraft> = match &state.settings_window {
+        Some(draft) => draft.clone(),
+        None => panic!("expected settings_window to be open"),
+    };
+
+    state.dispatch(Command::OpenSettings);
+
+    match &state.settings_window {
+        Some(draft) => assert_eq!(
+            *draft, draft_before,
+            "F10.3: a second OpenSettings must keep the previously-edited draft"
+        ),
+        None => panic!("expected settings_window to still be open"),
+    }
+    assert!(
+        state.settings_focus_request,
+        "F10.3: a second OpenSettings must set settings_focus_request"
+    );
 }
 
 /// F6.11: "jobs keep running and the operations strip keeps updating (F3.5)"
-/// while `Dialog::Settings` is open - a real background job (submitted
+/// while the Settings window is open - a real background job (submitted
 /// *before* Settings was opened) still runs to completion and its progress
 /// still folds into `state.ops` via `on_job_events` the same way it would
-/// with no dialog open at all; `Dialog::Settings` staying open throughout
-/// (finishing a job never touches `state.dialog`) is exactly what lets the
-/// dialog and the job progress side by side.
+/// with no window open at all; `settings_window` staying open throughout
+/// (finishing a job never touches it) is exactly what lets the window and
+/// the job progress side by side.
 #[test]
 fn job_keeps_running_and_ops_strip_keeps_updating_while_settings_dialog_is_open() {
     let (left_dir, right_dir, mut state) = two_panel_state();
@@ -3013,14 +3059,14 @@ fn job_keeps_running_and_ops_strip_keeps_updating_while_settings_dialog_is_open(
     // Settings" doesn't apply here since no dialog was open.
     state.dispatch(Command::OpenSettings);
     assert!(
-        matches!(state.dialog, Some(Dialog::Settings(_))),
+        state.settings_window.is_some(),
         "sanity: Settings opened with no other dialog in the way"
     );
 
     wait_for_job_to_finish(&mut state, Duration::from_secs(5));
 
     assert!(
-        matches!(state.dialog, Some(Dialog::Settings(_))),
+        state.settings_window.is_some(),
         "F6.11: the Settings dialog must still be open - a job finishing \
          must not touch it"
     );
@@ -3093,11 +3139,11 @@ fn confirm_settings_applies_for_the_session_even_when_save_fails() {
     ));
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.quick_search.mode = MatchMode::Substring;
     }
 
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert_eq!(
         state.settings.quick_search.mode,
@@ -3111,6 +3157,155 @@ fn confirm_settings_applies_for_the_session_even_when_save_fails() {
         ),
         other => panic!("expected the F6.7 Error dialog, got {other:?}"),
     }
+}
+
+/// F10.6: an error `confirm_settings` would otherwise show at once (F6.7's
+/// save-failure wording) waits instead while a modal dialog (here
+/// `Dialog::MkDir`, opened - per F10.2/F10.7 - while the Settings window is
+/// still open) is occupying `dialog`, and only appears once that dialog is
+/// closed. A second queued error (produced the same way, with
+/// `settings_location` then cleared for a different, F6.9-worded failure)
+/// appears right after the first, in the order the two OKs happened - not
+/// replacing it and not appearing out of order.
+#[test]
+fn f10_6_settings_ok_errors_queue_behind_an_open_modal_dialog_and_appear_in_order() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(settings_dir.path().join("settings.toml"))
+        .expect("create a directory at the settings file's path");
+    state.settings_location = Some(SettingsLocation::in_app_dir(
+        settings_dir.path().to_path_buf(),
+    ));
+
+    // Settings opens first (no modal dialog is open yet), then F7 (Create
+    // directory) opens a modal dialog on top of it - F10.2/F10.7: the
+    // Settings window never blocks a modal dialog from opening.
+    state.dispatch(Command::OpenSettings);
+    assert!(state.settings_window.is_some(), "sanity");
+    state.dispatch(Command::MkDir);
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "sanity: F10.2 lets MkDir open while Settings is open"
+    );
+
+    // First OK: the save fails (F6.7 wording). Since `dialog` is occupied by
+    // `Dialog::MkDir`, the error must queue instead of replacing it.
+    state.confirm_settings();
+    assert!(
+        state.settings_window.is_none(),
+        "confirm_settings always closes the Settings window, even on a \
+         save failure"
+    );
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "F10.6: the queued error must not replace the open MkDir dialog"
+    );
+
+    // Settings is reopened directly (dispatching OpenSettings would be
+    // ignored per F10.7, since `Dialog::MkDir` is still open) and OK'd again
+    // with no settings location at all this time, queuing a second,
+    // differently-worded (F6.9) error behind the first.
+    state.settings_window = Some(Box::new(SettingsDraft {
+        settings: state.settings.clone(),
+        selected: state.settings.theme.active_sel(),
+        folder_text: String::new(),
+        error: None,
+    }));
+    state.settings_location = None;
+    state.confirm_settings();
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "F10.6: a second queued error must still not replace the open \
+         MkDir dialog"
+    );
+
+    // Closing MkDir must open the oldest queued error (F6.7's save-failure
+    // wording), not the second (F6.9) one.
+    state.cancel_dialog();
+    let first_message = match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with("Settings could not be saved: "),
+                "unexpected first message: {message:?}"
+            );
+            message.clone()
+        }
+        other => panic!("expected the first queued Error dialog, got {other:?}"),
+    };
+
+    // Closing that error must open the second queued one right after, in
+    // order - not leave `dialog` empty and not skip it.
+    state.cancel_dialog();
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message, "Settings could not be saved: no settings file location is configured",
+                "the second queued error must be the F6.9-worded one, distinct \
+                 from the first"
+            );
+            assert_ne!(
+                message, &first_message,
+                "the two queued errors must be shown in order, not the same one twice"
+            );
+        }
+        other => panic!("expected the second queued Error dialog, got {other:?}"),
+    }
+
+    // No more queued errors left.
+    state.cancel_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "no further errors should be queued after the two"
+    );
+}
+
+/// F10.6/5.4 "Errors from windows": "Whenever `confirm_dialog` or
+/// `cancel_dialog` leaves `dialog == None`, the oldest pending error is
+/// opened" names *both* entry points. The `f10_6_...` test above only drives
+/// this through `cancel_dialog` (MkDir's Esc/Cancel path); this test drives
+/// the other one, `confirm_dialog`, using `Dialog::Error`'s own OK arm
+/// (`Some(Dialog::Error { .. }) => self.dialog = None`) so a currently-shown
+/// error being dismissed with OK still reveals the next queued one
+/// immediately after, in order - not just leaving `dialog` empty until
+/// something else happens to touch it.
+#[test]
+fn f10_6_confirm_dialog_also_opens_the_next_pending_error() {
+    let (_left, _right, mut state) = two_panel_state();
+
+    // An `Error` dialog already occupies `dialog`, so `show_error` queues
+    // both messages behind it rather than replacing it (5.4: "Otherwise it
+    // pushes to pending_errors").
+    state.dialog = Some(Dialog::Error {
+        message: "first".to_string(),
+    });
+    state.show_error("second".to_string());
+    state.show_error("third".to_string());
+    assert!(
+        matches!(&state.dialog, Some(Dialog::Error { message }) if message == "first"),
+        "queuing behind an open dialog must not replace it"
+    );
+
+    // OK on "first" (confirm_dialog's `Dialog::Error` arm) must reveal
+    // "second" at once, not leave `dialog` empty.
+    state.confirm_dialog();
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, "second"),
+        other => panic!("expected confirm_dialog to open the next queued error, got {other:?}"),
+    }
+
+    // OK on "second" must reveal "third" next, still in order.
+    state.confirm_dialog();
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, "third"),
+        other => panic!("expected confirm_dialog to open the last queued error, got {other:?}"),
+    }
+
+    // OK on "third" leaves nothing queued.
+    state.confirm_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "no further errors should be queued after the three"
+    );
 }
 
 /// F6.9: OK with no `settings_location` at all (F6.9: `AppState` built by
@@ -3127,11 +3322,11 @@ fn confirm_settings_with_no_location_applies_for_the_session_and_shows_the_f6_9_
     );
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
 
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert_eq!(
         state.settings.quick_search.mode,
@@ -3160,13 +3355,13 @@ fn confirm_settings_saves_to_the_configured_location_on_success() {
     state.settings_location = Some(loc.clone());
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.quick_search.mode = MatchMode::Substring;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert!(
-        state.dialog.is_none(),
+        state.settings_window.is_none(),
         "a successful OK closes the dialog with no error"
     );
     assert_eq!(state.settings.quick_search.mode, MatchMode::Substring);
@@ -3191,7 +3386,7 @@ fn confirm_settings_after_changing_only_quick_search_writes_active_system() {
     state.settings_location = Some(loc.clone());
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         assert_eq!(
             draft.selected,
             ThemeSel::System,
@@ -3199,9 +3394,12 @@ fn confirm_settings_after_changing_only_quick_search_writes_active_system() {
         );
         draft.settings.quick_search.mode = MatchMode::Substring;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: OK closed the dialog"
+    );
     assert_eq!(state.settings.theme.active, "System");
     match settings::load_from(&loc.file()) {
         LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "System"),
@@ -3219,10 +3417,10 @@ fn confirm_settings_after_selecting_dark_writes_active_dark() {
     state.settings_location = Some(loc.clone());
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.selected = ThemeSel::Builtin(1);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert_eq!(state.settings.theme.active, "Dark");
     match settings::load_from(&loc.file()) {
@@ -3242,25 +3440,25 @@ fn confirm_settings_selecting_system_after_dark_writes_active_system_again() {
     state.settings_location = Some(loc.clone());
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.selected = ThemeSel::Builtin(1);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
     assert_eq!(state.settings.theme.active, "Dark");
 
     state.dispatch(Command::OpenSettings);
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => assert_eq!(
+    match state.settings_window.as_ref() {
+        Some(draft) => assert_eq!(
             draft.selected,
             ThemeSel::Builtin(1),
             "sanity: reopening Settings selects the now-active Dark theme"
         ),
-        other => panic!("expected Dialog::Settings, got {other:?}"),
+        None => panic!("expected settings_window to be open"),
     }
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.selected = ThemeSel::System;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert_eq!(state.settings.theme.active, "System");
     match settings::load_from(&loc.file()) {
@@ -3285,12 +3483,15 @@ fn confirm_settings_trims_custom_theme_name_and_active_on_ok() {
     });
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.selected = ThemeSel::Custom(0);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: OK closed the dialog"
+    );
     assert_eq!(state.settings.theme.custom[0].name, "Mine");
     assert_eq!(state.settings.theme.active, "Mine");
     match settings::load_from(&loc.file()) {
@@ -3331,21 +3532,21 @@ fn confirm_settings_with_a_clashing_theme_name_keeps_dialog_open_and_saves_nothi
     let before = state.settings.clone();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.theme.custom[0].name = "system".to_string();
         draft.selected = ThemeSel::Custom(0);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => {
+    match state.settings_window.as_ref() {
+        Some(draft) => {
             assert_eq!(
                 draft.error.as_deref(),
                 Some("A theme named \"system\" already exists"),
                 "F9.6: the dialog's error line gets the message"
             );
         }
-        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with a validation error"),
     }
     assert_eq!(
         state.settings, before,
@@ -3379,16 +3580,16 @@ fn confirm_settings_with_a_duplicate_custom_theme_name_keeps_dialog_open_and_sav
     let before = state.settings.clone();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         // The second theme's name field is typed to clash (case-
         // insensitively, F9.6) with the first one's.
         draft.settings.theme.custom[1].name = "mine".to_string();
         draft.selected = ThemeSel::Custom(1);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => assert_eq!(
+    match state.settings_window.as_ref() {
+        Some(draft) => assert_eq!(
             draft.error.as_deref(),
             // `validate_names` reports the first clash it finds in
             // `self.custom`'s order - the first ("Mine") theme's own
@@ -3397,7 +3598,7 @@ fn confirm_settings_with_a_duplicate_custom_theme_name_keeps_dialog_open_and_sav
             Some("A theme named \"Mine\" already exists"),
             "F9.6: the dialog's error line gets the message"
         ),
-        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with a validation error"),
     }
     assert_eq!(
         state.settings, before,
@@ -3425,19 +3626,19 @@ fn confirm_settings_with_an_empty_custom_theme_name_keeps_dialog_open_and_saves_
     let before = state.settings.clone();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.theme.custom[0].name = "   ".to_string();
         draft.selected = ThemeSel::Custom(0);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => assert_eq!(
+    match state.settings_window.as_ref() {
+        Some(draft) => assert_eq!(
             draft.error.as_deref(),
             Some("Theme name cannot be empty"),
             "F9.6: the dialog's error line gets the message"
         ),
-        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with a validation error"),
     }
     assert_eq!(
         state.settings, before,
@@ -3465,19 +3666,19 @@ fn confirm_settings_with_a_custom_theme_named_system_keeps_dialog_open_and_saves
     let before = state.settings.clone();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.settings.theme.custom[0].name = "System".to_string();
         draft.selected = ThemeSel::Custom(0);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => assert_eq!(
+    match state.settings_window.as_ref() {
+        Some(draft) => assert_eq!(
             draft.error.as_deref(),
             Some("A theme named \"System\" already exists"),
             "F9.6: the dialog's error line gets the message"
         ),
-        other => panic!("expected the dialog to stay open on a validation error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with a validation error"),
     }
     assert_eq!(
         state.settings, before,
@@ -3504,12 +3705,15 @@ fn confirm_settings_with_a_custom_theme_selected_saves_its_name_as_active() {
     });
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.selected = ThemeSel::Custom(0);
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: OK closed the dialog"
+    );
     assert_eq!(state.settings.theme.active, "Mine");
     match settings::load_from(&loc.file()) {
         LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "Mine"),
@@ -3535,7 +3739,7 @@ fn confirm_settings_delete_of_selected_custom_theme_moves_selection_to_system_an
     state.settings.theme.active = "Mine".to_string();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         assert_eq!(
             draft.selected,
             ThemeSel::Custom(0),
@@ -3552,9 +3756,12 @@ fn confirm_settings_delete_of_selected_custom_theme_moves_selection_to_system_an
             "F9.7: Delete actually removes the custom theme from the draft"
         );
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    assert!(state.dialog.is_none(), "sanity: OK closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: OK closed the dialog"
+    );
     assert_eq!(state.settings.theme.active, "System");
     assert!(
         state.settings.theme.custom.is_empty(),
@@ -3580,7 +3787,7 @@ fn confirm_settings_new_with_system_selected_and_os_dark_creates_and_selects_dar
     state.os_theme = OsTheme::Dark;
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         assert_eq!(
             draft.selected,
             ThemeSel::System,
@@ -3592,8 +3799,8 @@ fn confirm_settings_new_with_system_selected_and_os_dark_creates_and_selects_dar
             .duplicate(draft.selected, state.os_theme);
     }
 
-    match state.dialog.as_ref() {
-        Some(Dialog::Settings(draft)) => {
+    match state.settings_window.as_ref() {
+        Some(draft) => {
             assert_eq!(draft.selected, ThemeSel::Custom(0));
             assert_eq!(draft.settings.theme.custom[0].name, "Dark copy");
             assert_eq!(
@@ -3601,7 +3808,7 @@ fn confirm_settings_new_with_system_selected_and_os_dark_creates_and_selects_dar
                 commander::theme::DARK
             );
         }
-        other => panic!("expected Dialog::Settings, got {other:?}"),
+        None => panic!("expected settings_window to be open"),
     }
 }
 
@@ -3619,7 +3826,7 @@ fn cancel_settings_after_new_edit_and_delete_leaves_settings_unchanged() {
     let before = state.settings.clone();
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         // New: duplicates the active (System) theme.
         draft.selected = draft
             .settings
@@ -3634,9 +3841,12 @@ fn cancel_settings_after_new_edit_and_delete_leaves_settings_unchanged() {
         // Delete: removes the pre-existing "Mine" custom theme.
         draft.selected = draft.settings.theme.delete(ThemeSel::Custom(0));
     }
-    state.cancel_dialog();
+    state.cancel_settings();
 
-    assert!(state.dialog.is_none(), "sanity: Cancel closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: Cancel closed the dialog"
+    );
     assert_eq!(
         state.settings, before,
         "F6.3: Cancel must leave AppState::settings completely unchanged"
@@ -3682,14 +3892,14 @@ fn f6_16_example_1_move_to_a_new_folder() {
     let new_folder = t.path().join("sub");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = new_folder.display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert!(
-        state.dialog.is_none(),
+        state.settings_window.is_none(),
         "a successful move closes the dialog"
     );
     assert_eq!(state.settings.quick_search.mode, MatchMode::Regex);
@@ -3737,21 +3947,24 @@ fn f6_16_example_2_empty_folder_moves_back_to_the_app_folder() {
 
     // First move to T\sub, mirroring example 1's end state.
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = new_folder.display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
-    assert!(state.dialog.is_none(), "sanity: the first move succeeded");
+    state.confirm_settings();
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: the first move succeeded"
+    );
 
     // Then an empty folder field and OK.
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = String::new();
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    assert!(state.dialog.is_none());
+    assert!(state.settings_window.is_none());
     let loc = state
         .settings_location
         .as_ref()
@@ -3791,18 +4004,18 @@ fn f6_16_example_3_unusable_folder_keeps_dialog_open_and_changes_nothing() {
     let new_folder = a_file.join("sub");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = new_folder.display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     let expected_prefix = format!(
         "Settings could not be saved to \"{}\": ",
         new_folder.join("settings.toml").display()
     );
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => assert!(
+    match &state.settings_window {
+        Some(draft) => assert!(
             draft
                 .error
                 .as_deref()
@@ -3811,7 +4024,7 @@ fn f6_16_example_3_unusable_folder_keeps_dialog_open_and_changes_nothing() {
             "unexpected error: {:?}",
             draft.error
         ),
-        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with an error"),
     }
     assert_eq!(
         std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
@@ -3839,17 +4052,17 @@ fn f6_16_example_4_relative_folder_text_keeps_dialog_open_with_the_absolute_path
         std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = "cfg".to_string();
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => assert_eq!(
+    match &state.settings_window {
+        Some(draft) => assert_eq!(
             draft.error.as_deref(),
             Some("Settings folder must be an absolute path on a drive, such as D:\\Settings")
         ),
-        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with an error"),
     }
     assert_eq!(
         std::fs::read(a.path().join("settings.toml")).expect("read A\\settings.toml after"),
@@ -3877,20 +4090,20 @@ fn f6_16_example_5_existing_target_file_keeps_dialog_open_with_the_already_exist
         std::fs::read(t.path().join("settings.toml")).expect("read target before");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = t.path().display().to_string();
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     let expected = format!(
         "\"{}\" already exists. Choose another folder or remove that file.",
         t.path().join("settings.toml").display()
     );
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => {
+    match &state.settings_window {
+        Some(draft) => {
             assert_eq!(draft.error.as_deref(), Some(expected.as_str()))
         }
-        other => panic!("expected the dialog to stay open with an error, got {other:?}"),
+        None => panic!("expected the Settings window to stay open with an error"),
     }
     assert_eq!(
         std::fs::read(t.path().join("settings.toml")).expect("read target after"),
@@ -3914,14 +4127,14 @@ fn f6_16_example_6_uppercased_folder_text_counts_as_unchanged() {
     let uppercased = format!("{}\\", a.path().display().to_string().to_uppercase());
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = uppercased;
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert!(
-        state.dialog.is_none(),
+        state.settings_window.is_none(),
         "an unchanged folder is a normal save, not a move"
     );
     let loc = state
@@ -3953,13 +4166,16 @@ fn f6_16_example_7_and_f6_3_cancel_after_editing_the_folder_changes_nothing_on_d
     let t = tempfile::tempdir().expect("tempdir");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = t.path().display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.cancel_dialog();
+    state.cancel_settings();
 
-    assert!(state.dialog.is_none(), "sanity: Cancel closed the dialog");
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: Cancel closed the dialog"
+    );
     assert_eq!(
         state.settings, original_settings,
         "F6.3: Cancel must leave AppState::settings completely unchanged"
@@ -4017,18 +4233,18 @@ fn confirm_settings_keeps_dialog_open_when_move_settings_fails_at_the_location_f
         .expect("create a directory at the location file's path");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = new_folder.display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     let expected_prefix = format!(
         "The settings location could not be recorded in \"{}\": ",
         a.path().join(settings::LOCATION_FILE_NAME).display()
     );
-    match &state.dialog {
-        Some(Dialog::Settings(draft)) => assert!(
+    match &state.settings_window {
+        Some(draft) => assert!(
             draft
                 .error
                 .as_deref()
@@ -4037,8 +4253,8 @@ fn confirm_settings_keeps_dialog_open_when_move_settings_fails_at_the_location_f
             "unexpected error: {:?}",
             draft.error
         ),
-        other => panic!(
-            "expected the Settings dialog to stay open with an error, got {other:?} - a lost \
+        None => panic!(
+            "expected the Settings window to stay open with an error - a lost \
              edit here would be a silent data-loss regression"
         ),
     }
@@ -4091,11 +4307,11 @@ fn confirm_settings_move_succeeds_but_reports_when_the_old_file_cannot_be_delete
         .expect("open the old file to lock it against deletion");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         draft.folder_text = new_folder.display().to_string();
         draft.settings.quick_search.mode = MatchMode::Regex;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     // Unlock right away so this test's tempdir can clean itself up
     // afterwards regardless of the assertions below.
@@ -4161,7 +4377,7 @@ fn confirm_settings_unchanged_custom_folder_reports_when_only_sync_location_file
         .expect("create a directory at the location file's path");
 
     state.dispatch(Command::OpenSettings);
-    if let Some(Dialog::Settings(draft)) = state.dialog.as_mut() {
+    if let Some(draft) = state.settings_window.as_mut() {
         assert!(
             same_folder(
                 std::path::Path::new(&draft.folder_text),
@@ -4171,7 +4387,7 @@ fn confirm_settings_unchanged_custom_folder_reports_when_only_sync_location_file
         );
         draft.settings.quick_search.mode = MatchMode::Substring;
     }
-    state.confirm_dialog();
+    state.confirm_settings();
 
     assert_eq!(
         state.settings.quick_search.mode,
@@ -5086,7 +5302,7 @@ fn f8_11_open_settings_closes_an_open_search() {
         state.search.is_none(),
         "opening Settings must close the search first (F8.11, F8.12)"
     );
-    assert!(matches!(state.dialog, Some(Dialog::Settings(_))));
+    assert!(state.settings_window.is_some());
 }
 
 /// F8.13: the search only ever moves the *active* panel's cursor, and it

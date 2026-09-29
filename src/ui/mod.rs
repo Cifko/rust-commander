@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::app::{AppState, Dialog, Side};
+use crate::app::{AppState, Side};
 use crate::command::Command;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
@@ -282,24 +282,10 @@ impl CommanderApp {
         let just_opened = self.state.dialog.is_some() && !self.dialog_was_open;
         close_stray_popups_on_dialog_open(&ctx, just_opened);
         let active_path = self.state.active_panel().path.clone();
-        let os_theme = self.state.os_theme;
-        // Cloned (rather than referenced) so the closure below doesn't need
-        // to borrow `self` at all - it already takes `dialog` as a plain
-        // `&mut Dialog` argument from `self.state.dialog.as_mut()`, and
-        // borrowing `self.state.settings_location` too, from inside the
-        // closure, would conflict with that outstanding mutable borrow.
-        let settings_location = self.state.settings_location.clone();
-        let dialog_outcome = self.state.dialog.as_mut().and_then(|dialog| {
-            dialogs::show(
-                &ctx,
-                dialog,
-                &active_path,
-                just_opened,
-                os_theme,
-                settings_location.as_ref(),
-                &palette,
-            )
-        });
+        let dialog_outcome =
+            self.state.dialog.as_mut().and_then(|dialog| {
+                dialogs::show(&ctx, dialog, &active_path, just_opened, &palette)
+            });
         match dialog_outcome {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
             Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
@@ -313,17 +299,44 @@ impl CommanderApp {
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
 
+        // F10/T34: until T35 gives Settings a real separate OS window, it is
+        // drawn here as a non-modal `egui::Window` floating inside the main
+        // window (F10.9) - unlike the dialog above, this never blocks the
+        // rest of the frame, and nothing above this point (panels, the
+        // strip, modal dialogs) is skipped or altered by
+        // `settings_window` being `Some`. `settings_location` is cloned
+        // (rather than referenced) so the closure below doesn't keep
+        // `self.state` borrowed, which would conflict with calling
+        // `confirm_settings`/`cancel_settings` on it just after.
+        let os_theme = self.state.os_theme;
+        let settings_location = self.state.settings_location.clone();
+        let settings_outcome = self.state.settings_window.as_deref_mut().and_then(|draft| {
+            settings_view::show(
+                &ctx,
+                draft,
+                false,
+                os_theme,
+                settings_location.as_ref(),
+                &palette,
+            )
+        });
+        match settings_outcome {
+            Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_settings(),
+            Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_settings(),
+            None => {}
+        }
+
         // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of
-        // the pass, after everything above (including the dialog, whose
-        // `confirm_dialog`/`cancel_dialog` just above - OK/Cancel on the
-        // Settings dialog applying or reverting a theme change - or any
-        // draft-colour editing `dialogs::show` did earlier this frame while
-        // building `Dialog::Settings`, can have changed the theme being
-        // shown *after* `begin_pass` above already built this pass from
-        // `built_with`). `end_pass` catches exactly that: when the theme
-        // resolved now differs from `built_with`, it applies the new one and
-        // requests a discard, so this whole pass is immediately re-run from
-        // it - see `palette::ThemeSync`'s own doc comment.
+        // the pass, after everything above (including the dialog and the
+        // Settings window, whose `confirm_dialog`/`cancel_dialog`/
+        // `confirm_settings`/`cancel_settings` just above - OK/Cancel
+        // applying or reverting a theme change - or any draft-colour editing
+        // `settings_view::show` did earlier this frame, can have changed the
+        // theme being shown *after* `begin_pass` above already built this
+        // pass from `built_with`). `end_pass` catches exactly that: when the
+        // theme resolved now differs from `built_with`, it applies the new
+        // one and requests a discard, so this whole pass is immediately
+        // re-run from it - see `palette::ThemeSync`'s own doc comment.
         self.theme_sync
             .end_pass(&ctx, &built_with, &self.state.current_theme());
     }
@@ -518,28 +531,22 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // egui focus onto or off of it while no dialog is open.)
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     } else {
-        // F6.4: while `Dialog::Settings` has a popup of its own open (a
-        // colour picker or the theme combo list, from T30), Enter and Esc
-        // are left for egui to handle (closing just the popup) instead of
-        // being consumed here as OK/Cancel for the whole dialog. No other
-        // dialog ever opens an egui popup, so this only changes behaviour
-        // for `Dialog::Settings`. `egui::Popup::is_any_open` is 0.36's "is
-        // any popup open" query (DESIGN.md section 5.2, "Keyboard
-        // (F6-F8)").
-        let settings_popup_open =
-            matches!(state.dialog, Some(Dialog::Settings(_))) && egui::Popup::is_any_open(ctx);
-        if !settings_popup_open {
-            let (enter, esc) = ctx.input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                )
-            });
-            if enter {
-                state.confirm_dialog();
-            } else if esc {
-                state.cancel_dialog();
-            }
+        // F10: the Settings exception this branch used to carry (F6.4's
+        // "while a popup of Dialog::Settings's own is open, leave Enter/Esc
+        // for egui") is gone, now that Settings has its own window (T34) and
+        // can no longer be the dialog open here - no other dialog ever opens
+        // an egui popup of its own, so every dialog left in `Dialog` always
+        // wants Enter/Esc as OK/Cancel.
+        let (enter, esc) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        if enter {
+            state.confirm_dialog();
+        } else if esc {
+            state.cancel_dialog();
         }
     }
 }
@@ -551,22 +558,21 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
 /// parameter), *before* `dialogs::show` builds that dialog's widgets this
 /// frame.
 ///
-/// `egui::Popup::is_any_open` (used by `handle_keyboard`'s
-/// `settings_popup_open` check above) counts *every* open popup in the
-/// whole app, not just ones inside `Dialog::Settings` - so a panel's own
-/// popup left open from before the dialog opened (e.g. T8's drive-selector
-/// combo box: `panel_view` keeps rendering it regardless of
+/// `egui::Popup::is_any_open` counts *every* open popup in the whole app -
+/// so a panel's own popup left open from before the dialog opened (e.g. T8's
+/// drive-selector combo box: `panel_view` keeps rendering it regardless of
 /// `state.dialog`) would otherwise linger open behind the modal and get
 /// mistaken for one of the dialog's own popups, silently swallowing the
-/// first Enter/Esc meant for the dialog instead of confirming/cancelling
-/// it.
+/// first Enter/Esc meant for the dialog instead of confirming/cancelling it.
+/// Before T34 this mattered for `handle_keyboard`'s Settings-only popup
+/// exception (F6.4); none of the dialogs left in `Dialog` open a popup of
+/// their own today, but this stays as a general guard for any that might.
 ///
 /// This only ever fires on the single frame a dialog opens - `just_opened`
 /// is `false` on every later frame the same dialog stays open - so it can
-/// never close a popup that legitimately belongs to the dialog itself
-/// (e.g. T30's theme combo/colour picker): nothing inside the dialog has
-/// had a chance to open a popup of its own yet at this point in the frame,
-/// since `dialogs::show` hasn't run yet.
+/// never close a popup that legitimately belongs to the dialog itself:
+/// nothing inside the dialog has had a chance to open a popup of its own yet
+/// at this point in the frame, since `dialogs::show` hasn't run yet.
 fn close_stray_popups_on_dialog_open(ctx: &egui::Context, just_opened: bool) {
     if just_opened {
         egui::Popup::close_all(ctx);
@@ -874,15 +880,7 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    true,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -894,15 +892,7 @@ mod dialog_focus_tests {
         // so the dialog is actually enabled/visible for the first time.
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    false,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -975,29 +965,13 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    true,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    false,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -1071,15 +1045,7 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    true,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -1122,29 +1088,13 @@ mod dialog_focus_tests {
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    true,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, true, &test_palette());
             }
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    &active_path,
-                    false,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
+                let _ = dialogs::show(&ctx, dialog, &active_path, false, &test_palette());
             }
         });
         out.textures_delta.clear();
@@ -1227,12 +1177,30 @@ mod dialog_focus_tests {
     }
 }
 
-/// F6.1/F6.3/F6.4 (T23): drives the real `handle_keyboard` (not
+/// F6.1/F10 (T23, changed by T34): drives the real `handle_keyboard` (not
 /// `AppState::dispatch` directly) through a headless `egui::Context`, the
 /// same way `dialog_focus_tests` above does, to check the whole path end to
-/// end: `map_key`'s new Ctrl-only-Comma case, `handle_keyboard` now passing
-/// real (not forced-`NONE`) modifiers through to it, and the dialog-open
-/// branch's Esc handling for `Dialog::Settings`.
+/// end: `map_key`'s Ctrl-only-Comma case, `handle_keyboard` now passing real
+/// (not forced-`NONE`) modifiers through to it, and F10.7's "Settings cannot
+/// be opened while a modal dialog is open" via a real key event rather than
+/// `AppState::dispatch` directly.
+///
+/// T34 (F10): Settings moved out of `Dialog` into `AppState::settings_window`
+/// and out of `handle_keyboard`'s dialog-open branch entirely - opening it no
+/// longer touches `state.dialog` at all, so `handle_keyboard` takes the
+/// "no dialog open" branch even while it's open (F10.2). This also means
+/// Esc/Enter are not wired to Settings any more in this interim state (T35
+/// gives the real separate window its own Enter/Esc handling from its own
+/// input) - `ctrl_comma_opens_settings_and_esc_closes_it_unchanged`'s old
+/// second half (Esc closing the dialog) is gone for the same reason;
+/// `settings_view`'s own T35 tests will cover Enter/Esc once that lands. The
+/// old `ctrl_comma_closes_a_stray_panel_popup_when_settings_opens` test (a
+/// T23 fix-up for `handle_keyboard`'s now-removed F6.4 popup exception, which
+/// only ever fired for `Dialog::Settings`) has no equivalent left to test
+/// here for the same reason: nothing in this module's dialog-open branch
+/// ever runs for Settings any more, so there is no stray-popup interaction
+/// with it left in `ui/mod.rs` to protect (T35 will need its own version of
+/// this check, scoped to the Settings viewport's own `Popup::is_any_open`).
 #[cfg(test)]
 mod settings_shortcut_tests {
     use super::*;
@@ -1259,17 +1227,20 @@ mod settings_shortcut_tests {
         }
     }
 
-    /// The task's own headless-test example: with no dialog open, Ctrl+,
-    /// opens `Dialog::Settings`; Esc then closes it again, and
-    /// `AppState::settings` is exactly what it was before (F6.3: Esc drops
-    /// the draft without applying or saving anything).
+    /// F10.1/F10.2: with no dialog open, Ctrl+, opens the Settings window
+    /// (`settings_window`, not `state.dialog`) through the real
+    /// `handle_keyboard`; a later ArrowDown still moves the panel cursor on
+    /// the very next frame, since `handle_keyboard`'s dialog-open branch
+    /// never engages for it (F10.2 - the main window keeps working).
     #[test]
-    fn ctrl_comma_opens_settings_and_esc_closes_it_unchanged() {
+    fn ctrl_comma_opens_the_settings_window_and_the_panel_keeps_taking_input() {
         let dir = tempfile::tempdir().unwrap();
+        // At least one real entry below the `..` row, so ArrowDown from row 0
+        // has somewhere to move the cursor to.
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
         let left = PanelState::open(dir.path().to_path_buf()).unwrap();
         let right = PanelState::open(dir.path().to_path_buf()).unwrap();
         let mut state = AppState::new(left, right);
-        let original_settings = state.settings.clone();
 
         let ctx = egui::Context::default();
 
@@ -1294,55 +1265,45 @@ mod settings_shortcut_tests {
         ));
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
-            // Mirrors `ui/mod.rs::CommanderApp::ui` rendering whatever
-            // dialog `handle_keyboard`'s dispatch just opened, the same as
-            // `dialog_focus_tests` does for `Dialog::MkDir`/`ConfirmDelete`
-            // above - `active_path` is unused by `Dialog::Settings`.
-            if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    std::path::Path::new(""),
-                    true,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
-            }
         });
         out.textures_delta.clear();
         assert!(
-            matches!(state.dialog, Some(Dialog::Settings(_))),
-            "Ctrl+, should have opened the Settings dialog"
+            state.settings_window.is_some(),
+            "Ctrl+, should have opened the Settings window"
+        );
+        assert!(
+            state.dialog.is_none(),
+            "F10: opening Settings must not touch the modal dialog slot"
         );
 
-        // Frame 2: Esc is pressed while the dialog is open and no popup
-        // inside it is open (there's nothing that opens one yet), so F6.4's
-        // exception doesn't apply and `handle_keyboard` should consume Esc
-        // as Cancel.
+        // Frame 2: ArrowDown while the Settings window is (still) open must
+        // still move the active panel's cursor (F10.2).
+        let cursor_before = state.left.cursor;
         let mut raw_input = windowed_input();
         raw_input
             .events
-            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
         let mut out = ctx.run_ui(raw_input, |_ui| {
             handle_keyboard(&ctx, &mut state);
         });
         out.textures_delta.clear();
 
-        assert!(
-            state.dialog.is_none(),
-            "Esc should have closed the Settings dialog"
-        );
         assert_eq!(
-            state.settings, original_settings,
-            "Esc must drop the draft without changing the current settings (F6.3)"
+            state.left.cursor,
+            cursor_before + 1,
+            "F10.2: the main window's panels keep taking keyboard input while \
+             Settings is open"
+        );
+        assert!(
+            state.settings_window.is_some(),
+            "moving the panel cursor must not close the Settings window"
         );
     }
 
-    /// F6.1: "While another dialog is open, neither [the menu bar entry nor
-    /// Ctrl+,] opens Settings." Unlike `dispatch_is_ignored_while_settings_dialog_is_open`
-    /// in `tests/app.rs` (which drives `AppState::dispatch` directly and so
-    /// only proves `dispatch`'s own dialog-open guard), this drives a real
+    /// F10.7: "Settings cannot be opened while a modal dialog is open."
+    /// Unlike `tests/app.rs`'s `dispatch_is_ignored_while_a_dialog_is_open`
+    /// (which drives `AppState::dispatch` directly and so only proves
+    /// `dispatch`'s own dialog-open guard), this drives a real
     /// Ctrl+, key event through `handle_keyboard` itself while
     /// `Dialog::MkDir` is already open, checking the *other* code path that
     /// must also respect the rule: `handle_keyboard`'s dialog-open branch,
@@ -1382,6 +1343,11 @@ mod settings_shortcut_tests {
             "Ctrl+, must not open Settings (or do anything else) while \
              another dialog is already open"
         );
+        assert!(
+            state.settings_window.is_none(),
+            "F10.7: Ctrl+, must not open the Settings window while a modal \
+             dialog is open"
+        );
 
         // Esc still cancels the (unaffected) MkDir dialog afterwards.
         let mut raw_input = windowed_input();
@@ -1395,81 +1361,6 @@ mod settings_shortcut_tests {
         assert!(
             state.dialog.is_none(),
             "Esc should still cancel MkDir normally after the ignored Ctrl+,"
-        );
-    }
-
-    /// Fix-up round for T23's review, finding 2: a panel's own popup (a
-    /// stand-in for T8's drive-selector combo box, which `panel_view` keeps
-    /// rendering regardless of `state.dialog`) left open from before
-    /// Settings opens must not still be open once it has - otherwise
-    /// `egui::Popup::is_any_open`, which `handle_keyboard`'s
-    /// `settings_popup_open` check uses, would count it as if it belonged
-    /// to `Dialog::Settings` and swallow the dialog's first Enter/Esc.
-    /// Drives the same real functions `CommanderApp::ui` calls, in the same
-    /// order (`handle_keyboard`, then - on the frame a dialog just opened -
-    /// `close_stray_popups_on_dialog_open`, then `dialogs::show`), rather
-    /// than the full `eframe::App::ui`, matching this file's existing
-    /// convention (see `dialog_focus_tests`'s module doc comment) of testing
-    /// the real pieces `CommanderApp::ui` composes.
-    #[test]
-    fn ctrl_comma_closes_a_stray_panel_popup_when_settings_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
-        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
-        let mut state = AppState::new(left, right);
-
-        let ctx = egui::Context::default();
-        let mut dialog_was_open = false;
-
-        // Frame 0: idle, except a panel's drive-selector combo box popup is
-        // (already) open, exactly as it would be if the user had opened it
-        // before pressing Ctrl+,.
-        let stray_popup_id = egui::Id::new("panel_left_drive_combo");
-        egui::Popup::open_id(&ctx, stray_popup_id);
-        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
-        out.textures_delta.clear();
-        assert!(
-            egui::Popup::is_any_open(&ctx),
-            "sanity: the stray popup starts out open"
-        );
-
-        // Frame 1: Ctrl+, is pressed with no dialog open yet - the same
-        // sequence `CommanderApp::ui` runs every frame: consume input via
-        // `handle_keyboard` (which dispatches `Command::OpenSettings`),
-        // compute `just_opened` from the dialog's `None`-to-`Some`
-        // transition, close stray popups on that transition, and only then
-        // build the dialog's widgets.
-        let mut raw_input = windowed_input();
-        raw_input.events.push(key_event(
-            egui::Key::Comma,
-            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
-        ));
-        let mut out = ctx.run_ui(raw_input, |_ui| {
-            handle_keyboard(&ctx, &mut state);
-            let just_opened = state.dialog.is_some() && !dialog_was_open;
-            close_stray_popups_on_dialog_open(&ctx, just_opened);
-            if let Some(dialog) = state.dialog.as_mut() {
-                let _ = dialogs::show(
-                    &ctx,
-                    dialog,
-                    std::path::Path::new(""),
-                    just_opened,
-                    state.os_theme,
-                    state.settings_location.as_ref(),
-                    &test_palette(),
-                );
-            }
-            dialog_was_open = state.dialog.is_some();
-        });
-        out.textures_delta.clear();
-
-        assert!(
-            matches!(state.dialog, Some(Dialog::Settings(_))),
-            "Ctrl+, should have opened the Settings dialog"
-        );
-        assert!(
-            !egui::Popup::is_any_open(&ctx),
-            "the stray panel popup must no longer be open once Settings has opened"
         );
     }
 }
@@ -1486,7 +1377,7 @@ mod settings_shortcut_tests {
 #[cfg(test)]
 mod shift_sweep_keyboard_tests {
     use super::*;
-    use crate::app::AppState;
+    use crate::app::{AppState, Dialog};
     use crate::panel::PanelState;
 
     fn windowed_input() -> egui::RawInput {
@@ -3121,26 +3012,32 @@ mod theme_frame_tests {
 
     /// F13.1's "every live-preview change in the Settings window: combo
     /// selection" and "OK in Settings with another theme selected", driven
-    /// through the *real* `Dialog::Settings`/`AppState::confirm_dialog` path
+    /// through the *real* `settings_window`/`AppState::confirm_settings` path
     /// (T30's `current_theme_uses_the_draft_selection_...` test pattern),
     /// not just a direct `settings.theme.active` write like the sibling
-    /// `settings_theme_change_is_atomic_and_single_pass_otherwise` above -
-    /// this is the only frame-level test that exercises
-    /// `AppState::current_theme`'s `Some(Dialog::Settings(draft))` branch at
-    /// all. The combo change and the Enter press both land in the same
-    /// frame (an edge case beyond the realistic "preview settles, OK comes
-    /// later" sequence, which `settings_dialog_ok_after_a_settled_preview_
-    /// takes_a_single_pass` below covers): `begin_pass` catches the draft's
-    /// new selection before `handle_keyboard` even runs, so `confirm_dialog`
-    /// (which only changes *where* the same colour is read from, not the
-    /// colour itself) needs no further discard from `end_pass` - the frame
-    /// still ends up atomic and takes exactly the one extra pass.
+    /// `settings_theme_change_is_atomic_and_single_pass_otherwise` above.
+    /// Unlike the realistic "preview settles on its own frame, OK comes
+    /// later" sequence `settings_dialog_ok_after_a_settled_preview_takes_a_
+    /// single_pass` below covers, here the combo change and OK are both
+    /// applied before the preview is ever given a frame of its own to paint,
+    /// so the DARK preview is never actually shown mid-edit; the very first
+    /// frame that paints anything after the combo change already shows the
+    /// final, OK'd DARK, in a single atomic (two-pass) step.
+    ///
+    /// T34 (F10): until T35 gives Settings a real separate window with its
+    /// own input, OK is a button click inside `settings_view::show`'s
+    /// content, applied by `frame()`'s own `confirm_settings` match arm -
+    /// there is no Enter-during-the-pass path left to drive this through
+    /// `handle_keyboard` any more (T35 restores one, from the Settings
+    /// viewport's own input). Calling `confirm_settings()` directly, right
+    /// after the draft edit and before the next frame, stands in for that
+    /// click.
     #[test]
     fn settings_dialog_combo_change_and_ok_in_the_same_frame_is_atomic() {
         let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
         app.state.settings.theme.active = "Light".to_string();
-        // A real, writable settings location, so `confirm_dialog`'s F6.5
-        // save succeeds and it actually closes the dialog (F6.3) instead of
+        // A real, writable settings location, so `confirm_settings`'s F6.5
+        // save succeeds and it actually closes the window (F6.3) instead of
         // replacing it with the F6.9 "no location" `Dialog::Error` - this
         // test is about F13's atomicity, not F6's settings-location error
         // handling.
@@ -3150,7 +3047,7 @@ mod theme_frame_tests {
         ));
         let ctx = egui::Context::default();
 
-        // Frame 1: settle at LIGHT, dialog closed.
+        // Frame 1: settle at LIGHT, window closed.
         let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
         out.textures_delta.clear();
 
@@ -3167,26 +3064,20 @@ mod theme_frame_tests {
 
         // Frame 3: the combo is switched to Dark (simulated the same way
         // T30's own `current_theme` tests do: mutating the open draft
-        // directly) and Enter (OK) is pressed in this very same frame.
+        // directly) and OK (`confirm_settings`) is applied before this very
+        // same frame runs.
         {
-            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
-                panic!("Dialog::Settings should still be open");
+            let Some(draft) = &mut app.state.settings_window else {
+                panic!("the Settings window should still be open");
             };
             draft.selected = ThemeSel::Builtin(1); // "Dark"
         }
-        let mut raw_input = windowed_input(None);
-        raw_input.events.push(egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        app.state.confirm_settings();
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
 
         assert!(
-            app.state.dialog.is_none(),
-            "Enter should have closed Settings via confirm_dialog"
+            app.state.settings_window.is_none(),
+            "confirm_settings should have closed the Settings window"
         );
         assert_eq!(
             app.state.settings.theme.active, "Dark",
@@ -3228,8 +3119,8 @@ mod theme_frame_tests {
         out.textures_delta.clear();
 
         {
-            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
-                panic!("Dialog::Settings should still be open");
+            let Some(draft) = &mut app.state.settings_window else {
+                panic!("the Settings window should still be open");
             };
             draft.selected = ThemeSel::Builtin(1); // "Dark"
         }
@@ -3240,17 +3131,17 @@ mod theme_frame_tests {
             "sanity: the live preview change is itself a change frame"
         );
 
-        let mut raw_input = windowed_input(None);
-        raw_input.events.push(egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        // T34 (F10): OK is a button click inside `settings_view::show`'s
+        // content, applied by `frame()`'s own `confirm_settings` match arm -
+        // not Enter, which is no longer wired to it in this interim state
+        // (T35 restores it, from the Settings viewport's own input). Calling
+        // `confirm_settings()` directly, on this later frame (after the
+        // preview above already settled on its own), stands in for that
+        // click.
+        app.state.confirm_settings();
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
 
-        assert!(app.state.dialog.is_none());
+        assert!(app.state.settings_window.is_none());
         assert_eq!(app.state.settings.theme.active, "Dark");
         assert_eq!(
             out.platform_output.num_completed_passes, 1,
@@ -3262,15 +3153,25 @@ mod theme_frame_tests {
 
     /// F13.1's "Cancel, Esc or the close button restoring the old theme"
     /// (F6.3): a live preview is applied (settling on Dark, its own change
-    /// frame), then Esc is pressed - `handle_keyboard` calls
-    /// `AppState::cancel_dialog` for it *before* `end_pass` runs later in
-    /// the very same frame (`ui/mod.rs::frame`'s ordering), which is exactly
-    /// the "something later in the pass changed the theme" case
-    /// `ThemeSync::end_pass`'s own doc comment/unit tests describe - this is
-    /// the only frame-level test that reaches `end_pass`'s discard branch
-    /// through real `AppState`/`Dialog::Settings` wiring, rather than
+    /// frame), then Cancel is applied and the very next frame must show the
+    /// reverted LIGHT atomically (no frame ever paints a mix of the two).
+    ///
+    /// T34 (F10): before T34, Esc closed `Dialog::Settings` *during* the
+    /// change frame's own pass (`handle_keyboard` ran between `begin_pass`
+    /// and `end_pass`), so `end_pass`'s own discard branch was what caught
+    /// the reversion within that same frame. Now that Settings is no longer
+    /// modal, Esc/Enter are not wired to it at all until T35 gives it a real
+    /// separate window with its own input - the only way to apply Cancel in
+    /// this interim state is the OK/Cancel buttons `settings_view::show`
+    /// draws inside `frame()` itself. `cancel_settings()` is called directly
+    /// here, between frames, as a stand-in for that button click; the
+    /// reversion is then caught by the *next* frame's `begin_pass` instead
+    /// (the same branch `settings_dialog_ok_after_a_settled_preview_takes_a_
+    /// single_pass` above exercises for OK) - `end_pass`'s discard branch
+    /// still has its own direct-`ThemeSync` coverage in
     /// `palette::tests::end_pass_applies_a_theme_that_changed_during_the_
-    /// pass_and_requests_a_discard`'s direct `ThemeSync` call.
+    /// pass_and_requests_a_discard`; T35 should restore a frame-level test
+    /// that reaches it through real Settings-window Esc/close-button wiring.
     #[test]
     fn settings_dialog_cancel_restores_the_old_theme_atomically() {
         let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
@@ -3285,8 +3186,8 @@ mod theme_frame_tests {
         out.textures_delta.clear();
 
         {
-            let Some(Dialog::Settings(draft)) = &mut app.state.dialog else {
-                panic!("Dialog::Settings should still be open");
+            let Some(draft) = &mut app.state.settings_window else {
+                panic!("the Settings window should still be open");
             };
             draft.selected = ThemeSel::Builtin(1); // "Dark"
         }
@@ -3298,22 +3199,15 @@ mod theme_frame_tests {
         assert_atomically_switched(&out, &DARK, &LIGHT);
         out.textures_delta.clear();
 
-        // Esc: cancels the dialog, dropping the Dark preview without ever
-        // touching `state.settings` - `end_pass` must catch the reversion
-        // to LIGHT within this same frame.
-        let mut raw_input = windowed_input(None);
-        raw_input.events.push(egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        // See this test's own doc comment for why `cancel_settings()` is
+        // called directly, rather than through a simulated Esc key event, in
+        // this interim (T34) state.
+        app.state.cancel_settings();
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
 
         assert!(
-            app.state.dialog.is_none(),
-            "Esc should have closed Settings via cancel_dialog"
+            app.state.settings_window.is_none(),
+            "cancel_settings should have closed the Settings window"
         );
         assert_eq!(
             app.state.settings.theme.active, "Light",
@@ -3322,8 +3216,8 @@ mod theme_frame_tests {
         assert_eq!(
             out.platform_output.num_completed_passes, 2,
             "F13.1: the frame Cancel restores the old theme on is itself \
-             a change frame (caught by end_pass, since begin_pass already \
-             built this pass from the still-open Dark preview)"
+             a change frame (caught by begin_pass, since the reversion to \
+             LIGHT already happened before this frame was built)"
         );
         assert_atomically_switched(&out, &LIGHT, &DARK);
         out.textures_delta.clear();

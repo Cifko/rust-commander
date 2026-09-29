@@ -9,6 +9,7 @@
 //! both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2), and
 //! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -74,17 +75,15 @@ pub enum Dialog {
     Error {
         message: String,
     },
-    /// F6's Settings dialog (T22): edits a draft copy of `AppState::settings`
-    /// (F6.3). Boxed since `Dialog` is otherwise cheap to move around and
-    /// `SettingsDraft` is not (T28's theme selection, T31's F6.12 folder
-    /// field - see `SettingsDraft`'s own doc comment).
-    Settings(Box<SettingsDraft>),
 }
 
-/// A working copy of [`Settings`] edited inside `Dialog::Settings` (F6.3):
-/// `AppState::confirm_dialog`'s OK sequence (DESIGN.md section 5.2) applies
-/// it to `AppState::settings`; `AppState::cancel_dialog` just drops it,
-/// leaving the current settings and everything on disk untouched. `selected`
+/// A working copy of [`Settings`] edited inside the Settings window
+/// (`AppState::settings_window`, F6.3, moved out of [`Dialog`] by F10/T34
+/// since Settings is no longer modal):
+/// `AppState::confirm_settings`'s OK sequence (DESIGN.md section 5.2, as
+/// changed by 5.4 "Settings OK (F10, F14)") applies it to
+/// `AppState::settings`; `AppState::cancel_settings` just drops it, leaving
+/// the current settings and everything on disk untouched. `selected`
 /// is the Theme section's live combo selection (F9.3): it starts at
 /// `settings.theme.active_sel()` when the dialog opens and is otherwise only
 /// ever changed by the theme combo/`New`/`Delete` (T30) - it is deliberately
@@ -302,6 +301,33 @@ pub struct AppState {
     /// `Side` to track here. `None` in `AppState::new`/`new_with_repaint`
     /// (no search open at start).
     pub search: Option<QuickSearch>,
+    /// F10: `Some` exactly while the (non-modal) Settings window is open,
+    /// holding the same draft `Dialog::Settings` used to hold before T34.
+    /// Unlike `dialog`, this never blocks `dispatch` - F10.2's whole point is
+    /// that the main window keeps working while Settings is open. Boxed
+    /// since `AppState` is otherwise cheap to move around and `SettingsDraft`
+    /// is not (T28's theme selection, T31's F6.12 folder field - see
+    /// `SettingsDraft`'s own doc comment). `AppState::new`/
+    /// `new_with_repaint` leave this `None`. Until T35 gives Settings a real
+    /// separate OS window, `ui/mod.rs` renders this as a non-modal
+    /// `egui::Window` floating inside the main window (F10.9).
+    pub settings_window: Option<Box<SettingsDraft>>,
+    /// F10.3: set by a second `Command::OpenSettings` while `settings_window`
+    /// is already `Some`, asking the UI to bring the existing window to the
+    /// front and focus it, instead of replacing its draft. `ui/mod.rs`
+    /// (from T35) sends `ViewportCommand::Focus` and clears this back to
+    /// `false`. `AppState::new`/`new_with_repaint` leave this `false`.
+    pub settings_focus_request: bool,
+    /// F10.6: errors that `confirm_settings` would show in `Dialog::Error`
+    /// but couldn't because `dialog` was already occupied by another modal
+    /// dialog, queued in the order they happened. `show_error` pushes here
+    /// instead of opening `Dialog::Error` directly when `dialog` is already
+    /// `Some`; `confirm_dialog`/`cancel_dialog` open the oldest one as soon
+    /// as they leave `dialog == None` (DESIGN.md 5.4 "Errors from windows").
+    /// Private: `show_error` is the only way to push to it, so every queued
+    /// error is guaranteed to have gone through the same "open now or queue"
+    /// decision.
+    pending_errors: VecDeque<String>,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -370,6 +396,9 @@ impl AppState {
             trasher_factory: Box::new(|| Box::new(NoTrasher)),
             shift_sweep: None,
             search: None,
+            settings_window: None,
+            settings_focus_request: false,
+            pending_errors: VecDeque::new(),
         }
     }
 
@@ -390,20 +419,19 @@ impl AppState {
     }
 
     /// The theme colours the app should be showing *this frame* (T29,
-    /// DESIGN.md section 5.2 "Colours (F9)"): while `Dialog::Settings` is
-    /// open, the draft's own combo selection, resolved with `self.os_theme`
-    /// (F9.3's live preview - so `System` in the open dialog follows the OS
-    /// live too, F9.11); otherwise the saved, active theme
+    /// DESIGN.md section 5.2 "Colours (F9)", changed by 5.4 "Settings OK
+    /// (F10, F14)"): while the Settings window (`settings_window`) is open,
+    /// the draft's own combo selection, resolved with `self.os_theme` (F9.3's
+    /// live preview - so `System` in the open window follows the OS live
+    /// too, F9.11); otherwise the saved, active theme
     /// (`settings.theme.active_sel()`), resolved the same way. Both routes
     /// go through `ThemeSettings::colors`, which is what actually resolves
     /// `ThemeSel::System` against `os` (F9.2) - this method itself only
     /// decides *which* selection to resolve.
     pub fn current_theme(&self) -> ThemeColors {
-        match &self.dialog {
-            Some(Dialog::Settings(draft)) => {
-                draft.settings.theme.colors(draft.selected, self.os_theme)
-            }
-            _ => self
+        match &self.settings_window {
+            Some(draft) => draft.settings.theme.colors(draft.selected, self.os_theme),
+            None => self
                 .settings
                 .theme
                 .colors(self.settings.theme.active_sel(), self.os_theme),
@@ -575,13 +603,19 @@ impl AppState {
                     self.dialog = Some(Dialog::ConfirmDelete { sources, message });
                 }
             }
-            // F6.1: opens the Settings dialog with a draft copy of the
-            // current settings (F6.3 - the dialog edits a draft, never
-            // `self.settings` directly). While another dialog is open,
-            // `dispatch`'s guard above already returns before this arm ever
-            // runs (F6.1: "While another dialog is open, neither opens
-            // Settings"; F6.11).
+            // F10.1/F10.3: opens the (non-modal) Settings window with a
+            // draft copy of the current settings (F6.3 - the window edits a
+            // draft, never `self.settings` directly), unless it is already
+            // open, in which case this only asks the UI to bring it to the
+            // front, keeping its draft untouched (F10.3). While a *modal*
+            // dialog is open, `dispatch`'s guard above already returns before
+            // this arm ever runs (F6.1/F10.7: "While a modal dialog is open,
+            // Settings cannot be opened either").
             Command::OpenSettings => {
+                if self.settings_window.is_some() {
+                    self.settings_focus_request = true;
+                    return;
+                }
                 // F6.12: "prefilled with the current settings folder as an
                 // absolute path". With no settings location at all (F6.9,
                 // `APPDATA` unset), there is no folder to prefill; the
@@ -592,12 +626,12 @@ impl AppState {
                     .as_ref()
                     .map(|loc| loc.folder.display().to_string())
                     .unwrap_or_default();
-                self.dialog = Some(Dialog::Settings(Box::new(SettingsDraft {
+                self.settings_window = Some(Box::new(SettingsDraft {
                     settings: self.settings.clone(),
                     selected: self.settings.theme.active_sel(),
                     folder_text,
                     error: None,
-                })));
+                }));
             }
             // F7.1/F7.2: Shift+Up/Down apply one row's worth of the sweep
             // (`apply_select`'s `delta` mirrors `CursorUp`/`CursorDown`'s).
@@ -960,110 +994,15 @@ impl AppState {
                 let run = delete_job(sources, trasher);
                 self.submit_job(OpKind::Delete, item_count, run);
             }
-            // F6's Settings dialog OK sequence (DESIGN.md section 5.2
-            // "Settings dialog OK sequence").
-            Some(Dialog::Settings(draft)) => {
-                // Step 1 (F9.6): validate the draft's custom theme names. On
-                // error, set `draft.error` and keep the dialog open, exactly
-                // like `Dialog::MkDir`/`Dialog::Transfer`'s own "stay open on
-                // error" arms above - nothing past this point may run.
-                if let Err(e) = draft.settings.theme.validate_names() {
-                    if let Some(Dialog::Settings(draft)) = &mut self.dialog {
-                        draft.error = Some(e);
-                    }
-                    return;
-                }
-                // Step 2: the new value is a clone of the draft's settings,
-                // with every custom theme's name trimmed (F9.6: "On OK, names
-                // are trimmed") and `new.theme.active` set to the name of the
-                // combo's current selection (F9.13) - whichever theme it is
-                // and whether or not the selection actually changed. `name`
-                // is looked up on the already-trimmed `new.theme`, not
-                // `draft.settings.theme`, so `active` picks up the trimmed
-                // name when the current selection is a custom theme that just
-                // got trimmed. The draft itself is never mutated, so a failed
-                // OK (step 3/4 below) could be retried.
-                let mut new = draft.settings.clone();
-                for t in &mut new.theme.custom {
-                    t.name = t.name.trim().to_string();
-                }
-                new.theme.active = new.theme.name(draft.selected).to_string();
-
-                // Step 3 (F6.15): a changed settings folder moves the file.
-                // `.clone()`s `self.settings_location` so the borrow doesn't
-                // outlive the `settings::move_settings` call below - `loc` is
-                // only ever read, never written, until a successful move
-                // needs to update `self.settings_location.folder` itself.
-                if let Some(loc) = self.settings_location.clone() {
-                    match settings::parse_folder_text(&draft.folder_text, &loc.app_dir) {
-                        Ok(new_folder) if !settings::same_folder(&new_folder, &loc.folder) => {
-                            match settings::move_settings(&loc, &new_folder, &new) {
-                                Ok(moved) => {
-                                    self.settings_location = Some(SettingsLocation {
-                                        folder: new_folder,
-                                        ..loc
-                                    });
-                                    self.settings = new;
-                                    self.dialog = None;
-                                    if let Some(message) = moved.old_file_error {
-                                        self.dialog = Some(Dialog::Error { message });
-                                    }
-                                    return;
-                                }
-                                Err(message) => {
-                                    if let Some(Dialog::Settings(draft)) = &mut self.dialog {
-                                        draft.error = Some(message);
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                        // The folder text parses, but names the same folder
-                        // as `loc.folder` (F6.14) - nothing to move, fall
-                        // through to step 4's plain save below.
-                        Ok(_) => {}
-                        Err(message) => {
-                            if let Some(Dialog::Settings(draft)) = &mut self.dialog {
-                                draft.error = Some(message);
-                            }
-                            return;
-                        }
-                    }
-                }
-
-                // Step 4: the folder is unchanged, or there is no location
-                // at all. Apply and close (F6.3), then save to the current
-                // location, if any (F6.5), and bring the location file in
-                // line with it (F6.14). On a save/sync failure, or when
-                // there is no location at all (F6.9), the new settings still
-                // apply for this session and an Error dialog shows the F6.7
-                // wording.
-                self.settings = new;
-                self.dialog = None;
-                match &self.settings_location {
-                    Some(loc) => {
-                        let sync_error = settings::save_to(&loc.file(), &self.settings)
-                            .err()
-                            .or_else(|| settings::sync_location_file(loc).err());
-                        if let Some(e) = sync_error {
-                            self.dialog = Some(Dialog::Error {
-                                message: format!("Settings could not be saved: {e}"),
-                            });
-                        }
-                    }
-                    None => {
-                        self.dialog = Some(Dialog::Error {
-                            message: format!(
-                                "Settings could not be saved: {}",
-                                SettingsError::NoLocation
-                            ),
-                        });
-                    }
-                }
-            }
             Some(Dialog::Error { .. }) => self.dialog = None,
             None => {}
         }
+        // DESIGN.md 5.4 "Errors from windows" (F10.6): whenever this leaves
+        // no modal dialog open, the oldest queued error (if any) takes its
+        // place, so several errors queued while a dialog/Settings OK kept
+        // this slot busy still appear, one after another, in the order they
+        // happened.
+        self.open_next_pending_error();
     }
 
     /// Cancel / No / Esc on the current dialog. A no-op if none is open.
@@ -1072,6 +1011,149 @@ impl AppState {
     /// system") and never has side effects.
     pub fn cancel_dialog(&mut self) {
         self.dialog = None;
+        // See the matching comment in `confirm_dialog` (5.4 "Errors from
+        // windows", F10.6).
+        self.open_next_pending_error();
+    }
+
+    /// F10/F14's Settings OK sequence (DESIGN.md section 5.2 "Settings
+    /// dialog OK sequence", changed by 5.4 "Settings OK (F10, F14)"): the
+    /// same steps `confirm_dialog`'s old `Dialog::Settings` arm ran, but
+    /// operating on `self.settings_window` (a separate, non-modal window,
+    /// F10) instead of `self.dialog`. "Keep the dialog open" now means keep
+    /// the window open (return without touching `settings_window`); "close
+    /// the dialog" means `settings_window = None`; "open `Dialog::Error`"
+    /// means `self.show_error`, which opens it at once in the main window or
+    /// queues it (F10.6) depending on whether a modal dialog is already open
+    /// there. A no-op if the window isn't open.
+    pub fn confirm_settings(&mut self) {
+        let Some(draft) = &self.settings_window else {
+            return;
+        };
+        // Step 1 (F9.6): validate the draft's custom theme names. On error,
+        // set `draft.error` and keep the window open - nothing past this
+        // point may run.
+        if let Err(e) = draft.settings.theme.validate_names() {
+            if let Some(draft) = &mut self.settings_window {
+                draft.error = Some(e);
+            }
+            return;
+        }
+        // Step 2: the new value is a clone of the draft's settings, with
+        // every custom theme's name trimmed (F9.6: "On OK, names are
+        // trimmed") and `new.theme.active` set to the name of the combo's
+        // current selection (F9.13) - whichever theme it is and whether or
+        // not the selection actually changed. `name` is looked up on the
+        // already-trimmed `new.theme`, not `draft.settings.theme`, so
+        // `active` picks up the trimmed name when the current selection is a
+        // custom theme that just got trimmed. The draft itself is never
+        // mutated, so a failed OK (step 3/4 below) could be retried.
+        let mut new = draft.settings.clone();
+        for t in &mut new.theme.custom {
+            t.name = t.name.trim().to_string();
+        }
+        new.theme.active = new.theme.name(draft.selected).to_string();
+
+        // Step 3 (F6.15): a changed settings folder moves the file.
+        // `.clone()`s `self.settings_location` so the borrow doesn't outlive
+        // the `settings::move_settings` call below - `loc` is only ever
+        // read, never written, until a successful move needs to update
+        // `self.settings_location.folder` itself.
+        if let Some(loc) = self.settings_location.clone() {
+            match settings::parse_folder_text(&draft.folder_text, &loc.app_dir) {
+                Ok(new_folder) if !settings::same_folder(&new_folder, &loc.folder) => {
+                    match settings::move_settings(&loc, &new_folder, &new) {
+                        Ok(moved) => {
+                            self.settings_location = Some(SettingsLocation {
+                                folder: new_folder,
+                                ..loc
+                            });
+                            self.settings = new;
+                            self.settings_window = None;
+                            if let Some(message) = moved.old_file_error {
+                                self.show_error(message);
+                            }
+                            return;
+                        }
+                        Err(message) => {
+                            if let Some(draft) = &mut self.settings_window {
+                                draft.error = Some(message);
+                            }
+                            return;
+                        }
+                    }
+                }
+                // The folder text parses, but names the same folder as
+                // `loc.folder` (F6.14) - nothing to move, fall through to
+                // step 4's plain save below.
+                Ok(_) => {}
+                Err(message) => {
+                    if let Some(draft) = &mut self.settings_window {
+                        draft.error = Some(message);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Step 4: the folder is unchanged, or there is no location at all.
+        // Apply and close the window (F6.3), then save to the current
+        // location, if any (F6.5), and bring the location file in line with
+        // it (F6.14). On a save/sync failure, or when there is no location
+        // at all (F6.9), the new settings still apply for this session and
+        // an error shows the F6.7 wording (F10.6).
+        self.settings = new;
+        self.settings_window = None;
+        match &self.settings_location {
+            Some(loc) => {
+                let sync_error = settings::save_to(&loc.file(), &self.settings)
+                    .err()
+                    .or_else(|| settings::sync_location_file(loc).err());
+                if let Some(e) = sync_error {
+                    self.show_error(format!("Settings could not be saved: {e}"));
+                }
+            }
+            None => {
+                self.show_error(format!(
+                    "Settings could not be saved: {}",
+                    SettingsError::NoLocation
+                ));
+            }
+        }
+    }
+
+    /// Cancel, Esc or the close button on the Settings window (F6.3/F10.4):
+    /// drops the draft, leaving the current settings and everything on disk
+    /// untouched. A no-op if the window isn't open.
+    pub fn cancel_settings(&mut self) {
+        self.settings_window = None;
+    }
+
+    /// F10.6: shows `message` as soon as it can. If no modal dialog is
+    /// currently open in the main window, it opens `Dialog::Error` right
+    /// away; otherwise it queues it in `pending_errors`, to be opened once
+    /// `confirm_dialog`/`cancel_dialog` leave `dialog == None` (5.4 "Errors
+    /// from windows"). This is the only place that pushes to
+    /// `pending_errors`, and the only place `confirm_settings` opens an error
+    /// through - never `self.dialog = Some(Dialog::Error { .. })` directly.
+    pub fn show_error(&mut self, message: String) {
+        if self.dialog.is_none() {
+            self.dialog = Some(Dialog::Error { message });
+        } else {
+            self.pending_errors.push_back(message);
+        }
+    }
+
+    /// Opens the oldest queued error (F10.6), if any, in `dialog`. Called by
+    /// `confirm_dialog`/`cancel_dialog` whenever they leave `dialog == None`,
+    /// per DESIGN.md 5.4 "Errors from windows". A no-op when `pending_errors`
+    /// is empty.
+    fn open_next_pending_error(&mut self) {
+        if self.dialog.is_none() {
+            if let Some(message) = self.pending_errors.pop_front() {
+                self.dialog = Some(Dialog::Error { message });
+            }
+        }
     }
 
     /// Submits `run` as a new job of kind `kind` with `item_count` source
@@ -1496,11 +1578,11 @@ mod tests {
 
     // ---- T29: `current_theme` (F9.3/F9.11) ----------------------------
 
-    /// F6.3/F9.3: `current_theme` reads `draft.selected` while `Dialog::
-    /// Settings` is open, not `self.settings.theme` - even after changing
-    /// the draft's selection to something the saved settings don't have -
-    /// and goes back to the saved, active theme once the dialog is
-    /// cancelled (F6.3: Cancel drops the draft without applying it).
+    /// F6.3/F9.3: `current_theme` reads `draft.selected` while the Settings
+    /// window (`settings_window`) is open, not `self.settings.theme` - even
+    /// after changing the draft's selection to something the saved settings
+    /// don't have - and goes back to the saved, active theme once the window
+    /// is cancelled (F6.3: Cancel drops the draft without applying it).
     #[test]
     fn current_theme_uses_the_draft_selection_while_settings_is_open_then_the_saved_one_after_cancel(
     ) {
@@ -1512,8 +1594,8 @@ mod tests {
         );
 
         state.dispatch(Command::OpenSettings);
-        let Some(Dialog::Settings(draft)) = &mut state.dialog else {
-            panic!("OpenSettings should have opened Dialog::Settings");
+        let Some(draft) = &mut state.settings_window else {
+            panic!("OpenSettings should have opened the Settings window");
         };
         draft.selected = ThemeSel::Builtin(1); // "Dark"
         assert_eq!(
@@ -1523,7 +1605,7 @@ mod tests {
              Settings is open, not the saved settings"
         );
 
-        state.cancel_dialog();
+        state.cancel_settings();
         assert_eq!(
             state.current_theme(),
             LIGHT,
@@ -1542,8 +1624,8 @@ mod tests {
         state.dispatch(Command::OpenSettings);
 
         {
-            let Some(Dialog::Settings(draft)) = &mut state.dialog else {
-                panic!("OpenSettings should have opened Dialog::Settings");
+            let Some(draft) = &mut state.settings_window else {
+                panic!("OpenSettings should have opened the Settings window");
             };
             draft.selected = ThemeSel::System;
         }
@@ -1558,8 +1640,8 @@ mod tests {
         );
 
         {
-            let Some(Dialog::Settings(draft)) = &mut state.dialog else {
-                panic!("Dialog::Settings should still be open");
+            let Some(draft) = &mut state.settings_window else {
+                panic!("the Settings window should still be open");
             };
             draft.selected = ThemeSel::Builtin(0); // "Light"
         }
