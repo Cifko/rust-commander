@@ -2241,7 +2241,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - headless: the strip's height with 0 queued jobs equals its height with 30 queued, and is one row (F15.1); with one job running and none waiting, the strip shows `Queue: 0` (F15.3); a pending conflict renders on one row; an errored summary shows `Details`, and clicking it returns `OpenQueue`;
     - `tests/app.rs`: `JobMeta` records sources and destination for copy (`IntoDir` and `As`), move, and delete (`destination` is `None`).
   - Deps: T20.
-- [ ] T40 (F16): Queue window.
+- [x] T40 (F16): Queue window.
   - `AppState` gets `queue_window`, `queue_focus_request`, `open_queue_window` and `close_queue_window`.
   - `ui/queue_view.rs`: the Queue viewport per 5.4 "Windows" (title `Queue`, 640×480, no window level), with the F16.2-F16.5 sections in a scroll area. Actions come back as `OpsStripAction` values and are applied like the strip's (Cancel, conflict answers, Remove = `cancel_job` on a queued id, Dismiss). Esc and the close button call `close_queue_window`. `ThemeSync` `begin_pass`/`end_pass` in the callback. No menu entry is added (F16.1).
   - Text helpers `job_title`, `from_line`, `to_line`, `bytes_line`, with unit tests: a copy with a destination, a delete with no `To:` line, and bytes with thousands separators.
