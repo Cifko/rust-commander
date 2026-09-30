@@ -6376,3 +6376,406 @@ fn f17_11_examples() {
          identical contents"
     );
 }
+
+// ---- T43 (F12): AppState::run_command_line -----------------------------
+
+/// Builds an `AppState` whose active (left) panel is `<root>/proj`,
+/// containing the directory `src` and the file `a.txt` - the disk-based
+/// shape of DESIGN.md's F12.9 worked example (`D:\Code\proj` itself may not
+/// exist on the machine running the tests, so every example below is
+/// re-created under a real tempdir instead). `root` must outlive `state`'s
+/// use, so it's returned alongside it; the right panel is an unrelated,
+/// unused temp directory returned the same way `two_panel_state` returns
+/// both of its own.
+fn f12_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let root = tempfile::tempdir().expect("tempdir");
+    let proj = root.path().join("proj");
+    std::fs::create_dir(&proj).expect("create proj");
+    std::fs::create_dir(proj.join("src")).expect("create src");
+    File::create(proj.join("a.txt")).expect("create a.txt");
+
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(proj).expect("open proj");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let state = AppState::new(left, right);
+    (root, right_dir, state)
+}
+
+/// F12.9's `cd src` example: the active panel navigates to `proj\src`, the
+/// cursor lands on row 0 (F12.7's "otherwise it is on row 0"), and the field
+/// is cleared.
+#[test]
+fn run_command_line_cd_relative_path_navigates_and_clears_the_field() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    state.command_line = "cd src".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, proj.join("src"));
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.9's `CD ..`/`cd..` example: the active panel goes to `proj`'s parent,
+/// and the cursor lands on the directory just left (`proj`), per F12.7's
+/// "if that is the parent of the current directory" rule (mirroring
+/// `PanelState::go_up`'s own F1.10 landing).
+#[test]
+fn run_command_line_cd_dotdot_lands_cursor_on_the_directory_just_left() {
+    let (root, _right_dir, mut state) = f12_state();
+    state.command_line = "CD ..".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, root.path());
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(cursor_name, "proj");
+    assert_eq!(state.command_line, "");
+
+    // `cd..` (no space) must behave exactly the same way.
+    let (root2, _right_dir2, mut state2) = f12_state();
+    state2.command_line = "cd..".to_string();
+    state2.run_command_line();
+    assert_eq!(state2.left.path, root2.path());
+    assert_eq!(state2.left.entries[state2.left.cursor].name, "proj");
+}
+
+/// F12.8's "nothing exists at the resolved path" case: the active panel
+/// doesn't move, the field keeps its text, and the Error dialog gives the
+/// exact resolved path.
+#[test]
+fn run_command_line_cd_missing_target_shows_does_not_exist_error() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+    state.command_line = "cd nosuch".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.left.cursor, cursor_before);
+    assert_eq!(state.command_line, "cd nosuch", "F12.8: the text stays");
+    let expected = format!(
+        "The directory \"{}\" does not exist.",
+        proj.join("nosuch").display()
+    );
+    assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
+}
+
+/// F12.8's "it is a file" case.
+#[test]
+fn run_command_line_cd_onto_a_file_shows_not_a_directory_error() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    let path_before = state.left.path.clone();
+    state.command_line = "cd a.txt".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.command_line, "cd a.txt");
+    let expected = format!("\"{}\" is not a directory.", proj.join("a.txt").display());
+    assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
+}
+
+/// F12.5/F12.9's `dir` example: an unrecognised command gives the F12.5
+/// message and leaves the field's text alone.
+#[test]
+fn run_command_line_unknown_command_shows_error_and_keeps_the_text() {
+    let (_root, _right_dir, mut state) = f12_state();
+    let path_before = state.left.path.clone();
+    state.command_line = "dir".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.command_line, "dir");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "Unknown command \"dir\". Only \"cd <path>\" is supported.".to_string()
+        })
+    );
+}
+
+/// F12.5's "`cd` alone: does nothing, and the field is cleared" - distinct
+/// from the empty/whitespace-only case below, which does *not* clear the
+/// field.
+#[test]
+fn run_command_line_bare_cd_clears_the_field_and_does_nothing_else() {
+    let (_root, _right_dir, mut state) = f12_state();
+    let path_before = state.left.path.clone();
+    state.command_line = "  cd  ".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.4's "Enter on an empty or whitespace-only field ... does nothing
+/// else" - unlike bare `cd` above, the field's (whitespace) text is left
+/// exactly as it was.
+#[test]
+fn run_command_line_whitespace_only_text_does_nothing_and_keeps_the_text() {
+    let (_root, _right_dir, mut state) = f12_state();
+    let path_before = state.left.path.clone();
+    state.command_line = "   ".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.command_line, "   ");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.7: a successful `cd` clears marks and closes an open quick search,
+/// not just the field and the panel's own directory.
+#[test]
+fn run_command_line_success_clears_marks_and_closes_an_open_search() {
+    let (_root, _right_dir, mut state) = f12_state();
+    state.left.focus_name("src"); // row 0 is `..`, so move onto a real entry first.
+    state.left.toggle_mark();
+    assert!(state.left.is_marked(state.left.cursor), "sanity: marked");
+    state.search = Some(QuickSearch {
+        query: "s".to_string(),
+        status: SearchStatus::Found,
+    });
+    state.command_line = "cd src".to_string();
+
+    state.run_command_line();
+
+    assert!(
+        (0..state.left.entries.len()).all(|i| !state.left.is_marked(i)),
+        "F12.7: marks must be cleared"
+    );
+    assert!(state.search.is_none(), "F12.7: an open search must close");
+}
+
+/// F12.8's "exists but cannot be read" case (F1.11): a genuine Windows
+/// access-denied target (real `icacls` deny, not just a missing path) exists
+/// and is a directory, so `run_command_line`'s own existence/is-a-directory
+/// check passes, but the subsequent `change_dir` still fails - giving the
+/// `Cannot open "<path>": <reason>` message rather than either of the other
+/// two F12.8 messages.
+#[cfg(windows)]
+#[test]
+fn run_command_line_cd_into_a_real_access_denied_directory_shows_cannot_open_error() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    let locked = proj.join("locked");
+    std::fs::create_dir(&locked).expect("create locked dir");
+    let path_before = state.left.path.clone();
+
+    // Guard is declared after `root` so it drops (restoring access) before
+    // `root` drops, even on panic/early return.
+    let _guard = DenyReadGuard::new(&locked);
+
+    state.command_line = "cd locked".to_string();
+    state.run_command_line();
+
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.command_line, "cd locked");
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            let expected_prefix = format!("Cannot open \"{}\": ", locked.display());
+            assert!(
+                message.starts_with(&expected_prefix),
+                "expected the message to start with {expected_prefix:?}, got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F12.9's `cd "C:\Program Files"` example: a quoted absolute path with a
+/// space in it, resolved against a real directory (also named `Program
+/// Files`, the same way DESIGN.md's own example does) created directly under
+/// the tempdir tree, not `proj`.
+#[test]
+fn run_command_line_cd_quoted_absolute_path_with_a_space_navigates() {
+    let (root, _right_dir, mut state) = f12_state();
+    let target = root.path().join("Program Files");
+    std::fs::create_dir(&target).expect("create Program Files");
+    state.command_line = format!("cd \"{}\"", target.display());
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, target);
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.9's `cd C:/Program Files` example: the `/` separator form of an
+/// absolute path (no quotes needed - `cmdline::parse` keeps the whole
+/// trimmed remainder as one argument, embedded space and all).
+#[test]
+fn run_command_line_cd_absolute_path_with_forward_slashes_navigates() {
+    let (root, _right_dir, mut state) = f12_state();
+    let target = root.path().join("Program Files");
+    std::fs::create_dir(&target).expect("create Program Files");
+    let with_forward_slashes = target.display().to_string().replace('\\', "/");
+    state.command_line = format!("cd {with_forward_slashes}");
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, target);
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.9's `cd /d C:\Program Files` example: the `/d` switch, accepted and
+/// ignored, in front of an absolute path.
+#[test]
+fn run_command_line_cd_d_switch_with_absolute_path_navigates() {
+    let (root, _right_dir, mut state) = f12_state();
+    let src = root.path().join("proj").join("src");
+    state.command_line = format!("cd /d {}", src.display());
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, src);
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.9's `cd \` example, from a panel whose current directory is a direct
+/// child of the real drive root (not just of the tempdir tree) - this is the
+/// one case where `\` alone (the active panel's drive root, F12.6) is also
+/// the *parent* of the current directory, so it must land on the directory
+/// just left (F12.7, `go_up`-equivalent landing), not row 0. Reads the real
+/// drive root and one of its existing children (the tempdir's own ancestor,
+/// guaranteed to exist since the tempdir itself lives under it) but never
+/// writes to either, the same allowance `ui/mod.rs`'s own `go_root`-adjacent
+/// tests use.
+#[test]
+fn run_command_line_cd_backslash_from_a_direct_child_of_the_drive_root_lands_on_the_directory_just_left(
+) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let drive_root: PathBuf = left_dir.path().components().take(2).collect();
+    let child_of_root: PathBuf = left_dir.path().components().take(3).collect();
+    let left = PanelState::open(child_of_root.clone()).expect("open child of drive root");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.command_line = "cd \\".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, drive_root);
+    let expected_name = child_of_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("child_of_root has a file name");
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(cursor_name, expected_name);
+    assert_eq!(state.command_line, "");
+}
+
+/// F12.9's `cd ..\..\..\..` example, "`..` at a root stays at the root"
+/// (F12.6): unlike DESIGN.md's own two-level `D:\Code\proj` example, a
+/// tempdir's real absolute path can be nested arbitrarily deep below the
+/// real drive root, so this uses enough `..` segments to overshoot the
+/// *entire* real path (not a hard-coded 4) to reliably land on the real
+/// drive root regardless of how deep the test machine's temp folder is
+/// nested, with no F12.8 error along the way.
+#[test]
+fn run_command_line_cd_dotdot_past_the_root_lands_on_the_drive_root_without_erroring() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    let drive_root: PathBuf = proj.components().take(2).collect();
+    let up_levels = proj.components().count() + 5;
+    let arg = vec![".."; up_levels].join("\\");
+    state.command_line = format!("cd {arg}");
+
+    state.run_command_line();
+
+    assert_eq!(state.left.path, drive_root);
+    assert_eq!(state.command_line, "");
+    assert!(state.dialog.is_none());
+}
+
+/// F12.7: `current.parent() == Some(target)`'s job is deciding whether a
+/// `cd` lands with the cursor re-focused on the directory just left (via
+/// `PanelState::focus_name_ignore_case`) rather than on row 0 (plain
+/// `change_dir`) - that comparison must be case-insensitive like every
+/// other same-folder comparison in this codebase (`settings::same_folder`,
+/// T31), since Windows paths are. `cd D:\code` from `D:\Code\proj` really is
+/// a request to go to the parent even though the typed text differs from
+/// the real directory's case byte-for-byte. This also checks F12.6's typed
+/// case is kept on the resolved path itself, not just used for the landing
+/// decision.
+#[test]
+fn run_command_line_cd_to_the_parent_with_different_letter_case_keeps_typed_case_and_focuses_child()
+{
+    let (root, _right_dir, mut state) = f12_state();
+    let differently_cased_parent = root.path().to_string_lossy().to_uppercase();
+    assert!(
+        same_folder(std::path::Path::new(&differently_cased_parent), root.path()),
+        "sanity: the differently-cased text must still name the same folder"
+    );
+    state.command_line = format!("cd {differently_cased_parent}");
+
+    state.run_command_line();
+
+    assert_eq!(
+        state.left.path,
+        std::path::Path::new(&differently_cased_parent),
+        "the resolved path must keep the letter case the user typed (F12.6), \
+         not the real on-disk case"
+    );
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(
+        cursor_name, "proj",
+        "cursor must still land on the directory just left, matching go_up's landing"
+    );
+    assert_eq!(state.command_line, "");
+}
+
+/// F12.7/F12.6 regression: `cd PROJ` (typed uppercase) first navigates into
+/// a directory whose real on-disk name is lower-case `proj`, keeping the
+/// user-typed case on `left.path` per F12.6; `cd ..` right after that must
+/// still land the cursor back on `proj`, not row 0/`..`. The sibling
+/// directories `aaa` and `zzz` make sure this can't pass by accident (e.g.
+/// by a coincidental row-0-happens-to-be-right placement): only a real
+/// exact-then-case-insensitive lookup (`PanelState::focus_name_ignore_case`,
+/// shared with `PanelState::go_up`) finds `proj` starting from the
+/// differently-cased `left_name` ("PROJ") the `cd ..` handling derives from
+/// `left.path`.
+#[test]
+fn run_command_line_cd_dotdot_after_cd_with_different_case_focuses_child_case_insensitively() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(root.path().join("aaa")).expect("create aaa");
+    std::fs::create_dir(root.path().join("proj")).expect("create proj");
+    std::fs::create_dir(root.path().join("zzz")).expect("create zzz");
+
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(root.path().to_path_buf()).expect("open root");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+
+    state.command_line = "cd PROJ".to_string();
+    state.run_command_line();
+    assert_eq!(
+        state.left.path.file_name().and_then(|n| n.to_str()),
+        Some("PROJ"),
+        "sanity: the panel's path keeps the user-typed case (F12.6)"
+    );
+
+    state.command_line = "cd ..".to_string();
+    state.run_command_line();
+
+    assert_eq!(state.left.path, root.path());
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(
+        cursor_name, "proj",
+        "cursor must land on the real, differently-cased child 'proj', not row 0/'..'"
+    );
+}

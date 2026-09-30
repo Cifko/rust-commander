@@ -77,6 +77,36 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     }
 }
 
+/// Maps one key press to a [`Command`] while the command line (F12) has
+/// keyboard focus, per DESIGN.md 5.4 "Keyboard (F10-F12)" step 3/F12.3: the
+/// field keeps every other key for itself (typing, Backspace, Delete, the
+/// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
+/// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
+/// modifiers) and the F11 Ctrl-only navigation keys/Ctrl+, (F6.1) are mapped
+/// here - the exact same five commands `map_key` already maps those same
+/// keys to, kept as a separate function (rather than reusing `map_key`
+/// wholesale) because `map_key`'s own no-modifier scheme maps far more keys
+/// than these five, none of which the command line is supposed to dispatch
+/// (e.g. `map_key(Key::Enter, Modifiers::NONE)` is `Some(Command::Enter)`,
+/// but Enter while the field has focus must instead run the command line
+/// (F12.5) - `ui/mod.rs::handle_command_line_keyboard` handles Enter and Esc
+/// itself, not through this function).
+pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
+    if mods.matches_exact(Modifiers::NONE) && key == Key::Tab {
+        return Some(Command::SwitchPanel);
+    }
+    if mods.matches_exact(Modifiers::CTRL) {
+        return match key {
+            Key::Comma => Some(Command::OpenSettings),
+            Key::PageUp => Some(Command::GoUp),
+            Key::PageDown => Some(Command::Enter),
+            Key::Backslash => Some(Command::GoRoot),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
 /// DESIGN.md section 5.1's signature comment: Alt is ignored (F8.2's "this
 /// applies with or without Alt held" - typing can keep Alt held down the
@@ -359,6 +389,51 @@ mod tests {
         assert_eq!(map_key(Key::Home, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::End, Modifiers::SHIFT), None);
         assert_eq!(map_key(Key::Enter, Modifiers::SHIFT), None);
+    }
+
+    /// F12.3: `map_command_line_key`'s five mapped keys - Tab (no modifiers)
+    /// and the four Ctrl-only keys - each give the same command `map_key`
+    /// gives them.
+    #[test]
+    fn map_command_line_key_maps_the_five_documented_keys() {
+        assert_eq!(
+            map_command_line_key(Key::Tab, Modifiers::NONE),
+            Some(Command::SwitchPanel)
+        );
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(map_command_line_key(Key::PageUp, ctrl), Some(Command::GoUp));
+        assert_eq!(
+            map_command_line_key(Key::PageDown, ctrl),
+            Some(Command::Enter)
+        );
+        assert_eq!(
+            map_command_line_key(Key::Backslash, ctrl),
+            Some(Command::GoRoot)
+        );
+        assert_eq!(
+            map_command_line_key(Key::Comma, ctrl),
+            Some(Command::OpenSettings)
+        );
+    }
+
+    /// F12.3: every other key - plain typing, Backspace, Delete, Space,
+    /// Insert, Enter (handled separately by `ui/mod.rs`, not through this
+    /// function), and Ctrl+A (left entirely to the field) - is unmapped, so
+    /// `ui/mod.rs::handle_command_line_keyboard` leaves it for the
+    /// `TextEdit`.
+    #[test]
+    fn map_command_line_key_leaves_everything_else_to_the_field() {
+        assert_eq!(map_command_line_key(Key::A, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::Backspace, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::Delete, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::Space, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::Insert, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::A, Modifiers::CTRL), None);
+        assert_eq!(
+            map_command_line_key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT),
+            None
+        );
     }
 
     /// F8.7-F8.9: `map_search_key`'s four mapped keys, with `Modifiers::NONE`

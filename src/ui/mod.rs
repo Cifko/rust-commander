@@ -3,6 +3,7 @@
 //! `impl eframe::App for CommanderApp`, which ties both to
 //! [`crate::app::AppState`] every frame (T7).
 
+pub mod command_line;
 pub mod dialogs;
 pub mod keys;
 pub mod ops_strip;
@@ -276,6 +277,20 @@ impl CommanderApp {
         {
             ctx.request_repaint_after(remaining);
         }
+
+        // F12.1: the command line, always visible, below both panels and
+        // above the operations strip. Shown as another `egui::Panel::bottom`,
+        // added *after* the strip's own (above) so it docks against whatever
+        // the strip already left, one level in from the window's true bottom
+        // edge - `ops_strip::show`'s doc comment explains the same "shown
+        // first reserves space first" ordering this relies on. The active
+        // path is cloned before the closure since `command_line::show` also
+        // needs `&mut self.state.command_line`, and both can't be borrowed
+        // from `self.state` at once.
+        let command_line_prompt_path = self.state.active_panel().path.clone();
+        egui::Panel::bottom("command_line").show(ui, |ui| {
+            command_line::show(ui, &command_line_prompt_path, &mut self.state.command_line);
+        });
 
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;
@@ -553,27 +568,119 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         return;
     }
     if state.dialog.is_none() {
-        // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
-        // ends whatever sweep is in progress, even on a frame that dispatches
-        // no command at all (e.g. Shift alone is released with no key
-        // pressed alongside it that frame).
-        let shift_held = ctx.input(|input| input.modifiers.shift);
-        if !shift_held {
-            state.end_shift_sweep();
+        // F12.3/5.4 "Keyboard (F10-F12)" step 3 vs step 4: which of the two
+        // branches below applies this frame depends on whether the command
+        // line's own field already has focus - checked once, up front, since
+        // both branches otherwise run before `ui/command_line.rs::show` ever
+        // builds the field this frame (so its `Response` isn't available
+        // yet; `ctx.memory`'s stable `has_focus` is what both this check and
+        // the field itself agree on instead).
+        if ctx.memory(|m| m.has_focus(command_line::command_line_id())) {
+            handle_command_line_keyboard(ctx, state);
+        } else {
+            handle_panel_keyboard(ctx, state);
         }
 
-        // The Alt+letter/digit key currently "armed" (F8.1), local to this
-        // one call: a key press with Alt held and Ctrl not held while the
-        // search is closed sets this instead of dispatching anything yet; an
-        // `Event::Text` later in the same frame's event list (the ordinary
-        // case) clears it again once it has supplied the actual typed
-        // character. Nothing carries this across frames - if no text event
-        // ever arrives for an armed key, the post-loop fallback below runs
-        // once, on this same call.
-        let mut armed: Option<egui::Key> = None;
+        // `egui::Context::begin_pass` reads this frame's raw key events to
+        // decide whether Tab/the arrows should move keyboard *focus*
+        // between focusable widgets, before `App::ui` (and so the
+        // `input_mut` consumption above) ever runs; that decision is then
+        // applied once this frame's `Ui` has been built. Consuming the
+        // events above therefore isn't enough on its own to stop egui from
+        // also moving focus - explicitly clearing the pending focus move
+        // here does. (Table rows are additionally built with
+        // `Sense::CLICK`, not `Sense::click()`, so they aren't focusable
+        // targets in the first place; this covers any other focusable
+        // widget. The menu bar's `Settings` button (F6.1) is a normal
+        // clickable button, so it's covered the same way - Tab never moves
+        // egui focus onto or off of it while no dialog is open. F12.3's own
+        // Tab exception keeps the command line field's focus by never
+        // letting it get this far in the first place - `handle_command_line_
+        // keyboard` consumes Tab itself, below.)
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    } else {
+        // F10: the Settings exception this branch used to carry (F6.4's
+        // "while a popup of Dialog::Settings's own is open, leave Enter/Esc
+        // for egui") is gone, now that Settings has its own window (T34) and
+        // can no longer be the dialog open here - no other dialog ever opens
+        // an egui popup of its own, so every dialog left in `Dialog` always
+        // wants Enter/Esc as OK/Cancel.
+        let (enter, esc) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        if enter {
+            // 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
+            // (F17.5): `Dialog::ConfirmExit { in_progress: true, .. }` is the
+            // one dialog whose default button is No, not Yes - Enter must
+            // agree with the button that's actually focused, so this calls
+            // `cancel_dialog` instead of the usual `confirm_dialog`.
+            if matches!(
+                state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ) {
+                state.cancel_dialog();
+            } else {
+                state.confirm_dialog();
+            }
+        } else if esc {
+            state.cancel_dialog();
+        }
+    }
+}
 
-        ctx.input_mut(|input| {
-            input.events.retain(|event| match event {
+/// `handle_keyboard`'s step 4 (DESIGN.md 5.4 "Keyboard (F10-F12)"): no
+/// dialog is open and the command line does not have focus - the pre-F12
+/// (5.2 "Keyboard (F6-F8)") keyboard handling, unchanged, plus one more
+/// event case after the existing ones (F12.2): a frame's first `Event::Text`
+/// with no search open, nothing armed, and at least one non-whitespace
+/// character starts the command line - appended to `state.command_line`,
+/// consumed, and (once the whole event list has been walked) given the
+/// field's focus with its text cursor at the end. Once that has happened,
+/// every event still left in the list (this frame's remaining Key/Text
+/// events, including whatever character the user kept typing) is left
+/// alone, for the `TextEdit` to pick up once it is actually built later this
+/// same frame (`command_line_started` is what makes the `retain` closure
+/// stop touching anything further, "stop walking the events" per the design
+/// note). A text event that is only spaces (Space's own text) never matches
+/// this new case, so Space still marks (F1.12) instead of starting the
+/// command line.
+fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
+    // ends whatever sweep is in progress, even on a frame that dispatches
+    // no command at all (e.g. Shift alone is released with no key pressed
+    // alongside it that frame).
+    let shift_held = ctx.input(|input| input.modifiers.shift);
+    if !shift_held {
+        state.end_shift_sweep();
+    }
+
+    // The Alt+letter/digit key currently "armed" (F8.1), local to this one
+    // call: a key press with Alt held and Ctrl not held while the search is
+    // closed sets this instead of dispatching anything yet; an `Event::Text`
+    // later in the same frame's event list (the ordinary case) clears it
+    // again once it has supplied the actual typed character. Nothing
+    // carries this across frames - if no text event ever arrives for an
+    // armed key, the post-loop fallback below runs once, on this same call.
+    let mut armed: Option<egui::Key> = None;
+    // F12.2: set once this frame's first qualifying `Event::Text` has been
+    // appended to `state.command_line` - from then on the `retain` closure
+    // leaves every remaining event untouched ("stop walking the events"),
+    // so the rest of this frame's typing reaches the field instead of
+    // `map_key`/quick search.
+    let mut command_line_started = false;
+
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            if command_line_started {
+                return true;
+            }
+            match event {
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -628,63 +735,105 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
                     armed = None;
                     false
                 }
+                // F12.2: the search is closed and nothing is armed here
+                // (both cases are already caught by the arm above), so this
+                // is exactly "no modal dialog and no quick search is open"
+                // (checked by the caller) with a plain, unmodified text
+                // event left over - Ctrl/Alt-held key presses never produce
+                // an `Event::Text` egui hands to app code the same way (the
+                // F11 Ctrl keys are read off `Event::Key` above/in
+                // `map_key`, not this event), so this is reached only by
+                // ordinary typing. `state.dialog.is_none()` is checked again
+                // here (not just by `handle_keyboard`'s caller, before this
+                // function even started) because a dialog can open *mid-
+                // frame*: an earlier `Event::Key` in this same batch (e.g.
+                // F7) may have just dispatched a command that opened one
+                // (via the `map_key` arm above), and F12.10 says the command
+                // line "cannot be used while a modal dialog is open" -
+                // without this check a character typed right after such a
+                // key, in the same input batch, would still get appended to
+                // `state.command_line` and steal focus for the field even
+                // though a dialog is now open.
+                egui::Event::Text(text)
+                    if state.dialog.is_none() && text.chars().any(|c| !c.is_whitespace()) =>
+                {
+                    state.command_line.push_str(text);
+                    command_line_started = true;
+                    false
+                }
                 _ => true,
-            });
-        });
-
-        if let Some(key) = armed {
-            if let Some(c) = keys::alt_fallback_char(key) {
-                state.dispatch(Command::QuickSearchType(c));
             }
-        }
-
-        // `egui::Context::begin_pass` reads this frame's raw key events to
-        // decide whether Tab/the arrows should move keyboard *focus*
-        // between focusable widgets, before `App::ui` (and so the
-        // `input_mut` consumption above) ever runs; that decision is then
-        // applied once this frame's `Ui` has been built. Consuming the
-        // events above therefore isn't enough on its own to stop egui from
-        // also moving focus - explicitly clearing the pending focus move
-        // here does. (Table rows are additionally built with
-        // `Sense::CLICK`, not `Sense::click()`, so they aren't focusable
-        // targets in the first place; this covers any other focusable
-        // widget. The menu bar's `Settings` button (F6.1) is a normal
-        // clickable button, so it's covered the same way - Tab never moves
-        // egui focus onto or off of it while no dialog is open.)
-        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-    } else {
-        // F10: the Settings exception this branch used to carry (F6.4's
-        // "while a popup of Dialog::Settings's own is open, leave Enter/Esc
-        // for egui") is gone, now that Settings has its own window (T34) and
-        // can no longer be the dialog open here - no other dialog ever opens
-        // an egui popup of its own, so every dialog left in `Dialog` always
-        // wants Enter/Esc as OK/Cancel.
-        let (enter, esc) = ctx.input_mut(|input| {
-            (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            )
         });
-        if enter {
-            // 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
-            // (F17.5): `Dialog::ConfirmExit { in_progress: true, .. }` is the
-            // one dialog whose default button is No, not Yes - Enter must
-            // agree with the button that's actually focused, so this calls
-            // `cancel_dialog` instead of the usual `confirm_dialog`.
-            if matches!(
-                state.dialog,
-                Some(Dialog::ConfirmExit {
-                    in_progress: true,
-                    ..
-                })
-            ) {
-                state.cancel_dialog();
-            } else {
-                state.confirm_dialog();
-            }
-        } else if esc {
-            state.cancel_dialog();
+    });
+
+    if let Some(key) = armed {
+        if let Some(c) = keys::alt_fallback_char(key) {
+            state.dispatch(Command::QuickSearchType(c));
         }
+    }
+    if command_line_started {
+        command_line::focus_and_move_cursor_to_end(ctx, &state.command_line);
+    }
+}
+
+/// `handle_keyboard`'s step 3 (DESIGN.md 5.4 "Keyboard (F10-F12)"): no
+/// dialog is open and the command line already has focus. Keys go to the
+/// field and never to the panels (F12.3), with four exceptions handled here
+/// instead: Tab (F1.9) and the F11 Ctrl-only navigation keys/Ctrl+, (F6.1)
+/// keep their ordinary panel meaning (`keys::map_command_line_key`,
+/// dispatched the same way `handle_panel_keyboard` dispatches every other
+/// command) without taking the field's focus or touching its text; Enter
+/// (F12.5) runs the command line and surrenders focus; Esc (F12.4) clears it
+/// and surrenders focus. Every other event (typing, Backspace, Delete, the
+/// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
+/// combination such as Ctrl+A/Ctrl+C/Ctrl+V) is left in the input queue for
+/// the `TextEdit` to handle itself once it is built later this same frame.
+fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    // F11.3/F12.3: every key this function handles is an ordinary command
+    // (or acts like one) as far as a Shift sweep is concerned, so this ends
+    // one unconditionally - unlike `handle_panel_keyboard`'s own step 1,
+    // this doesn't wait for Shift to actually be released, since none of
+    // Tab/Ctrl+PageUp/Ctrl+PageDown/Ctrl+\/Ctrl+,/Enter/Esc are `Select*`
+    // commands.
+    state.end_shift_sweep();
+
+    let mut surrender_focus = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = *key;
+                let modifiers = *modifiers;
+                if let Some(cmd) = keys::map_command_line_key(key, modifiers) {
+                    state.dispatch(cmd);
+                    false
+                } else if modifiers.matches_exact(egui::Modifiers::NONE) && key == egui::Key::Enter
+                {
+                    state.run_command_line();
+                    surrender_focus = true;
+                    false
+                } else if modifiers.matches_exact(egui::Modifiers::NONE) && key == egui::Key::Escape
+                {
+                    state.command_line.clear();
+                    surrender_focus = true;
+                    false
+                } else {
+                    // F12.3: every other key (typing, Backspace, Delete, the
+                    // arrows, Home/End, Space, Insert, the F-keys, and every
+                    // other Ctrl combination) is left for the `TextEdit`.
+                    true
+                }
+            }
+            _ => true,
+        });
+    });
+
+    if surrender_focus {
+        ctx.memory_mut(|m| m.surrender_focus(command_line::command_line_id()));
     }
 }
 
@@ -3690,6 +3839,459 @@ mod ctrl_navigation_keyboard_tests {
              recomputes s fresh (row 0 unmarked -> s = true) instead of \
              reusing the previous sweep's stale s = false"
         );
+    }
+}
+
+/// T43/F12: `handle_keyboard`'s command-line routing (DESIGN.md 5.4
+/// "Keyboard (F10-F12)" steps 3/4), driven the same headless-`egui::Context`
+/// way `ctrl_navigation_keyboard_tests`/`quick_search_keyboard_tests` drive
+/// `handle_keyboard` itself, rather than through `AppState::run_command_line`
+/// directly (that method's own behaviour is covered by `tests/app.rs`).
+#[cfg(test)]
+mod command_line_keyboard_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// The real Windows modifier combination a Ctrl+key event carries
+    /// (egui-winit mirrors ctrl into command on non-macOS platforms), the
+    /// same form `ctrl_navigation_keyboard_tests::ctrl` pins.
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Runs one headless pass: `handle_keyboard`, then (exactly like the real
+    /// `CommanderApp::frame`) `command_line::show` itself - egui's own
+    /// "dead man's switch" (`Focus::end_pass`) drops a widget's focus if it
+    /// wasn't actually built with a matching id during the pass that just
+    /// ran, so a test that only ever called `handle_keyboard` (never the
+    /// field it's deciding the focus of) would see focus silently vanish
+    /// between passes regardless of what `handle_keyboard` itself did.
+    fn run(state: &mut AppState, ctx: &egui::Context, raw_input: egui::RawInput) {
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            handle_keyboard(ctx, state);
+            let path = state.active_panel().path.clone();
+            command_line::show(ui, &path, &mut state.command_line);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn press(
+        state: &mut AppState,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(key, modifiers));
+        run(state, ctx, raw_input);
+    }
+
+    fn focus_command_line(ctx: &egui::Context) {
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    /// A left (active) panel with one real file (`a.txt`, row 1 - row 0 is
+    /// `..`), the same shape `quick_search_keyboard_tests::search_state`
+    /// uses, so marking/cursor tests have a real row to act on.
+    fn state_with_a_file() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(left_dir.path().join("a.txt")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, AppState::new(left, right))
+    }
+
+    /// A `<tmp>\sub` tree, the same shape `ctrl_navigation_keyboard_tests::
+    /// tmp_and_sub` uses: the active (left) panel starts in `sub`, whose
+    /// parent has another entry (`zzz_after`) so `sub`'s own row in it isn't
+    /// trivially row 0 by coincidence.
+    fn tmp_and_sub() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(left_dir.path().join("zzz_after")).unwrap();
+        let left = PanelState::open(sub.clone()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, sub, AppState::new(left, right))
+    }
+
+    /// F12.2: typing a plain character with the panels focused (no dialog,
+    /// no search open, nothing armed) gives the command line focus and adds
+    /// the character to its text.
+    #[test]
+    fn typing_a_plain_character_focuses_the_field_and_seeds_its_text() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text("c".to_string()));
+        run(&mut state, &ctx, raw_input);
+
+        assert_eq!(state.command_line, "c");
+        assert!(has_command_line_focus(&ctx));
+    }
+
+    /// F12.2/F12.10: a character typed in the same input batch as a key
+    /// that just opened a dialog (F7 -> `Dialog::MkDir` here) must not seed
+    /// or focus the command line - the field "cannot be used while a modal
+    /// dialog is open" (F12.10), and `state.dialog` only becomes `Some`
+    /// partway through this very frame's event loop (from the F7 press
+    /// itself), so the check has to be made per-event, not just once by
+    /// `handle_keyboard`'s caller before the loop starts.
+    #[test]
+    fn typed_character_after_a_dialog_opens_mid_frame_does_not_seed_the_field() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::F7, egui::Modifiers::NONE));
+        raw_input
+            .events
+            .push(key_event(egui::Key::X, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text("x".to_string()));
+        run(&mut state, &ctx, raw_input);
+
+        assert!(
+            matches!(state.dialog, Some(Dialog::MkDir { .. })),
+            "F7 should have opened Dialog::MkDir"
+        );
+        assert_eq!(
+            state.command_line, "",
+            "the command line must not be seeded while a dialog is open"
+        );
+        assert!(
+            !has_command_line_focus(&ctx),
+            "the command line must not gain focus while a dialog is open"
+        );
+    }
+
+    /// F12.2/F1.12: Space alone (no search open) still only toggles the
+    /// cursor row's mark - it must not start the command line, even though
+    /// `Event::Text(" ")` arrives alongside `Key::Space` the same way a real
+    /// typed character's text event would.
+    #[test]
+    fn space_alone_still_marks_and_does_not_start_the_command_line() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.left.cursor = 1; // off `..`, onto `a.txt`
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Space, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text(" ".to_string()));
+        run(&mut state, &ctx, raw_input);
+
+        assert!(state.left.is_marked(1), "Space must still toggle the mark");
+        assert_eq!(state.command_line, "");
+        assert!(!has_command_line_focus(&ctx));
+    }
+
+    /// F8.1/F12.2: Alt+C still arms and opens a quick search - the new
+    /// F12.2 text-starting case must not steal the accompanying `Event::
+    /// Text` from the pre-existing "search or armed" handling.
+    #[test]
+    fn alt_c_still_starts_a_quick_search() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::ALT));
+        raw_input.events.push(egui::Event::Text("c".to_string()));
+        run(&mut state, &ctx, raw_input);
+
+        let search = state.search.expect("Alt+C should have opened the search");
+        assert_eq!(search.query, "c");
+        assert_eq!(state.command_line, "");
+    }
+
+    /// F12.3: with the command line focused, Delete opens no delete dialog
+    /// and Backspace does not go up - both are left entirely to the field
+    /// instead of reaching `map_key`'s `Delete`/`GoUp` commands. The cursor
+    /// is moved onto row 1 (`a.txt`, a real file) first: row 0 is `..`, for
+    /// which `PanelState::targets()` is always empty (F1.13), so a Delete
+    /// press there would open no dialog regardless of whether the
+    /// field-focused guard being tested here actually works - see
+    /// `field_focused_delete_targets_a_real_row_a_sanity_check` right below,
+    /// which presses the exact same key with the panel (not the field)
+    /// focused and confirms that DOES open the dialog, proving this test's
+    /// setup is capable of catching the bug it's meant to catch.
+    #[test]
+    fn field_focused_delete_and_backspace_do_not_trigger_panel_actions() {
+        let (left_dir, _right_dir, mut state) = state_with_a_file();
+        state.left.cursor = 1;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(
+            state.dialog.is_none(),
+            "Delete must not open a delete confirmation while the field has focus"
+        );
+
+        press(
+            &mut state,
+            &ctx,
+            egui::Key::Backspace,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            state.left.path,
+            left_dir.path(),
+            "Backspace must not go up while the field has focus"
+        );
+    }
+
+    /// Sanity check for the test above: the same Delete press, on the same
+    /// row 1 (`a.txt`), with the panel (not the field) focused, DOES open
+    /// `Dialog::ConfirmDelete` - proving `state_with_a_file`'s cursor-on-a-
+    /// real-file setup is actually capable of catching a broken
+    /// field-focused guard, rather than the Delete assertion above passing
+    /// vacuously no matter what `map_command_line_key` does.
+    #[test]
+    fn field_focused_delete_targets_a_real_row_a_sanity_check() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.left.cursor = 1;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::Delete, egui::Modifiers::NONE);
+
+        assert!(
+            matches!(state.dialog, Some(Dialog::ConfirmDelete { .. })),
+            "Delete on a real row with the panel focused should open the \
+             delete confirmation dialog"
+        );
+    }
+
+    /// F1.9/F12.3: Tab switches panels (like it always does) but leaves the
+    /// command line's own focus and text untouched.
+    #[test]
+    fn field_focused_tab_switches_panels_and_keeps_focus_and_text() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.command_line = "cd a".to_string();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
+
+        assert_eq!(state.active, crate::app::Side::Right);
+        assert_eq!(state.command_line, "cd a");
+        assert!(has_command_line_focus(&ctx));
+    }
+
+    /// F11.3/F12.3: Ctrl+PageUp goes up (exactly like it does with the
+    /// panels focused) while the field keeps its own text and focus.
+    #[test]
+    fn field_focused_ctrl_page_up_goes_up_keeping_focus_and_text() {
+        let (left_dir, _right_dir, _sub, mut state) = tmp_and_sub();
+        state.command_line = "cd x".to_string();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::PageUp, ctrl());
+
+        assert_eq!(state.left.path, left_dir.path());
+        assert_eq!(state.left.entries[state.left.cursor].name, "sub");
+        assert_eq!(state.command_line, "cd x");
+        assert!(has_command_line_focus(&ctx));
+    }
+
+    /// F11.3/F12.3: Ctrl+PageDown opens the directory under the panel's
+    /// cursor while the field keeps its own text and focus.
+    #[test]
+    fn field_focused_ctrl_page_down_opens_cursor_directory_keeping_focus_and_text() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        left.focus_name("sub");
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.command_line = "cd x".to_string();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert_eq!(state.left.path, sub);
+        assert_eq!(state.left.cursor, 0);
+        assert_eq!(state.command_line, "cd x");
+        assert!(has_command_line_focus(&ctx));
+    }
+
+    /// F11.3/F12.3: Ctrl+\ goes to the active panel's drive root (reading
+    /// the real, pre-existing root - the same approach `tests/panel.rs`'s
+    /// `go_root` tests already use, T33) while the field keeps its own text
+    /// and focus.
+    #[test]
+    fn field_focused_ctrl_backslash_goes_to_drive_root_keeping_focus_and_text() {
+        let (left_dir, _right_dir, _sub, mut state) = tmp_and_sub();
+        state.command_line = "cd x".to_string();
+        let root: PathBuf = left_dir.path().components().take(2).collect();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::Backslash, ctrl());
+
+        assert_eq!(state.left.path, root);
+        assert_eq!(state.command_line, "cd x");
+        assert!(has_command_line_focus(&ctx));
+    }
+
+    /// F12.3: Ctrl+A is left entirely to the field - it must not be
+    /// dispatched as a Commander shortcut (nothing in `AppState` reacts to
+    /// it), and the field's own focus/text are untouched. Beyond just
+    /// checking nothing was dispatched (trivially true, since `map_key`
+    /// doesn't map Ctrl+A to any `Command` regardless of whether the field
+    /// ever saw the event), this also reads the field's own
+    /// `TextEditState` back and confirms Ctrl+A actually reached and was
+    /// handled by the `TextEdit` itself (its own select-all), the same way
+    /// `dialog_focus_tests` reads a dialog field's `TextEditState` back
+    /// (via `as_sorted_char_range`) to prove a selection was really made.
+    #[test]
+    fn field_focused_ctrl_a_is_left_to_the_field_and_dispatches_nothing() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.command_line = "cd a".to_string();
+        let path_before = state.left.path.clone();
+        let cursor_before = state.left.cursor;
+        let active_before = state.active;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::A, ctrl());
+
+        assert_eq!(state.left.path, path_before);
+        assert_eq!(state.left.cursor, cursor_before);
+        assert_eq!(state.active, active_before);
+        assert!(state.dialog.is_none());
+        assert_eq!(state.command_line, "cd a");
+        assert!(has_command_line_focus(&ctx));
+
+        let field_state =
+            egui::text_edit::TextEditState::load(&ctx, command_line::command_line_id())
+                .expect("the field's TextEditState should have been stored");
+        let selected_range = field_state
+            .cursor
+            .char_range()
+            .expect("Ctrl+A should have left a selection range stored");
+        let expected_len = state.command_line.chars().count();
+        assert_eq!(
+            selected_range.as_sorted_char_range(),
+            egui::text::CharIndex(0)..egui::text::CharIndex(expected_len),
+            "Ctrl+A should have selected the field's whole text"
+        );
+    }
+
+    /// F12.4: Esc clears the field and gives focus back to the panels.
+    #[test]
+    fn esc_clears_the_field_and_removes_its_focus() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.command_line = "cd a".to_string();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+        // One neutral pass that actually builds the field while it has
+        // focus first, so `TextEdit`'s own `escape: true` event filter
+        // (`ui/command_line.rs::show`) is the one active for the Esc press
+        // below - `egui` only starts applying a focused widget's *own*
+        // event filter from the pass *after* it was last built while
+        // focused (`TextEdit`'s `set_focus_lock_filter` call), so without
+        // this priming pass `egui`'s default filter (`escape: false`) would
+        // still be in effect and clear focus on its own, before
+        // `handle_keyboard` ever got to look at it - never a real concern
+        // in the actual app, where the field is built while focused every
+        // single frame from the moment it first gains focus onward.
+        run(&mut state, &ctx, windowed_input());
+
+        press(&mut state, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+
+        assert_eq!(state.command_line, "");
+        assert!(!has_command_line_focus(&ctx));
+    }
+
+    /// F12.5: Enter with `cd sub` changes the active panel's directory and
+    /// clears the field.
+    #[test]
+    fn enter_with_cd_sub_changes_directory_and_clears_the_text() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let sub = left_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.command_line = "cd sub".to_string();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+
+        press(&mut state, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+
+        assert_eq!(state.left.path, sub);
+        assert_eq!(state.command_line, "");
+        assert!(!has_command_line_focus(&ctx));
     }
 }
 

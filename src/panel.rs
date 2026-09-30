@@ -86,20 +86,7 @@ impl PanelState {
         self.change_dir(parent)?;
 
         if let Some(name) = left_name {
-            // `self.path`'s casing can differ from the on-disk name (e.g. a
-            // path built with different case than the real directory entry),
-            // in which case an exact-case match finds nothing; fall back to
-            // a case-insensitive lookup.
-            let exact = self.entries.iter().position(|e| e.name == name);
-            let found = exact.or_else(|| {
-                let lower = name.to_lowercase();
-                self.entries
-                    .iter()
-                    .position(|e| e.name.to_lowercase() == lower)
-            });
-            if let Some(idx) = found {
-                self.cursor = idx;
-            }
+            self.focus_name_ignore_case(&name);
         }
         Ok(())
     }
@@ -160,10 +147,31 @@ impl PanelState {
     }
 
     /// Moves the cursor to the row named `name`, if present (used after
-    /// mkdir, and by `go_up`). No-op if `name` is not in the current
-    /// listing.
+    /// mkdir). No-op if `name` is not in the current listing.
     pub fn focus_name(&mut self, name: &str) {
         if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
+            self.cursor = idx;
+        }
+    }
+
+    /// Moves the cursor to the row named `name`, trying an exact-case match
+    /// first and falling back to a case-insensitive match on a miss (used by
+    /// `go_up` above, and by `AppState::run_command_line`'s `cd ..`
+    /// handling). The fallback matters because the panel's stored path (and
+    /// so the name derived from it of the directory just left) can be cased
+    /// differently from the real on-disk entry - e.g. after a `cd` that
+    /// preserves the user-typed case (F12.6) - in which case an exact-case
+    /// lookup would miss the real entry and leave the cursor on row 0. No-op
+    /// if `name` is not found in the current listing either way.
+    pub fn focus_name_ignore_case(&mut self, name: &str) {
+        let exact = self.entries.iter().position(|e| e.name == name);
+        let found = exact.or_else(|| {
+            let lower = name.to_lowercase();
+            self.entries
+                .iter()
+                .position(|e| e.name.to_lowercase() == lower)
+        });
+        if let Some(idx) = found {
             self.cursor = idx;
         }
     }

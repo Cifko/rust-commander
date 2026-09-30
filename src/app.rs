@@ -13,8 +13,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
-use crate::fs::{list_drives, EntryKind};
+use crate::fs::{list_drives, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
@@ -424,6 +425,16 @@ pub struct AppState {
     /// and returns `CloseDecision::Close` at once, letting eframe close the
     /// window. `AppState::new`/`new_with_repaint` leave this `false`.
     pub exit_approved: bool,
+    /// F12's command line text, edited in place by `ui/command_line.rs`'s
+    /// `TextEdit` the same way a `Dialog`'s own field is (see
+    /// `ui/dialogs.rs`'s module doc comment) - unlike a dialog's text, this
+    /// lives directly on `AppState` since the command line is always visible
+    /// (F12.1), not gated behind `dialog`. `ui/mod.rs::handle_keyboard`
+    /// appends to it when a plain character starts it (F12.2) and clears it
+    /// on Esc (F12.4); `run_command_line` clears it on success (F12.7) or
+    /// `cd` alone (F12.5) and leaves it as-is on any error (F12.8).
+    /// `AppState::new`/`new_with_repaint` leave this empty.
+    pub command_line: String,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -499,6 +510,7 @@ impl AppState {
             queue_window: false,
             queue_focus_request: false,
             exit_approved: false,
+            command_line: String::new(),
         }
     }
 
@@ -994,6 +1006,147 @@ impl AppState {
     /// next frame instead of staying clickable and failing again.
     pub fn refresh_drives(&mut self) {
         self.drives = list_drives();
+    }
+
+    /// Runs the text currently in `command_line` (F12.4-F12.8), the same
+    /// kind of direct navigation entry point `select_drive` above already
+    /// is: parses it via `cmdline::parse`, resolves a `cd` argument against
+    /// the active panel's path via `cmdline::resolve_cd_target`, checks the
+    /// resolved path actually exists and is a directory, and then navigates
+    /// there via `PanelState::change_dir` - followed, when the target is
+    /// exactly the current directory's parent, by `PanelState::
+    /// focus_name_ignore_case` re-focusing the directory just left, so the
+    /// cursor lands there (F1.10) rather than on row 0, matching `go_up`'s
+    /// own landing rule (see the comment on the `is_parent` branch below for
+    /// why this uses `change_dir` + re-focus rather than calling `go_up`
+    /// itself). Called by `ui/mod.rs::handle_keyboard`'s Enter case while
+    /// the command line has focus (5.4 "Keyboard (F10-F12)" step 3); giving
+    /// the field's focus back to the panels afterwards is that caller's
+    /// job, done unconditionally on Enter regardless of what this method
+    /// did.
+    ///
+    /// - empty/whitespace-only text (`CommandLine::Empty`) does nothing at
+    ///   all, not even clearing the field (F12.4's "Enter on an empty or
+    ///   whitespace-only field ... does nothing else");
+    /// - bare `cd` (`CommandLine::Cd(None)`) clears the field and does
+    ///   nothing else (F12.5's "`cd` alone: does nothing, and the field is
+    ///   cleared" - deliberately different from the `Empty` case above);
+    /// - an unknown command, a `resolve_cd_target` error (e.g. a UNC path),
+    ///   a resolved path that doesn't exist or isn't a directory, or a read
+    ///   failure once the target is confirmed to be a real directory, all
+    ///   open an `Error` dialog and leave the field's text in place (F12.5,
+    ///   F12.8);
+    /// - success clears the field (F12.7); marks are already cleared by
+    ///   `change_dir` itself (the `focus_name_ignore_case` re-focus that may
+    ///   follow doesn't touch marks), and an open search/a Shift sweep are
+    ///   cleared here too, so a test calling this method directly (not
+    ///   through `handle_keyboard`, whose own command-line-focused branch
+    ///   already ends the sweep every key) still sees F12.7's full effect.
+    ///
+    /// Ignored (like `select_drive`) while a dialog is open - never actually
+    /// reachable through the keyboard, since the command line can't have
+    /// focus then (F12.10), but kept as a defensive guard for direct callers
+    /// (tests) the same way `select_drive` guards itself.
+    pub fn run_command_line(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+
+        let arg = match cmdline::parse(&self.command_line) {
+            Ok(CommandLine::Empty) => return,
+            Ok(CommandLine::Cd(None)) => {
+                self.command_line.clear();
+                return;
+            }
+            Ok(CommandLine::Cd(Some(arg))) => arg,
+            Err(message) => {
+                self.show_error(message);
+                return;
+            }
+        };
+
+        let current = self.active_panel().path.clone();
+        let target = match cmdline::resolve_cd_target(&current, &arg) {
+            Ok(target) => target,
+            Err(message) => {
+                self.show_error(message);
+                return;
+            }
+        };
+
+        let metadata = match std::fs::metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.show_error(format!(
+                    "The directory \"{}\" does not exist.",
+                    target.display()
+                ));
+                return;
+            }
+            Err(e) => {
+                self.show_error(format!("Cannot open \"{}\": {e}", target.display()));
+                return;
+            }
+        };
+        if !metadata.is_dir() {
+            self.show_error(format!("\"{}\" is not a directory.", target.display()));
+            return;
+        }
+
+        // F12.7: the resolved target is the parent of the current directory
+        // exactly when `cd ..`/`cd \x`/etc. resolved it by popping `current`'s
+        // own trailing component (`cmdline::resolve_cd_target`'s relative
+        // branch builds its stack from `current`'s own components), so this
+        // comparison lands on the cursor-on-the-directory-just-left landing
+        // for every such case, matching `go_up`'s own rule (F1.10). `settings::
+        // same_folder` (not `Path`'s own `PartialEq`, byte-for-byte) is what
+        // T31 already uses for every other "are these two Windows folders
+        // really the same" comparison in this codebase - without it, `cd
+        // D:\code` from `D:\Code\proj` (same folder, different letter case)
+        // would miss this branch and fall through to plain `change_dir`,
+        // landing the cursor on row 0 instead of on `[proj]` (F12.7).
+        //
+        // This branch deliberately calls `change_dir(target)` rather than
+        // `go_up()`: `go_up` derives the parent from `self.path.parent()`,
+        // i.e. the panel's own (on-disk-cased) current path, not from
+        // `target`, so it would navigate to the real on-disk case
+        // (`D:\Code`) and lose the case the user actually typed (`D:\CODE`),
+        // violating F12.6's "resolved path keeps the letter case the user
+        // typed". Using `target` directly for `change_dir` and then
+        // re-focusing the directory just left by name reproduces `go_up`'s
+        // cursor landing while keeping the typed case. The re-focus below
+        // uses `focus_name_ignore_case`, not `focus_name`: `left_name` comes
+        // from `current`, whose casing can itself differ from the real
+        // on-disk entry `change_dir(target)` just listed (e.g. `current` was
+        // `D:\CODE\proj` because an earlier `cd` preserved typed case per
+        // F12.6), so an exact-case lookup can miss it and strand the cursor
+        // on row 0; falling back to a case-insensitive match is what `go_up`
+        // itself does for the same reason (`PanelState::go_up`).
+        let is_parent = current
+            .parent()
+            .is_some_and(|parent| settings::same_folder(parent, &target));
+        let left_name = is_parent
+            .then(|| {
+                current
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .flatten();
+        let result = self.active_panel_mut().change_dir(target.clone());
+
+        match result {
+            Ok(()) => {
+                if let Some(name) = left_name {
+                    self.active_panel_mut().focus_name_ignore_case(&name);
+                }
+                self.end_shift_sweep();
+                self.search = None; // F8.11
+                self.command_line.clear();
+            }
+            Err(ListError::Io { source, .. }) => {
+                self.show_error(format!("Cannot open \"{}\": {source}", target.display()));
+            }
+        }
     }
 
     /// OK / Yes on the current dialog. A no-op if none is open. For
