@@ -1,0 +1,366 @@
+//! Integration tests for `cmdline::{parse, resolve_cd_target}`, per
+//! docs/DESIGN.md T42 (F12.5, F12.6, F12.9). Both functions are pure (no
+//! disk access), so every case here uses literal paths rather than a
+//! tempdir; the disk-based F12.7-F12.9 cases (does the resolved path exist,
+//! is it a directory, …) belong to T43's `AppState` tests instead.
+
+use std::path::{Path, PathBuf};
+
+use commander::cmdline::{parse, resolve_cd_target, CommandLine};
+
+fn cd(arg: &str) -> CommandLine {
+    CommandLine::Cd(Some(arg.to_string()))
+}
+
+// ---- parse (F12.4/F12.5) ----------------------------------------------
+
+#[test]
+fn parse_empty_and_whitespace_only_is_empty() {
+    assert_eq!(parse(""), Ok(CommandLine::Empty));
+    assert_eq!(parse("   "), Ok(CommandLine::Empty));
+    assert_eq!(parse("\t \t"), Ok(CommandLine::Empty));
+}
+
+#[test]
+fn parse_bare_cd_is_cd_none() {
+    assert_eq!(parse("cd"), Ok(CommandLine::Cd(None)));
+    assert_eq!(parse("  cd  "), Ok(CommandLine::Cd(None)));
+    assert_eq!(parse("CD"), Ok(CommandLine::Cd(None)));
+}
+
+#[test]
+fn parse_cd_path_form() {
+    assert_eq!(parse("cd src"), Ok(cd("src")));
+    assert_eq!(parse("cd   src"), Ok(cd("src")));
+}
+
+#[test]
+fn parse_is_case_insensitive_on_the_cd_word() {
+    assert_eq!(parse("CD src"), Ok(cd("src")));
+    assert_eq!(parse("Cd src"), Ok(cd("src")));
+    assert_eq!(parse("cD src"), Ok(cd("src")));
+}
+
+#[test]
+fn parse_cd_dotdot_without_a_space() {
+    assert_eq!(parse("cd.."), Ok(cd("..")));
+    assert_eq!(parse("CD.."), Ok(cd("..")));
+}
+
+#[test]
+fn parse_cd_backslash_without_a_space() {
+    assert_eq!(parse(r"cd\x"), Ok(cd(r"\x")));
+    assert_eq!(parse(r"cd\Code"), Ok(cd(r"\Code")));
+}
+
+#[test]
+fn parse_cd_slash_d_switch_is_accepted_and_ignored_any_case() {
+    assert_eq!(
+        parse(r"cd /d C:\Program Files"),
+        Ok(cd(r"C:\Program Files"))
+    );
+    assert_eq!(
+        parse(r"cd /D C:\Program Files"),
+        Ok(cd(r"C:\Program Files"))
+    );
+    assert_eq!(parse("cd /d src"), Ok(cd("src")));
+}
+
+#[test]
+fn parse_cd_with_quoted_path_keeps_the_quotes_for_resolve() {
+    // F12.6 (not parse) is what strips the quotes; parse just hands the
+    // trimmed argument text straight through.
+    assert_eq!(
+        parse(r#"cd "C:\Program Files""#),
+        Ok(cd(r#""C:\Program Files""#))
+    );
+}
+
+#[test]
+fn parse_unknown_command_message_uses_the_first_word_as_typed() {
+    assert_eq!(
+        parse("dir"),
+        Err(r#"Unknown command "dir". Only "cd <path>" is supported."#.to_string())
+    );
+    assert_eq!(
+        parse("cdx"),
+        Err(r#"Unknown command "cdx". Only "cd <path>" is supported."#.to_string())
+    );
+}
+
+#[test]
+fn parse_cdx_is_not_treated_as_a_cd_typo() {
+    // "cdx" starts with "cd" but the rest is neither whitespace nor `.`/`\`,
+    // so it must NOT be parsed as `cd x`.
+    match parse("cdx") {
+        Err(message) => assert!(message.contains("\"cdx\"")),
+        other => panic!("expected an unknown-command error, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_other_text_is_unknown_command() {
+    assert_eq!(
+        parse("copy a b"),
+        Err(r#"Unknown command "copy". Only "cd <path>" is supported."#.to_string())
+    );
+    // Leading whitespace: proves first-word extraction trims before picking
+    // the word, rather than e.g. reporting an empty first word.
+    assert_eq!(
+        parse("  dir  /w"),
+        Err(r#"Unknown command "dir". Only "cd <path>" is supported."#.to_string())
+    );
+}
+
+// ---- resolve_cd_target (F12.6/F12.9) -----------------------------------
+
+fn proj() -> PathBuf {
+    PathBuf::from(r"D:\Code\proj")
+}
+
+/// Resolves `arg` and renders it back to its exact string form, so tests can
+/// assert on case, separators, trailing backslashes and literal `.`/`..`
+/// handling that `PathBuf`'s `PartialEq` would silently paper over on
+/// Windows (it case-folds drive letters, and treats `/` vs `\`, a trailing
+/// separator, and interior `.` components as equal).
+fn res(cur: &Path, arg: &str) -> String {
+    resolve_cd_target(cur, arg)
+        .expect("resolves")
+        .into_os_string()
+        .into_string()
+        .expect("valid utf-8")
+}
+
+#[test]
+fn resolve_relative_path_joins_onto_current() {
+    assert_eq!(
+        resolve_cd_target(&proj(), "src"),
+        Ok(PathBuf::from(r"D:\Code\proj\src"))
+    );
+}
+
+#[test]
+fn resolve_dotdot_without_a_space_form() {
+    // `cd..`: parse() hands resolve_cd_target the bare `..` argument.
+    assert_eq!(
+        resolve_cd_target(&proj(), ".."),
+        Ok(PathBuf::from(r"D:\Code"))
+    );
+}
+
+#[test]
+fn resolve_backslash_without_a_space_form() {
+    // `cd\Code`: parse() hands resolve_cd_target the `\Code` argument.
+    assert_eq!(
+        resolve_cd_target(&proj(), r"\Code"),
+        Ok(PathBuf::from(r"D:\Code"))
+    );
+}
+
+#[test]
+fn resolve_slash_d_argument_after_switch_removal() {
+    // `cd /d C:\Program Files`: parse() has already stripped `/d`.
+    assert_eq!(
+        resolve_cd_target(&proj(), r"C:\Program Files"),
+        Ok(PathBuf::from(r"C:\Program Files"))
+    );
+}
+
+#[test]
+fn resolve_quoted_path() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r#""C:\Program Files""#),
+        Ok(PathBuf::from(r"C:\Program Files"))
+    );
+}
+
+#[test]
+fn resolve_single_stray_quote_is_left_alone() {
+    // Not a matched pair, so it stays part of the path text (no crash /
+    // special-casing beyond "one pair is removed").
+    let resolved = resolve_cd_target(&proj(), "\"x").expect("resolves");
+    assert!(resolved.to_string_lossy().contains('"'));
+}
+
+#[test]
+fn resolve_forward_slash_counts_as_backslash() {
+    assert_eq!(res(&proj(), "C:/Program Files"), r"C:\Program Files");
+}
+
+#[test]
+fn resolve_leading_backslash_alone_is_active_drive_root() {
+    assert_eq!(resolve_cd_target(&proj(), r"\"), Ok(PathBuf::from(r"D:\")));
+}
+
+#[test]
+fn resolve_leading_backslash_with_path_is_rooted_on_active_drive() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"\Code"),
+        Ok(PathBuf::from(r"D:\Code"))
+    );
+}
+
+#[test]
+fn resolve_drive_letter_alone_is_that_drives_root() {
+    assert_eq!(resolve_cd_target(&proj(), "D:"), Ok(PathBuf::from(r"D:\")));
+    assert_eq!(res(&proj(), "c:"), r"c:\");
+}
+
+#[test]
+fn resolve_drive_relative_path_anchors_at_that_drives_root() {
+    // `D:x` -> `D:\x`: no per-drive current directory (Q48), unlike
+    // cmd.exe, which would resolve this against drive D's own cwd.
+    assert_eq!(
+        resolve_cd_target(&proj(), "D:x"),
+        Ok(PathBuf::from(r"D:\x"))
+    );
+    assert_eq!(
+        resolve_cd_target(&proj(), "E:foo"),
+        Ok(PathBuf::from(r"E:\foo"))
+    );
+}
+
+#[test]
+fn resolve_absolute_drive_path_is_used_as_is() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"D:\x\y"),
+        Ok(PathBuf::from(r"D:\x\y"))
+    );
+}
+
+#[test]
+fn resolve_mid_path_drive_component_does_not_reset_the_anchor() {
+    // A typo/bad paste like `C:\x\D:\y` must not let the mid-path `D:`
+    // trigger `PathBuf::push`'s Windows-specific "pushing something that
+    // parses as a drive prefix replaces the whole accumulated path"
+    // behavior. If it did, this would silently resolve to the relative,
+    // non-absolute `D:y` instead of staying anchored and absolute.
+    assert_eq!(res(&proj(), r"C:\x\D:\y"), r"C:\x\D:\y");
+    assert!(resolve_cd_target(&proj(), r"C:\x\D:\y")
+        .expect("resolves")
+        .is_absolute());
+}
+
+#[test]
+fn resolve_mid_path_drive_component_in_a_relative_path_is_literal() {
+    // `foo\C:` (relative to `current`) must stay anchored under `current`,
+    // not silently collapse down to just `C:`.
+    assert_eq!(res(&proj(), r"foo\C:"), r"D:\Code\proj\foo\C:");
+}
+
+#[test]
+fn resolve_dotdot_past_the_root_stays_at_the_root() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"..\..\..\.."),
+        Ok(PathBuf::from(r"D:\"))
+    );
+}
+
+#[test]
+fn resolve_dotdot_past_the_root_on_an_explicit_drive_path() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"D:\x\..\..\.."),
+        Ok(PathBuf::from(r"D:\"))
+    );
+}
+
+#[test]
+fn resolve_dot_component_is_a_no_op() {
+    assert_eq!(res(&proj(), r".\src"), r"D:\Code\proj\src");
+}
+
+#[test]
+fn resolve_unc_path_is_an_error() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"\\srv\share"),
+        Err("Network paths are not supported.".to_string())
+    );
+}
+
+#[test]
+fn resolve_unc_path_via_forward_slashes_is_also_an_error() {
+    assert_eq!(
+        resolve_cd_target(&proj(), "//srv/share"),
+        Err("Network paths are not supported.".to_string())
+    );
+}
+
+#[test]
+fn resolve_trailing_backslash_is_dropped() {
+    assert_eq!(res(&proj(), r"src\"), r"D:\Code\proj\src");
+}
+
+#[test]
+fn resolve_trailing_backslash_on_a_drive_root_is_kept() {
+    assert_eq!(
+        resolve_cd_target(&proj(), r"D:\"),
+        Ok(PathBuf::from(r"D:\"))
+    );
+}
+
+#[test]
+fn resolve_keeps_the_case_the_user_typed() {
+    assert_eq!(res(&proj(), "c:"), r"c:\");
+    assert_eq!(res(&proj(), r"c:\users"), r"c:\users");
+    // `PathBuf`'s `PartialEq` compares `Normal` components byte-for-byte
+    // (only drive-prefix comparison is case-insensitive), so this one is a
+    // meaningful check as-is.
+    assert_eq!(
+        resolve_cd_target(&proj(), "SRC"),
+        Ok(PathBuf::from(r"D:\Code\proj\SRC"))
+    );
+}
+
+#[test]
+fn resolve_full_f12_9_walkthrough() {
+    let current = proj();
+    assert_eq!(
+        resolve_cd_target(&current, "src"),
+        Ok(PathBuf::from(r"D:\Code\proj\src"))
+    );
+    assert_eq!(
+        resolve_cd_target(&current, ".."),
+        Ok(PathBuf::from(r"D:\Code"))
+    );
+    assert_eq!(resolve_cd_target(&current, r"\"), Ok(PathBuf::from(r"D:\")));
+    assert_eq!(
+        resolve_cd_target(&current, r"\Code"),
+        Ok(PathBuf::from(r"D:\Code"))
+    );
+    assert_eq!(
+        resolve_cd_target(&current, r#""C:\Program Files""#),
+        Ok(PathBuf::from(r"C:\Program Files"))
+    );
+    assert_eq!(res(&current, "C:/Program Files"), r"C:\Program Files");
+    assert_eq!(res(&current, "c:"), r"c:\");
+    assert_eq!(
+        resolve_cd_target(&current, r"..\..\..\.."),
+        Ok(PathBuf::from(r"D:\"))
+    );
+    // "cd nosuch" and "cd a.txt" resolve successfully here (existence and
+    // file-vs-directory checks are T43's job, done against the real disk);
+    // this only confirms the pure resolution.
+    assert_eq!(
+        resolve_cd_target(&current, "nosuch"),
+        Ok(PathBuf::from(r"D:\Code\proj\nosuch"))
+    );
+    assert_eq!(
+        resolve_cd_target(&current, "a.txt"),
+        Ok(PathBuf::from(r"D:\Code\proj\a.txt"))
+    );
+    assert_eq!(
+        resolve_cd_target(&current, r"\\srv\share"),
+        Err("Network paths are not supported.".to_string())
+    );
+}
+
+/// Sanity check that `resolve_cd_target`'s signature takes `&Path`, not
+/// `&PathBuf`, per DESIGN.md's `cmdline.rs` interface.
+#[test]
+fn resolve_cd_target_accepts_a_path_reference() {
+    let current: &Path = &proj();
+    assert_eq!(
+        resolve_cd_target(current, "src"),
+        Ok(PathBuf::from(r"D:\Code\proj\src"))
+    );
+}
