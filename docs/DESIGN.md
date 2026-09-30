@@ -2261,7 +2261,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
   - Manual checks: the close button, Alt+F4 and taskbar Close, with and without a running copy; Enter in the "operation in progress" dialog keeps the app open; after closing during a large copy, the partly written destination file is gone (F17.5); `Don't ask again` survives a restart, and re-ticking it in Settings brings the question back (F17.6).
   - Deps: T37, T34, T32.
 - [x] T42 (F12): `cmdline.rs` (egui-free): `parse` (the F12.4/F12.5 forms and the unknown-command message) and `resolve_cd_target` (F12.6, no disk access). Tests in `tests/cmdline.rs` for every F12.5 form and every F12.6/F12.9 path example that needs no disk: `cd..`, `cd\x`, `cd /D x`, quotes, `/`, `D:`, `D:x`, `..` past the root, the UNC error, the trailing `\`, the case kept as typed, and `cdx` and `dir` as unknown commands. Deps: T1.
-- [ ] T43 (F12): The command line.
+- [x] T43 (F12): The command line.
   - `AppState` gets `command_line` and `run_command_line` (F12.4-F12.8: parse, resolve, check that the path exists and is a directory, then `change_dir`, or `go_up` when the target is the parent; errors through the Error dialog, with the text kept).
   - `ui/command_line.rs` draws the bar (prompt plus a `TextEdit` with id `command_line_id()`) between the panels and the strip (F12.1).
   - `handle_keyboard` gets the command-line steps from 5.4 "Keyboard (F10-F12)".
