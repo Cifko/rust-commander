@@ -2250,7 +2250,7 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - headless (embedded) render: 30 queued jobs give entries `1.` to `30.` in the window's content (F16.6); the empty-state text (F16.4); an errored summary lists every error (F16.5).
   - Manual checks: the separate window next to the main window during a large copy; live progress; answering a conflict in the Queue window clears it in the strip; Remove a queued job; the main window stays usable (F16.1).
   - Deps: T39, T35.
-- [ ] T41 (F17): Close confirmation.
+- [x] T41 (F17): Close confirmation.
   - `app.rs`: `Dialog::ConfirmExit`, `has_work_in_progress`, `on_close_requested`, `exit_approved`, `confirm_exit_message`, and `confirm_dialog`/`cancel_dialog` for `ConfirmExit`, per 5.4 "Close handling".
   - `dialogs.rs` renders `ConfirmExit`: title `Close`, the F17.2 or F17.3 text, the `Don't ask again` checkbox only when `in_progress` is false, and Yes and No. The default, focused button is No when `in_progress` is true and Yes otherwise (F17.5, 5.4 "Close handling" step 4).
   - `ui/mod.rs` does steps 1 and 5 of 5.4 "Close handling", and `handle_keyboard` gets the `ConfirmExit { in_progress: true }` Enter exception (5.4 "Keyboard (F10-F12)" step 2).
