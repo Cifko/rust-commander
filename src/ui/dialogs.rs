@@ -31,7 +31,10 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::app::{mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog};
+use crate::app::{
+    confirm_exit_message, mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title,
+    Dialog,
+};
 use crate::ops::OpKind;
 use crate::ui::palette::Palette;
 
@@ -95,6 +98,10 @@ pub fn show(
             palette,
         ),
         Dialog::ConfirmDelete { message, .. } => show_confirm_delete(ctx, message, just_opened),
+        Dialog::ConfirmExit {
+            in_progress,
+            dont_ask,
+        } => show_confirm_exit(ctx, *in_progress, dont_ask, just_opened),
     }
 }
 
@@ -516,6 +523,109 @@ pub(crate) fn confirm_modal_with_yes_id(
         });
     });
     (outcome, yes_id, focused_at_build)
+}
+
+/// F17.2/F17.3's close confirmation (T41): title `Close`, the message from
+/// [`confirm_exit_message`], a `Don't ask again` checkbox (F17.6) shown only
+/// while `in_progress` is `false` - F17.2's dialog "has no don't ask again
+/// option" - bound live to `dont_ask` the same way `Dialog::MkDir`'s text
+/// field binds live to `text` (`AppState::confirm_dialog`'s `ConfirmExit` arm
+/// is what actually reads it, on Yes), and Yes/No buttons. Unlike
+/// [`confirm_modal`], there is no Cancel button (F17.2/F17.3 both only ever
+/// show Yes and No) and the default/focused button depends on `in_progress`
+/// (F17.5) rather than always being Yes: No while an operation is in
+/// progress, Yes otherwise - focus is fixed to that one button for as long as
+/// the dialog stays open, the same before-and-after `request_focus`/Tab-
+/// blocking technique [`confirm_modal_with_yes_id`] uses for Yes, applied to
+/// whichever button is this dialog's own default. `ui/mod.rs::handle_keyboard`'s
+/// `ConfirmExit { in_progress: true, .. }` Enter exception (5.4 "Keyboard
+/// (F10-F12)" step 2) is what keeps Enter and this dialog's focused button in
+/// agreement; `AppState::confirm_dialog`/`cancel_dialog` (not this function)
+/// decide what Yes/No actually do (5.4 "Close handling" step 3).
+fn show_confirm_exit(
+    ctx: &egui::Context,
+    in_progress: bool,
+    dont_ask: &mut bool,
+    just_opened: bool,
+) -> Option<DialogOutcome> {
+    show_confirm_exit_with_ids(ctx, in_progress, dont_ask, just_opened).0
+}
+
+/// Same as [`show_confirm_exit`], but also returns the Yes and No buttons'
+/// `egui::Id`s (captured from their own `Response`s, the same way `outcome`
+/// is already captured via a `let mut` set inside the modal's closure) -
+/// `pub(crate)` only so `ui/mod.rs`'s close-confirmation focus regression
+/// tests can assert `ctx.memory(|m| m.focused())` against the specific
+/// button F17.5 says should be focused (Yes when nothing is in progress, No
+/// when it is), rather than merely "something is focused". `show_confirm_exit`
+/// itself just discards both ids.
+pub(crate) fn show_confirm_exit_with_ids(
+    ctx: &egui::Context,
+    in_progress: bool,
+    dont_ask: &mut bool,
+    just_opened: bool,
+) -> (Option<DialogOutcome>, egui::Id, egui::Id) {
+    // See `confirm_modal_with_yes_id`'s doc comment: cancels whatever
+    // focus-move `begin_pass` decided from this frame's Tab key event, before
+    // any of this modal's widgets are built below.
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+
+    let message = confirm_exit_message(in_progress);
+    let mut outcome = None;
+    let mut yes_id = egui::Id::new("confirm_exit_dialog").with("yes");
+    let mut no_id = egui::Id::new("confirm_exit_dialog").with("no");
+    egui::Modal::new(egui::Id::new("confirm_exit_dialog")).show(ctx, |ui| {
+        ui.set_min_width(320.0);
+        ui.heading("Close");
+        ui.separator();
+        ui.label(message);
+        // F17.2: "It has no 'don't ask again' option" - only F17.3's dialog
+        // (nothing in progress) offers it.
+        if !in_progress {
+            ui.add_space(4.0);
+            ui.checkbox(dont_ask, "Don't ask again");
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            // F17.5: the default/focused button is No while an operation is
+            // in progress, Yes otherwise. `ui.next_auto_id()` only peeks the
+            // id the *next* widget built in this `Ui` will get (see
+            // `confirm_modal_with_yes_id`'s doc comment), so each pre-build
+            // peek below has to happen immediately before the button it's
+            // actually for is built, not both up front - Yes is built first,
+            // so its own peek comes first; No's peek then comes right before
+            // No, after Yes already exists.
+            if just_opened && !in_progress {
+                let peeked_yes_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
+            }
+            let yes_response = ui.button("Yes");
+            yes_id = yes_response.id;
+            if just_opened && !in_progress {
+                // See this function's doc comment for why this (also)
+                // happens *after* the button is built - the first-ever-open
+                // half of the fix `confirm_modal_with_yes_id` documents in
+                // full.
+                yes_response.request_focus();
+            }
+            if yes_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
+            if just_opened && in_progress {
+                let peeked_no_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_no_id));
+            }
+            let no_response = ui.button("No");
+            no_id = no_response.id;
+            if just_opened && in_progress {
+                no_response.request_focus();
+            }
+            if no_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
+        });
+    });
+    (outcome, yes_id, no_id)
 }
 
 /// T29/F9.1: real-rendering checks that every dialog's error text is

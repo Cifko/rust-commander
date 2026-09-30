@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::app::{AppState, Side};
+use crate::app::{AppState, CloseDecision, Dialog, Side};
 use crate::command::Command;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
@@ -140,6 +140,66 @@ impl CommanderApp {
         }
         self.drive_buttons_was_active = drive_buttons_active;
         self.viewport_was_focused = viewport_focused;
+
+        // DESIGN.md 5.4 "Close handling" step 1 (F17.1-F17.4, F17.8): a
+        // request to close the main window (its close button, Alt+F4, or
+        // Close from the taskbar - reported by egui/eframe as a
+        // `ViewportEvent::Close` on the *root* viewport's own `ViewportInfo`)
+        // never closes it directly - `AppState::on_close_requested` decides
+        // whether to let it through (`CloseDecision::Close`, in which case
+        // this does nothing further and eframe closes the window once this
+        // frame ends) or to hold it off (`CloseDecision::Wait`, cancelled via
+        // `ViewportCommand::CancelClose` so the window stays open while a
+        // `Dialog::ConfirmExit` needs answering). Guarded to pass 0 for the
+        // same reason `handle_keyboard` is (5.4 "Repeat passes (F13.4)"): a
+        // discard-and-repeat pass (e.g. `ThemeSync`'s own, below) carries no
+        // new `RawInput`, so `close_requested()` would otherwise still read
+        // `true` on the repeat pass from the very same close event and call
+        // `on_close_requested` a second time for it.
+        //
+        // `on_close_requested`'s `has_work_in_progress` and `confirm_exit`
+        // branches can each *swap* an already-open, non-`ConfirmExit` dialog
+        // (e.g. `Dialog::MkDir`) for `Dialog::ConfirmExit` outright, rather
+        // than opening it from no dialog at all. `dialog_was_open` (below, at
+        // the bottom of `frame`) only tracks "some dialog or other was open
+        // last frame", so
+        // it would still read `true` afterward and the `just_opened` check
+        // further down would wrongly stay `false` for this brand-new
+        // `ConfirmExit` instance - `show_confirm_exit` would then never
+        // `request_focus` its default Yes/No button, leaving egui with
+        // *nothing* focused (Enter still works, via `handle_keyboard`'s own
+        // `ConfirmExit` special case, but Space and the visible focus rect
+        // would not). Snapshotting "was a `ConfirmExit` open before this
+        // call" here and comparing it against "is one open after" below lets
+        // that swap be told apart from both the ordinary "no dialog -> ask"
+        // open (where `dialog_was_open` is already `false`, so this is a
+        // no-op) and F17.8's "already open, unchanged" case (where the
+        // dialog instance is untouched, so `dialog_was_open` staying `true`
+        // is correct and this must *not* fire).
+        let confirm_exit_open_before =
+            matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }));
+        if ctx.current_pass_index() == 0 && ctx.input(|i| i.viewport().close_requested()) {
+            match self.state.on_close_requested() {
+                CloseDecision::Wait => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                CloseDecision::Close => {}
+            }
+        }
+        if !confirm_exit_open_before
+            && matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }))
+        {
+            self.dialog_was_open = false;
+        }
+        // 5.4 "Close handling" step 5: snapshotted right here, after the
+        // close-request handling above (whose own F17.4 "nothing to ask,
+        // close at once" branch may itself have just set this true - that
+        // case needs no `ViewportCommand::Close` of its own, since it's
+        // already in the middle of handling a live close request that eframe
+        // will simply let through) but before `handle_keyboard`/the dialog
+        // outcome below (whose `Dialog::ConfirmExit` Yes - by Enter or by a
+        // real click - is what step 5 is actually about).
+        let exit_approved_before = self.state.exit_approved;
 
         handle_keyboard(&ctx, &mut self.state);
 
@@ -334,6 +394,20 @@ impl CommanderApp {
             Some(dialogs::DialogOutcome::Confirm) => self.state.confirm_dialog(),
             Some(dialogs::DialogOutcome::Cancel) => self.state.cancel_dialog(),
             None => {}
+        }
+        // DESIGN.md 5.4 "Close handling" step 5: "After the dialog outcome is
+        // applied, if `exit_approved` became true this frame, `frame` sends
+        // `ViewportCommand::Close`." `exit_approved_before` (captured above,
+        // before `handle_keyboard`) covers *both* ways a `Dialog::ConfirmExit`
+        // Yes can land - a real click, applied via `confirm_dialog` right
+        // above, or Enter, which `handle_keyboard` already applied earlier
+        // this same frame, before `dialog_outcome` was even computed. There
+        // is no live close request to just let through this time (that
+        // happened on an earlier frame, and was cancelled) - a later close
+        // request then reads `exit_approved` and returns `Close` at once
+        // (`on_close_requested`'s first check).
+        if self.state.exit_approved && !exit_approved_before {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Computed after the outcome above is applied, so it reflects
         // whether a dialog is open going into the *next* frame rather than
@@ -592,7 +666,22 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             )
         });
         if enter {
-            state.confirm_dialog();
+            // 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
+            // (F17.5): `Dialog::ConfirmExit { in_progress: true, .. }` is the
+            // one dialog whose default button is No, not Yes - Enter must
+            // agree with the button that's actually focused, so this calls
+            // `cancel_dialog` instead of the usual `confirm_dialog`.
+            if matches!(
+                state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ) {
+                state.cancel_dialog();
+            } else {
+                state.confirm_dialog();
+            }
         } else if esc {
             state.cancel_dialog();
         }
@@ -4527,5 +4616,579 @@ mod drive_list_refresh_tests {
             "combo mode must never populate AppState::drives, even across a \
              focus regain"
         );
+    }
+}
+
+/// T41 (F17): headless, real-frame tests for `AppState::on_close_requested`
+/// wired into `CommanderApp::frame` (5.4 "Close handling" steps 1 and 5) and
+/// `handle_keyboard`'s `Dialog::ConfirmExit { in_progress: true, .. }` Enter
+/// exception (5.4 "Keyboard (F10-F12)" step 2). `tests/app.rs` covers
+/// `on_close_requested`/`confirm_dialog`/`cancel_dialog` themselves
+/// (egui-free); this module is only about the two things that need a real
+/// `egui::Context` on top of that: reading a close request off the *root*
+/// viewport's own `RawInput` at all, and the `ViewportCommand::CancelClose`/
+/// `Close` commands `frame` sends back in response.
+#[cfg(test)]
+mod close_confirmation_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, JobMeta};
+    use crate::jobs::JobOutcome;
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` - the same lookup `settings_shortcut_tests`/`drive_list_refresh_
+    /// tests` and others in this file already use to click a button without
+    /// hard-coding window placement.
+    fn text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    fn app_over_one_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// A `RawInput` reporting a close request on the *root* viewport
+    /// (`ViewportInfo::events` carrying `ViewportEvent::Close`) - exactly
+    /// what egui-winit reports a real native close (the window's close
+    /// button, Alt+F4, or Close from the taskbar) as, and the only kind of
+    /// close request `CommanderApp::frame` ever reads (5.4 "Close handling"
+    /// step 1: `ctx.input(|i| i.viewport().close_requested())`).
+    fn close_request_input() -> egui::RawInput {
+        let mut input = windowed_input();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        input
+    }
+
+    fn job_meta(kind: OpKind) -> JobMeta {
+        JobMeta {
+            kind,
+            sources: vec![PathBuf::from("src")],
+            destination: None,
+        }
+    }
+
+    /// Re-renders the currently-open `Dialog::ConfirmExit` via
+    /// `dialogs::show_confirm_exit_with_ids` (rather than the generic
+    /// `dialogs::show`, which discards the ids) purely to learn Yes's and
+    /// No's specific `egui::Id`s - mirrors `dialog_focus_tests::
+    /// confirm_delete_yes_focus`'s own extra-pass technique exactly, and,
+    /// like that helper, is only ever called with `just_opened: false`, so
+    /// it never itself requests focus - the ids it returns are then checked
+    /// against whatever `app.frame` already left focused for real.
+    fn confirm_exit_focus_ids(ctx: &egui::Context, state: &AppState) -> (egui::Id, egui::Id) {
+        let Some(Dialog::ConfirmExit {
+            in_progress,
+            dont_ask,
+        }) = state.dialog.as_ref()
+        else {
+            panic!("expected an open Dialog::ConfirmExit");
+        };
+        let in_progress = *in_progress;
+        let mut dont_ask = *dont_ask;
+        let mut result = None;
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            let (_, yes_id, no_id) =
+                dialogs::show_confirm_exit_with_ids(ctx, in_progress, &mut dont_ask, false);
+            result = Some((yes_id, no_id));
+        });
+        out.textures_delta.clear();
+        result.expect("show_confirm_exit_with_ids always returns ids")
+    }
+
+    /// 5.4 "Close handling" steps 1, 4 and 5, with nothing in progress: a
+    /// close request delivered on the root viewport's own input is cancelled
+    /// (`ViewportCommand::CancelClose`, so the window doesn't actually close
+    /// this frame) and opens F17.3's dialog (no work in progress,
+    /// `confirm_exit` at its default `true`, F14.2's setting untouched). A
+    /// following Enter (F17.5: Yes is the default while nothing is in
+    /// progress, so `handle_keyboard`'s ordinary dialog-Enter path applies)
+    /// confirms it and, since `exit_approved` just became `true` outside of
+    /// a live close request, `frame` sends `ViewportCommand::Close` itself,
+    /// this same frame (step 5) - a later close request would then read
+    /// `exit_approved` and return `Close` at once, letting eframe actually
+    /// close the window.
+    #[test]
+    fn close_request_with_nothing_in_progress_is_cancelled_then_enter_approves_and_closes() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let root = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("the root viewport always has an entry in viewport_output");
+        assert!(
+            root.commands.contains(&egui::ViewportCommand::CancelClose),
+            "a close request must be cancelled while F17.3 still needs \
+             answering, got {:?}",
+            root.commands
+        );
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: false,
+                    dont_ask: false
+                })
+            ),
+            "no work in progress and confirm_exit at its default should \
+             open F17.3's dialog, unticked, got {:?}",
+            app.state.dialog
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::Enter));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter (F17.3's default is Yes) should have closed the dialog"
+        );
+        assert!(app.state.exit_approved, "Enter/Yes should approve the exit");
+        let root = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("the root viewport always has an entry in viewport_output");
+        assert!(
+            root.commands.contains(&egui::ViewportCommand::Close),
+            "5.4 step 5: exit_approved becoming true outside of a live \
+             close request must send ViewportCommand::Close itself, got {:?}",
+            root.commands
+        );
+    }
+
+    /// 5.4 "Close handling"/F17.5, with a job actually running: a close
+    /// request opens F17.2's always-ask dialog instead of F17.3's; a
+    /// following Enter (F17.2's default is No) must close the dialog
+    /// *without* approving the exit - `handle_keyboard`'s `ConfirmExit {
+    /// in_progress: true, .. }` exception is what makes Enter call
+    /// `cancel_dialog` here instead of the usual `confirm_dialog` - so no
+    /// `ViewportCommand::Close` is sent, `exit_approved` stays `false`, and
+    /// the job is left running untouched. A later close request, this time
+    /// answered with a real click on "Yes", does approve the exit.
+    #[test]
+    fn close_request_with_a_running_job_opens_f17_2_and_enter_means_no() {
+        let (_dir, mut app) = app_over_one_dir();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        app.state.submit_job(
+            job_meta(OpKind::Copy),
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+        // Wait until the job has actually started, so it's guaranteed still
+        // running (not finished) by the time the close request below runs -
+        // mirroring `tests/app.rs`'s own
+        // `cancel_job_on_the_second_queued_job_removes_exactly_that_one`.
+        let start = Instant::now();
+        while app.state.ops.running.is_none() {
+            let events = app.state.jobs.poll();
+            app.state.on_job_events(events);
+            if app.state.ops.running.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the job to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "a running job should give F17.2's dialog, got {:?}",
+            app.state.dialog
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::Enter));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should still have closed the dialog (F17.2's default is No)"
+        );
+        assert!(
+            !app.state.exit_approved,
+            "F17.5: Enter in the 'operation in progress' dialog must mean \
+             No, not approve the exit"
+        );
+        let root = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("the root viewport always has an entry in viewport_output");
+        assert!(
+            !root.commands.contains(&egui::ViewportCommand::Close),
+            "no ViewportCommand::Close should be sent when Enter meant No, \
+             got {:?}",
+            root.commands
+        );
+        assert!(
+            app.state.ops.running.is_some(),
+            "the job must still be running - Enter/No must not cancel it"
+        );
+
+        // A later close request, this time answered for real with a click on
+        // "Yes" - the repeat-open half of `egui::Modal`'s own sizing-pass
+        // behaviour (see `ui::dialog_focus_tests`'s module doc comment)
+        // means "confirm_exit_dialog" is already visible/interactive on the
+        // very frame it reopens, since it was already shown once above.
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        let yes_rect =
+            text_rect(&out, "Yes").expect("the Yes button should be visible on this frame");
+        out.textures_delta.clear();
+
+        let out = ctx.run_ui(click_input(yes_rect.center()), |ui| app.frame(ui));
+
+        assert!(
+            app.state.dialog.is_none(),
+            "clicking Yes should close the dialog"
+        );
+        assert!(
+            app.state.exit_approved,
+            "clicking Yes should approve the exit"
+        );
+        let root = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("the root viewport always has an entry in viewport_output");
+        assert!(
+            root.commands.contains(&egui::ViewportCommand::Close),
+            "clicking Yes should have sent ViewportCommand::Close, got {:?}",
+            root.commands
+        );
+
+        // Let the blocking job finish so the worker thread isn't left
+        // hanging once this test ends.
+        let _ = gate_tx.send(());
+    }
+
+    /// F17.5's focused-button rule, checked directly against
+    /// `egui::Context::memory`'s notion of what is actually focused, rather
+    /// than only through Enter's behaviour (which the test above already
+    /// covers): with nothing in progress, F17.3's dialog must focus Yes.
+    /// "confirm_exit_dialog" is a brand-new modal id the first time it's
+    /// ever shown, so - like `dialog_focus_tests`' own first-ever-open
+    /// cases - it needs one frame past the one that opens it (an egui
+    /// disabled sizing pass) before it is actually visible/focused.
+    #[test]
+    fn f17_3_dialog_focuses_yes_by_default() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: false,
+                    ..
+                })
+            ),
+            "expected F17.3's dialog to have opened, got {:?}",
+            app.state.dialog
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let (yes_id, _no_id) = confirm_exit_focus_ids(&ctx, &app.state);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(yes_id),
+            "F17.5: F17.3's dialog (nothing in progress) must focus Yes"
+        );
+    }
+
+    /// The `in_progress` counterpart of the test above: with a job running,
+    /// F17.2's dialog must focus No instead.
+    #[test]
+    fn f17_2_dialog_focuses_no_by_default() {
+        let (_dir, mut app) = app_over_one_dir();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        app.state.submit_job(
+            job_meta(OpKind::Copy),
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+        let start = Instant::now();
+        while app.state.ops.running.is_none() {
+            let events = app.state.jobs.poll();
+            app.state.on_job_events(events);
+            if app.state.ops.running.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the job to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "expected F17.2's dialog to have opened, got {:?}",
+            app.state.dialog
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let (_yes_id, no_id) = confirm_exit_focus_ids(&ctx, &app.state);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(no_id),
+            "F17.5: F17.2's dialog (an operation in progress) must focus No"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// Regression test for the reviewer-found bug in F17.8's "a close
+    /// request replaces any open modal dialog" handling: swapping an
+    /// already-open, *different* dialog (`Dialog::MkDir` here) for
+    /// `Dialog::ConfirmExit` used to leave `ui/mod.rs::CommanderApp::
+    /// dialog_was_open` stuck at `true` from the dialog that got replaced,
+    /// so the `just_opened` check further down in `frame` stayed `false` for
+    /// the brand-new `ConfirmExit` instance - `show_confirm_exit` then never
+    /// called `request_focus` on Yes/No at all, leaving egui with *nothing*
+    /// focused (only Enter, via `handle_keyboard`'s own `ConfirmExit`
+    /// special case, still worked; a Space press or the visible focus rect
+    /// would not have). `frame` now special-cases exactly this swap (see its
+    /// own comment just above the `on_close_requested` call) so
+    /// `dialog_was_open` is forced back to `false` whenever a non-
+    /// `ConfirmExit` dialog is replaced by `ConfirmExit` this frame.
+    ///
+    /// Nothing is in progress here, so the swapped-in dialog is F17.3's,
+    /// whose default is Yes.
+    #[test]
+    fn f17_8_close_request_replacing_mkdir_still_focuses_yes_when_nothing_in_progress() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        // Open Dialog::MkDir (F7) and let it become visible - "run enough
+        // frames for it to render" is exactly what makes `dialog_was_open`
+        // true going into the close request below, which is what the swap
+        // needs to actually happen through `frame`'s bookkeeping rather than
+        // trivially (a fresh `None` dialog would already have
+        // `dialog_was_open == false`).
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F7));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::MkDir { .. })),
+            "F7 should have opened Dialog::MkDir, got {:?}",
+            app.state.dialog
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // A close request swaps MkDir for ConfirmExit outright (F17.8) -
+        // nothing is in progress and `confirm_exit` is on by default, so
+        // this is F17.3's dialog.
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: false,
+                    ..
+                })
+            ),
+            "a close request should have replaced MkDir with F17.3's \
+             dialog, got {:?}",
+            app.state.dialog
+        );
+
+        // "confirm_exit_dialog" is a brand-new modal id as of the frame
+        // above (MkDir's own cached size doesn't carry over to a
+        // differently-id'd modal), so - exactly like any other first-ever
+        // open - it needs one more frame past its `just_opened: true` one to
+        // leave egui's disabled sizing pass before it is actually
+        // visible/focused.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let (yes_id, _no_id) = confirm_exit_focus_ids(&ctx, &app.state);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(yes_id),
+            "regression: swapping MkDir for ConfirmExit via a close request \
+             must still end up with Yes focused (F17.5), not nothing \
+             focused at all"
+        );
+    }
+
+    /// The `in_progress` counterpart of the regression test above: a running
+    /// job makes the swapped-in dialog F17.2's instead, whose default is No.
+    #[test]
+    fn f17_8_close_request_replacing_mkdir_still_focuses_no_when_in_progress() {
+        let (_dir, mut app) = app_over_one_dir();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        app.state.submit_job(
+            job_meta(OpKind::Copy),
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+        let start = Instant::now();
+        while app.state.ops.running.is_none() {
+            let events = app.state.jobs.poll();
+            app.state.on_job_events(events);
+            if app.state.ops.running.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the job to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ctx = egui::Context::default();
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F7));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::MkDir { .. })),
+            "F7 should have opened Dialog::MkDir even with a job running, \
+             got {:?}",
+            app.state.dialog
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "a close request should have replaced MkDir with F17.2's \
+             dialog while a job is running, got {:?}",
+            app.state.dialog
+        );
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let (_yes_id, no_id) = confirm_exit_focus_ids(&ctx, &app.state);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(no_id),
+            "regression: swapping MkDir for ConfirmExit via a close request \
+             while a job is running must still end up with No focused \
+             (F17.5), not nothing focused at all"
+        );
+
+        let _ = gate_tx.send(());
     }
 }

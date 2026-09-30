@@ -34,6 +34,17 @@ pub enum Side {
     Right,
 }
 
+/// `AppState::on_close_requested`'s result (F17.1-F17.4, F17.8): `ui/mod.rs`
+/// sends `egui::ViewportCommand::CancelClose` on `Wait` (a dialog now needs
+/// answering, or already is), and does nothing at all on `Close` (F17.4: no
+/// dialog was needed, or a previous frame already got a `Yes`) - eframe then
+/// lets the window actually close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Close,
+    Wait,
+}
+
 /// A modal, in-app dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
@@ -74,6 +85,21 @@ pub enum Dialog {
     },
     Error {
         message: String,
+    },
+    /// F17.2/F17.3's close confirmation (T41): opened by
+    /// `AppState::on_close_requested` and closed by `confirm_dialog`/
+    /// `cancel_dialog`, per DESIGN.md 5.4 "Close handling". `in_progress` is
+    /// decided once, when the close is requested (F17.9 - it never changes
+    /// while this dialog stays open, even if the job it refers to finishes
+    /// in the meantime): `true` shows F17.2's always-ask wording with no
+    /// "don't ask again" option, `false` shows F17.3's wording with one.
+    /// `dont_ask` is the checkbox's live state (F17.6, meaningless and
+    /// unread while `in_progress` is `true`) - `ui/dialogs.rs` binds it the
+    /// same way a `Dialog::MkDir`/`Dialog::Transfer` text field binds live to
+    /// `text`.
+    ConfirmExit {
+        in_progress: bool,
+        dont_ask: bool,
     },
 }
 
@@ -389,6 +415,15 @@ pub struct AppState {
     /// clears this back to `false`, mirroring `settings_focus_request`
     /// (F10.3). `AppState::new`/`new_with_repaint` leave this `false`.
     pub queue_focus_request: bool,
+    /// F17: `true` once the app's exit has actually been approved - by
+    /// `Dialog::ConfirmExit`'s Yes (`confirm_dialog`) or by
+    /// `on_close_requested` finding nothing to ask about at all (F17.4).
+    /// `ui/mod.rs` sends `egui::ViewportCommand::Close` the frame this
+    /// becomes `true` outside of a live close request (5.4 "Close handling"
+    /// step 5); the next frame's close request then sees this already `true`
+    /// and returns `CloseDecision::Close` at once, letting eframe close the
+    /// window. `AppState::new`/`new_with_repaint` leave this `false`.
+    pub exit_approved: bool,
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -463,6 +498,7 @@ impl AppState {
             drives: Vec::new(),
             queue_window: false,
             queue_focus_request: false,
+            exit_approved: false,
         }
     }
 
@@ -1091,6 +1127,30 @@ impl AppState {
                 self.submit_job(meta, run);
             }
             Some(Dialog::Error { .. }) => self.dialog = None,
+            // F17.2/F17.3's Yes (5.4 "Close handling" step 3): with no
+            // operation in progress and "Don't ask again" ticked, turns the
+            // setting off and best-effort saves it (F17.7: an error here
+            // never blocks the exit, and is simply ignored - not shown, not
+            // queued). Either way, approves the exit and closes the dialog.
+            // Returns early, skipping `open_next_pending_error` below: 5.4
+            // "Errors from windows" is explicit that "the F17 close paths do
+            // not do this: they approve the exit instead" - a queued error
+            // from some earlier action must not reopen and block the close
+            // the user just approved.
+            Some(Dialog::ConfirmExit {
+                in_progress,
+                dont_ask,
+            }) => {
+                if !*in_progress && *dont_ask {
+                    self.settings.general.confirm_exit = false;
+                    if let Some(loc) = &self.settings_location {
+                        let _ = settings::save_to(&loc.file(), &self.settings);
+                    }
+                }
+                self.exit_approved = true;
+                self.dialog = None;
+                return;
+            }
             None => {}
         }
         // DESIGN.md 5.4 "Errors from windows" (F10.6): whenever this leaves
@@ -1305,6 +1365,63 @@ impl AppState {
     /// otherwise controls any job (F16.8).
     pub fn close_queue_window(&mut self) {
         self.queue_window = false;
+    }
+
+    /// F17.1: whether an **operation is in progress** - a job is running
+    /// (including one currently blocked at a conflict prompt, F3.8: `running`
+    /// stays `Some` while `ops.conflict` is too, since only `Started`/
+    /// `Finished` ever touch `running`) or at least one job is queued behind
+    /// it. Read once, by `on_close_requested`, at the moment a close is
+    /// requested (F17.9) - never re-read afterward for a
+    /// `Dialog::ConfirmExit` that is already open.
+    pub fn has_work_in_progress(&self) -> bool {
+        self.ops.running.is_some() || self.ops.conflict.is_some() || !self.ops.queued.is_empty()
+    }
+
+    /// DESIGN.md 5.4 "Close handling" steps 1-2 (F17.1-F17.4, F17.8):
+    /// `ui/mod.rs` calls this once, in pass 0 of the root viewport, whenever
+    /// `ctx.input(|i| i.viewport().close_requested())` is true this frame.
+    ///
+    /// - Already approved (`exit_approved`, e.g. a previous frame's Yes, or a
+    ///   previous close request that needed no dialog at all): `Close` at
+    ///   once, letting eframe finish closing the window.
+    /// - `Dialog::ConfirmExit` is already open: F17.8's "A close request
+    ///   while the confirmation is already open changes nothing" - `Wait`,
+    ///   with the dialog untouched.
+    /// - An operation is in progress (F17.1): F17.8 drops whatever *other*
+    ///   modal dialog might currently be open, the same way Esc would (no
+    ///   side effects - `MkDir`'s typed text, a `Transfer`'s target field,
+    ///   ... are simply discarded, nothing is created/moved/deleted) - by
+    ///   overwriting `self.dialog` outright rather than routing through
+    ///   `cancel_dialog` (which would also, wrongly, pop a queued F10.6 error
+    ///   into the slot this is about to fill) - and opens F17.2's
+    ///   always-ask dialog. `Wait`.
+    /// - Otherwise, `settings.general.confirm_exit` (F17.6) decides between
+    ///   F17.3's dialog (`Wait`) and closing at once with no dialog at all
+    ///   (F17.4: `exit_approved = true`, `Close`).
+    pub fn on_close_requested(&mut self) -> CloseDecision {
+        if self.exit_approved {
+            return CloseDecision::Close;
+        }
+        if matches!(self.dialog, Some(Dialog::ConfirmExit { .. })) {
+            return CloseDecision::Wait;
+        }
+        if self.has_work_in_progress() {
+            self.dialog = Some(Dialog::ConfirmExit {
+                in_progress: true,
+                dont_ask: false,
+            });
+            return CloseDecision::Wait;
+        }
+        if self.settings.general.confirm_exit {
+            self.dialog = Some(Dialog::ConfirmExit {
+                in_progress: false,
+                dont_ask: false,
+            });
+            return CloseDecision::Wait;
+        }
+        self.exit_approved = true;
+        CloseDecision::Close
     }
 
     /// Cancels job `id` (F3.6's Cancel button, and F3.8's "Cancel job" at a
@@ -1585,6 +1702,20 @@ pub fn confirm_delete_message(sources: &[PathBuf], is_directory: bool) -> String
     }
 }
 
+/// `Dialog::ConfirmExit`'s message text (F17.2/F17.3): the always-ask
+/// wording while an operation is in progress, or the plain "really close"
+/// wording otherwise. A free function (like [`confirm_delete_message`],
+/// rather than computed inline in `ui/dialogs.rs`) so the exact wording is
+/// unit-testable without a live `egui::Context`.
+pub fn confirm_exit_message(in_progress: bool) -> &'static str {
+    if in_progress {
+        "A file operation is still in progress. Closing now cancels it and \
+         all queued operations. Close anyway?"
+    } else {
+        "Do you really want to close Commander?"
+    }
+}
+
 /// F6.6's startup-load error wording for a settings file that exists but
 /// could not be read/parsed (`settings::LoadOutcome::Invalid`): `"Settings
 /// file \"<path>\" could not be read (<reason>). Default settings are used;
@@ -1695,6 +1826,21 @@ mod tests {
         assert_eq!(
             combine_startup_errors(&["a".to_string(), "b".to_string()]),
             Some("a\n\nb".to_string())
+        );
+    }
+
+    // ---- T41 (F17.2/F17.3): confirm_exit_message's exact wording -------
+
+    #[test]
+    fn confirm_exit_message_exact_f17_2_and_f17_3_wording() {
+        assert_eq!(
+            confirm_exit_message(true),
+            "A file operation is still in progress. Closing now cancels it and \
+             all queued operations. Close anyway?"
+        );
+        assert_eq!(
+            confirm_exit_message(false),
+            "Do you really want to close Commander?"
         );
     }
 

@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use commander::app::{
     mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
-    transfer_title, AppState, Dialog, JobMeta, QuickSearch, SearchStatus, SettingsDraft,
-    SettingsTab, Side,
+    transfer_title, AppState, CloseDecision, Dialog, JobMeta, QuickSearch, SearchStatus,
+    SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
-use commander::jobs::JobOutcome;
+use commander::jobs::{JobEvent, JobOutcome};
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
@@ -6003,5 +6003,376 @@ fn f16_1_main_window_keeps_working_while_queue_window_is_open() {
         state.queue_window,
         "F16.1: opening a modal dialog in the main window must not close \
          the non-modal Queue window"
+    );
+}
+
+// ---- T41 (F17): close confirmation ---------------------------------------
+
+/// A finished, error-free `JobOutcome`, for `JobEvent::Finished` events these
+/// tests only need to fire, not inspect - mirroring `noop_run`'s own
+/// zero-item outcome literal.
+fn empty_outcome() -> JobOutcome {
+    JobOutcome {
+        cancelled: false,
+        errors: Vec::new(),
+        completed: Vec::new(),
+    }
+}
+
+/// F17.1: "operation in progress" covers a job paused at a conflict prompt
+/// (`ops.running` stays `Some` while it waits - only `Started`/`Finished`
+/// ever touch it) as well as a job that is merely queued, with nothing
+/// running yet at all - both must give F17.2's always-ask dialog
+/// (`in_progress: true`), not F17.3's.
+#[test]
+fn f17_1_conflict_pending_or_a_queued_job_with_nothing_running_both_give_f17_2() {
+    // A job paused at a conflict prompt.
+    let (_left, _right, mut state) = two_panel_state();
+    let id = state.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    state.on_job_events(vec![
+        JobEvent::Started(id),
+        JobEvent::Conflict(id, PathBuf::from("x")),
+    ]);
+    assert!(state.ops.running.is_some(), "sanity: still running");
+    assert!(state.ops.conflict.is_some(), "sanity: paused at a conflict");
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(
+            state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: true,
+                ..
+            })
+        ),
+        "a job paused at a conflict prompt must count as in progress (F17.1), \
+         got {:?}",
+        state.dialog
+    );
+
+    // A queued job with nothing running yet.
+    let (_left2, _right2, mut state2) = two_panel_state();
+    state2.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    assert!(state2.ops.running.is_none(), "sanity: nothing running yet");
+    assert_eq!(state2.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(
+            state2.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: true,
+                ..
+            })
+        ),
+        "a queued (not yet started) job must also count as in progress \
+         (F17.1), got {:?}",
+        state2.dialog
+    );
+}
+
+/// F17.8: "A close request while another modal dialog is open in the main
+/// window cancels that dialog (as Esc would) and shows the confirmation
+/// instead." `Dialog::MkDir` with text already typed into it is simply
+/// replaced outright - no directory gets created, matching Esc's own "no
+/// side effects" rule.
+#[test]
+fn f17_8_a_close_request_replaces_an_open_mkdir_dialog_with_no_side_effect() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "newdir".to_string();
+    }
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "sanity: MkDir is open with a name typed in"
+    );
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+
+    assert!(
+        matches!(
+            state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: false,
+                dont_ask: false
+            })
+        ),
+        "the close request must replace MkDir with F17.3's confirmation, \
+         got {:?}",
+        state.dialog
+    );
+    assert!(
+        !state.left.path.join("newdir").exists(),
+        "replacing MkDir must have no side effect - no directory created"
+    );
+}
+
+/// F17.8's other half: "A close request while the confirmation is already
+/// open changes nothing."
+#[test]
+fn f17_8_a_close_request_while_the_confirmation_is_already_open_changes_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    let dialog_before = state.dialog.clone();
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+
+    assert_eq!(
+        state.dialog, dialog_before,
+        "a second close request while ConfirmExit is already open must not \
+         touch it"
+    );
+}
+
+/// F17.9: "Whether an operation is in progress is decided when the close is
+/// requested. If the job ends while F17.2's dialog is open, the dialog stays
+/// as it is."
+#[test]
+fn f17_9_a_job_finishing_while_f17_2_is_open_leaves_the_dialog_unchanged() {
+    let (_left, _right, mut state) = two_panel_state();
+    let id = state.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    state.on_job_events(vec![JobEvent::Started(id)]);
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    assert!(matches!(
+        state.dialog,
+        Some(Dialog::ConfirmExit {
+            in_progress: true,
+            ..
+        })
+    ));
+
+    // The job finishes while the dialog is still open.
+    state.on_job_events(vec![JobEvent::Finished(id, empty_outcome())]);
+
+    assert!(
+        matches!(
+            state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: true,
+                ..
+            })
+        ),
+        "F17.9: the dialog must stay exactly as it was, even though nothing \
+         is in progress any more, got {:?}",
+        state.dialog
+    );
+}
+
+/// F17.7: "If that save fails, the app still closes, and the question is
+/// asked again next time. A settings-save failure never blocks the exit." A
+/// regular file sitting exactly where the settings folder needs to be makes
+/// `settings::save_to`'s own directory creation fail, the same
+/// failure-injection idea `confirm_settings_applies_for_the_session_even_
+/// when_save_fails` uses for a different step of the save.
+#[test]
+fn f17_7_a_settings_save_failure_never_blocks_the_close() {
+    let (_left, _right, mut state) = two_panel_state();
+    let outer = tempfile::tempdir().expect("tempdir");
+    let blocked_folder = outer.path().join("settings_folder");
+    std::fs::write(&blocked_folder, b"not a directory").expect("create blocking file");
+    let loc = SettingsLocation::in_app_dir(blocked_folder.clone());
+    state.settings_location = Some(loc.clone());
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    if let Some(Dialog::ConfirmExit { dont_ask, .. }) = &mut state.dialog {
+        *dont_ask = true;
+    }
+
+    state.confirm_dialog();
+
+    // Prove the save genuinely failed, rather than just assuming it did
+    // because `blocked_folder` is a file: `settings::save_to` needs to
+    // create `blocked_folder` as a directory to hold `settings.toml`, and a
+    // regular file already sitting at that exact path makes that creation
+    // fail. If `save_to` had somehow succeeded anyway (e.g. this test's
+    // failure injection stopped working after a refactor), `blocked_folder`
+    // would no longer be a plain file, and `settings.toml` would exist under
+    // it - so both must still hold for the "save genuinely failed" premise
+    // below to mean anything.
+    assert!(
+        blocked_folder.is_file(),
+        "sanity: the blocking file must still be a plain file, not \
+         replaced by a directory"
+    );
+    assert!(
+        !loc.file().exists(),
+        "the save must have genuinely failed - no settings.toml should \
+         exist under the blocked folder"
+    );
+    assert!(
+        state.exit_approved,
+        "F17.7: a settings-save failure must never block the exit"
+    );
+    assert!(
+        state.dialog.is_none(),
+        "the confirmation dialog must still close on Yes even though the \
+         save behind it failed"
+    );
+}
+
+/// F17.6: "Yes with `Don't ask again` ticked sets it to `false` and saves the
+/// settings file ... before closing." "Ticking the checkbox and then
+/// pressing No ... changes nothing." "Ticking the setting again in Settings
+/// brings the question back" - mirrored here by the *next* close request
+/// asking again, since nothing was saved or turned off.
+#[test]
+fn f17_6_dont_ask_again_ticked_then_no_saves_nothing_and_asks_again() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    assert!(state.settings.general.confirm_exit, "sanity: defaults on");
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    if let Some(Dialog::ConfirmExit { dont_ask, .. }) = &mut state.dialog {
+        *dont_ask = true;
+    }
+
+    state.cancel_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(!state.exit_approved, "No must not approve the close");
+    assert!(
+        state.settings.general.confirm_exit,
+        "F17.6: ticking Don't ask again and then pressing No must change \
+         nothing"
+    );
+    assert!(
+        !loc.file().exists(),
+        "F17.6: No must never save the settings file at all"
+    );
+
+    // "The next close request asks again."
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(
+            state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: false,
+                dont_ask: false
+            })
+        ),
+        "the next close request must ask again, freshly unticked, got {:?}",
+        state.dialog
+    );
+}
+
+/// F17.11's four examples, in order, sharing one tempfile settings location
+/// across the first two (a saved choice must survive into "the next
+/// session"): (1) no jobs, default settings - a close request opens F17.3,
+/// and Yes with `Don't ask again` ticked approves the close and saves
+/// `confirm_exit = false` to disk; (2) a fresh session that loads that saved
+/// file, with no jobs - a close request closes at once, with no dialog at
+/// all (F17.4); (3) `confirm_exit = false` and one queued job - a close
+/// request opens F17.2 instead; (4) No in either dialog leaves the app
+/// running with nothing saved (F17.2's here; F17.6's own dedicated test
+/// above covers F17.3's).
+#[test]
+fn f17_11_examples() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    assert!(state.settings.general.confirm_exit, "sanity: defaults on");
+
+    // Example 1: no jobs and default settings.
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(
+            state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: false,
+                dont_ask: false
+            })
+        ),
+        "no work in progress and the default setting must give F17.3's \
+         dialog, unticked, got {:?}",
+        state.dialog
+    );
+    if let Some(Dialog::ConfirmExit { dont_ask, .. }) = &mut state.dialog {
+        *dont_ask = true;
+    }
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+    assert!(state.exit_approved, "Yes must approve the close");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert!(
+            !saved.general.confirm_exit,
+            "Yes with Don't ask again ticked must save confirm_exit = false"
+        ),
+        other => panic!("expected the settings file to have been saved, got {other:?}"),
+    }
+
+    // Example 2: "then a close request with no jobs closes at once" - a
+    // fresh session that loads the file example 1 just saved.
+    let (_left2, _right2, mut state2) = two_panel_state();
+    state2.settings_location = Some(loc.clone());
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => state2.settings = saved,
+        other => panic!("expected the saved settings file to load, got {other:?}"),
+    }
+    assert_eq!(
+        state2.on_close_requested(),
+        CloseDecision::Close,
+        "F17.4: no work in progress and confirm_exit off must close at once"
+    );
+    assert!(
+        state2.dialog.is_none(),
+        "F17.4: no dialog at all, got {:?}",
+        state2.dialog
+    );
+    assert!(state2.exit_approved);
+
+    // Example 3: `confirm_exit = false`, but with one job queued - F17.1
+    // always overrides the setting.
+    let (_left3, _right3, mut state3) = two_panel_state();
+    state3.settings_location = Some(loc.clone());
+    state3.settings.general.confirm_exit = false;
+    state3.submit_job(job_meta(OpKind::Copy, 1), noop_run());
+    assert_eq!(state3.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(
+            state3.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: true,
+                dont_ask: false
+            })
+        ),
+        "a queued job must give F17.2's dialog even with confirm_exit off, \
+         got {:?}",
+        state3.dialog
+    );
+
+    // Example 4: No leaves the app running, and touches neither the queued
+    // job nor `exit_approved` - nor, per F17.6, the settings file example 1
+    // saved: snapshot its bytes (and mtime, belt-and-braces) beforehand, so
+    // "nothing is saved" is actually checked against the file itself, not
+    // just `exit_approved`/the queue.
+    let bytes_before = std::fs::read(loc.file()).expect("example 1's saved file must still exist");
+    let modified_before = std::fs::metadata(loc.file())
+        .expect("example 1's saved file must still exist")
+        .modified()
+        .expect("mtime must be available");
+    state3.cancel_dialog();
+    assert!(state3.dialog.is_none());
+    assert!(!state3.exit_approved, "No must not approve the close");
+    assert_eq!(
+        state3.ops.queued.len(),
+        1,
+        "No must not touch the still-queued job"
+    );
+    let bytes_after = std::fs::read(loc.file()).expect("the settings file must still exist");
+    assert_eq!(
+        bytes_before, bytes_after,
+        "F17.11 example 4: No must save nothing at all - the settings \
+         file's contents must be unchanged"
+    );
+    let modified_after = std::fs::metadata(loc.file())
+        .expect("the settings file must still exist")
+        .modified()
+        .expect("mtime must be available");
+    assert_eq!(
+        modified_before, modified_after,
+        "F17.11 example 4: No must not even rewrite the settings file with \
+         identical contents"
     );
 }
