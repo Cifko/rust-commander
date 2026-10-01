@@ -1,0 +1,154 @@
+# UX Review (Sweep)
+
+Scope: the app as it stands after T1-T43 (all of F1-F18 implemented, reviewed and tested).
+This is a usability sweep of the running app, not a re-check of SPEC.md/DESIGN.md acceptance
+criteria (the reviewer and tester already cover those). Findings below come from actually
+building `cargo build` and driving `target\debug\commander.exe` on Windows: PowerShell (Win32
+API) sent real clicks and keystrokes to the live window, and screenshots were captured and read
+back for each one. Covered: the main dual-panel window at default and maximized size, marking
+(Insert/Space/Shift+arrows), quick search (match and no-match), MkDir dialog, Copy dialog and a
+real file conflict (caught mid-job, resolved via both the strip and the Queue window), Delete
+confirmation, the Settings window (General/Panels/Theme tabs, theme combo, New theme, live
+preview, Cancel), the Queue window (running/queued/last-finished/empty states), drive buttons
+(F18), the close confirmation dialog, and an OS-level error surfaced through the MkDir dialog.
+All screenshots were of the app's own window (verified by window handle/title, not the reference
+Total Commander window, which was incidentally also open on the test machine).
+
+Not covered / not verified: narrow-window behavior below the default size beyond the command
+line check in Finding 1, many-drives wrapping (F18.4, only one local drive was available to
+test), cross-volume move (F4.4), and NTFS/permission edge cases (out of scope).
+
+## Findings, most to least severe
+
+### 1. Path headers and the command-line prompt can show identical, meaningless truncated text for genuinely different folders (High)
+
+**What's wrong:** Both panels' path headers, and the `cd`-prompt in the command line, truncate
+a long path by simply cutting off everything past a fixed point and appending `...`. For paths
+longer than roughly 45 characters (common on Windows: anything under `AppData`, `OneDrive`,
+a nested project, etc.), this cuts from the *end* of the string, i.e. it keeps the drive and the
+first few folders and throws away the part that actually says where you are.
+
+Reproduced: with the left panel in `...\scratchpad\testdir\src` and the right panel in
+`...\scratchpad\testdir\dst`, both headers rendered as the exact same string,
+`C:\Users\cifko\AppData\Local\Temp\claude\d-...`, with no way to tell the two panels apart by
+their headers. The command-line prompt for the same path dropped its own trailing `>` for the
+same reason, so the field boundary between "prompt" and "type here" became invisible (confirmed
+by clicking blind at the field and successfully typing `cd src` into it - the field works, but
+nothing on screen shows where it is or that it ends in `>`).
+
+**Why it matters:** F1.9's whole purpose for the header is telling the user which folder each
+panel shows and which panel is active; with deep/typical Windows paths it silently stops doing
+that job. A user working two levels into a project under `AppData`/`OneDrive` cannot tell the
+two panels apart without clicking into each one.
+
+**Proposed fix:** Elide from the front (or middle) instead of the end, so the headers and the
+`cd` prompt always keep the last path component (and the trailing `>`) visible, e.g.
+`...\new-project\testdir\src` instead of `C:\Users\cifko\AppData\Local\Temp\claude\d-...`. This
+is the same convention Windows Explorer's own address bar and `PathCompactPath` use.
+
+- [ ] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front
+  (keep the trailing path component and, for the command line, the closing `>` always visible)
+  instead of cutting the string's tail. Applies to both panel headers (F1.9) and the `cd` prompt
+  (F12.1).
+
+### 2. The conflict prompt in the operations strip can hide which file it's asking about (High)
+
+**What's wrong:** F15.2's conflict line, `"<dest path>" already exists`, truncates the same way
+as Finding 1: from the end. Reproduced with a copy job that hit a real conflict - the strip
+showed `"C:\Users\cifko\AppData\Local\Temp\claude\d--Code-Claude-n...` with the five response
+buttons (Overwrite/Skip/Overwrite all/Skip all/Cancel job) right after it. The actual file name
+the prompt is about (`file2.txt`) never appeared; only the common path prefix did. The Queue
+window shows the same message in full (it wraps instead of truncating), so the information
+exists, just not where the user is being asked to act.
+
+**Why it matters:** This is the one place in the app where truncation can cause a wrong
+decision, not just a readability annoyance: with several conflicts in a row (very plausible when
+copying many files into a folder that already has some of them), every prompt looks identical
+and the user has no way to confirm which file "Overwrite" or "Skip" applies to without opening
+the Queue window every time.
+
+**Proposed fix:** Same front/middle-elision fix as Finding 1, so the message keeps the file name
+at the end, e.g. `..."\dst\file2.txt" already exists`. Since the full text is already shown
+correctly in the Queue window, this only needs to change the strip's single-line truncation
+point.
+
+- [ ] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished`
+  error-summary line, which truncates the same way) to elide long destination paths from the
+  front so the file name stays visible, instead of truncating from the end.
+
+### 3. Settings > Theme wastes most of the window and scrolls content that would otherwise fit, and OK/Cancel scroll away with it (Medium-High)
+
+**What's wrong:** At the Settings window's own default size (~560x640, F10.1), the Theme tab's
+role-colour list is confined to a scroll region only tall enough for about 12 of the 14 roles,
+even though roughly 400px of visibly empty window remains below the OK/Cancel buttons. Scrolling
+the list also scrolls the OK/Cancel buttons and the error line along with it (confirmed by
+screenshot: after scrolling down, OK/Cancel reappeared directly under the last role row, not
+pinned at a fixed position). Per `docs/DESIGN.md` F14.1, "the error line and the buttons are
+outside the scrolling area and are the same on every tab" - that is not what happens.
+
+**Why it matters:** The user has to scroll to reach Border and Error text (the last two of 14
+roles) and to find OK/Cancel, on a window that is clearly tall enough to show everything at once
+with no scrolling at all. It is also inconsistent with F14.1's own stated contract, and would
+surprise a user who scrolls down looking for OK and finds it has moved.
+
+**Proposed fix:** Size the Theme tab's scroll area from the window's actual available content
+height (window height minus tab row, error line and button row) instead of a smaller fixed/
+clipped height, and move OK/Cancel/the error line outside the `egui::ScrollArea` so they stay
+pinned at the bottom of the window on every tab, as F14.1 already specifies.
+
+- [ ] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's
+  actual free height (stop clipping it to a smaller region than is available) and so OK/Cancel
+  and the error line stay outside the scroll area and pinned at the bottom, per F14.1.
+
+### 4. The active drive button's label is nearly invisible (High)
+
+**What's wrong:** In drive-buttons mode (F18), the button for the panel's current drive is drawn
+with the `accent` fill as specified, but its letter/colon label renders in a dark teal colour
+that has very low contrast against that fill. At normal screen size the label is effectively
+blank - a solid blue square with no visible text; it is only readable at 8x zoom. Every
+*non*-selected drive button's label (`D:`, `E:`, ...) is perfectly legible in the normal text
+colour against the plain background.
+
+**Why it matters:** F18.2 draws the current drive "selected" specifically so the user can see
+which drive each panel is on; with the label unreadable, a user with more than one local drive
+can see that *some* button is selected but not which letter it is without deselecting it first
+(not possible) or zooming in. This machine only exposed `C:` for testing, but the bug is in the
+selected-button style itself, not the specific letter.
+
+**Proposed fix:** Give the selected drive button's text a colour that contrasts with `accent`
+(for example the same light colour used for `cursor_text`/button text elsewhere on an accent
+fill), rather than reusing the normal unselected-button text colour on top of the accent
+background.
+
+- [ ] T47 (F18): Fix the selected/current drive button's label contrast in drive-buttons mode so
+  the letter is legible against the `accent` fill.
+
+### 5. The panel list's vertical scrollbar is very hard to see (Medium)
+
+**What's wrong:** With more rows than fit in a panel (reproduced with 47 files in one folder),
+the layout correctly reserves space and shifts the Ext/Size/Date columns left (F1.7), but the
+scrollbar drawn in that reserved space is a flat, uniform light-grey band - there is no visibly
+distinct thumb showing scroll position or proportion, even at 8x zoom. `docs/DESIGN.md` F9.10
+calls for "the solid scrollbar (F1.7)" as a deliberate style choice, but "solid" here seems to
+have produced a scrollbar that is barely distinguishable from the panel background rather than
+one that reads clearly as solid/opaque.
+
+**Why it matters:** Keyboard navigation (Page Down/End, F1.8) still reaches every row, so this is
+not a functional blocker, but a mouse user has no visual cue that the list is scrollable, no
+sense of how far through the list they are, and nothing to reliably grab and drag.
+
+**Proposed fix:** Give the scrollbar thumb a clearly different fill or a border from its track
+(for example `border` or a darker tint of `widget_background` for the thumb against
+`list_background` for the track), sized proportionally to the visible/total row ratio.
+
+- [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so
+  scroll position and the fact that the list is scrollable are visible at a glance.
+
+## Summary
+
+5 findings: 3 High, 1 Medium-High, 1 Medium. All are concrete, reproduced issues (not style
+preferences) found by driving the real app; none ask for scope the spec didn't already commit to
+(truncation legibility, Settings layout matching F14.1's own contract, and colour contrast for
+roles the theme table already names). Candidate tasks T44-T48 are listed above in the same
+format as `docs/DESIGN.md`'s own task list, each citing the feature it extends; none of them are
+added to DESIGN.md by this review.
