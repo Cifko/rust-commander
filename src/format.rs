@@ -71,6 +71,90 @@ pub fn format_date(t: SystemTime) -> String {
     }
 }
 
+/// The ellipsis egui itself paints when it truncates a name (F1.7) - reused
+/// here (T44/F1.9, F12.1) so a front-elided path reads consistently with the
+/// rest of the app's truncation rather than inventing a second convention
+/// (e.g. three ASCII dots).
+pub const ELLIPSIS: &str = "\u{2026}";
+
+/// Elides `path` from the front (DESIGN.md 5.5 "Front elision of paths",
+/// T44/F1.9, F12.1): `path` unchanged when `fits(path)` already holds (no
+/// `ELLIPSIS` added at all). Otherwise, whole leading path components are
+/// dropped - one at a time, keeping the separators (`\` and `/`) exactly as
+/// written rather than normalizing them - until [`ELLIPSIS`] + `\` + the
+/// remaining trailing components fits; the longest such run (the fewest
+/// components dropped) wins. If even `ELLIPSIS` + `\` + the last component
+/// alone does not fit, the last component itself is elided character by
+/// character instead (whole `char`s only, so a multi-byte UTF-8 sequence is
+/// never split in the middle): `ELLIPSIS` + the longest trailing run of its
+/// characters that fits. If nothing fits even then, `ELLIPSIS` alone is
+/// returned regardless of whether `fits(ELLIPSIS)` itself holds, so this
+/// always returns a non-empty string and never panics.
+///
+/// `fits` is the only source of width, which is what keeps this function
+/// (and the rest of this module) free of `egui`: the unit tests below
+/// measure it with a plain character count, while the UI lays the candidate
+/// out with the real font metrics of the label it's about to draw (see the
+/// callers in `ui/panel_view.rs` and `ui/command_line.rs`).
+pub fn elide_path_front(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_string();
+    }
+
+    // Byte offset of every separator in `path`. Each one is a single ASCII
+    // byte, so the byte index right after it is always a `char` boundary,
+    // even when the next component starts with a multi-byte character (e.g.
+    // `D:\Projekty\žltý kôň`) - no `char_indices` bookkeeping is needed
+    // beyond finding these offsets.
+    let separators: Vec<usize> = path
+        .char_indices()
+        .filter(|(_, c)| *c == '\\' || *c == '/')
+        .map(|(i, _)| i)
+        .collect();
+
+    // Ascending order: the first separator drops only the first component
+    // (the longest possible remaining suffix), the last drops every
+    // component except the last one. The first candidate that fits is the
+    // longest-fitting run, since dropping more leading components only ever
+    // shortens the candidate further.
+    for &sep in &separators {
+        let suffix = &path[sep + 1..];
+        let candidate = format!("{ELLIPSIS}\\{suffix}");
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+
+    // Not even `ELLIPSIS\<last component>` fits (or `path` had no separator
+    // at all, so the whole thing is "the last component") - fall back to
+    // eliding the last component's own characters, without the `\`.
+    let last_component = match separators.last() {
+        Some(&sep) => &path[sep + 1..],
+        None => path,
+    };
+    let chars: Vec<char> = last_component.chars().collect();
+    for start in 0..chars.len() {
+        let suffix: String = chars[start..].iter().collect();
+        let candidate = format!("{ELLIPSIS}{suffix}");
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+    ELLIPSIS.to_string()
+}
+
+/// F12.1's `cd` prompt: [`elide_path_front`] on `path`, measured together
+/// with the closing `>` that is always appended (so the elision budget
+/// accounts for the `>` actually painted, rather than leaving it to hang off
+/// the edge unmeasured), with that `>` then appended to the result. Because
+/// `elide_path_front` never returns an empty string, this always ends in
+/// `>`, for every width `fits` reports.
+pub fn cd_prompt(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut prompt = elide_path_front(path, |p| fits(&format!("{p}>")));
+    prompt.push('>');
+    prompt
+}
+
 /// Formats a panel's status line (F1.14):
 /// `{marked_k} k / {total_k} k in {marked_files} / {total_files} file(s), {marked_dirs} / {total_dirs} dir(s)`,
 /// where `k = bytes / 1024` rounded down. The `, .. dir(s)` part is left out
@@ -206,5 +290,69 @@ mod tests {
             total_dirs: 0,
         };
         assert_eq!(format_status(&summary), "0 k / 142 k in 0 / 1 file(s)");
+    }
+
+    /// `fits` measured by character count, exactly the way T44's Tests bullet
+    /// specifies (so unit tests don't need a real `egui::Context`).
+    fn fits_n(n: usize) -> impl Fn(&str) -> bool {
+        move |s: &str| s.chars().count() <= n
+    }
+
+    const LONG_PATH: &str = r"C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\src";
+
+    // T44's exact worked examples for `elide_path_front`.
+    #[test]
+    fn elide_path_front_examples() {
+        assert_eq!(elide_path_front(LONG_PATH, fits_n(200)), LONG_PATH);
+        assert!(!elide_path_front(LONG_PATH, fits_n(200)).contains(ELLIPSIS));
+
+        assert_eq!(
+            elide_path_front(LONG_PATH, fits_n(30)),
+            "…\\scratchpad\\testdir\\src"
+        );
+        assert_eq!(elide_path_front(LONG_PATH, fits_n(12)), "…\\src");
+        assert_eq!(elide_path_front(LONG_PATH, fits_n(4)), "…src");
+        assert_eq!(elide_path_front(LONG_PATH, fits_n(1)), "…");
+        assert_eq!(elide_path_front(LONG_PATH, fits_n(0)), "…");
+    }
+
+    // Two panels in sibling folders (`src` vs `dst`) must never show the
+    // same elided header - the UX review's reproduction of the finding.
+    #[test]
+    fn elide_path_front_sibling_folders_never_collide() {
+        let dst_path = LONG_PATH.replace("src", "dst");
+        let elided_src = elide_path_front(LONG_PATH, fits_n(30));
+        let elided_dst = elide_path_front(&dst_path, fits_n(30));
+        assert_eq!(elided_dst, "…\\scratchpad\\testdir\\dst");
+        assert_ne!(elided_src, elided_dst);
+    }
+
+    #[test]
+    fn elide_path_front_drive_root_fits_unchanged() {
+        assert_eq!(elide_path_front(r"C:\", fits_n(3)), r"C:\");
+    }
+
+    #[test]
+    fn elide_path_front_never_splits_a_multibyte_char() {
+        let path = r"D:\Projekty\žltý kôň\dokumenty";
+        assert_eq!(elide_path_front(path, fits_n(16)), "…\\dokumenty");
+    }
+
+    // F12.1's prompt, through `cd_prompt`.
+    #[test]
+    fn cd_prompt_examples() {
+        assert_eq!(cd_prompt(LONG_PATH, fits_n(12)), "…\\src>");
+        assert_eq!(cd_prompt(LONG_PATH, fits_n(200)), format!("{LONG_PATH}>"));
+    }
+
+    #[test]
+    fn cd_prompt_always_ends_with_the_closing_bracket() {
+        for n in 0..=70 {
+            let prompt = cd_prompt(LONG_PATH, fits_n(n));
+            assert!(
+                prompt.ends_with('>'),
+                "cd_prompt(.., fits_n({n})) = {prompt:?} does not end with '>'"
+            );
+        }
     }
 }

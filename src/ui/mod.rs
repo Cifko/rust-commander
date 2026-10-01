@@ -5794,3 +5794,267 @@ mod close_confirmation_tests {
         let _ = gate_tx.send(());
     }
 }
+
+/// T44/F1.9, F12.1 (UX review finding 1): the path headers and the `cd`
+/// prompt elide from the *front* (keeping the trailing path component, and
+/// the prompt's closing `>`, visible) instead of cutting the string's tail -
+/// driven through the real `CommanderApp::frame`, about 900x600, per the
+/// task's own "headless (embedded) main-window frame" test description.
+#[cfg(test)]
+mod front_elision_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::format::ELLIPSIS;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Every string painted by a `Shape::Text` shape, walking into
+    /// `Shape::Vec` nesting (mirroring `drive_buttons_tab_tests::text_rect`'s
+    /// own walk).
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    /// The x position of the thin divider `frame` paints between the two
+    /// panels (`ui.painter().vline(mid_x, ..)`, right where `egui::
+    /// CentralPanel`'s columns meet) - the *real* boundary between the left
+    /// and right panel, read back from the frame's own output rather than
+    /// assumed to be some hardcoded fraction of the window width (the code
+    /// reviewer's finding: a header regressed to measure against the whole
+    /// panel width instead of "the width left after the drive combo" would
+    /// overflow by about one combo-width but still have passed the old,
+    /// looser "before the right panel starts, with 1px slack" check).
+    /// `Shape::vline` always paints a `Shape::LineSegment` whose two points
+    /// share the same `x` (walking into `Shape::Vec` nesting, same as
+    /// `text_rect` below).
+    fn divider_x(out: &egui::FullOutput) -> f32 {
+        fn walk(shape: &egui::Shape) -> Option<f32> {
+            match shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.01 =>
+                {
+                    Some(points[0].x)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(walk),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape))
+            .expect("the panel divider vline should have been painted")
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring
+    /// `drive_buttons_tab_tests::text_rect`.
+    fn text_rect(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Deeply nested sibling folders under one tempdir - long enough that
+    /// the left (`src`) and right (`dst`) panels' headers must actually
+    /// elide (far wider than a 900px window's half can show unelided), but
+    /// still kept under T44's own 240-character budget - the UX review's
+    /// reproduction of finding 1 (two sibling folders under `AppData\Local\
+    /// Temp`).
+    fn app_with_long_sibling_paths() -> (tempfile::TempDir, CommanderApp) {
+        let root = tempfile::tempdir().unwrap();
+        let mut nested = root.path().to_path_buf();
+        for i in 0..5 {
+            nested = nested.join(format!("nested-dir-name-{i:02}"));
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+        let src = nested.join("src");
+        let dst = nested.join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        assert!(
+            src.to_string_lossy().chars().count() < 240,
+            "sanity: test path must stay under T44's own 240-character budget, \
+             got {} characters",
+            src.to_string_lossy().chars().count()
+        );
+        let left = PanelState::open(src).unwrap();
+        let right = PanelState::open(dst).unwrap();
+        (root, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    #[test]
+    fn panel_headers_elide_from_the_front_and_differ_for_sibling_folders() {
+        let (_root, mut app) = app_with_long_sibling_paths();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        let left_header = texts
+            .iter()
+            .find(|t| t.ends_with("src") && t.starts_with(ELLIPSIS))
+            .unwrap_or_else(|| panic!("no elided left header (ending in src) among {texts:?}"));
+        let right_header = texts
+            .iter()
+            .find(|t| t.ends_with("dst") && t.starts_with(ELLIPSIS))
+            .unwrap_or_else(|| panic!("no elided right header (ending in dst) among {texts:?}"));
+        assert_ne!(
+            left_header, right_header,
+            "two panels in sibling folders must never show the same header \
+             (the finding's reproduction)"
+        );
+
+        let left_rect = text_rect(&out, left_header).expect("left header painted");
+        let right_rect = text_rect(&out, right_header).expect("right header painted");
+        assert!(
+            left_rect.right() <= right_rect.left() + 1.0,
+            "the left panel's header {left_rect:?} must not overlap the \
+             right panel's {right_rect:?}"
+        );
+
+        // The real boundary check (not just "before the right panel
+        // starts", which has an entire column gutter's worth of slack): the
+        // left header must stay within the left panel's actual width, i.e.
+        // not cross the real divider `frame` painted between the two
+        // panels - this is what would catch a header regressed to measure
+        // against the whole panel width instead of "the width left after
+        // the drive combo" (5.5), which would overflow past the divider by
+        // about one combo-width while still fitting comfortably before
+        // `right_rect.left()`.
+        let divider_x = divider_x(&out);
+        assert!(
+            left_rect.right() <= divider_x + 2.0,
+            "the left panel's header {left_rect:?} crosses the real panel \
+             divider at x={divider_x} - it must be measured against the \
+             left panel's own width, not the whole window"
+        );
+        assert!(
+            right_rect.left() >= divider_x - 2.0,
+            "the right panel's header {right_rect:?} starts before the real \
+             panel divider at x={divider_x}"
+        );
+        assert!(
+            left_rect.left() >= -1.0 && right_rect.right() <= 901.0,
+            "both headers must lie within the 900px window: \
+             left {left_rect:?}, right {right_rect:?}"
+        );
+    }
+
+    #[test]
+    fn command_line_prompt_elides_and_follows_the_active_panel_after_tab() {
+        let (_root, mut app) = app_with_long_sibling_paths();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("src>") && t.starts_with(ELLIPSIS)),
+            "expected an elided prompt ending in src> among {texts:?}"
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "sanity: Tab should have switched the active panel"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("dst>") && t.starts_with(ELLIPSIS)),
+            "expected the prompt to follow the active panel to dst> among \
+             {texts:?}"
+        );
+    }
+
+    /// Short, hard-coded paths (not a real tempdir's, whose length can vary
+    /// by machine/username) that comfortably fit a 900px window unelided -
+    /// `PanelState::open`'s own tempdir is only used to produce a valid
+    /// `PanelState` to open, then `path` is overwritten the same way
+    /// `panel_view.rs`'s own `path_header_of_a_short_path_stays_within_its_
+    /// panel_ui` test does, since nothing here re-reads the directory from
+    /// disk after `open`.
+    fn app_with_short_paths() -> CommanderApp {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let mut left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let mut right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        left.path = PathBuf::from(r"C:\src");
+        right.path = PathBuf::from(r"C:\dst");
+        CommanderApp::new(AppState::new(left, right))
+    }
+
+    #[test]
+    fn short_paths_show_the_full_header_with_no_ellipsis() {
+        let mut app = app_with_short_paths();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == r"C:\src"),
+            "expected the left panel's full, unelided path among {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == r"C:\dst"),
+            "expected the right panel's full, unelided path among {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains(ELLIPSIS)),
+            "no painted text should contain the ellipsis when both paths \
+             fit: {texts:?}"
+        );
+    }
+}

@@ -20,7 +20,7 @@ use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use crate::app::{QuickSearch, SearchStatus, Side};
-use crate::format::{format_date, format_size, format_status};
+use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
@@ -466,45 +466,57 @@ fn path_header(
             let is_open_now = response.inner.is_some();
             ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
         }
-        // `.truncate()` (F1.7's Name column already cuts long names off with
-        // an ellipsis the same way) is essential, not cosmetic: a plain
-        // `ui.label` here has no wrap and no clip, so `Ui::wrap_mode`
-        // defaults to `TextWrapMode::Extend` inside this `horizontal`'s
-        // non-wrapping layout (see `egui::Ui::wrap_mode`), and an `Extend`
-        // label is laid out at its full natural text width regardless of
-        // how much room is actually left. For a long path that natural
-        // width is far wider than the panel column - and because
-        // `Ui::horizontal` allocates the space its child actually used
-        // (`Ui::scope_dyn` -> `advance_cursor_after_rect` ->
-        // `Placer::expand_to_include_rect`), that oversized label rect
-        // widens *this whole panel's* `Ui::max_rect`/cursor for the rest of
-        // the frame. Everything painted below in the same `Ui` - the
-        // `TableBuilder`'s `Column::remainder()` - then measures
-        // `ui.available_width()` against that corrupted, far-too-wide
-        // rect, so the Name column (and everything after it) is sized and
-        // positioned way off, which paints past the panel's real screen
-        // area and over the other panel (this is the actual mechanism
-        // behind the long-path rendering corruption bug: a pure layout/
-        // paint overflow, not `AppState`/`PanelState` being wrong - Tab
-        // always moved the highlight to the right place because the
-        // underlying cursor/active state was fine all along).
-        // `Truncate` keeps the label's own allocated rect within
-        // `available_width` (`egui::widgets::Label::layout_in_ui`: `Wrap`
-        // and `Truncate` both set `layout_job.wrap.max_width =
-        // available_width`, only `Extend` sets it to `f32::INFINITY`), so
-        // it can no longer blow out this `Ui`'s width. `Label`'s default
-        // `show_tooltip_when_elided(true)` then shows the full path on
-        // hover for free whenever it actually got cut off, so the user can
-        // still always see exactly where they are (no explicit
-        // `on_hover_text` needed).
-        ui.add(
-            egui::Label::new(
-                RichText::new(panel.path.display().to_string())
-                    .color(color)
-                    .strong(),
-            )
-            .truncate(),
-        );
+        // T44/F1.9 (UX review finding 1): the header elides from the
+        // *front* (keeping the trailing path component visible, so two
+        // panels in sibling folders never show the same header) instead of
+        // the end, via the shared, egui-free `elide_path_front` (5.5
+        // "Front elision of paths"). `fits` lays a candidate out with the
+        // same font metrics `measure_text` already uses for column sizing
+        // (`layout_no_wrap`, matching what the label below actually paints)
+        // and compares it against the width left in this `horizontal` after
+        // the combo box (or the full header width in buttons mode, since
+        // nothing else has claimed any of it yet) - the same "whole header
+        // text is elided to the width left after the drive combo" rule 5.5
+        // spells out.
+        //
+        // A plain `ui.label` here would otherwise have no wrap and no clip
+        // (`Ui::wrap_mode` defaults to `TextWrapMode::Extend` inside this
+        // `horizontal`'s non-wrapping layout, see `egui::Ui::wrap_mode`),
+        // laid out at its full natural text width regardless of how much
+        // room is actually left - and because `Ui::horizontal` allocates
+        // the space its child actually used (`Ui::scope_dyn` ->
+        // `advance_cursor_after_rect` -> `Placer::expand_to_include_rect`),
+        // an oversized label rect would widen *this whole panel's*
+        // `Ui::max_rect`/cursor for the rest of the frame, throwing off
+        // everything painted below in the same `Ui` (this was the exact
+        // mechanism behind an earlier long-path rendering corruption bug).
+        // Pre-eliding the text to a string that already fits `fits` avoids
+        // that without needing egui's own truncation: `.extend()` (no wrap,
+        // no clip, no egui-added `…`) is used instead of `.truncate()`
+        // precisely because a `…` added by egui at the end would undo the
+        // front elision just performed (5.5).
+        let available = ui.available_width();
+        let font_id = TextStyle::Body.resolve(ui.style());
+        let full_path = panel.path.display().to_string();
+        let elided_path = elide_path_front(&full_path, |candidate| {
+            measure_text(ui, candidate, font_id.clone()) <= available
+        });
+        let was_elided = elided_path != full_path;
+        let response =
+            ui.add(egui::Label::new(RichText::new(elided_path).color(color).strong()).extend());
+        // `.extend()` (unlike `.truncate()`) doesn't get egui's own
+        // `show_tooltip_when_elided` hover tooltip - it was never truncated
+        // by egui, so egui has no idea the text was shortened at all - so
+        // when `elide_path_front` actually dropped something, attach the
+        // full path as an explicit hover tooltip ourselves (found both by
+        // the code reviewer and by the ux-reviewer driving the real app:
+        // without this, there was no way left in the app to see a folder's
+        // full path short of maximizing the window). Skip it when nothing
+        // was elided, so a short/already-fitting path doesn't grow a
+        // redundant tooltip that repeats what's already on screen.
+        if was_elided {
+            response.on_hover_text(full_path);
+        }
     });
     ui.separator();
     drive_selected
@@ -666,8 +678,10 @@ fn cell_label(ui: &mut Ui, text: &str, marked: bool, is_cursor_row: bool, palett
 }
 
 /// Measures the pixel width of `text` in `font_id`, using the current
-/// `egui::Context`'s font metrics.
-fn measure_text(ui: &Ui, text: &str, font_id: FontId) -> f32 {
+/// `egui::Context`'s font metrics. `pub(crate)` (rather than private) so
+/// `ui/command_line.rs::show` can reuse it for `cd_prompt`'s `fits` closure
+/// (T44/F12.1) instead of duplicating the same `layout_no_wrap` call.
+pub(crate) fn measure_text(ui: &Ui, text: &str, font_id: FontId) -> f32 {
     ui.fonts_mut(|f| {
         f.layout_no_wrap(text.to_string(), font_id, Color32::WHITE)
             .size()
@@ -1170,14 +1184,23 @@ mod tests {
         );
     }
 
-    /// Checks the actual boundary the `.truncate()` fix depends on: it must
-    /// only ever *clip* a label that doesn't fit, not also shrink or alter
-    /// one that already fits - which would be a regression for the (by far
-    /// most common) short-path case that the long-path regression test
-    /// above doesn't cover. Exercises the exact label construction
-    /// `path_header` uses (`RichText::new(..).strong()` wrapped in
-    /// `egui::Label::new(..).truncate()`) directly and inspects the label
-    /// widget's own `Response::rect`, rather than going through the full
+    /// Checks the general boundary egui's own `.truncate()` depends on: it
+    /// must only ever *clip* a label that doesn't fit, not also shrink or
+    /// alter one that already fits. Pre-T44, `path_header` built exactly
+    /// this label (`RichText::new(..).strong()` wrapped in
+    /// `egui::Label::new(..).truncate()`); T44 replaced that with
+    /// pre-eliding the text itself (`elide_path_front`) and `.extend()`
+    /// instead, so **this no longer exercises any of `path_header`'s own
+    /// code** - it is a standalone check of the underlying egui mechanics
+    /// the old approach relied on (still exercised elsewhere in this app,
+    /// e.g. `ops_strip.rs`'s own `.truncate()` labels), kept here as a
+    /// regression test for the layout context (`Ui::horizontal`'s
+    /// `TextWrapMode::Extend` default) that made a missing `.truncate()`
+    /// matter in the first place. See
+    /// `path_header_shows_the_full_path_when_it_fits_and_elides_right_at_the_boundary`
+    /// below for the equivalent boundary check actually driven through
+    /// `path_header` itself. Inspects the label widget's own
+    /// `Response::rect` directly, rather than going through the full
     /// `path_header`/`ui.min_rect()` as the other tests here do: `
     /// path_header`'s trailing `ui.separator()` always stretches to fill
     /// the available width regardless of the label's own size (egui's
@@ -1190,7 +1213,7 @@ mod tests {
     /// isn't tied to the exact font metrics of whatever machine/egui
     /// version runs it.
     #[test]
-    fn truncated_path_label_is_unaltered_when_it_fits_and_clipped_right_at_the_boundary() {
+    fn egui_truncate_label_is_unaltered_when_it_fits_and_clipped_right_at_the_boundary() {
         let path_text = r"C:\src";
         let ctx = egui::Context::default();
 
@@ -1248,6 +1271,248 @@ mod tests {
             "a path label only a few pixels too wide for its available \
              width overflowed instead of being clipped: \
              {boundary_result} > {boundary_width}"
+        );
+    }
+
+    /// The real boundary test the code reviewer asked for (finding
+    /// 2/MINOR): driven through `path_header` itself, not a standalone
+    /// `egui::Label`. `DriveSelector::Buttons` with an empty `drives` slice
+    /// is used so nothing but the label claims any of the horizontal's
+    /// width (`drive_buttons_row`'s `ui.horizontal_wrapped` is a no-op with
+    /// no drives, and lives on its own row above anyway), so `available`
+    /// inside `path_header`'s own `ui.available_width()` call lines up
+    /// exactly with `measure_text`'s natural-width measurement here,
+    /// letting this pin the boundary precisely rather than needing the
+    /// generous slack the panel-width tests above do (those go through the
+    /// combo box, which claims an a-priori-unknown share of the row).
+    #[test]
+    fn path_header_shows_the_full_path_when_it_fits_and_elides_right_at_the_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let path_text = r"C:\src";
+        panel.path = PathBuf::from(path_text);
+
+        let ctx = egui::Context::default();
+        let natural_width = {
+            let mut w = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                w = measure_text(ui, path_text, TextStyle::Body.resolve(ui.style()));
+            });
+            output.textures_delta.clear();
+            w
+        };
+        assert!(natural_width > 0.0, "sanity: the path text has some width");
+
+        // Ample room (well over the natural width): the path is shown in
+        // full, with no ellipsis added.
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(natural_width + 200.0, 100.0), |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &[],
+                    &test_palette(),
+                );
+            });
+        });
+        output.textures_delta.clear();
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            texts.iter().any(|t| t == path_text),
+            "expected the full, unelided path among the painted texts, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains(crate::format::ELLIPSIS)),
+            "a path with ample room should not have been elided: {texts:?}"
+        );
+
+        // Just a few pixels too narrow: the label becomes `…`-prefixed, and
+        // its own painted rect must not exceed what's actually available.
+        let boundary_width = natural_width - 5.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(boundary_width, 100.0), |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &[],
+                    &test_palette(),
+                );
+            });
+        });
+        output.textures_delta.clear();
+        let texts = collect_texts(&output.shapes);
+        let elided = texts
+            .iter()
+            .find(|t| t.starts_with(crate::format::ELLIPSIS))
+            .unwrap_or_else(|| panic!("expected an elided header among {texts:?}"));
+        let elided_rect =
+            text_rect(&output.shapes, elided).expect("the elided header should have been painted");
+        assert!(
+            elided_rect.width() <= boundary_width + 1.0,
+            "an elided header {elided_rect:?} is wider than the {boundary_width} \
+             actually available"
+        );
+    }
+
+    /// Renders `path_header` for `panel` (`DriveSelector::Buttons` with no
+    /// drives, as the boundary test above uses, so nothing but the label
+    /// claims any width) in a fixed-size `Ui`, with `input` on top of
+    /// `windowed_input`'s 1200x800 `screen_rect`.
+    fn render_path_header(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        input.screen_rect = windowed_input().screen_rect;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.allocate_ui(egui::vec2(150.0, 100.0), |ui| {
+                let _ = path_header(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &[],
+                    &test_palette(),
+                );
+            });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// T44/F1.9 (UX review finding 1, both the code reviewer's and the
+    /// ux-reviewer's MAJOR/blocking finding): before T44, `path_header`'s
+    /// `.truncate()`d label got egui's own `show_tooltip_when_elided` hover
+    /// tooltip for free whenever it was actually cut off. T44 switched to
+    /// pre-eliding the text and painting it with `.extend()` (so egui's own
+    /// truncation never fires, and so never thinks anything was elided),
+    /// silently losing that tooltip - confirmed by the ux-reviewer on the
+    /// real running app: hovering a long header showed nothing, with no
+    /// other way left in the app to see a folder's full path short of
+    /// maximizing the window. `path_header` now calls `.on_hover_text(full_path)`
+    /// itself whenever `elide_path_front` actually dropped something.
+    ///
+    /// This drives a *real* hover, not `Memory::set_everything_is_visible`
+    /// (tried first - it also forces any closed popup, such as the drive
+    /// combo's own, into looking "open" in `Memory::is_popup_open`, and
+    /// `Tooltip::should_show_tooltip` suppresses every tooltip in a layer
+    /// that has an open popup, so it silently hid this very tooltip): pass
+    /// 1 moves the pointer onto the header (establishing both the hover and
+    /// egui's own "last pointer movement" timestamp), and the next passes
+    /// advance `RawInput::time` well past `Style::interaction.tooltip_delay`
+    /// (default 0.5s) with no new pointer event, which - like
+    /// `PointerButton`'s down state - carries the previous pass's pointer
+    /// position forward (`PointerState::begin_pass` only overwrites
+    /// `latest_pos` on an actual `Event::PointerMoved`), satisfying
+    /// `should_show_tooltip`'s delay and stillness checks for real. Two
+    /// such passes are needed, not one: on the first pass where
+    /// `should_show_tooltip` turns true, egui opens the tooltip's `Area`
+    /// for the very first time this session and reserves it a position/
+    /// size without yet painting its content (the same "one pass to
+    /// settle" egui gives any newly-opened popup/area); only the following
+    /// pass, with the `Area` now known, actually paints the tooltip's text.
+    /// Reuses one `ctx` across passes, the same multi-pass pattern
+    /// `ui/mod.rs::front_elision_tests::command_line_prompt_elides_and_
+    /// follows_the_active_panel_after_tab` already uses for a Tab key
+    /// press.
+    #[test]
+    fn path_header_shows_a_full_path_tooltip_only_when_hovered_and_front_elided() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let full_path = r"C:\nested-dir-00\nested-dir-01\nested-dir-02\nested-dir-03\src";
+        panel.path = PathBuf::from(full_path);
+
+        let ctx = egui::Context::default();
+
+        // Pass 0 (no pointer): find the elided header's own painted rect.
+        let output0 = render_path_header(&ctx, &panel, Default::default());
+        let texts0 = collect_texts(&output0.shapes);
+        let elided = texts0
+            .iter()
+            .find(|t| t.starts_with(crate::format::ELLIPSIS))
+            .unwrap_or_else(|| panic!("no elided header among {texts0:?}"));
+        let rect = text_rect(&output0.shapes, elided).expect("elided header painted");
+        assert!(
+            !texts0.iter().any(|t| *t == full_path),
+            "the full path must not be painted before any hover, got {texts0:?}"
+        );
+
+        // Pass 1: move the pointer onto the header.
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render_path_header(&ctx, &panel, hover_input);
+
+        // Passes 2 and 3: let enough time pass (no new `PointerMoved`, so
+        // the pointer stays right where pass 1 left it) - pass 2 opens the
+        // tooltip's `Area`, pass 3 is the one whose output actually paints
+        // its text (see the doc comment above).
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render_path_header(&ctx, &panel, later_input());
+        let output3 = render_path_header(&ctx, &panel, later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        assert!(
+            texts3.iter().any(|t| *t == full_path),
+            "expected a hover tooltip showing the full, un-elided path \
+             among the painted texts once the pointer rests on the \
+             elided header, got {texts3:?}"
+        );
+    }
+
+    /// Same hover/time sequence as above, but with a path that already
+    /// fits: `path_header` never calls `.on_hover_text` at all when nothing
+    /// was elided, so hovering it must not add a redundant tooltip - the
+    /// full path should be painted exactly once (the label itself).
+    #[test]
+    fn path_header_has_no_tooltip_when_hovered_and_the_path_already_fits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let short_path = r"C:\src";
+        panel.path = PathBuf::from(short_path);
+
+        let ctx = egui::Context::default();
+
+        let output0 = render_path_header(&ctx, &panel, Default::default());
+        let rect = text_rect(&output0.shapes, short_path).expect("header painted in full");
+
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render_path_header(&ctx, &panel, hover_input);
+
+        // Passes 2 and 3: same "let the tooltip delay elapse, then settle"
+        // sequence as the positive test above, so a redundant tooltip would
+        // have had every chance to paint its text by the time we assert.
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render_path_header(&ctx, &panel, later_input());
+        let output3 = render_path_header(&ctx, &panel, later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        let occurrences = texts3.iter().filter(|t| *t == short_path).count();
+        assert_eq!(
+            occurrences, 1,
+            "a short, unelided path must be painted exactly once with no \
+             redundant tooltip even once hovered, got {texts3:?}"
         );
     }
 

@@ -13,6 +13,9 @@
 
 use eframe::egui;
 
+use crate::format::cd_prompt;
+use crate::ui::panel_view::measure_text;
+
 /// The command line's `TextEdit`'s stable id (F12.1-F12.4). Shared between
 /// [`show`] (which builds the field under this id) and
 /// `ui/mod.rs::handle_keyboard` (which checks/sets its focus and, on F12.2's
@@ -32,23 +35,41 @@ pub fn command_line_id() -> egui::Id {
 /// the theme currently applied (F12.10, F9.1) with no extra plumbing here.
 pub fn show(ui: &mut egui::Ui, active_path: &std::path::Path, text: &mut String) {
     ui.horizontal(|ui| {
-        // `.truncate()` alone keeps a very long active path from blowing out
-        // this `Ui`'s width the way an un-truncated `Label` would (see
-        // `ui/panel_view.rs::path_header`'s own doc comment for the exact
-        // mechanism), but a `truncate()`d `Label` still *wants* its full
-        // untruncated width during layout and only actually shrinks to fit
-        // whatever width is left over after every other widget in the
-        // `horizontal` has claimed its own - and the `TextEdit` added below
-        // asks for `ui.available_width()` at the point it's added, which by
-        // then is whatever the label left behind. With nothing capping the
-        // label first, a very long path can still claim nearly the whole
-        // row, starving the `TextEdit` of the "rest of the width" F12.1
-        // calls for. Capping the label's own max width to a fixed
-        // proportion of the row first guarantees the field always keeps a
-        // real share of it.
+        // T44/F12.1 (UX review finding 1): the prompt elides from the
+        // *front* (keeping the closing `>` visible) instead of cutting the
+        // string's tail, via the shared, egui-free `cd_prompt` (5.5 "Front
+        // elision of paths"). It is given at most half of the bar's width
+        // (Q57), with the field below always getting at least the other
+        // half - `ui.set_max_width` still caps the `Ui` `cd_prompt`'s own
+        // `Label` is built in to that half, the same "cap the label's own
+        // max width first" approach the pre-T44 `.truncate()`-based version
+        // used (a `truncate()`d/un-capped `Label` still *wants* its full
+        // untruncated width during layout, only shrinking to whatever is
+        // left over after every later widget in this `horizontal` has
+        // claimed its own - see `ui/panel_view.rs::path_header`'s own doc
+        // comment for the exact mechanism) - except the label here uses
+        // `.extend()`, not `.truncate()`, since `cd_prompt`'s own result
+        // already fits by construction and a `…` added by egui on top of it
+        // would undo the elision (5.5).
+        let half_width = ui.available_width() * 0.5;
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let path_text = active_path.display().to_string();
+        let full_prompt = format!("{path_text}>");
+        let prompt = cd_prompt(&path_text, |candidate| {
+            measure_text(ui, candidate, font_id.clone()) <= half_width
+        });
+        let was_elided = prompt != full_prompt;
         ui.scope(|ui| {
-            ui.set_max_width(ui.available_width() * 0.6);
-            ui.add(egui::Label::new(format!("{}>", active_path.display())).truncate());
+            ui.set_max_width(half_width);
+            let response = ui.add(egui::Label::new(prompt).extend());
+            // Same fix as `ui/panel_view.rs::path_header`: `.extend()`
+            // doesn't get egui's own hover tooltip for elided text (it was
+            // never truncated by egui), so when `cd_prompt` actually
+            // shortened the path, show it ourselves - otherwise hovering a
+            // front-elided prompt shows nothing (UX review finding 1).
+            if was_elided {
+                response.on_hover_text(full_prompt);
+            }
         });
         ui.add(
             egui::TextEdit::singleline(text)
@@ -116,6 +137,22 @@ mod tests {
             )),
             ..Default::default()
         }
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring
+    /// `panel_view.rs`'s own `text_rect` test helper.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
     }
 
     fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -230,6 +267,199 @@ mod tests {
             "the field should keep a meaningful share of the row's width \
              even behind a very long prompt, got {} of {row_width}",
             response.rect.width()
+        );
+    }
+
+    /// Q57 ("How wide the command-line prompt may be"): the prompt is given
+    /// *at most* half of the bar's width, with the field always getting at
+    /// least the other half - not just "a meaningful share" as the test
+    /// above (30%) checks. Drives the real `show` with a path so long that
+    /// `cd_prompt`'s own natural, un-elided width is many times the row's
+    /// full width, so if `half_width` were not actually enforced as a cap
+    /// the prompt would claim much more than half and this would fail.
+    /// Checks both sides of the rule from real painted/response geometry:
+    /// the elided prompt's own painted text rect (not just the `Ui` it was
+    /// scoped into, which `set_max_width` caps regardless of whether the
+    /// label's `.extend()` text actually honours it) stays within half the
+    /// row, and the field's response rect gets at least that same half.
+    #[test]
+    fn show_caps_the_prompt_at_half_the_bar_width() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let long_path = std::path::PathBuf::from(
+            r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one-for-good-measure\and-still-more-padding-to-be-sure",
+        );
+        let row_width: f32 = 400.0;
+        let half_width = row_width * 0.5;
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            ui.allocate_ui(egui::vec2(row_width, 24.0), |ui| {
+                show(ui, &long_path, &mut text);
+            });
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        let elided_prompt = texts
+            .iter()
+            .find(|t| t.starts_with(crate::format::ELLIPSIS) && t.ends_with('>'))
+            .unwrap_or_else(|| panic!("no elided prompt among {texts:?} (sanity: the chosen path must be too long to fit even half the row)"));
+        let prompt_rect =
+            text_rect(&output.shapes, elided_prompt).expect("the elided prompt should be painted");
+        assert!(
+            prompt_rect.width() <= half_width + 1.0,
+            "the prompt {prompt_rect:?} must be capped to at most half the \
+             bar's width ({half_width} of {row_width}), got width {}",
+            prompt_rect.width()
+        );
+
+        let field_response = ctx
+            .read_response(command_line_id())
+            .expect("the TextEdit's response should have been recorded this pass");
+        assert!(
+            field_response.rect.width() >= half_width - 1.0,
+            "the field must get at least the other half of the bar's width \
+             ({half_width} of {row_width}), got {}",
+            field_response.rect.width()
+        );
+    }
+
+    /// Renders `show` for `active_path` in a fixed-size row, with `input`
+    /// on top of `windowed_input`'s 1200x800 `screen_rect`.
+    fn render_show(
+        ctx: &egui::Context,
+        active_path: &std::path::Path,
+        text: &mut String,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        input.screen_rect = windowed_input().screen_rect;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 24.0), |ui| {
+                show(ui, active_path, text);
+            });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// T44/F12.1 (UX review finding 1, both the code reviewer's and the
+    /// ux-reviewer's MAJOR/blocking finding): before T44, the prompt's
+    /// `.truncate()`d label got egui's own `show_tooltip_when_elided` hover
+    /// tooltip for free whenever it was actually cut off. T44 switched to
+    /// pre-eliding the text via `cd_prompt` and painting it with
+    /// `.extend()` (so egui's own truncation never fires, and so never
+    /// thinks anything was elided), silently losing that tooltip. `show`
+    /// now calls `.on_hover_text(full_prompt)` itself whenever `cd_prompt`
+    /// actually shortened the path.
+    ///
+    /// This drives a *real* hover (`Memory::set_everything_is_visible`,
+    /// tried first, never actually painted the tooltip here either - egui's
+    /// tooltip machinery wants a genuinely hovered, enabled widget, not
+    /// just "some tooltip, somewhere, is force-open"): pass 1 moves the
+    /// pointer onto the prompt (establishing both the hover and egui's own
+    /// "last pointer movement" timestamp), and the next passes advance
+    /// `RawInput::time` well past `Style::interaction.tooltip_delay`
+    /// (default 0.5s) with no new pointer event, which carries the
+    /// previous pass's pointer position forward
+    /// (`PointerState::begin_pass` only overwrites `latest_pos` on an
+    /// actual `Event::PointerMoved`), satisfying `should_show_tooltip`'s
+    /// delay and stillness checks for real. Two such passes are needed, not
+    /// one: on the first pass where `should_show_tooltip` turns true, egui
+    /// opens the tooltip's `Area` for the very first time this session and
+    /// reserves it a position/size without yet painting its content (the
+    /// same "one pass to settle" egui gives any newly-opened popup/area);
+    /// only the following pass, with the `Area` now known, actually paints
+    /// the tooltip's text - see `ui/panel_view.rs`'s equivalent header test
+    /// for a fuller explanation.
+    #[test]
+    fn show_paints_a_full_prompt_tooltip_only_when_hovered_and_front_elided() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let long_path = std::path::PathBuf::from(
+            r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one",
+        );
+        let full_prompt = format!("{}>", long_path.display());
+
+        // Pass 0 (no pointer): find the elided prompt's own painted rect.
+        let output0 = render_show(&ctx, &long_path, &mut text, Default::default());
+        let texts0 = collect_texts(&output0.shapes);
+        let elided = texts0
+            .iter()
+            .find(|t| t.starts_with(crate::format::ELLIPSIS) && t.ends_with('>'))
+            .unwrap_or_else(|| panic!("no elided prompt among {texts0:?}"));
+        let rect = text_rect(&output0.shapes, elided).expect("elided prompt painted");
+        assert!(
+            !texts0.contains(&full_prompt),
+            "the full prompt must not be painted before any hover, got {texts0:?}"
+        );
+
+        // Pass 1: move the pointer onto the prompt.
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render_show(&ctx, &long_path, &mut text, hover_input);
+
+        // Passes 2 and 3: let enough time pass (no new `PointerMoved`, so
+        // the pointer stays right where pass 1 left it) - pass 2 opens the
+        // tooltip's `Area`, pass 3 is the one whose output actually paints
+        // its text (see the doc comment above).
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render_show(&ctx, &long_path, &mut text, later_input());
+        let output3 = render_show(&ctx, &long_path, &mut text, later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        assert!(
+            texts3.contains(&full_prompt),
+            "expected a hover tooltip showing the full, un-elided prompt \
+             among the painted texts once the pointer rests on the elided \
+             prompt, got {texts3:?}"
+        );
+    }
+
+    /// Same hover/time sequence as above, but with a path that already
+    /// fits: `show` never calls `.on_hover_text` at all when nothing was
+    /// elided, so hovering it must not add a redundant tooltip - the full
+    /// prompt should be painted exactly once (the label itself).
+    #[test]
+    fn show_has_no_tooltip_when_hovered_and_the_prompt_already_fits() {
+        let ctx = egui::Context::default();
+        let short_path = std::path::Path::new(r"D:\x");
+        let short_prompt = format!("{}>", short_path.display());
+        let mut text = String::new();
+
+        let output0 = render_show(&ctx, short_path, &mut text, Default::default());
+        let rect = text_rect(&output0.shapes, &short_prompt).expect("prompt painted in full");
+
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render_show(&ctx, short_path, &mut text, hover_input);
+
+        // Passes 2 and 3: same "let the tooltip delay elapse, then settle"
+        // sequence as the positive test above, so a redundant tooltip would
+        // have had every chance to paint its text by the time we assert.
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render_show(&ctx, short_path, &mut text, later_input());
+        let output3 = render_show(&ctx, short_path, &mut text, later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        let occurrences = texts3.iter().filter(|t| **t == short_prompt).count();
+        assert_eq!(
+            occurrences, 1,
+            "a short, unelided prompt must be painted exactly once with no \
+             redundant tooltip even once hovered, got {texts3:?}"
         );
     }
 }
