@@ -2359,7 +2359,7 @@ criterion changes, and the shared rules are in 5.5. Do them in the order listed:
 helper, and T48 uses T47's `contrast_ratio`. Every existing test must still pass. Where a test
 says "visible", the text's or widget's rect must lie inside its clip rect in the frame output.
 
-- [ ] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front (keep the trailing path component and, for the command line, the closing `>` always visible) instead of cutting the string's tail. Applies to both panel headers (F1.9) and the `cd` prompt (F12.1). (UX review finding 1.)
+- [x] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front (keep the trailing path component and, for the command line, the closing `>` always visible) instead of cutting the string's tail. Applies to both panel headers (F1.9) and the `cd` prompt (F12.1). (UX review finding 1.)
   - `format.rs` gets `ELLIPSIS`, `elide_path_front` and `cd_prompt` per 5.5 "Front elision of paths". `panel_view` draws the path header through `elide_path_front`. `command_line::show` draws `cd_prompt` in at most half the bar's width, and the field fills the rest.
   - Tests:
     - unit tests in `format.rs` with `fits = |s| s.chars().count() <= n` and `P = C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\src`:
