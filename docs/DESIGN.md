@@ -2855,12 +2855,13 @@ All of Q41-Q53 have been reviewed with the user. Each entry below states the dec
       produces it on some layout, that is recorded as a known limitation, as for Q26, and `cd \`
       remains the way to reach the root.
 
-## 10. Open questions - UX review fixes T44-T48 (open)
+## 10. Open questions - UX review fixes T44-T48 (resolved)
 
-These came up while turning `docs/UX_REVIEW.md` into tasks. They have **not** been reviewed with
-the user yet. Each one states the assumption already written into 5.5 and T44-T48, so the tasks
-can go ahead on those assumptions. Q54 and Q56 are the ones most worth deciding before T44 and
-T47 start, because they are visible design choices, not just implementation details.
+These came up while turning `docs/UX_REVIEW.md` into tasks. Q54 and Q56 have been reviewed with
+the user and both confirmed to match the assumption already written into 5.5 and T44-T48 - front
+elision, and deriving `on_accent` from existing roles rather than adding a new theme role. Q55,
+Q57 and Q58 are minor implementation-detail assumptions, not raised with the user; T44-T48 go
+ahead on them as stated below.
 
 - **Q54 - Front or middle elision of paths (T44, T45).** The review proposes "front (or middle)".
   Front elision gives `…\testdir\src`. Middle elision keeps the drive, as Windows'
