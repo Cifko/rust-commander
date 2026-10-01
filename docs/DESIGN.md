@@ -2064,6 +2064,86 @@ pub fn show(ui: &mut egui::Ui, text: &mut String, prompt: &str, palette: &Palett
   `run_command_line` (T43) may reuse `go_root`'s "parent -> `go_up`, else `change_dir`" rule for
   F12.7.
 
+### 5.5 Rules for the UX fixes (T44-T48)
+
+These come from the first UX sweep, `docs/UX_REVIEW.md` (findings 1-5). They change how features
+that already exist look and read on screen. They add no feature, no setting and no crate, and the
+settings file does not change. The points that were open are in section 10 (Q54-Q58). The
+assumptions below are what the tasks implement unless the user decides otherwise.
+
+- **Front elision of paths (T44, T45; F1.9, F12.1, F15.2).** One shared, egui-free helper in
+  `format.rs`:
+
+  ```rust
+  pub const ELLIPSIS: &str = "…";   // U+2026, the same character egui uses when it cuts names (F1.7)
+  /// `path` unchanged when `fits(path)`. Otherwise drop whole leading components and return
+  /// ELLIPSIS + "\" + the longest run of trailing components for which `fits` is true
+  /// (separators `\` and `/`, kept as written). If even ELLIPSIS + "\" + the last component does
+  /// not fit: ELLIPSIS + the longest suffix of the last component that fits (whole chars, never
+  /// a split UTF-8 sequence). If nothing fits: ELLIPSIS alone. Never panics.
+  pub fn elide_path_front(path: &str, fits: impl Fn(&str) -> bool) -> String;
+  /// F12.1 prompt: elide_path_front(path, |p| fits(&format!("{p}>"))) followed by ">".
+  pub fn cd_prompt(path: &str, fits: impl Fn(&str) -> bool) -> String;
+  /// F3.8/F15.2 conflict text: "\"" + elided dest + "\" already exists", where `fits` is
+  /// checked on the whole message, so the quotes and " already exists" always stay.
+  pub fn conflict_message(dest: &str, fits: impl Fn(&str) -> bool) -> String;
+  ```
+
+  - `fits` is the only source of width, so the helpers are unit-tested with a character count
+    (`|s| s.chars().count() <= n`). In the UI, `fits` lays the candidate out without wrapping, in
+    the font the label uses (for example `ui.painter().layout_no_wrap(..)`), and compares its
+    width with the width left for the label. The label then shows that text with egui's own
+    truncation and wrapping turned off. A `…` added by egui at the end would undo the fix.
+  - Path header: the whole header text is elided to the width left after the drive combo (combo
+    mode), or to the full header width (buttons mode). The header colours are unchanged.
+  - Command-line prompt: `cd_prompt`, given at most half of the bar's width (Q57). The text field
+    gets the rest, so the field and its edge are always visible.
+  - Conflict line in the strip: `conflict_message`, measured against the width left after the
+    five buttons and `Queue: N`. The Queue window keeps showing the full text, wrapped (F16.2).
+  - A path that fits is shown in full, exactly as it is today.
+- **Text on an `accent` fill (T47; F18.2).** The label colour on an `accent` fill is
+  `on_accent`. It is whichever of `list_background` and `text` has the higher WCAG contrast
+  ratio against `accent`, where the ratio is `(L1 + 0.05) / (L2 + 0.05)` using
+  `Rgb::relative_luminance`. On a tie, `list_background` wins. It is derived from existing
+  roles, not a 15th role, so the Theme tab and the settings file do not change (Q56). Built-ins:
+  `Light` gives `#FFFFFF` (about 5.6:1 on `#0A64D2`), and `Dark` gives `#181818` (about 5.2:1 on
+  `#3C8CE6`). `theme.rs` gets `pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32` and
+  `impl ThemeColors { pub fn on_accent(&self) -> Rgb }`. `visuals_for` adds one row to the 5.2
+  mapping: `selection.stroke.color` = `on_accent`. egui draws the label of a selected button
+  and of a selected `selectable_value` (the Settings tabs) in that colour. The table `Ui`'s
+  `selection.bg_fill = cursor_background` override is not affected, because cell labels set
+  their colours explicitly (5.2 "Colours (F9)").
+- **Panel scrollbar (T48; F1.7, F9.10).** Likely cause, not verified: the 5.2 mapping gives both
+  `extreme_bg_color` (which egui uses for the scrollbar track) and `widgets.inactive.bg_fill`
+  (the thumb) the value `widget_background`, so the thumb cannot be seen against the track. Fix:
+  set these overrides in a scope that holds only the file table (the scope that already
+  overrides `selection.bg_fill`). The path header, the drive buttons, the status line and the
+  quick-search line stay outside that scope.
+  - `extreme_bg_color` = `background` (track);
+  - `widgets.inactive.bg_fill` = `muted_text` (thumb);
+  - `widgets.hovered.bg_fill` and `widgets.active.bg_fill` = `muted_text` blended 30% toward
+    `text` (thumb under the mouse or being dragged).
+  The global visuals do not change, so buttons and text fields elsewhere keep
+  `widget_background`. The scroll style stays solid (F9.10), and egui keeps sizing the thumb
+  (visible rows / total rows, with egui's minimum length). Built-in contrast between thumb and
+  track: `Light` `#7A7A7A` on `#F3F3F3` is about 3.9:1, and `Dark` `#8C8C8C` on `#1E1E1E` is
+  about 5.0:1. Both are above the 3:1 guideline for non-text UI (Q58). The F9 roles table's
+  "Used for" column therefore gains "panel scrollbar track" for `background` and "panel
+  scrollbar thumb" for `muted_text`.
+- **Settings window layout (T46; F14.1).** The content of the Settings window, in both the
+  native viewport's `CentralPanel` and the embedded fallback, is laid out like this:
+  - the tab row is at the top;
+  - working up from the bottom edge: OK/Cancel at the bottom, then the error line directly
+    above them (only when it is not empty);
+  - between them, the selected tab's content sits in a `ScrollArea::vertical()` with
+    `auto_shrink([false, false])` that takes exactly the height left between the tab row and
+    the error line (or the buttons).
+  Only the tab content is inside the scroll area. The error line and the buttons stay in the
+  same place on every tab, and they do not move when the content scrolls (F14.1). Put the
+  content in a function that tests can render in a `Ui` of a fixed size, for example
+  `settings_view::content(ui: &mut egui::Ui, state: &mut AppState, palette: &Palette)`, or
+  reuse an existing equivalent.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -2270,6 +2350,89 @@ The command line (T42, T43) is last because it changes the keyboard routing the 
     - headless `handle_keyboard` tests: typing `c` with the panels focused focuses the field with the text `c` (F12.2); Space alone still marks and does not start it; Alt+C still starts a quick search; with the field focused, Delete opens no delete dialog and Backspace does not go up (F12.3); Tab switches panels and keeps the field's focus and text; Ctrl+PageUp goes up, Ctrl+PageDown opens the directory under the panel cursor, and Ctrl+\ goes to the drive root, each keeping the field's text and focus (F11.3, F12.3); Ctrl+A with the field focused is left to the field and dispatches nothing; Esc clears the field and removes its focus (F12.4); Enter with `cd sub` changes directory and clears the text.
   - Manual checks: AltGr `\` starts the command line on a Slovak/Czech layout; `cd` across drives; the error dialogs; the prompt follows Tab.
   - Deps: T42, T33.
+
+### Tasks for the UX review (T44-T48)
+
+These come from the first UX sweep (`docs/UX_REVIEW.md`, findings 1-5). The task IDs are the ones
+the review assigned. Each task fixes how a feature that already exists reads on screen. No F
+criterion changes, and the shared rules are in 5.5. Do them in the order listed: T45 reuses T44's
+helper, and T48 uses T47's `contrast_ratio`. Every existing test must still pass. Where a test
+says "visible", the text's or widget's rect must lie inside its clip rect in the frame output.
+
+- [ ] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front (keep the trailing path component and, for the command line, the closing `>` always visible) instead of cutting the string's tail. Applies to both panel headers (F1.9) and the `cd` prompt (F12.1). (UX review finding 1.)
+  - `format.rs` gets `ELLIPSIS`, `elide_path_front` and `cd_prompt` per 5.5 "Front elision of paths". `panel_view` draws the path header through `elide_path_front`. `command_line::show` draws `cd_prompt` in at most half the bar's width, and the field fills the rest.
+  - Tests:
+    - unit tests in `format.rs` with `fits = |s| s.chars().count() <= n` and `P = C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\src`:
+      - `n = 200` gives `P` unchanged, with no `…`;
+      - `n = 30` gives `…\scratchpad\testdir\src`;
+      - `n = 12` gives `…\src`;
+      - `n = 4` gives `…src`, and `n = 1` and `n = 0` both give `…`;
+      - `P` with `dst` in place of `src`, at `n = 30`, gives `…\scratchpad\testdir\dst`. Two panels in sibling folders therefore never show the same header (the finding's reproduction);
+      - `C:\` with `n = 3` is unchanged;
+      - `D:\Projekty\žltý kôň\dokumenty` with `n = 16` gives `…\dokumenty` (whole characters, no panic);
+      - `cd_prompt(P, ..)` gives `…\src>` with `n = 12` and `P` followed by `>` with `n = 200`. For every `n` from 0 to 70 the result ends with `>`.
+    - headless (embedded) main-window frame, about 900×600:
+      - setup: the left panel in `<tmp>\<long>\src` and the right panel in `<tmp>\<long>\dst`, where `<long>` is nested directories with long names, so that the full path is wider than a panel header. Keep the whole path under 240 characters;
+      - the two header texts differ, start with `…`, end with `src` and `dst`, and each lies inside its panel's rect;
+      - the command-line prompt ends with `src>`, and after a Tab event it ends with `dst>`;
+      - with both panels in `<tmp>` itself (short enough to fit), the header shows the full path with no `…`.
+  - Manual check: the finding's reproduction (two sibling folders under `AppData\Local\Temp`) at the default and maximized window size. Resize the window and check that the header and the prompt elide again as the width changes, and that the field stays visibly separate from the prompt.
+  - Deps: T3, T8, T38, T43.
+- [ ] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished` error-summary line, which truncates the same way) to elide long destination paths from the front so the file name stays visible, instead of truncating from the end. (UX review finding 2.)
+  - `format.rs` gets `conflict_message` per 5.5. The strip uses it, measured against the width left after the five buttons and `Queue: N`. The Queue window keeps the full text, wrapped (F16.2).
+  - Summary line: per F15.2 it reads `Copy finished with N error(s)` (or `Moving`/`Deleting` equivalents) and has no path in it. If the implementation puts a path there, elide that path the same way. Either way, the summary text, `Details`, `Dismiss` and `Queue: N` must all be fully visible (Q55).
+  - Tests:
+    - unit, with `D = C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\dst\file2.txt` and the T44 `fits`:
+      - `n = 40` gives `"…\testdir\dst\file2.txt" already exists`;
+      - `n = 200` gives the full `"<D>" already exists`;
+      - for every `n` from 0 to 100, the result starts with `"` and ends with `" already exists`;
+    - headless strip render about 800 px wide, with a pending conflict for `D`:
+      - the conflict text contains `file2.txt` and ends with `already exists`;
+      - the five buttons and `Queue: 0` lie fully inside the strip;
+      - two conflicts in a row, for `...\dst\file1.txt` and then `...\dst\file2.txt`, render different texts;
+    - at the same width, an errored summary with 3 errors shows `Copy finished with 3 error(s)`, `Details`, `Dismiss` and `Queue: 0` fully inside the strip.
+  - Manual check: copy into a deep folder under `AppData\Local\Temp` so that it hits two conflicts in a row. Each prompt names its own file.
+  - Deps: T39, T44.
+- [ ] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's actual free height (stop clipping it to a smaller region than is available) and so OK/Cancel and the error line stay outside the scroll area and pinned at the bottom, per F14.1. (UX review finding 3.)
+  - `settings_view` lays out its content per 5.5 "Settings window layout", in both the native window and the embedded fallback.
+  - Tests (headless, rendering the content in a `Ui` of a fixed size):
+    - 560×640 (the F10.1 default), `Theme` tab, with a custom theme selected:
+      - all 14 role rows are visible without scrolling, including the last two (`border` and `error_text`);
+      - OK and Cancel are visible, and their bottom edges are within 16 px of the content's bottom edge;
+    - at 560×640, OK's rect is the same on `General`, `Panels` and `Theme` (F14.1, "the same on every tab");
+    - 420×360 (the F10.1 minimum), `Theme` tab:
+      - the content overflows;
+      - after a scroll event over the tab content (or after setting the scroll offset to the end), OK's and Cancel's rects are unchanged and still visible, and the last role row is now visible;
+    - with `draft.error` set, the error line is visible directly above OK/Cancel on all three tabs, and its rect does not move when the content scrolls;
+    - the T36 render tests still pass.
+  - If the `Theme` tab is taller than the free height at 560×640 with egui's default fonts, report it in the task report. The criterion then becomes "the scroll area fills all of the free height". Do not change F10.1's window size without asking.
+  - Manual check: at its default size, the native Settings window shows the whole `Theme` tab with no scrollbar. At the minimum size, scrolling moves only the tab content, and OK/Cancel stay at the bottom.
+  - Deps: T36.
+- [ ] T47 (F18): Fix the selected/current drive button's label contrast in drive-buttons mode so the letter is legible against the `accent` fill. (UX review finding 4.)
+  - `theme.rs` gets `contrast_ratio` and `ThemeColors::on_accent`, and `visuals_for` sets `selection.stroke.color` to `on_accent` (5.5 "Text on an `accent` fill"). If the drive buttons are not drawn through egui's selected style, `panel_view` colours the selected button's label with `on_accent` explicitly.
+  - Tests:
+    - unit tests in `tests/theme.rs`:
+      - `LIGHT.on_accent()` is `#FFFFFF` and `DARK.on_accent()` is `#181818`;
+      - `contrast_ratio(on_accent, accent) >= 4.5` for both;
+      - `contrast_ratio` of black and white is 21 (±0.01), and of a colour with itself is 1;
+      - a custom theme with Light's values but `accent = #FFFF00` gives `#1A1A1A` (`text`);
+    - `visuals_for(&LIGHT)` and `visuals_for(&DARK)` set `selection.stroke.color` to their `on_accent` colours (extend T29's mapping test);
+    - headless `panel_view` in buttons mode, with the T38 fake drive list (which includes the tempdir's drive), in Light and in Dark: the selected button's label is painted in `on_accent`, and the other button's label in `text`;
+    - the existing T29 tests still pass, so the cursor row text is still `cursor_text` and marked rows are still `marked_text`.
+  - Manual check: buttons mode with `Light`, `Dark` and a custom theme; the selected letter reads at normal size. The Settings tab row (`selectable_value`) uses the same selected style, so also check that the selected tab's label is now drawn in `on_accent` and is legible.
+  - Deps: T38, T29.
+- [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so scroll position and the fact that the list is scrollable are visible at a glance. (UX review finding 5.)
+  - `panel_view` sets the table-scope overrides from 5.5 "Panel scrollbar".
+  - Tests:
+    - unit: `contrast_ratio(muted_text, background) >= 3.0` for LIGHT and DARK;
+    - headless `panel_view` with 47 entries in a panel about 300 px tall, in Light:
+      - at the table's right edge, inside the width F1.7 reserves for the scrollbar, the frame output has a rect filled with `background` (the track) and a shorter rect inside it filled with `muted_text` (the thumb);
+      - with the cursor on row 0, the thumb's top is at the track's top (±2 px);
+      - after End, the thumb's bottom is at the track's bottom (±2 px);
+    - with 5 entries (no overflow) there is no thumb rect;
+    - widgets outside the table keep `widget_background` (for example the command-line field), and the F1.7 column shift is unchanged (the existing T7 checks).
+  - Manual check: a folder with about 50 files in `Light`, `Dark` and a custom theme. The thumb is visible at a glance, follows the position, and can be dragged.
+  - Deps: T7, T29, T47.
 
 ## 7. Open questions (resolved)
 
@@ -2691,3 +2854,46 @@ All of Q41-Q53 have been reviewed with the user. Each entry below states the dec
       through egui-winit's physical-key fallback (section 3). T33 checks this by hand. If no key
       produces it on some layout, that is recorded as a known limitation, as for Q26, and `cd \`
       remains the way to reach the root.
+
+## 10. Open questions - UX review fixes T44-T48 (open)
+
+These came up while turning `docs/UX_REVIEW.md` into tasks. They have **not** been reviewed with
+the user yet. Each one states the assumption already written into 5.5 and T44-T48, so the tasks
+can go ahead on those assumptions. Q54 and Q56 are the ones most worth deciding before T44 and
+T47 start, because they are visible design choices, not just implementation details.
+
+- **Q54 - Front or middle elision of paths (T44, T45).** The review proposes "front (or middle)".
+  Front elision gives `…\testdir\src`. Middle elision keeps the drive, as Windows'
+  `PathCompactPath` does: `C:\…\testdir\src`. *Assumption:* front elision. Each panel already
+  shows its drive in the drive combo or buttons, and front elision keeps the most of the part of
+  the path that actually differs. The cost is that the command-line prompt does not show the
+  drive letter for deep paths. If the user prefers middle elision, only the `elide_path_front`
+  rule and the T44/T45 test expectations change. The ellipsis character is `…` (U+2026, the same
+  one egui uses when it cuts names, F1.7), not three dots. The review's examples use `...`.
+- **Q55 - The "error-summary line" in T45.** The review says the `Copy/Move finished` error
+  summary "truncates the same way", but gives no reproduction. Per F15.2 that line is
+  `Copy finished with N error(s)` and contains no path. *Assumption:* T45 checks the line. If the
+  implementation shows a path in it, that path is elided from the front. Otherwise T45 only makes
+  sure the summary text, `Details`, `Dismiss` and `Queue: N` are all fully visible. A screenshot
+  or the exact text the reviewer saw would settle this.
+- **Q56 - Label colour on an `accent` fill (T47).** The review suggests "the same light colour
+  used for `cursor_text`", but `cursor_text` is black in `Light` (about 3.8:1 on Light's
+  `accent`, below the 4.5:1 guideline for text), and it is meant for a different fill.
+  *Assumption:* derive `on_accent` from existing roles: whichever of `list_background` and `text`
+  contrasts more with `accent` (5.5). This needs no schema change and works for custom themes
+  automatically, but the user cannot set the colour directly. The alternative is a 15th role,
+  `accent_text`. It would be editable, but it changes the settings schema, the Theme tab, the F9
+  table and the "14 roles" wording in several places, and existing custom themes would take it
+  from `Light` (F9.12), which can be wrong for a dark custom theme. Note that because the fix goes
+  through `selection.stroke`, it also changes the label of the selected Settings tab. That is
+  intended (it had the same problem), but it is a visible change outside F18.
+- **Q57 - How wide the command-line prompt may be (T44).** F12.1 says the field "fills the rest
+  of the width", but not how much of the bar the prompt may take. *Assumption:* at most half of
+  the bar's width. The prompt is elided to fit in that, and the field always gets at least the
+  other half.
+- **Q58 - Scrollbar colours (T48).** The review suggests `border` or a darker
+  `widget_background` for the thumb. `border` on a `background` track is only about 1.5:1 in both
+  built-ins, so the thumb would still be faint. *Assumption:* a `muted_text` thumb on a
+  `background` track (about 3.9:1 in Light and 5.0:1 in Dark, above the 3:1 guideline for
+  non-text UI), with the hovered or dragged thumb blended 30% toward `text`. No new role is
+  added. The table-scoped overrides leave every other widget unchanged.
