@@ -2,12 +2,13 @@
 
 This project is built by a pipeline of role agents (see `.claude/agents/`):
 
-| Agent        | Job                                               | Can edit code? |
-|--------------|---------------------------------------------------|----------------|
-| `designer`   | SPEC.md + reference artifacts -> docs/DESIGN.md   | No             |
-| `programmer` | Implements one task at a time                     | Yes            |
-| `reviewer`   | Reviews the diff against the design and spec      | No (read-only) |
-| `tester`     | Writes/runs tests against acceptance criteria     | Tests only     |
+| Agent         | Job                                               | Can edit code? |
+|---------------|---------------------------------------------------|----------------|
+| `designer`    | SPEC.md + reference artifacts -> docs/DESIGN.md   | No             |
+| `ux-reviewer` | Proposes/reviews UI/UX against the reference       | No (docs/UX_REVIEW.md only) |
+| `programmer`  | Implements one task at a time                     | Yes            |
+| `reviewer`    | Reviews the diff against the design and spec      | No (read-only) |
+| `tester`      | Writes/runs tests against acceptance criteria     | Tests only     |
 
 Run it with `/build` (uses `SPEC.md`) or `/build path/to/spec.md`.
 
@@ -23,6 +24,11 @@ Run it with `/build` (uses `SPEC.md`) or `/build path/to/spec.md`.
   never write build output inside it.
 - One task at a time, in the order given in `docs/DESIGN.md`.
 - Never mark a task done until it is reviewed (APPROVE) and tested (PASS).
+- **UI/UX review.** `ux-reviewer` proposes candidate tasks in `docs/UX_REVIEW.md` for the designer
+  (or the orchestrator) to merge into `docs/DESIGN.md`'s own task list - it never edits
+  `docs/DESIGN.md` itself. Any task whose diff touches `src/ui/**` additionally needs
+  `ux-reviewer`'s `VERDICT: APPROVE` before it's marked done, alongside (not instead of) the
+  code reviewer's own review.
 
 ## Project conventions
 - Language: **Rust** (stable toolchain, edition 2021 unless the design says otherwise).
