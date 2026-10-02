@@ -2378,7 +2378,7 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
       - with both panels in `<tmp>` itself (short enough to fit), the header shows the full path with no `…`.
   - Manual check: the finding's reproduction (two sibling folders under `AppData\Local\Temp`) at the default and maximized window size. Resize the window and check that the header and the prompt elide again as the width changes, and that the field stays visibly separate from the prompt.
   - Deps: T3, T8, T38, T43.
-- [ ] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished` error-summary line, which truncates the same way) to elide long destination paths from the front so the file name stays visible, instead of truncating from the end. (UX review finding 2.)
+- [x] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished` error-summary line, which truncates the same way) to elide long destination paths from the front so the file name stays visible, instead of truncating from the end. (UX review finding 2.)
   - `format.rs` gets `conflict_message` per 5.5. The strip uses it, measured against the width left after the five buttons and `Queue: N`. The Queue window keeps the full text, wrapped (F16.2).
   - Summary line: per F15.2 it reads `Copy finished with N error(s)` (or `Moving`/`Deleting` equivalents) and has no path in it. If the implementation puts a path there, elide that path the same way. Either way, the summary text, `Details`, `Dismiss` and `Queue: N` must all be fully visible (Q55).
   - Tests:
