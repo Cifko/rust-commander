@@ -155,6 +155,24 @@ pub fn cd_prompt(path: &str, fits: impl Fn(&str) -> bool) -> String {
     prompt
 }
 
+/// F3.8/F15.2's conflict prompt (DESIGN.md 5.5 "Front elision of paths",
+/// T45/UX review finding 2): `"` + [`elide_path_front`] of `dest` + `"
+/// already exists`, with `fits` checked against the *whole* message (the
+/// quotes and the trailing `" already exists"` included, exactly as
+/// [`cd_prompt`] checks `fits` with its own trailing `>` included) so a long
+/// destination path only ever eats into the quoted path itself - the quotes
+/// and `" already exists"` always survive. Before this helper the strip
+/// truncated the whole message from the *end* with `egui`'s own truncation,
+/// so a long destination path could leave only the common leading folders on
+/// screen with the actual file name being asked about cut off, risking a
+/// wrong Overwrite/Skip click (the finding this fixes).
+pub fn conflict_message(dest: &str, fits: impl Fn(&str) -> bool) -> String {
+    let elided = elide_path_front(dest, |candidate| {
+        fits(&format!("\"{candidate}\" already exists"))
+    });
+    format!("\"{elided}\" already exists")
+}
+
 /// Formats a panel's status line (F1.14):
 /// `{marked_k} k / {total_k} k in {marked_files} / {total_files} file(s), {marked_dirs} / {total_dirs} dir(s)`,
 /// where `k = bytes / 1024` rounded down. The `, .. dir(s)` part is left out
@@ -352,6 +370,41 @@ mod tests {
             assert!(
                 prompt.ends_with('>'),
                 "cd_prompt(.., fits_n({n})) = {prompt:?} does not end with '>'"
+            );
+        }
+    }
+
+    // T45's exact worked example for `conflict_message` (F15.2).
+    const CONFLICT_DEST: &str =
+        r"C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\dst\file2.txt";
+
+    #[test]
+    fn conflict_message_examples() {
+        assert_eq!(
+            conflict_message(CONFLICT_DEST, fits_n(40)),
+            "\"…\\testdir\\dst\\file2.txt\" already exists"
+        );
+        assert_eq!(
+            conflict_message(CONFLICT_DEST, fits_n(200)),
+            format!("\"{CONFLICT_DEST}\" already exists")
+        );
+    }
+
+    // T45: whatever the width, the quotes and the trailing " already
+    // exists" always survive - only the path between the quotes ever
+    // shrinks.
+    #[test]
+    fn conflict_message_always_keeps_its_quotes_and_trailing_text() {
+        for n in 0..=100 {
+            let message = conflict_message(CONFLICT_DEST, fits_n(n));
+            assert!(
+                message.starts_with('"'),
+                "conflict_message(.., fits_n({n})) = {message:?} does not start with '\"'"
+            );
+            assert!(
+                message.ends_with("\" already exists"),
+                "conflict_message(.., fits_n({n})) = {message:?} does not end with \
+                 '\" already exists'"
             );
         }
     }

@@ -24,9 +24,16 @@
 //! via `egui::Layout::right_to_left` (the same "add the trailing controls
 //! first so a variable-length label added last only gets whatever width is
 //! actually left" idiom `panel_view.rs::path_header`'s own `.truncate()` doc
-//! comment explains) - so a long file or destination name is cut off with an
-//! ellipsis (F15.2's last line) instead of wrapping onto a second line or
-//! pushing the buttons/queue count out of view.
+//! comment explains). The running job's current file name is the one label
+//! here that still truncates from the *end* with plain `.truncate()`
+//! (F15.2's progress line - there is no file name to keep visible, so end
+//! truncation is fine). The conflict message (F3.8/F15.2, T45) instead
+//! front-elides the destination path via [`conflict_message`] before it is
+//! painted, so the file name being asked about stays visible instead of
+//! risking a wrong Overwrite/Skip click (see that function's doc comment and
+//! DESIGN.md 5.5 "Front elision of paths"). Either way the row stays one
+//! line, instead of wrapping onto a second line or pushing the
+//! buttons/queue count out of view.
 //!
 //! As much of the rendering logic as makes sense without a live `egui::Ui`
 //! is kept in small, plain functions ([`operation_verb`], [`operation_noun`],
@@ -39,9 +46,11 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::app::{FinishedSummary, OpsStripState};
+use crate::format::conflict_message;
 use crate::jobs::{ConflictChoice, JobId};
 use crate::ops::OpKind;
 use crate::ui::palette::Palette;
+use crate::ui::panel_view::measure_text;
 
 /// What the user did with the strip this frame, or `None` if nothing
 /// happened yet. `ui/mod.rs` applies this the same way it applies
@@ -105,8 +114,13 @@ pub fn show(
         // always, `Queue: N` - is laid out right-to-left: each fixed-size
         // control (added first) reserves its own width from the row's right
         // edge, so the one variable-length label in each branch (added
-        // last) is left with exactly whatever width remains, and truncates
-        // into it with an ellipsis instead of overflowing the row.
+        // last) is left with exactly whatever width remains. The running
+        // job's file name (below) truncates into that space from the end
+        // with plain `.truncate()`; the conflict message (below) is instead
+        // pre-fit to it via `conflict_message` before being painted with
+        // `.extend()`, which is why that branch measures
+        // `ui.available_width()` by hand rather than just calling
+        // `.truncate()`.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(queue_button_text(ops.queued.len())).clicked() {
                 action = Some(OpsStripAction::OpenQueue);
@@ -140,10 +154,37 @@ pub fn show(
                         ConflictChoice::Overwrite,
                     ));
                 }
-                ui.add(
-                    egui::Label::new(format!("\"{}\" already exists", conflict.dest.display()))
-                        .truncate(),
-                );
+                // T45/F15.2 (UX review finding 2): front-elide the
+                // destination path (`conflict_message`, 5.5 "Front elision
+                // of paths") so the file name being asked about stays
+                // visible, instead of egui's own `.truncate()` cutting the
+                // whole message from the *end* - which, for a long
+                // destination path, could leave only the common leading
+                // folders on screen with the actual file name invisible,
+                // risking a wrong Overwrite/Skip click. Measured against
+                // whatever width is left in this `right_to_left` layout
+                // after the five buttons and `Queue: N` above have already
+                // claimed theirs, the same "measure with the real font,
+                // pre-elide, then paint with `.extend()`" approach
+                // `panel_view.rs::path_header`/`command_line.rs::show` use
+                // (a `…` added by egui on top via `.truncate()` would undo
+                // the front elision just performed).
+                let dest = conflict.dest.display().to_string();
+                let full_message = format!("\"{dest}\" already exists");
+                let available = ui.available_width();
+                let font_id = egui::TextStyle::Body.resolve(ui.style());
+                let message = conflict_message(&dest, |candidate| {
+                    measure_text(ui, candidate, font_id.clone()) <= available
+                });
+                let was_elided = message != full_message;
+                let response = ui.add(egui::Label::new(message).extend());
+                // Same fix as the header/prompt: `.extend()` never gets
+                // egui's own hover tooltip for elided text, so show the
+                // full, un-elided message ourselves whenever
+                // `conflict_message` actually shortened it.
+                if was_elided {
+                    response.on_hover_text(full_message);
+                }
             } else if let Some(running) = &ops.running {
                 if ui.button("Cancel").clicked() {
                     action = Some(OpsStripAction::Cancel(running.id));
@@ -681,19 +722,23 @@ mod tests {
     }
 
     /// Same guarantee as above, but for a long conflict `dest` path (F3.8's
-    /// "\"{dest}\" already exists" label) instead of a running job's file
-    /// name. As with the running-job test above, the height check alone
-    /// can't tell a genuinely truncated label apart from one that simply ran
-    /// off screen unbounded (a mutation test removing `.truncate()` left it
-    /// passing), so this also checks the painted galley was really elided
-    /// and that its rect doesn't overlap the first button that follows it.
+    /// `"<dest>" already exists` label) instead of a running job's file
+    /// name. T45/F15.2 (UX review finding 2) changed this label from
+    /// truncating the *end* (egui's own `.truncate()`) to front-eliding via
+    /// `conflict_message`, so unlike the running-job-name test above the
+    /// painted galley is never `elided` by egui here - the text is already
+    /// shortened to fit *before* `.extend()` ever sees it. What proves the
+    /// fix actually fired is that the painted message starts with `…` (the
+    /// long leading folder was dropped) while still ending in the file
+    /// name `b.txt` - the opposite of the old end-truncation, which would
+    /// have kept the long leading folder and cut the file name off.
     #[test]
     fn strip_height_is_the_same_with_a_very_long_conflict_path() {
         let palette = Palette::from(&crate::theme::LIGHT);
         let now = Instant::now();
 
         let long_component = "a".repeat(450);
-        let long_path = PathBuf::from(format!(r"C:\{long_component}\\b.txt"));
+        let long_path = PathBuf::from(format!(r"C:\{long_component}\b.txt"));
         let long_conflict = OpsStripState {
             conflict: Some(PendingConflict {
                 id: fresh_job_id(),
@@ -705,7 +750,7 @@ mod tests {
         assert_eq!(
             strip_height(&OpsStripState::default(), now, &palette),
             strip_height(&long_conflict, now, &palette),
-            "a very long conflict destination path must still truncate onto one row (F15.1/F15.2)"
+            "a very long conflict destination path must still fit onto one row (F15.1/F15.2)"
         );
 
         let ctx = egui::Context::default();
@@ -714,26 +759,24 @@ mod tests {
         });
         output.textures_delta.clear();
 
-        let (path_rect, elided) = text_shape_containing(&output.shapes, &long_component)
-            .expect("the long conflict path should be painted");
+        let (path_rect, _) = text_shape_containing(&output.shapes, "b.txt\" already exists")
+            .expect("the conflict message, ending in the file name, should be painted");
+        let texts = collect_texts(&output.shapes);
         assert!(
-            elided,
-            "the long conflict destination path must actually be elided (truncated with \
-             '…'); a missing `.truncate()` wouldn't grow the row's height in a non-wrapping \
-             layout, so `galley.elided` is what actually catches a dropped `.truncate()`"
+            !texts.iter().any(|t| t.contains(&long_component)),
+            "the long leading folder must be elided away, not the file name, got {texts:?}"
         );
         let overwrite_rect =
             text_rect(&output.shapes, "Overwrite").expect("Overwrite button should be painted");
         assert!(
             path_rect.max.x <= overwrite_rect.min.x,
-            "the truncated conflict path (rect {path_rect:?}) must not overlap the first \
-             button that follows it in reading order (rect {overwrite_rect:?})"
+            "the conflict message (rect {path_rect:?}) must not overlap the first button \
+             that follows it in reading order (rect {overwrite_rect:?})"
         );
         assert!(
             path_rect.min.x >= 0.0,
-            "the truncated path (rect {path_rect:?}) must not be pushed off the left edge \
-             either - a missing .truncate() grows a right-aligned label leftwards past x=0, \
-             which the max.x-vs-Overwrite check above alone wouldn't catch"
+            "the conflict message (rect {path_rect:?}) must not be pushed off the left \
+             edge either"
         );
         let queue_rect = text_rect(&output.shapes, "Queue: 0").expect("Queue: 0 should be painted");
         assert!(
@@ -741,6 +784,374 @@ mod tests {
             "the fixed Queue: 0 control must stay within the window (rect {queue_rect:?}), \
              not get pushed off-screen by the long conflict path"
         );
+    }
+
+    fn windowed_input_width(width: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// T45's headless-render Tests bullet: a pending conflict for a long,
+    /// realistic destination path shows the file name being asked about
+    /// (not just the common leading folders), and the five buttons plus
+    /// `Queue: 0` still lie fully inside an ~800px-wide strip.
+    ///
+    /// Reviewer finding (post-T45 round): checking `message.contains(..)`
+    /// alone is vacuous - `collect_texts`/`Shape::Text::galley.job.text` is
+    /// the *full* string a label was given, even when egui visually clips it
+    /// on screen with `.truncate()`, so that check alone would still pass
+    /// against the old, unfixed end-truncating code. What actually proves
+    /// `conflict_message` fired is: the message painted here is the *already
+    /// pre-fit* string (it starts with `…`, the front-elision marker,
+    /// because `conflict_message`'s own result - not the full message - is
+    /// what gets handed to the `Label`), and that string's own painted
+    /// galley is not itself further `elided` by egui (it already fits, so
+    /// `.extend()` never needs to cut it again) - both of which the old
+    /// `.truncate()`-based code would fail (its painted text is the full,
+    /// un-elided message, and egui's own truncation sets `elided = true`).
+    #[test]
+    fn conflict_message_shows_file_name_and_fits_an_800px_strip() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let dest = PathBuf::from(
+            r"C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\dst\file2.txt",
+        );
+        let ops = OpsStripState {
+            conflict: Some(PendingConflict {
+                id: fresh_job_id(),
+                dest,
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input_width(800.0), |ui| {
+            let _ = show(ui, &ops, now, &palette);
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        let message = texts
+            .iter()
+            .find(|t| t.ends_with("already exists"))
+            .unwrap_or_else(|| panic!("no conflict message among {texts:?}"));
+        let quoted_ellipsis = format!("\"{}", crate::format::ELLIPSIS);
+        assert!(
+            message.starts_with(&quoted_ellipsis),
+            "the painted message must itself be the front-elided string (starting with \
+             '\"…'), not the full message truncated by egui, got {message:?}"
+        );
+        assert!(
+            message.contains("file2.txt"),
+            "the conflict message must show the file name, got {message:?}"
+        );
+
+        let (message_rect, elided) =
+            text_shape_containing(&output.shapes, "file2.txt\" already exists").unwrap_or_else(
+                || panic!("no text shape containing the file name among {texts:?}"),
+            );
+        assert!(
+            !elided,
+            "the conflict message was already pre-fit by conflict_message, so egui itself \
+             must not additionally elide it (galley.elided should be false); a `true` here \
+             means the painted text is still the full message being cut by egui's own \
+             truncation, i.e. the old, unfixed code"
+        );
+
+        let overwrite_rect =
+            text_rect(&output.shapes, "Overwrite").expect("Overwrite button should be painted");
+        assert!(
+            message_rect.min.x >= 0.0 && message_rect.max.x <= overwrite_rect.min.x,
+            "the conflict message (rect {message_rect:?}) must stay within the strip and \
+             end before the Overwrite button that follows it (rect {overwrite_rect:?})"
+        );
+
+        for label in [
+            "Overwrite",
+            "Skip",
+            "Overwrite all",
+            "Skip all",
+            "Cancel job",
+            "Queue: 0",
+        ] {
+            let rect = text_rect(&output.shapes, label)
+                .unwrap_or_else(|| panic!("{label} should be painted"));
+            assert!(
+                rect.min.x >= 0.0 && rect.max.x <= 800.0,
+                "{label} (rect {rect:?}) must lie fully inside the 800px-wide strip"
+            );
+        }
+    }
+
+    /// T45: two conflicts in a row, for destinations that differ only in
+    /// their file name, render different conflict messages - proving the
+    /// front-elided text actually reflects which file is being asked
+    /// about, rather than always showing the same elided common prefix.
+    /// Both conflicts are rendered one after another in the *same*
+    /// `egui::Context`, so this genuinely exercises "two conflicts in a row"
+    /// within one session rather than two independent single-conflict
+    /// checks.
+    ///
+    /// Reviewer finding: `assert_ne!(first, second)` alone is vacuous here
+    /// too - the two destinations differ by file name regardless of
+    /// elision, so the old, unfixed `.truncate()`-based code (whose painted
+    /// text is always the full, un-elided message) would also produce two
+    /// different strings and pass. What the old code would fail is the
+    /// `starts_with('…')` and `!elided` checks below, exactly as in
+    /// `conflict_message_shows_file_name_and_fits_an_800px_strip` above.
+    #[test]
+    fn two_conflicts_in_a_row_render_different_messages() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let base = r"C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\dst";
+        let ctx = egui::Context::default();
+
+        let render_conflict = |file_name: &str| {
+            let ops = OpsStripState {
+                conflict: Some(PendingConflict {
+                    id: fresh_job_id(),
+                    dest: PathBuf::from(format!(r"{base}\{file_name}")),
+                }),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(windowed_input_width(800.0), |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        let shapes1 = render_conflict("file1.txt");
+        let message1 = collect_texts(&shapes1)
+            .into_iter()
+            .find(|t| t.ends_with("already exists"))
+            .unwrap_or_else(|| panic!("no conflict message painted for file1.txt"));
+        let (_, elided1) = text_shape_containing(&shapes1, "file1.txt\" already exists")
+            .expect("a text shape for file1.txt's message should be painted");
+
+        let shapes2 = render_conflict("file2.txt");
+        let message2 = collect_texts(&shapes2)
+            .into_iter()
+            .find(|t| t.ends_with("already exists"))
+            .unwrap_or_else(|| panic!("no conflict message painted for file2.txt"));
+        let (_, elided2) = text_shape_containing(&shapes2, "file2.txt\" already exists")
+            .expect("a text shape for file2.txt's message should be painted");
+
+        let quoted_ellipsis = format!("\"{}", crate::format::ELLIPSIS);
+        assert_ne!(message1, message2);
+        assert!(message1.starts_with(&quoted_ellipsis), "{message1:?}");
+        assert!(message2.starts_with(&quoted_ellipsis), "{message2:?}");
+        assert!(message1.contains("file1.txt"));
+        assert!(message2.contains("file2.txt"));
+        assert!(
+            !elided1,
+            "file1.txt's message must already be pre-fit, not further elided by egui"
+        );
+        assert!(
+            !elided2,
+            "file2.txt's message must already be pre-fit, not further elided by egui"
+        );
+    }
+
+    /// T45/F15.2 (reviewer finding: no coverage at all for the hover-tooltip
+    /// behaviour added alongside `conflict_message`): ports T44's
+    /// `command_line.rs::show_paints_a_full_prompt_tooltip_only_when_hovered_and_front_elided`
+    /// test for the conflict message. Before this, hovering an elided
+    /// message (its `.extend()` label never gets egui's own
+    /// `show_tooltip_when_elided` for free, since the text was never elided
+    /// by egui itself) showed nothing; `show` now calls
+    /// `.on_hover_text(full_message)` itself whenever `conflict_message`
+    /// actually shortened the path.
+    ///
+    /// Drives a *real* hover: pass 1 moves the pointer onto the elided
+    /// message's own painted rect (found in pass 0, with no pointer at all,
+    /// which also proves the full message isn't painted before any hover),
+    /// establishing both the hover and egui's "last pointer movement"
+    /// timestamp. Passes 2 and 3 advance `RawInput::time` well past
+    /// `Style::interaction.tooltip_delay` (default 0.5s) with no new pointer
+    /// event (which carries the previous pass's pointer position forward).
+    /// Two such passes are needed, not one: the first pass where
+    /// `should_show_tooltip` turns true only opens the tooltip's `Area` and
+    /// reserves it a position/size without yet painting its content (the
+    /// same "one pass to settle" egui gives any newly-opened popup/area);
+    /// only the following pass actually paints the tooltip's text - see
+    /// `command_line.rs`'s equivalent test for the fuller explanation.
+    #[test]
+    fn conflict_message_shows_tooltip_with_full_text_when_elided() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let dest = PathBuf::from(
+            r"C:\Users\cifko\AppData\Local\Temp\claude\scratchpad\testdir\dst\file2.txt",
+        );
+        let full_message = format!("\"{}\" already exists", dest.display());
+        let ops = OpsStripState {
+            conflict: Some(PendingConflict {
+                id: fresh_job_id(),
+                dest,
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let render = |input: egui::RawInput| {
+            let mut input = input;
+            input.screen_rect = windowed_input_width(800.0).screen_rect;
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Pass 0 (no pointer): find the elided message's own painted rect,
+        // and confirm the full message isn't shown before any hover.
+        let output0 = render(egui::RawInput::default());
+        let texts0 = collect_texts(&output0.shapes);
+        let elided_message = texts0
+            .iter()
+            .find(|t| t.ends_with("already exists"))
+            .unwrap_or_else(|| panic!("no conflict message among {texts0:?}"));
+        let rect = text_rect(&output0.shapes, elided_message).expect("conflict message painted");
+        assert!(
+            !texts0.contains(&full_message),
+            "the full message must not be painted before any hover, got {texts0:?}"
+        );
+
+        // Pass 1: move the pointer onto the message.
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render(hover_input);
+
+        // Passes 2 and 3: let enough time pass (no new `PointerMoved`, so
+        // the pointer stays where pass 1 left it) - pass 2 opens the
+        // tooltip's `Area`, pass 3 actually paints its text.
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render(later_input());
+        let output3 = render(later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        assert!(
+            texts3.contains(&full_message),
+            "expected a hover tooltip showing the full, un-elided conflict message among \
+             the painted texts once the pointer rests on the elided message, got {texts3:?}"
+        );
+    }
+
+    /// Same hover/time sequence as above, but with a short/unelided conflict
+    /// message: `show` never calls `.on_hover_text` at all when
+    /// `conflict_message` didn't shorten anything, so hovering it must not
+    /// add a redundant tooltip - the full message should be painted exactly
+    /// once (the label itself).
+    #[test]
+    fn conflict_message_has_no_tooltip_when_hovered_and_already_fits() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let dest = PathBuf::from(r"C:\a\b.txt");
+        let full_message = format!("\"{}\" already exists", dest.display());
+        let ops = OpsStripState {
+            conflict: Some(PendingConflict {
+                id: fresh_job_id(),
+                dest,
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let render = |input: egui::RawInput| {
+            let mut input = input;
+            input.screen_rect = windowed_input().screen_rect;
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        let output0 = render(egui::RawInput::default());
+        let rect = text_rect(&output0.shapes, &full_message).expect("message painted in full");
+
+        let mut hover_input = egui::RawInput {
+            time: Some(0.0),
+            ..Default::default()
+        };
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        let _ = render(hover_input);
+
+        let later_input = || egui::RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = render(later_input());
+        let output3 = render(later_input());
+        let texts3 = collect_texts(&output3.shapes);
+        let occurrences = texts3.iter().filter(|t| **t == full_message).count();
+        assert_eq!(
+            occurrences, 1,
+            "a short, unelided conflict message must be painted exactly once with no \
+             redundant tooltip even once hovered, got {texts3:?}"
+        );
+    }
+
+    /// T45/Q55: at the same strip width, an errored finished summary still
+    /// shows its text, `Details`, `Dismiss` and `Queue: N` fully inside the
+    /// strip. Q55's resolution: the summary line has no path in it, so
+    /// T45's job here is only to make sure none of these get pushed out of
+    /// view, not to elide anything in this branch.
+    #[test]
+    fn errored_finished_summary_fits_an_800px_strip() {
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let outcome = JobOutcome {
+            cancelled: false,
+            errors: vec![
+                (PathBuf::from("a.txt"), "boom".to_string()),
+                (PathBuf::from("b.txt"), "denied".to_string()),
+                (PathBuf::from("c.txt"), "busy".to_string()),
+            ],
+            completed: Vec::new(),
+        };
+        let ops = OpsStripState {
+            finished: Some(FinishedSummary {
+                kind: OpKind::Copy,
+                outcome,
+                finished_at: now,
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input_width(800.0), |ui| {
+            let _ = show(ui, &ops, now, &palette);
+        });
+        output.textures_delta.clear();
+
+        for label in [
+            "Copy finished with 3 error(s)",
+            "Details",
+            "Dismiss",
+            "Queue: 0",
+        ] {
+            let rect = text_rect(&output.shapes, label)
+                .unwrap_or_else(|| panic!("{label} should be painted"));
+            assert!(
+                rect.min.x >= 0.0 && rect.max.x <= 800.0,
+                "{label} (rect {rect:?}) must lie fully inside the 800px-wide strip"
+            );
+        }
     }
 
     /// F15.3: with one job running and nothing else waiting, `Queue: 0` is
