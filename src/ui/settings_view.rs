@@ -1,11 +1,27 @@
 //! Renders the Settings window (F6.2, F10): in order, a row of three tabs
 //! (`General`, `Panels`, `Theme`, F14.1), the selected tab's content, an
-//! error line (hidden when empty) and OK/Cancel. Only the selected tab's
-//! content sits inside the `egui::ScrollArea`, so OK/Cancel stay reachable
-//! even once the theme editor makes the window taller than fits (F6.2:
-//! "When the dialog is taller than the window, its content scrolls and the
-//! OK/Cancel buttons stay visible"); the tab row, the error line and
-//! OK/Cancel are drawn outside it and so are identical on every tab (F14.1).
+//! error line (hidden when empty) and OK/Cancel. T46 (F14.1, UX review
+//! finding 3) pins the error line and OK/Cancel at the bottom of the window
+//! so the selected tab's own `egui::ScrollArea` fills exactly whatever
+//! height is left rather than a smaller fixed/clipped height - only the
+//! selected tab's content sits inside that `ScrollArea`, so OK/Cancel stay
+//! reachable (and never move) even once the theme editor makes the tab's
+//! content taller than fits (F6.2: "When the dialog is taller than the
+//! window, its content scrolls and the OK/Cancel buttons stay visible");
+//! the tab row, the error line and OK/Cancel are drawn outside it and so are
+//! identical on every tab (F14.1).
+//!
+//! A post-T46 review round found two bugs in that pinning, fixed together in
+//! [`show_content`] (see its own doc comment for the structural fix): an
+//! `egui::Panel::bottom` built *before* the tab content, as T46 originally
+//! had it, creates OK/Cancel's widgets before the content's, so keyboard Tab
+//! (which egui moves in *widget creation order*) reached OK/Cancel before
+//! ever reaching the tab's own controls (MAJOR #1, a WCAG 2.4.3 regression);
+//! and `egui::Panel` itself sizes its rect from *last* frame's stored
+//! height, not this frame's, so the one frame `draft.error` appears or
+//! disappears painted the bar at a stale position (MAJOR #2). Neither
+//! `egui::Panel` nor "bottom bar created first" survived the fix - see
+//! [`show_content`].
 //!
 //! T36 (F14) split what was one, always-visible column of sections into
 //! three tabs: `General` gets the `On close` group (F17.6, T37) above the
@@ -217,13 +233,10 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
     });
 }
 
-/// The Settings window's content (F6.2/F14.1), unchanged in overall shape
-/// since before T35 other than losing the outer `egui::Window`/`ctx` that
-/// [`show_window`] now supplies (its own OS-provided title bar and
-/// viewport, rather than a nested `egui::Window` of this function's own):
-/// the F14.1 tab row, the selected tab's content (F14.2), the error line
-/// (hidden when empty) and OK/Cancel, returned as a `DialogOutcome` for the
-/// caller to apply rather than applied here. `settings_location` mirrors
+/// The Settings window's content (F6.2/F14.1): the F14.1 tab row, the
+/// selected tab's content (F14.2), the error line (hidden when empty) and
+/// OK/Cancel. Thin wrapper over [`show_content_with_ids`], discarding the
+/// `egui::Id`s that only `layout_tests` needs. `settings_location` mirrors
 /// `AppState::settings_location` (F6.9's disabled state, and F6.12's live
 /// `File:` line, both need `loc.app_dir`).
 fn show_content(
@@ -233,51 +246,175 @@ fn show_content(
     settings_location: Option<&SettingsLocation>,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
-    let mut outcome = None;
+    show_content_with_ids(ui, draft, os_theme, settings_location, palette).0
+}
+
+/// Same as [`show_content`], but also returns OK's `egui::Id` and, only
+/// while `draft.tab` is `General`, that tab's own `On close` checkbox's
+/// `egui::Id` (`General`'s first focusable control, and - with no settings
+/// location set - its only one) - captured
+/// from their own `Response`s, the same `_with_ids` convention
+/// `ui/dialogs.rs`'s `confirm_modal_with_yes_id`/`show_confirm_exit_with_ids`
+/// already use (and, like those, a plain tuple rather than a named struct,
+/// so a plain `cargo build` without `layout_tests` compiled in doesn't warn
+/// about "fields never read"). `layout_tests` below uses both to assert a
+/// real `egui::Key::Tab` press moves focus the right way (T46 fixup, MAJOR
+/// #1), rather than merely "something is focused".
+///
+/// T46 (F14.1, UX review finding 3) pins the error line and OK/Cancel at the
+/// bottom of the window so the selected tab's own `egui::ScrollArea` fills
+/// whatever height is actually left, rather than a smaller fixed/clipped
+/// height. A later review round found that doing this with an
+/// `egui::Panel::bottom` built *before* the tab content - T46's original
+/// approach - fixes that, but breaks two other things at once:
+///
+/// - **MAJOR #1 (keyboard Tab order):** egui moves Tab focus in *widget
+///   creation order* (`egui::Memory`'s `interested_in_focus`, called once
+///   per focusable widget as it's built). Building the bottom bar's
+///   widgets (OK/Cancel) before the tab content's means Tab reaches
+///   OK/Cancel before ever reaching the tab's own controls - on-screen,
+///   `Panels` went `Theme` tab -> OK -> Cancel -> "Drop-down list"; a WCAG
+///   2.4.3 regression (focus order no longer matches the on-screen
+///   top-to-bottom order), since before T46, OK/Cancel were built last.
+/// - **MAJOR #2 (one-frame flicker):** `egui::Panel` positions itself from
+///   *last* frame's stored content height, not this frame's - so the one
+///   frame `draft.error` appears or disappears (e.g. the very frame OK is
+///   released and fails validation, F14.4), the bar is laid out for the
+///   *previous* height, painting OK/Cancel at the wrong position (or not at
+///   all) for that one visible frame.
+///
+/// Fixing #1 needs the tab content's widgets built *before* the bottom
+/// bar's, which rules out leaning on `egui::Panel::bottom`'s own "reserve
+/// space after measuring" trick the way T46 did - the content needs to know
+/// the bar's height *before* it's built, to size its own `ScrollArea`
+/// correctly, and the real bar is only built afterwards. Reusing a height
+/// *remembered* from a previous frame (and `ctx.request_discard`-ing on a
+/// mismatch, `ThemeSync`'s own technique, `palette.rs`) was the first
+/// approach tried here, but it reintroduces a version of MAJOR #2 on the
+/// very first frame the window is ever opened in a given `egui::Context`
+/// (nothing remembered yet, so the first-ever frame always mismatches and
+/// discards) - a real extra pass `theme_frame_tests::settings_dialog_
+/// combo_change_and_ok_in_the_same_frame_is_atomic`'s sanity check (opening
+/// Settings takes exactly one pass) caught. Instead, [`bar_contents`] (the
+/// error line and the button row - the bar's actual content) is built
+/// *twice* within this one pass: first into an invisible, non-interactive
+/// `sizing_pass` child `Ui` (`UiBuilder::sizing_pass().invisible()`) purely
+/// to measure *this exact frame's* real height - disabled widgets never
+/// register interest in keyboard focus (`egui::Context::create_widget`'s
+/// own `w.enabled && w.sense.is_focusable()` check), so this measurement
+/// pass cannot affect Tab order either - and then for real, visibly and
+/// interactively, into the rect that measurement reserves. Every frame is
+/// thus sized correctly from its own content, with no stale frame possible
+/// and no discard (or persisted `ctx.data`) needed at all.
+fn show_content_with_ids(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    os_theme: OsTheme,
+    settings_location: Option<&SettingsLocation>,
+    palette: &Palette,
+) -> (Option<DialogOutcome>, egui::Id, Option<egui::Id>) {
     ui.set_min_width(360.0);
 
     show_tab_row(ui, draft);
     ui.add_space(4.0);
 
-    // F14.1: only the selected tab's content scrolls; the tab row above and
-    // the error line/OK/Cancel below are outside the `ScrollArea` and so
-    // look the same regardless of which tab is selected.
-    egui::ScrollArea::vertical()
-        .max_height(400.0)
-        .show(ui, |ui| match draft.tab {
-            SettingsTab::General => {
-                show_close_confirmation_section(ui, draft);
-                ui.add_space(8.0);
-                show_settings_file_section(ui, draft, settings_location, palette)
-            }
-            SettingsTab::Panels => {
-                show_drive_selector_section(ui, draft);
-                ui.add_space(8.0);
-                show_quick_search_section(ui, draft)
-            }
-            SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
-        });
+    let available = ui.available_rect_before_wrap();
 
-    // F6.2: "an error line (hidden when empty)". Drawn outside the scroll
-    // area (like the OK/Cancel buttons below) so a long error message is
-    // never scrolled out of view along with the tab's own content, and is
-    // the same on every tab (F14.1) - e.g. it stays visible on `Panels`
-    // even though nothing on that tab itself can produce an error.
+    // This exact frame's real bar height - see this function's own doc
+    // comment for why a fresh measurement, rather than a remembered one,
+    // avoids MAJOR #2 without needing a `ctx.request_discard`.
+    let bar_height = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(available)
+                .sizing_pass()
+                .invisible(),
+            |ui| bar_contents(ui, draft, palette),
+        )
+        .response
+        .rect
+        .height();
+
+    let content_rect = egui::Rect::from_min_max(
+        available.min,
+        egui::pos2(available.max.x, available.max.y - bar_height),
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(available.min.x, content_rect.max.y),
+        available.max,
+    );
+
+    let mut general_checkbox_id = None;
+
+    // F14.1: only the selected tab's content scrolls, in whatever height is
+    // actually left between the tab row above and the bottom bar below -
+    // `auto_shrink([false, false])` keeps the `ScrollArea` filling all of
+    // it rather than shrinking to its content's own (possibly smaller)
+    // height, so a short tab (e.g. `Panels`) doesn't pull OK/Cancel up
+    // after it. Built into `content_rect` (reserved above `bar_rect`) via a
+    // child `Ui` of its own - and so, built, and Tab-focusable, before the
+    // bottom bar below (MAJOR #1).
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match draft.tab {
+                SettingsTab::General => {
+                    general_checkbox_id = Some(show_close_confirmation_section(ui, draft).id);
+                    ui.add_space(8.0);
+                    show_settings_file_section(ui, draft, settings_location, palette)
+                }
+                SettingsTab::Panels => {
+                    show_drive_selector_section(ui, draft);
+                    ui.add_space(8.0);
+                    show_quick_search_section(ui, draft)
+                }
+                SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
+            });
+    });
+
+    // The bottom bar, for real this time: built into `bar_rect`, reserved
+    // above from this very frame's own measurement - its widgets
+    // (OK/Cancel) are built last, so Tab reaches them only after
+    // everything above (MAJOR #1).
+    let (ok_response, cancel_response) = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+            bar_contents(ui, draft, palette)
+        })
+        .inner;
+    let outcome = if ok_response.clicked() {
+        Some(DialogOutcome::Confirm)
+    } else if cancel_response.clicked() {
+        Some(DialogOutcome::Cancel)
+    } else {
+        None
+    };
+
+    (outcome, ok_response.id, general_checkbox_id)
+}
+
+/// The bottom bar's actual content (F6.2's error line, hidden when empty,
+/// and the OK/Cancel button row) - [`show_content_with_ids`] builds this
+/// twice each frame, first invisibly to measure this frame's real height,
+/// then for real into the rect that measurement reserves (see that
+/// function's own doc comment). Returns OK's and Cancel's own `Response`s
+/// so the real build can check which (if either) was clicked and report
+/// OK's `egui::Id`; the measurement build just discards both.
+fn bar_contents(
+    ui: &mut egui::Ui,
+    draft: &SettingsDraft,
+    palette: &Palette,
+) -> (egui::Response, egui::Response) {
+    // F6.2: "an error line (hidden when empty)" - the same on every tab
+    // (F14.1), e.g. it stays visible on `Panels` even though nothing on
+    // that tab itself can produce an error.
     if let Some(message) = &draft.error {
         ui.add_space(4.0);
         ui.colored_label(palette.error_text, message);
     }
 
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if ui.button("OK").clicked() {
-            outcome = Some(DialogOutcome::Confirm);
-        }
-        if ui.button("Cancel").clicked() {
-            outcome = Some(DialogOutcome::Cancel);
-        }
-    });
-    outcome
+    ui.horizontal(|ui| (ui.button("OK"), ui.button("Cancel")))
+        .inner
 }
 
 /// F14.1's tab row: `General`, `Panels`, `Theme`, with the selected one
@@ -466,13 +603,17 @@ fn show_theme_section(
 /// `Drive selector`/`Quick search` radios bind to their own draft fields
 /// (F6.3: no separate "apply" step). T41's close-confirmation dialog is the
 /// only thing that reads `AppState::settings.general.confirm_exit`
-/// afterwards; this function only ever writes the draft copy.
-fn show_close_confirmation_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+/// afterwards; this function only ever writes the draft copy. Returns the
+/// checkbox's own `Response` - `General`'s first focusable control (and,
+/// with no settings location set, its only one), which
+/// [`show_content_with_ids`] reports (as its third returned
+/// value, `Option<egui::Id>`) for the T46-fixup Tab-order test below.
+fn show_close_confirmation_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> egui::Response {
     ui.strong("On close");
     ui.checkbox(
         &mut draft.settings.general.confirm_exit,
         "Ask for confirmation before closing when no operation is running",
-    );
+    )
 }
 
 /// The `General` tab's content (F14.2): F6.12's `Settings file` section - a
@@ -1035,6 +1176,524 @@ mod theme_wiring_tests {
             MatchMode::Regex,
             "F14.3: clicking a tab must not touch draft.settings - the \
              edit made on Panels before the click must survive it"
+        );
+    }
+}
+
+/// T46 (F14.1, UX review finding 3): the error line and OK/Cancel are pinned
+/// at the bottom of the window, and the selected tab's own `ScrollArea`
+/// fills whatever height that leaves, instead of a smaller fixed/clipped
+/// height. Unlike `theme_wiring_tests` above (which
+/// drives [`show_content`] through a resizable, auto-growing `egui::Window`
+/// that can't prove anything about a *specific* window size), these tests
+/// drive it directly against a root `Ui` sized to the real F10.1 window
+/// sizes, the same `ctx.run_ui(input, |ui| show_content(ui, ...))` pattern
+/// `ui/queue_view.rs::realistic_windowed_input`/`ui/ops_strip.rs`'s own
+/// realistic-window-size tests use.
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::settings::Settings;
+    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, LIGHT};
+    use crate::ui::palette::Palette;
+
+    /// F10.1's default Settings window size (560x640).
+    fn default_sized_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(560.0, 640.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// F10.1's minimum Settings window size (420x360).
+    fn minimum_sized_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 360.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// A draft with one custom theme, selected, on the given tab.
+    fn custom_theme_draft(tab: SettingsTab) -> SettingsDraft {
+        let mut settings = Settings::default();
+        settings.theme.custom.push(CustomTheme {
+            name: "Mine".to_string(),
+            colors: ThemeColors::default(),
+        });
+        SettingsDraft {
+            settings,
+            selected: ThemeSel::Custom(0),
+            folder_text: String::new(),
+            error: None,
+            tab,
+        }
+    }
+
+    fn draft_with_tab(tab: SettingsTab) -> SettingsDraft {
+        SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::System,
+            folder_text: String::new(),
+            error: None,
+            tab,
+        }
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        draft: &mut SettingsDraft,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let palette = Palette::from(&LIGHT);
+        let mut output = ctx.run_ui(input, |ui| {
+            let _ = show_content(ui, draft, OsTheme::Unknown, None, &palette);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// The F9 role-table order [`theme_rows`] draws, matching `ThemeColors`'s
+    /// own field order (the same 14 labels `theme_rows`' macro invocations
+    /// use).
+    const ROLE_LABELS: [&str; 14] = [
+        "Background",
+        "Text",
+        "Muted text",
+        "Active header",
+        "List background",
+        "List stripe",
+        "Cursor background",
+        "Cursor text",
+        "Marked text",
+        "Accent",
+        "Widget background",
+        "Dialog background",
+        "Border",
+        "Error text",
+    ];
+
+    fn painted_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                egui::Rect::from_min_size(text_shape.pos, text_shape.galley.rect.size()),
+            ),
+            _ => None,
+        })
+    }
+
+    fn painted(shapes: &[egui::epaint::ClippedShape], text: &str) -> bool {
+        painted_rect(shapes, text).is_some()
+    }
+
+    /// Scroll-wheel events moving the content down by about `total_points`,
+    /// chunked into steps under `egui::ScrollArea`'s own 8-point
+    /// immediate-apply threshold - the same `scroll_down_events` helper
+    /// `ui/queue_view.rs`'s realistic-window-size scrolling test uses.
+    fn scroll_down_events(total_points: f32) -> Vec<egui::Event> {
+        const STEP: f32 = 7.9;
+        let count = (total_points / STEP).ceil() as usize;
+        (0..count)
+            .map(|_| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -STEP),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// 560x640 (F10.1's default), `Theme` tab, with a custom theme selected:
+    /// all 14 role rows are visible without scrolling, including the last
+    /// two (`Border` and `Error text`), and OK/Cancel's bottom edges sit
+    /// within 16px of the content's own bottom edge.
+    #[test]
+    fn theme_tab_at_default_size_shows_all_rows_and_pins_buttons_near_the_bottom() {
+        let ctx = egui::Context::default();
+        let mut draft = custom_theme_draft(SettingsTab::Theme);
+
+        // A warm-up frame, then the one actually inspected - the same
+        // two-pass pattern `theme_wiring_tests` above uses.
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        for label in ROLE_LABELS {
+            assert!(
+                painted(&output.shapes, label),
+                "role row {label:?} should be visible without scrolling at \
+                 560x640 with all 14 rows"
+            );
+        }
+
+        let ok_rect = painted_rect(&output.shapes, "OK").expect("OK should be painted");
+        let cancel_rect = painted_rect(&output.shapes, "Cancel").expect("Cancel should be painted");
+
+        assert!(
+            (640.0 - ok_rect.bottom()).abs() <= 16.0,
+            "OK's bottom edge ({}) should be within 16px of the content's \
+             bottom edge (640)",
+            ok_rect.bottom()
+        );
+        assert!(
+            (640.0 - cancel_rect.bottom()).abs() <= 16.0,
+            "Cancel's bottom edge ({}) should be within 16px of the \
+             content's bottom edge (640)",
+            cancel_rect.bottom()
+        );
+    }
+
+    /// F14.1 ("the same on every tab"): at 560x640, OK's rect is identical
+    /// on `General`, `Panels` and `Theme` - the bottom bar's height depends
+    /// only on its own content (the error line, when shown, and the button
+    /// row), never on the selected tab's.
+    #[test]
+    fn ok_rect_is_the_same_on_every_tab_at_default_size() {
+        let mut rects = Vec::new();
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Panels,
+            SettingsTab::Theme,
+        ] {
+            let ctx = egui::Context::default();
+            let mut draft = draft_with_tab(tab);
+            let _ = render(&ctx, &mut draft, default_sized_input());
+            let output = render(&ctx, &mut draft, default_sized_input());
+            rects.push(painted_rect(&output.shapes, "OK").expect("OK should be painted"));
+        }
+
+        for rect in &rects[1..] {
+            assert!(
+                (rect.min - rects[0].min).length() < 0.5
+                    && (rect.max - rects[0].max).length() < 0.5,
+                "OK's rect should be identical on every tab at 560x640: \
+                 {:?} vs {:?}",
+                rects[0],
+                rect
+            );
+        }
+    }
+
+    /// 420x360 (F10.1's minimum), `Theme` tab: the content overflows, so the
+    /// last role row (`Error text`) starts out scrolled out of view; after a
+    /// scroll event over the tab content, OK's and Cancel's rects are
+    /// unchanged and still visible, and the last role row is now visible.
+    #[test]
+    fn scrolling_at_minimum_size_reveals_the_last_role_row_without_moving_the_buttons() {
+        let ctx = egui::Context::default();
+        let mut draft = custom_theme_draft(SettingsTab::Theme);
+
+        let _ = render(&ctx, &mut draft, minimum_sized_input());
+        let before = render(&ctx, &mut draft, minimum_sized_input());
+
+        assert!(
+            !painted(&before.shapes, "Error text"),
+            "the content should overflow at 420x360, scrolling the last \
+             role row (Error text) out of view before any scrolling"
+        );
+        let ok_before = painted_rect(&before.shapes, "OK").expect("OK should be painted");
+        let cancel_before =
+            painted_rect(&before.shapes, "Cancel").expect("Cancel should be painted");
+
+        // A couple of frames of scroll-wheel input over the tab content,
+        // the way a real wheel backend delivers it.
+        let pointer_pos = egui::pos2(20.0, 150.0);
+        for _ in 0..2 {
+            let mut input = minimum_sized_input();
+            input.events.push(egui::Event::PointerMoved(pointer_pos));
+            input.events.extend(scroll_down_events(2000.0));
+            let _ = render(&ctx, &mut draft, input);
+        }
+        // One more settle frame with no new input, to observe the offset
+        // accumulated above.
+        let after = render(&ctx, &mut draft, minimum_sized_input());
+
+        assert!(
+            painted(&after.shapes, "Error text"),
+            "the last role row (Error text) should be visible after \
+             scrolling down at 420x360"
+        );
+        let ok_after = painted_rect(&after.shapes, "OK").expect("OK should be painted");
+        let cancel_after = painted_rect(&after.shapes, "Cancel").expect("Cancel should be painted");
+
+        assert_eq!(
+            ok_before, ok_after,
+            "OK's rect must not move when the tab content scrolls"
+        );
+        assert_eq!(
+            cancel_before, cancel_after,
+            "Cancel's rect must not move when the tab content scrolls"
+        );
+    }
+
+    /// With `draft.error` set, the error line is visible directly above
+    /// OK/Cancel on all three tabs, at the default window size.
+    #[test]
+    fn error_line_is_visible_directly_above_ok_cancel_on_every_tab() {
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Panels,
+            SettingsTab::Theme,
+        ] {
+            let ctx = egui::Context::default();
+            let mut draft = SettingsDraft {
+                error: Some("Settings could not be saved: example".to_string()),
+                ..draft_with_tab(tab)
+            };
+            let _ = render(&ctx, &mut draft, default_sized_input());
+            let output = render(&ctx, &mut draft, default_sized_input());
+
+            let error_rect = painted_rect(&output.shapes, "Settings could not be saved: example")
+                .unwrap_or_else(|| panic!("the error line should be visible on {tab:?}"));
+            let ok_rect = painted_rect(&output.shapes, "OK").expect("OK should be painted");
+
+            assert!(
+                error_rect.bottom() <= ok_rect.top(),
+                "the error line should sit directly above OK on {tab:?}: \
+                 error {error_rect:?}, OK {ok_rect:?}"
+            );
+        }
+    }
+
+    /// The error line's rect does not move when the Theme tab's content
+    /// scrolls, at the minimum window size (420x360), where that content
+    /// actually overflows. Also checks (the code review's minor finding)
+    /// that the scroll itself actually happened - without this, the test
+    /// would still pass even if scroll input had stopped working
+    /// altogether, the same `Error text` role-row-visibility check
+    /// [`scrolling_at_minimum_size_reveals_the_last_role_row_without_moving_the_buttons`]
+    /// above already uses to prove *its* scroll happened.
+    #[test]
+    fn error_line_rect_does_not_move_when_the_content_scrolls() {
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            error: Some("Settings could not be saved: example".to_string()),
+            ..custom_theme_draft(SettingsTab::Theme)
+        };
+
+        let _ = render(&ctx, &mut draft, minimum_sized_input());
+        let before = render(&ctx, &mut draft, minimum_sized_input());
+        let error_before = painted_rect(&before.shapes, "Settings could not be saved: example")
+            .expect("the error line should be visible before scrolling");
+        assert!(
+            !painted(&before.shapes, "Error text"),
+            "the content should overflow at 420x360, scrolling the last \
+             role row (Error text) out of view before any scrolling"
+        );
+
+        let pointer_pos = egui::pos2(20.0, 150.0);
+        for _ in 0..2 {
+            let mut input = minimum_sized_input();
+            input.events.push(egui::Event::PointerMoved(pointer_pos));
+            input.events.extend(scroll_down_events(2000.0));
+            let _ = render(&ctx, &mut draft, input);
+        }
+        let after = render(&ctx, &mut draft, minimum_sized_input());
+        let error_after = painted_rect(&after.shapes, "Settings could not be saved: example")
+            .expect("the error line should be visible after scrolling");
+
+        assert!(
+            painted(&after.shapes, "Error text"),
+            "the last role row (Error text) should be visible after \
+             scrolling down at 420x360 - proof the scroll input above \
+             actually had an effect"
+        );
+        assert_eq!(
+            error_before, error_after,
+            "the error line's rect must not move when the tab content scrolls"
+        );
+    }
+
+    /// T46 fixup, MAJOR #1 (keyboard Tab order regression): with the
+    /// `General` tab selected and its own `On close` checkbox already
+    /// focused, pressing Tab must move focus to OK, not the other way
+    /// around - the on-screen top-to-bottom order (checkbox, then OK, then
+    /// Cancel), matching the pre-T46 behaviour and WCAG 2.4.3. Before the
+    /// fixup, `egui::Panel::bottom` built OK/Cancel's widgets *before* the
+    /// tab content's, so Tab reached OK/Cancel first instead.
+    #[test]
+    fn tab_from_the_general_checkbox_moves_focus_to_ok() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+        let mut draft = draft_with_tab(SettingsTab::General);
+
+        let render_with_ids = |ctx: &egui::Context,
+                               draft: &mut SettingsDraft,
+                               input: egui::RawInput|
+         -> (egui::FullOutput, egui::Id, Option<egui::Id>) {
+            let mut ids = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let (_, ok_id, general_checkbox_id) =
+                    show_content_with_ids(ui, draft, OsTheme::Unknown, None, &palette);
+                ids = Some((ok_id, general_checkbox_id));
+            });
+            output.textures_delta.clear();
+            let (ok_id, general_checkbox_id) =
+                ids.expect("show_content_with_ids always returns ids");
+            (output, ok_id, general_checkbox_id)
+        };
+
+        // Settle, then focus the checkbox explicitly (as if the user had
+        // already tabbed/clicked their way there) and let that take effect.
+        let (_, _, general_checkbox_id) = render_with_ids(&ctx, &mut draft, default_sized_input());
+        let checkbox_id = general_checkbox_id
+            .expect("General's checkbox id should be captured while General is selected");
+        ctx.memory_mut(|m| m.request_focus(checkbox_id));
+        let _ = render_with_ids(&ctx, &mut draft, default_sized_input());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(checkbox_id),
+            "sanity: the checkbox should actually be focused before Tab is pressed"
+        );
+
+        // A single Tab key press.
+        let mut tab_input = default_sized_input();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let (_, ok_id_after_tab, _) = render_with_ids(&ctx, &mut draft, tab_input);
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(ok_id_after_tab),
+            "Tab from the General tab's own (and only) checkbox should move \
+             focus to OK, matching the on-screen top-to-bottom order"
+        );
+    }
+
+    /// T46 fixup, MAJOR #2 (one-frame flicker): the code review's own
+    /// repro - two settled frames with no error, then exactly one more
+    /// frame (deliberately with no extra warm-up after `draft.error` is
+    /// set, unlike every other test above, since a warm-up frame is exactly
+    /// what would hide this bug) - must already paint OK/Cancel at the
+    /// correct, stable position, directly below the now-visible error line.
+    /// Checked against a reference window that settled several frames
+    /// *with* the error already present from the start, so this isn't just
+    /// "OK/Cancel are painted somewhere" but "already at the one true
+    /// settled position", ruling out the stale (error-less) position
+    /// `egui::Panel`'s own last-frame-height-based sizing would have used.
+    #[test]
+    fn ok_and_cancel_stay_correct_on_the_very_first_frame_the_error_appears() {
+        let error_text = "Settings could not be saved: example";
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::General);
+
+        // Two settled frames with no error - the code review's own repro.
+        for _ in 0..2 {
+            let _ = render(&ctx, &mut draft, default_sized_input());
+        }
+
+        draft.error = Some(error_text.to_string());
+        // Exactly one more frame: no extra warm-up after the error appears.
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        let ok_rect =
+            painted_rect(&output.shapes, "OK").expect("OK must be painted the first frame");
+        let cancel_rect =
+            painted_rect(&output.shapes, "Cancel").expect("Cancel must be painted the first frame");
+        let error_rect = painted_rect(&output.shapes, error_text)
+            .expect("the error line must be painted the first frame it appears");
+        assert!(
+            error_rect.bottom() <= ok_rect.top(),
+            "the error line should sit directly above OK on the very first \
+             frame it appears: error {error_rect:?}, OK {ok_rect:?}"
+        );
+
+        // The reference: a separate window that settled several frames with
+        // the error present from the very start - what the frame above
+        // should already match, not a stale error-less geometry.
+        let ref_ctx = egui::Context::default();
+        let mut ref_draft = SettingsDraft {
+            error: Some(error_text.to_string()),
+            ..draft_with_tab(SettingsTab::General)
+        };
+        for _ in 0..2 {
+            let _ = render(&ref_ctx, &mut ref_draft, default_sized_input());
+        }
+        let ref_output = render(&ref_ctx, &mut ref_draft, default_sized_input());
+        let ref_ok_rect =
+            painted_rect(&ref_output.shapes, "OK").expect("OK should be painted in the reference");
+        let ref_cancel_rect = painted_rect(&ref_output.shapes, "Cancel")
+            .expect("Cancel should be painted in the reference");
+
+        assert!(
+            (ok_rect.min - ref_ok_rect.min).length() < 0.5
+                && (ok_rect.max - ref_ok_rect.max).length() < 0.5,
+            "OK's rect on the very first frame the error appears ({ok_rect:?}) \
+             must already match its fully-settled-with-error position \
+             ({ref_ok_rect:?}), not a stale error-less one"
+        );
+        assert!(
+            (cancel_rect.min - ref_cancel_rect.min).length() < 0.5
+                && (cancel_rect.max - ref_cancel_rect.max).length() < 0.5,
+            "Cancel's rect on the very first frame the error appears \
+             ({cancel_rect:?}) must already match its fully-settled-with-error \
+             position ({ref_cancel_rect:?}), not a stale error-less one"
+        );
+    }
+
+    /// The symmetric case: two settled frames *with* an error, then exactly
+    /// one more frame with `draft.error` cleared back to `None` - OK/Cancel
+    /// must already be back at the shorter, error-less bar's position, not
+    /// left one frame too low (the stale height working the other way).
+    #[test]
+    fn ok_and_cancel_stay_correct_on_the_very_first_frame_the_error_clears() {
+        let error_text = "Settings could not be saved: example";
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            error: Some(error_text.to_string()),
+            ..draft_with_tab(SettingsTab::General)
+        };
+
+        for _ in 0..2 {
+            let _ = render(&ctx, &mut draft, default_sized_input());
+        }
+
+        draft.error = None;
+        // Exactly one more frame: no extra warm-up after the error clears.
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        assert!(
+            !painted(&output.shapes, error_text),
+            "the error line must already be gone the first frame it clears"
+        );
+        let ok_rect =
+            painted_rect(&output.shapes, "OK").expect("OK must be painted the first frame");
+        let cancel_rect =
+            painted_rect(&output.shapes, "Cancel").expect("Cancel must be painted the first frame");
+
+        let ref_ctx = egui::Context::default();
+        let mut ref_draft = draft_with_tab(SettingsTab::General);
+        for _ in 0..2 {
+            let _ = render(&ref_ctx, &mut ref_draft, default_sized_input());
+        }
+        let ref_output = render(&ref_ctx, &mut ref_draft, default_sized_input());
+        let ref_ok_rect =
+            painted_rect(&ref_output.shapes, "OK").expect("OK should be painted in the reference");
+        let ref_cancel_rect = painted_rect(&ref_output.shapes, "Cancel")
+            .expect("Cancel should be painted in the reference");
+
+        assert!(
+            (ok_rect.min - ref_ok_rect.min).length() < 0.5
+                && (ok_rect.max - ref_ok_rect.max).length() < 0.5,
+            "OK's rect on the very first frame the error clears ({ok_rect:?}) \
+             must already match its fully-settled-error-less position \
+             ({ref_ok_rect:?}), not a stale, too-low one"
+        );
+        assert!(
+            (cancel_rect.min - ref_cancel_rect.min).length() < 0.5
+                && (cancel_rect.max - ref_cancel_rect.max).length() < 0.5,
+            "Cancel's rect on the very first frame the error clears \
+             ({cancel_rect:?}) must already match its fully-settled-error-less \
+             position ({ref_cancel_rect:?}), not a stale, too-low one"
         );
     }
 }
