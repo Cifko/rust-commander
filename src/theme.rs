@@ -139,6 +139,37 @@ impl Default for ThemeColors {
     }
 }
 
+impl ThemeColors {
+    /// The label colour to use on an `accent`-filled surface (F18.2, T47;
+    /// DESIGN.md 5.5 "Text on an `accent` fill"): whichever of
+    /// `list_background` and `text` has the higher [`contrast_ratio`]
+    /// against `accent`, `list_background` winning a tie. Derived from the
+    /// existing roles rather than a 15th one (Q56), so this needs no
+    /// settings-schema change and works for custom themes automatically.
+    pub fn on_accent(&self) -> Rgb {
+        let list_contrast = contrast_ratio(self.list_background, self.accent);
+        let text_contrast = contrast_ratio(self.text, self.accent);
+        if list_contrast >= text_contrast {
+            self.list_background
+        } else {
+            self.text
+        }
+    }
+}
+
+/// The WCAG relative-luminance contrast ratio between two colours (T47;
+/// DESIGN.md 5.5 "Text on an `accent` fill"): `(L1 + 0.05) / (L2 + 0.05)`,
+/// where `L1`/`L2` are `a`/`b`'s [`Rgb::relative_luminance`] with the larger
+/// one as `L1` - so the result is always `>= 1.0` and does not depend on
+/// argument order (`contrast_ratio(a, b) == contrast_ratio(b, a)`), matching
+/// the usual WCAG definition (black on white, or white on black, is 21:1).
+pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
+    let la = a.relative_luminance();
+    let lb = b.relative_luminance();
+    let (lighter, darker) = if la >= lb { (la, lb) } else { (lb, la) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
 /// The built-in `Light` theme (F9's colour table, "Light" column).
 pub const LIGHT: ThemeColors = ThemeColors {
     background: Rgb::new(0xF3, 0xF3, 0xF3),

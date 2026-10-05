@@ -128,6 +128,8 @@ pub fn focus_and_move_cursor_to_end(ctx: &egui::Context, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{DARK, LIGHT};
+    use crate::ui::palette::{apply_theme, visuals_for};
 
     fn windowed_input() -> egui::RawInput {
         egui::RawInput {
@@ -171,6 +173,84 @@ mod tests {
                 out
             })
             .collect()
+    }
+
+    /// Every `Shape::Rect`'s rect and stroke, walking into `Shape::Vec`
+    /// nesting - mirrors `text_rect`/`collect_texts` above, for the
+    /// `TextEdit` frame's border (an `epaint::RectShape`, see
+    /// `egui::containers::frame::Frame::paint`), which has no text of its
+    /// own to key off.
+    fn rect_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Stroke)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Stroke)>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push((rect_shape.rect, rect_shape.stroke)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// T47/F18.2's regression test (5.5 "Not global"): a focused command-line
+    /// `TextEdit`'s border is painted in `ui.visuals().selection.stroke`
+    /// (egui 0.36.2's `widgets/text_edit/builder.rs`), which after T47 is
+    /// still `visuals_for(theme).selection.stroke.color` - the base,
+    /// unmodified value - not `palette.on_accent`. Before this task's fix,
+    /// the first version of T47 set `selection.stroke.color` to `on_accent`
+    /// app-wide in `visuals_for`, which would have made this border nearly
+    /// invisible (about 1.25:1 contrast against the field's own background,
+    /// 5.5's own worked numbers).
+    #[test]
+    fn focused_field_border_uses_the_base_selection_stroke_not_on_accent() {
+        for theme in [&LIGHT, &DARK] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            ctx.memory_mut(|m| m.request_focus(command_line_id()));
+
+            let mut text = String::new();
+            let path = std::path::Path::new(r"D:\Code\proj");
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                show(ui, path, &mut text);
+            });
+            output.textures_delta.clear();
+
+            let field_rect = ctx
+                .read_response(command_line_id())
+                .expect("the TextEdit's response should have been recorded this pass")
+                .rect;
+
+            let expected = visuals_for(theme).selection.stroke.color;
+            let on_accent = theme.on_accent();
+            let on_accent_color32 = egui::Color32::from_rgb(on_accent.r, on_accent.g, on_accent.b);
+
+            let border = rect_shapes(&output.shapes)
+                .into_iter()
+                .find(|(rect, stroke)| {
+                    stroke.width > 0.0 && rect.expand(1.0).contains_rect(field_rect)
+                })
+                .unwrap_or_else(|| {
+                    panic!("expected a stroked rect around the focused field's rect {field_rect:?}")
+                });
+
+            assert_eq!(
+                border.1.color, expected,
+                "the focused field's border should be the base \
+                 selection.stroke colour for {theme:?}, got {:?}",
+                border.1
+            );
+            assert_ne!(
+                border.1.color, on_accent_color32,
+                "the focused field's border must not be on_accent for \
+                 {theme:?} (the T47 regression this guards against)"
+            );
+        }
     }
 
     /// F12.1: the prompt is painted as `<active panel path>>`, and the typed

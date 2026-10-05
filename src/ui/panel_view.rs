@@ -407,7 +407,7 @@ fn path_header(
     // F18.2/F18.4: the buttons row is its own line, above the combo/path
     // line below - drawn first so it ends up visually on top.
     let mut drive_selected = if drive_selector == DriveSelector::Buttons {
-        drive_buttons_row(ui, panel, current_drive.as_deref(), drives)
+        drive_buttons_row(ui, panel, current_drive.as_deref(), drives, palette)
     } else {
         None
     };
@@ -536,7 +536,10 @@ fn path_header(
 /// `ui.selectable_label`, the same widget - and so the same `accent`
 /// highlight (`palette::visuals_for`'s `selection.bg_fill`) - the combo's
 /// own drive items already use; every other button in the row is never
-/// selected (F18.2: "There are no other buttons in the row"). Returns the
+/// selected (F18.2: "There are no other buttons in the row"). The selected
+/// button's label is painted in `palette.on_accent` (T47/F18.2, 5.5 "Text on
+/// an `accent` fill"), set on this row's own child `Ui` only, not app-wide
+/// (see this function's own `ui.visuals_mut()` line below). Returns the
 /// drive root the user clicked this frame, if any, skipping the report only
 /// when the panel is already exactly at that root (F18.3 still reports a
 /// click on the *current* drive's own button when the panel is somewhere
@@ -555,9 +558,18 @@ fn drive_buttons_row(
     panel: &PanelState,
     current_drive: Option<&Path>,
     drives: &[PathBuf],
+    palette: &Palette,
 ) -> Option<PathBuf> {
     let mut drive_selected = None;
     ui.horizontal_wrapped(|ui| {
+        // T47/F18.2/5.5 "Mechanism": scoped to this row's own child `Ui`
+        // only (the closure `horizontal_wrapped` hands this `ui` is a copy
+        // of the style, not the app-wide one) - set first, before any
+        // `selectable_label` below paints with it. Not set on `visuals_for`/
+        // app-wide, which would also repaint a focused `TextEdit`'s border
+        // and the ops-strip progress bar's percentage text in `on_accent`
+        // (5.5 "Not global").
+        ui.visuals_mut().selection.stroke.color = palette.on_accent;
         for drive in drives {
             let is_selected = current_drive == Some(drive.as_path());
             let text = drive_combo_label(Some(drive));
@@ -2190,6 +2202,216 @@ mod tests {
             "clicking the other drive's button should report it (F18.3), \
              the same way the combo already does"
         );
+    }
+
+    /// T47/F18.2 (UX review finding 4): with the theme's real visuals
+    /// actually applied (`palette::apply_theme`, the same thing
+    /// `ui/mod.rs::CommanderApp::frame` does every pass via `ThemeSync`),
+    /// the selected drive button's label (the panel's current drive, `C:`)
+    /// is painted in `on_accent`, not the low-contrast colour egui's
+    /// default selected-widget style would otherwise use - and the other
+    /// button's label (`D:`, not selected) stays `text`, in both `Light`
+    /// and `Dark`.
+    #[test]
+    fn buttons_mode_paints_the_selected_buttons_label_in_on_accent() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &drives,
+                    &palette,
+                );
+            });
+
+            // Button/selectable-label text is laid out with
+            // `Color32::PLACEHOLDER` sections (`WidgetText`'s own doc) and
+            // only gets its real colour at paint time, via `TextShape::
+            // override_text_color` (if set) or else `fallback_color` - not
+            // `galley.job.sections[..].format.color`, which is what the
+            // T29 `show_paints_marked_and_cursor_cell_text_in_palette_colours`
+            // test above reads, because table cells there are built with an
+            // explicit `RichText::color(..)` instead.
+            let texts: Vec<(String, egui::Color32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) => Some((
+                        text_shape.galley.job.text.clone(),
+                        text_shape
+                            .override_text_color
+                            .unwrap_or(text_shape.fallback_color),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+
+            let rgb_color32 = |rgb: crate::theme::Rgb| egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+
+            let c_color = texts.iter().find(|(t, _)| t == "C:").map(|(_, c)| *c);
+            assert_eq!(
+                c_color,
+                Some(rgb_color32(theme.on_accent())),
+                "selected drive button's label should be on_accent for \
+                 {theme:?}, got {texts:?}"
+            );
+
+            let d_color = texts.iter().find(|(t, _)| t == "D:").map(|(_, c)| *c);
+            assert_eq!(
+                d_color,
+                Some(rgb_color32(theme.text)),
+                "unselected drive button's label should stay text for \
+                 {theme:?}, got {texts:?}"
+            );
+        }
+    }
+
+    /// Tester-added companion to
+    /// `buttons_mode_paints_the_selected_buttons_label_in_on_accent`: that
+    /// test only exercises the two built-ins, whose `on_accent` happens to
+    /// be plain white/near-black - which could pass even if the row's code
+    /// painted a hardcoded colour instead of genuinely reading
+    /// `palette.on_accent`. A custom theme (Light's values with
+    /// `accent = #FFFF00`, the same one `tests/theme.rs::
+    /// on_accent_of_a_custom_theme_with_a_bright_accent_picks_text_not_list_background`
+    /// uses) picks `text` (`#1A1A1A`), not `list_background` (`#FFFFFF`) -
+    /// a value distinct from both built-ins' `on_accent` - so this rules out
+    /// that failure mode.
+    #[test]
+    fn buttons_mode_paints_the_selected_buttons_label_in_on_accent_for_a_custom_theme() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        let theme = crate::theme::ThemeColors {
+            accent: crate::theme::Rgb::new(0xFF, 0xFF, 0x00),
+            ..LIGHT
+        };
+        assert_eq!(
+            theme.on_accent(),
+            theme.text,
+            "sanity: this custom theme's on_accent should be text, not list_background"
+        );
+        let palette = Palette::from(&theme);
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &theme);
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+            );
+        });
+
+        let texts: Vec<(String, egui::Color32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text_shape) => Some((
+                    text_shape.galley.job.text.clone(),
+                    text_shape
+                        .override_text_color
+                        .unwrap_or(text_shape.fallback_color),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+
+        let rgb_color32 = |rgb: crate::theme::Rgb| egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+
+        let c_color = texts.iter().find(|(t, _)| t == "C:").map(|(_, c)| *c);
+        assert_eq!(
+            c_color,
+            Some(rgb_color32(theme.on_accent())),
+            "selected drive button's label should be this custom theme's \
+             on_accent, got {texts:?}"
+        );
+
+        let d_color = texts.iter().find(|(t, _)| t == "D:").map(|(_, c)| *c);
+        assert_eq!(
+            d_color,
+            Some(rgb_color32(theme.text)),
+            "unselected drive button's label should stay text, got {texts:?}"
+        );
+    }
+
+    /// T47/F18.2's "Not global" rule (5.5): `drive_buttons_row`'s
+    /// `on_accent` override is scoped to that row's own child `Ui`
+    /// (`ui.horizontal_wrapped`'s closure), so it must not leak out - after
+    /// `show` returns, both the calling `Ui`'s own
+    /// `visuals().selection.stroke.color` and `ctx.style().visuals.
+    /// selection.stroke.color` must still be the base, unmodified
+    /// `visuals_for(theme).selection.stroke.color`, not `on_accent`. This is
+    /// the regression guard for the first version of T47, which set
+    /// `selection.stroke.color` app-wide in `visuals_for` and so broke a
+    /// focused `TextEdit`'s border and the ops-strip progress bar's
+    /// percentage text.
+    #[test]
+    fn buttons_mode_does_not_leak_the_on_accent_override_out_of_its_row() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme)
+                .selection
+                .stroke
+                .color;
+
+            let mut calling_ui_color = None;
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Buttons,
+                        drives: &drives,
+                        palette: &palette,
+                    },
+                );
+                calling_ui_color = Some(ui.visuals().selection.stroke.color);
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_color,
+                Some(expected),
+                "the calling Ui's selection.stroke.color should not be \
+                 changed by drive_buttons_row's scoped override, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection.stroke.color,
+                    expected,
+                    "ctx.style_of({ui_theme:?})'s selection.stroke.color should \
+                     not be changed by drive_buttons_row's scoped override, \
+                     for {theme:?}"
+                );
+            }
+        }
     }
 
     /// F18.2's "The combo box is not shown" in buttons mode, and its mirror

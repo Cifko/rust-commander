@@ -47,6 +47,14 @@ pub struct Palette {
     pub dialog_background: egui::Color32,
     pub border: egui::Color32,
     pub error_text: egui::Color32,
+    /// T47/F18.2/5.5 "Text on an `accent` fill": the label colour for a
+    /// selected `selectable_label` painted on the `accent`-filled
+    /// `selection.bg_fill` - the drive-buttons row and the Settings tab row
+    /// set this on their own row's child `Ui` only
+    /// (`panel_view::drive_buttons_row`, `settings_view::show_tab_row`), not
+    /// app-wide (`visuals_for` does not touch `selection.stroke` - see its
+    /// own doc comment and the revision note in 5.5).
+    pub on_accent: egui::Color32,
 }
 
 impl From<&ThemeColors> for Palette {
@@ -66,6 +74,7 @@ impl From<&ThemeColors> for Palette {
             dialog_background: color32(theme.dialog_background),
             border: color32(theme.border),
             error_text: color32(theme.error_text),
+            on_accent: color32(theme.on_accent()),
         }
     }
 }
@@ -155,6 +164,16 @@ pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
     visuals.hyperlink_color = accent;
     visuals.widgets.hovered.bg_stroke.color = accent;
     visuals.widgets.active.bg_stroke.color = accent;
+
+    // `selection.stroke` is deliberately left at the base visuals' own
+    // value (T47, 5.5 "Text on an `accent` fill", "Not global"): in egui
+    // 0.36.2 this field is also read by a focused `TextEdit`'s border and
+    // `ProgressBar::show_percentage()`'s text, neither of which this app
+    // wants painted in `on_accent`. The two rows that need `on_accent` for a
+    // selected `selectable_label` (the drive buttons, F18.2, and the
+    // Settings tab row, F14) set `palette.on_accent` on their own row's
+    // child `Ui` instead (`panel_view::drive_buttons_row`,
+    // `settings_view::show_tab_row`).
 
     // `widgets.noninteractive.bg_stroke.color`, `window_stroke.color` |
     // `border`.
@@ -298,6 +317,22 @@ mod tests {
         assert_eq!(palette.dialog_background, color32(LIGHT.dialog_background));
         assert_eq!(palette.border, color32(LIGHT.border));
         assert_eq!(palette.error_text, color32(LIGHT.error_text));
+        assert_eq!(palette.on_accent, color32(LIGHT.on_accent()));
+    }
+
+    /// T47/F18.2: `Palette::from`'s `on_accent` field matches the F9 table's
+    /// built-in values for both themes (`ThemeColors::on_accent` itself is
+    /// covered by `tests/theme.rs`).
+    #[test]
+    fn palette_from_theme_colors_sets_on_accent_for_both_built_ins() {
+        assert_eq!(
+            Palette::from(&LIGHT).on_accent,
+            egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        );
+        assert_eq!(
+            Palette::from(&DARK).on_accent,
+            egui::Color32::from_rgb(0x18, 0x18, 0x18)
+        );
     }
 
     /// F9.9: `DARK`'s low-luminance `background` picks the dark base
@@ -365,6 +400,24 @@ mod tests {
             assert_eq!(visuals.widgets.active.bg_fill, expected);
             assert_eq!(visuals.widgets.active.weak_bg_fill, expected);
         }
+    }
+
+    /// T47/F18.2's "Not global" rule (5.5): `visuals_for` must not touch
+    /// `selection.stroke` at all, so it stays exactly the base
+    /// `egui::Visuals::light()`/`::dark()` value - the guard against the
+    /// global `on_accent` override (the first version of this task, which
+    /// broke a focused `TextEdit`'s border and the ops-strip progress bar's
+    /// percentage text) coming back.
+    #[test]
+    fn visuals_for_does_not_touch_selection_stroke() {
+        assert_eq!(
+            visuals_for(&LIGHT).selection.stroke,
+            egui::Visuals::light().selection.stroke
+        );
+        assert_eq!(
+            visuals_for(&DARK).selection.stroke,
+            egui::Visuals::dark().selection.stroke
+        );
     }
 
     #[test]

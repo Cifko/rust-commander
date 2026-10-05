@@ -5,7 +5,8 @@
 
 use commander::settings::{from_toml_str, to_toml_string, Settings};
 use commander::theme::{
-    CustomTheme, OsTheme, Rgb, ThemeColors, ThemeSel, ThemeSettings, BUILTIN_THEMES, DARK, LIGHT,
+    contrast_ratio, CustomTheme, OsTheme, Rgb, ThemeColors, ThemeSel, ThemeSettings,
+    BUILTIN_THEMES, DARK, LIGHT,
 };
 
 // ---- F9.2: the Light/Dark values; ThemeSettings::default(); colors(System, os) ----
@@ -354,4 +355,51 @@ fn settings_round_trip_with_a_custom_theme() {
     let text = to_toml_string(&settings);
     let loaded = from_toml_str(&text).expect("round trip");
     assert_eq!(loaded, settings);
+}
+
+// ---- T47/F18.2: `contrast_ratio` and `ThemeColors::on_accent` ----------
+
+#[test]
+fn builtin_on_accent_values_match_the_f9_table() {
+    assert_eq!(LIGHT.on_accent(), Rgb::new(0xFF, 0xFF, 0xFF));
+    assert_eq!(DARK.on_accent(), Rgb::new(0x18, 0x18, 0x18));
+}
+
+#[test]
+fn builtin_on_accent_meets_the_4_5_to_1_guideline_against_accent() {
+    for theme in [&LIGHT, &DARK] {
+        let ratio = contrast_ratio(theme.on_accent(), theme.accent);
+        assert!(
+            ratio >= 4.5,
+            "{theme:?}: on_accent/accent contrast should be at least 4.5:1, got {ratio}"
+        );
+    }
+}
+
+#[test]
+fn contrast_ratio_examples() {
+    let black = Rgb::new(0x00, 0x00, 0x00);
+    let white = Rgb::new(0xFF, 0xFF, 0xFF);
+    assert!(
+        (contrast_ratio(black, white) - 21.0).abs() <= 0.01,
+        "black on white should be 21:1"
+    );
+    assert!(
+        (contrast_ratio(white, black) - 21.0).abs() <= 0.01,
+        "contrast_ratio should not depend on argument order"
+    );
+    assert!(
+        (contrast_ratio(LIGHT.accent, LIGHT.accent) - 1.0).abs() <= 0.01,
+        "a colour against itself should be 1:1"
+    );
+}
+
+#[test]
+fn on_accent_of_a_custom_theme_with_a_bright_accent_picks_text_not_list_background() {
+    let theme = ThemeColors {
+        accent: Rgb::new(0xFF, 0xFF, 0x00),
+        ..LIGHT
+    };
+    assert_eq!(theme.on_accent(), Rgb::new(0x1A, 0x1A, 0x1A));
+    assert_eq!(theme.on_accent(), theme.text);
 }

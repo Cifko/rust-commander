@@ -315,7 +315,7 @@ fn show_content_with_ids(
 ) -> (Option<DialogOutcome>, egui::Id, Option<egui::Id>) {
     ui.set_min_width(360.0);
 
-    show_tab_row(ui, draft);
+    show_tab_row(ui, draft, palette);
     ui.add_space(4.0);
 
     let available = ui.available_rect_before_wrap();
@@ -418,13 +418,20 @@ fn bar_contents(
 }
 
 /// F14.1's tab row: `General`, `Panels`, `Theme`, with the selected one
-/// highlighted (`selectable_label`'s own selected styling). Clicking a tab
-/// only changes `draft.tab` (F14.3: "Clicking a tab only changes what is
-/// shown") - it never touches `draft.settings` or anything else, so edits
-/// made on any tab are kept while switching tabs, exactly as if `draft.tab`
-/// were just another draft field.
-fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+/// highlighted (`selectable_label`'s own selected styling), its label
+/// painted in `palette.on_accent` (T47/F14.1, 5.5 "Text on an `accent`
+/// fill") rather than egui's low-contrast default - set on this row's own
+/// child `Ui` only, not app-wide. Clicking a tab only changes `draft.tab`
+/// (F14.3: "Clicking a tab only changes what is shown") - it never touches
+/// `draft.settings` or anything else, so edits made on any tab are kept
+/// while switching tabs, exactly as if `draft.tab` were just another draft
+/// field.
+fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette) {
     ui.horizontal(|ui| {
+        // T47/F14.1/5.5 "Mechanism": scoped to this row's own child `Ui`
+        // only (not app-wide - see `palette::visuals_for`'s own doc comment
+        // on why `selection.stroke` is left alone there).
+        ui.visuals_mut().selection.stroke.color = palette.on_accent;
         for (tab, label) in [
             (SettingsTab::General, "General"),
             (SettingsTab::Panels, "Panels"),
@@ -1194,7 +1201,7 @@ mod theme_wiring_tests {
 mod layout_tests {
     use super::*;
     use crate::settings::Settings;
-    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, LIGHT};
+    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT};
     use crate::ui::palette::Palette;
 
     /// F10.1's default Settings window size (560x640).
@@ -1695,5 +1702,182 @@ mod layout_tests {
              ({cancel_rect:?}) must already match its fully-settled-error-less \
              position ({ref_cancel_rect:?}), not a stale, too-low one"
         );
+    }
+
+    /// T47/F14.1 (Q56, confirmed with the user): `show_tab_row` sets
+    /// `selection.stroke.color` to `palette.on_accent` on its own row's
+    /// child `Ui` (5.5 "Text on an `accent` fill", "Mechanism"), fixing the
+    /// selected Settings tab label's contrast the same way
+    /// `panel_view::drive_buttons_row` fixes the drive buttons' (F18) -
+    /// once the theme's real visuals are actually applied, the way
+    /// `ui/mod.rs::CommanderApp::frame` always does every pass via
+    /// `ThemeSync`/`apply_theme`. This is not exercised by `render` above,
+    /// which runs on a bare `egui::Context::default()` with no theme
+    /// applied.
+    #[test]
+    fn selected_tab_label_is_painted_in_on_accent_once_the_theme_is_applied() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            let mut draft = draft_with_tab(SettingsTab::General);
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+
+            // Same `override_text_color`/`fallback_color` precedence as
+            // `ui::panel_view::tests::
+            // buttons_mode_paints_the_selected_buttons_label_in_on_accent` -
+            // `selectable_label`'s text is laid out with placeholder-colour
+            // sections and only coloured at paint time.
+            let colors: Vec<(String, egui::Color32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) => Some((
+                        text_shape.galley.job.text.clone(),
+                        text_shape
+                            .override_text_color
+                            .unwrap_or(text_shape.fallback_color),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            output.textures_delta.clear();
+
+            let rgb_color32 = |rgb: crate::theme::Rgb| egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+
+            let general_color = colors.iter().find(|(t, _)| t == "General").map(|(_, c)| *c);
+            assert_eq!(
+                general_color,
+                Some(rgb_color32(theme.on_accent())),
+                "the selected 'General' tab label should use on_accent for \
+                 {theme:?}, got {colors:?}"
+            );
+
+            let panels_color = colors.iter().find(|(t, _)| t == "Panels").map(|(_, c)| *c);
+            assert_eq!(
+                panels_color,
+                Some(rgb_color32(theme.text)),
+                "the unselected 'Panels' tab label should stay text for \
+                 {theme:?}, got {colors:?}"
+            );
+
+            let theme_tab_color = colors.iter().find(|(t, _)| t == "Theme").map(|(_, c)| *c);
+            assert_eq!(
+                theme_tab_color,
+                Some(rgb_color32(theme.text)),
+                "the unselected 'Theme' tab label should stay text for \
+                 {theme:?}, got {colors:?}"
+            );
+        }
+    }
+
+    /// Tester-added companion to
+    /// `selected_tab_label_is_painted_in_on_accent_once_the_theme_is_applied`:
+    /// that test only exercises the two built-ins, whose `on_accent` happens
+    /// to be plain white/near-black - which could pass even if the row's
+    /// code painted a hardcoded colour instead of genuinely reading
+    /// `palette.on_accent`. A custom theme (Light's values with
+    /// `accent = #FFFF00`) picks `text` (`#1A1A1A`), not `list_background`
+    /// (`#FFFFFF`) - a value distinct from both built-ins' `on_accent` - so
+    /// this rules out that failure mode.
+    #[test]
+    fn selected_tab_label_is_painted_in_on_accent_for_a_custom_theme() {
+        let theme = ThemeColors {
+            accent: crate::theme::Rgb::new(0xFF, 0xFF, 0x00),
+            ..LIGHT
+        };
+        assert_eq!(
+            theme.on_accent(),
+            theme.text,
+            "sanity: this custom theme's on_accent should be text, not list_background"
+        );
+        let palette = Palette::from(&theme);
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &theme);
+
+        let mut draft = draft_with_tab(SettingsTab::General);
+        let mut output = ctx.run_ui(default_sized_input(), |ui| {
+            let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+
+        let colors: Vec<(String, egui::Color32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text_shape) => Some((
+                    text_shape.galley.job.text.clone(),
+                    text_shape
+                        .override_text_color
+                        .unwrap_or(text_shape.fallback_color),
+                )),
+                _ => None,
+            })
+            .collect();
+        output.textures_delta.clear();
+
+        let rgb_color32 = |rgb: crate::theme::Rgb| egui::Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+
+        let general_color = colors.iter().find(|(t, _)| t == "General").map(|(_, c)| *c);
+        assert_eq!(
+            general_color,
+            Some(rgb_color32(theme.on_accent())),
+            "the selected 'General' tab label should use this custom theme's \
+             on_accent, got {colors:?}"
+        );
+
+        let panels_color = colors.iter().find(|(t, _)| t == "Panels").map(|(_, c)| *c);
+        assert_eq!(
+            panels_color,
+            Some(rgb_color32(theme.text)),
+            "the unselected 'Panels' tab label should stay text, got {colors:?}"
+        );
+    }
+
+    /// T47/F14.1's "Not global" rule (5.5): `show_tab_row`'s `on_accent`
+    /// override is scoped to that row's own child `Ui` (`ui.horizontal`'s
+    /// closure), so it must not leak out - after `show_content` returns,
+    /// both the calling `Ui`'s own `visuals().selection.stroke.color` and
+    /// `ctx.style().visuals.selection.stroke.color` must still be the base,
+    /// unmodified `visuals_for(theme).selection.stroke.color`, not
+    /// `on_accent`. The same regression guard as `ui::panel_view::tests::
+    /// buttons_mode_does_not_leak_the_on_accent_override_out_of_its_row`.
+    #[test]
+    fn show_content_does_not_leak_the_on_accent_override_out_of_the_tab_row() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme)
+                .selection
+                .stroke
+                .color;
+
+            let mut draft = draft_with_tab(SettingsTab::General);
+            let mut calling_ui_color = None;
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+                calling_ui_color = Some(ui.visuals().selection.stroke.color);
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_color,
+                Some(expected),
+                "the calling Ui's selection.stroke.color should not be \
+                 changed by show_tab_row's scoped override, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection.stroke.color,
+                    expected,
+                    "ctx.style_of({ui_theme:?})'s selection.stroke.color should \
+                     not be changed by show_tab_row's scoped override, \
+                     for {theme:?}"
+                );
+            }
+        }
     }
 }
