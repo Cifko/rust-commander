@@ -2393,7 +2393,7 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
     - at the same width, an errored summary with 3 errors shows `Copy finished with 3 error(s)`, `Details`, `Dismiss` and `Queue: 0` fully inside the strip.
   - Manual check: copy into a deep folder under `AppData\Local\Temp` so that it hits two conflicts in a row. Each prompt names its own file.
   - Deps: T39, T44.
-- [ ] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's actual free height (stop clipping it to a smaller region than is available) and so OK/Cancel and the error line stay outside the scroll area and pinned at the bottom, per F14.1. (UX review finding 3.)
+- [x] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's actual free height (stop clipping it to a smaller region than is available) and so OK/Cancel and the error line stay outside the scroll area and pinned at the bottom, per F14.1. (UX review finding 3.)
   - `settings_view` lays out its content per 5.5 "Settings window layout", in both the native window and the embedded fallback.
   - Tests (headless, rendering the content in a `Ui` of a fixed size):
     - 560×640 (the F10.1 default), `Theme` tab, with a custom theme selected:
