@@ -403,3 +403,17 @@ fn on_accent_of_a_custom_theme_with_a_bright_accent_picks_text_not_list_backgrou
     assert_eq!(theme.on_accent(), Rgb::new(0x1A, 0x1A, 0x1A));
     assert_eq!(theme.on_accent(), theme.text);
 }
+
+// ---- T48/F1.7/F9.10: panel scrollbar thumb/track contrast (Q58) --------
+
+#[test]
+fn builtin_muted_text_on_background_meets_the_3_to_1_guideline() {
+    for theme in [&LIGHT, &DARK] {
+        let ratio = contrast_ratio(theme.muted_text, theme.background);
+        assert!(
+            ratio >= 3.0,
+            "{theme:?}: the panel scrollbar's muted_text thumb on its \
+             background track should be at least 3:1, got {ratio}"
+        );
+    }
+}

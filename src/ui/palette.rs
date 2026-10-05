@@ -89,12 +89,14 @@ fn color32(rgb: Rgb) -> egui::Color32 {
 /// Blends `color` `t` of the way towards `target` (`t == 0.0` is `color`
 /// unchanged, `t == 1.0` is `target`), channel by channel. Used by
 /// [`visuals_for`] for the "hovered/active: blended 15% toward `text`"
-/// half of the `widgets.inactive.bg_fill`/`weak_bg_fill` mapping row -
-/// `ecolor::tint_color_towards` (egui's own helper for a similar-sounding
-/// purpose, e.g. `Grid::striped`) always blends towards a fixed ~50/50
-/// split for an opaque colour, not an arbitrary fraction, so it doesn't fit
-/// F9.9's specific "15%" here.
-fn blend_towards(color: egui::Color32, target: egui::Color32, t: f32) -> egui::Color32 {
+/// half of the `widgets.inactive.bg_fill`/`weak_bg_fill` mapping row, and by
+/// `ui/panel_view.rs`'s table-scoped scrollbar override (T48, 5.5 "Panel
+/// scrollbar") for its own "blended 30% toward `text`" hovered/dragged thumb
+/// colour - `ecolor::tint_color_towards` (egui's own helper for a similar-
+/// sounding purpose, e.g. `Grid::striped`) always blends towards a fixed
+/// ~50/50 split for an opaque colour, not an arbitrary fraction, so it
+/// doesn't fit either of those specific percentages.
+pub(crate) fn blend_towards(color: egui::Color32, target: egui::Color32, t: f32) -> egui::Color32 {
     let lerp_channel = |a: u8, b: u8| -> u8 {
         (a as f32 + (b as f32 - a as f32) * t)
             .round()

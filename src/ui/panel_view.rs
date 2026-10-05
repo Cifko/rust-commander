@@ -24,7 +24,7 @@ use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
-use crate::ui::palette::Palette;
+use crate::ui::palette::{blend_towards, Palette};
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -237,6 +237,48 @@ pub fn show(
                 // below, not the app-wide style.
                 ui.visuals_mut().selection.bg_fill = palette.cursor_background;
 
+                // 5.5 "Panel scrollbar" (T48, F1.7/F9.10, Q58): still inside
+                // this same table-scoped `Ui`, make the table's vertical
+                // scrollbar's track and thumb visually distinct from each
+                // other. Without this, both `extreme_bg_color` (the track)
+                // and `widgets.inactive.bg_fill` (the thumb) come from
+                // `visuals_for`'s app-wide mapping, which gives both the
+                // same `widget_background` - so a thumb drawn over the
+                // track is nearly invisible (UX review finding 5). Setting
+                // these on `ui.visuals_mut()` here, like the
+                // `selection.bg_fill` override just above, only reaches this
+                // `Ui` and the `TableBuilder`/`ScrollArea` built from it
+                // below - not the app-wide style, so every other scrollbar
+                // (the Queue window, the Settings Theme tab) and every other
+                // widget that reads `extreme_bg_color` or
+                // `widgets.inactive/hovered/active.bg_fill` (for example a
+                // `TextEdit`'s background) keeps `widget_background`.
+                //
+                // `widgets.hovered`/`widgets.active` are also exactly what
+                // `egui_extras` reads to paint a non-selected row's hover/
+                // press highlight (`egui_extras::layout::StripLayout::add`,
+                // gated on the table's `Sense::CLICK` above being
+                // interactive) - from this *same* `Ui`, since the
+                // `ScrollArea`/`TableBody` built from `ui` below are its
+                // descendants. Left unaddressed, hovering any row would
+                // paint it with this scrollbar thumb-hover colour instead
+                // of the normal row-hover tint (UX review follow-up to
+                // finding 5). `base_widgets`/`base_extreme` save this `Ui`'s
+                // pre-override values so the `table.body` closure below can
+                // restore them on `TableBody::ui_mut()` - the row-painting
+                // `Ui` egui_extras hands back - before any row is painted,
+                // while the scrollbar itself (painted from this outer `ui`
+                // once the whole table/body closure has returned, by
+                // `egui::containers::scroll_area::Prepared::end`) still
+                // sees the overrides set just below.
+                let base_widgets = ui.visuals().widgets.clone();
+                let base_extreme = ui.visuals().extreme_bg_color;
+                ui.visuals_mut().extreme_bg_color = palette.background;
+                ui.visuals_mut().widgets.inactive.bg_fill = palette.muted_text;
+                let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
+                ui.visuals_mut().widgets.hovered.bg_fill = active_thumb;
+                ui.visuals_mut().widgets.active.bg_fill = active_thumb;
+
                 let mut builder = TableBuilder::new(ui)
                     // Distinct per side, so the left and right panels'
                     // tables (and their internal `ScrollArea`, which
@@ -289,7 +331,24 @@ pub fn show(
                     });
                 });
 
-                table.body(|body| {
+                table.body(|mut body| {
+                    // Restore the row-painting `Ui`'s `widgets`/
+                    // `extreme_bg_color` to their pre-scrollbar-override
+                    // values (`base_widgets`/`base_extreme`, captured
+                    // above) before any row is painted. `TableBody::
+                    // ui_mut()` (egui_extras 0.36.2 `table.rs:948`) returns
+                    // `&mut egui::Ui` for exactly the `Ui` `egui_extras`'s
+                    // row-painting code (`layout.rs:145-150`) reads
+                    // `widgets.hovered.bg_fill`/`selection.bg_fill` from -
+                    // a descendant of this cell's `ui` created by the
+                    // table's own `ScrollArea`, separate from the `ui`
+                    // the scrollbar itself paints from (see the comment
+                    // above `base_widgets`). Restoring it here undoes the
+                    // scrollbar-only override for rows without touching
+                    // the scrollbar's own colours.
+                    body.ui_mut().visuals_mut().widgets = base_widgets;
+                    body.ui_mut().visuals_mut().extreme_bg_color = base_extreme;
+
                     body.rows(row_height, panel.entries.len(), |mut row| {
                         let idx = row.index();
                         let Some(entry) = panel.entries.get(idx) else {
@@ -2577,5 +2636,471 @@ mod tests {
              row left over (F18.4), not a gap-leaving or overflowing fixed \
              amount: consumed {consumed_height} of {given_height}"
         );
+    }
+
+    // T48/F1.7/F9.10 (Q58): the panel scrollbar's track/thumb contrast.
+
+    /// Every `Shape::Rect` (walking into `Shape::Vec` nesting, the same way
+    /// `text_rect`/`tightest_containing_rect` above do) whose fill is
+    /// exactly `fill`, as a screen-space rect. Used below to find the
+    /// scrollbar's track (painted with `palette.background`) and thumb
+    /// (`palette.muted_text`) by colour, since - unlike every other shape
+    /// `show` paints - neither has any text of its own to anchor on.
+    fn rects_filled_with(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
+    /// A tempdir with `file_count` files plus the panel's own `..` row
+    /// (`read_dir`'s F1.2 rule for a non-root directory), opened as a
+    /// `PanelState` with `file_count + 1` entries in total.
+    fn panel_with_files(file_count: usize) -> (tempfile::TempDir, PanelState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..file_count {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), b"x").expect("write");
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        (dir, panel)
+    }
+
+    /// Renders `panel` through `show`, in a 500x300 `Ui` (wide enough that
+    /// the Ext/Size/Date fixed-width columns fit without pushing the table,
+    /// and so the scrollbar, past the cell's right edge - T48's "about 300
+    /// px tall" only constrains height, not width), repeatedly on the same
+    /// `egui::Context` - each `ctx.run_ui` call leaves `RawInput::time`
+    /// `None`, so `egui::InputState::begin_pass` advances the context's
+    /// clock by `RawInput::predicted_dt` (1/60 s) every pass - so that
+    /// `TableBuilder::scroll_to_row`'s animated scroll (`style::
+    /// ScrollAnimation`'s default 0.1-0.3 s duration, `egui::containers::
+    /// scroll_area`) has settled on its target offset by the final pass,
+    /// rather than only reporting this one frame's half-way point. Returns
+    /// that final pass's painted shapes.
+    fn show_until_scroll_settles(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        palette: &Palette,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        true,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            palette,
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+        shapes
+    }
+
+    /// 5.5 "Panel scrollbar" (T48), real-rendering check: with enough
+    /// entries to overflow a ~300 px-tall panel, the table's vertical
+    /// scrollbar paints a `palette.background`-filled track and a shorter,
+    /// `palette.muted_text`-filled thumb inside it (not both
+    /// `widget_background`, indistinguishable from each other - UX review
+    /// finding 5). With the cursor on row 0 the thumb sits at the track's
+    /// top; after moving the cursor to the last row (as End would), the
+    /// thumb sits at the track's bottom - proving the thumb really tracks
+    /// scroll position, not just a fixed decoration.
+    #[test]
+    fn scrollbar_track_and_thumb_use_background_and_muted_text() {
+        let (_dir, mut panel) = panel_with_files(46);
+        assert_eq!(
+            panel.entries.len(),
+            47,
+            "sanity: 46 files + '..' should be 47 entries"
+        );
+        let palette = Palette::from(&LIGHT);
+
+        panel.cursor = 0;
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        let mut track_rects = rects_filled_with(&shapes, palette.background);
+        let mut thumb_rects = rects_filled_with(&shapes, palette.muted_text);
+        assert_eq!(
+            track_rects.len(),
+            1,
+            "expected exactly one scrollbar track rect filled with \
+             palette.background, got {track_rects:?}"
+        );
+        assert_eq!(
+            thumb_rects.len(),
+            1,
+            "expected exactly one scrollbar thumb rect filled with \
+             palette.muted_text, got {thumb_rects:?}"
+        );
+        let track = track_rects.remove(0);
+        let thumb = thumb_rects.remove(0);
+
+        // The track itself must sit at the table's right edge, inside the
+        // width F1.7 reserves for the scrollbar (T48's Tests bullet) - not
+        // just "the thumb is somewhere inside the track". The table area's
+        // own background fill (painted once, over `ui.available_rect_
+        // before_wrap()`, right at the top of `show`'s strip cell) spans the
+        // table's full width, so its right edge is the panel's right edge
+        // to compare the track against.
+        let mut table_rects = rects_filled_with(&shapes, palette.list_background);
+        assert_eq!(
+            table_rects.len(),
+            1,
+            "expected exactly one table-area background rect filled with \
+             palette.list_background, got {table_rects:?}"
+        );
+        let table_area = table_rects.remove(0);
+        assert!(
+            (track.right() - table_area.right()).abs() <= 2.0,
+            "the track's right edge ({}) should sit at the table's right \
+             edge ({}), ±2 px",
+            track.right(),
+            table_area.right()
+        );
+        let expected_bar_width = egui::style::ScrollStyle::solid().bar_width;
+        assert!(
+            (track.width() - expected_bar_width).abs() <= 1.0,
+            "the track's width ({}) should be about `ScrollStyle::solid()`'s \
+             bar_width ({expected_bar_width}), the width F1.7 reserves for \
+             the scrollbar",
+            track.width()
+        );
+
+        assert!(
+            track.x_range().contains(thumb.center().x),
+            "the thumb {thumb:?} should sit inside the track's column \
+             {track:?}"
+        );
+        assert!(
+            thumb.height() < track.height(),
+            "the thumb {thumb:?} should be shorter than the track {track:?} \
+             (47 rows overflow a ~300 px panel)"
+        );
+        assert!(
+            (thumb.top() - track.top()).abs() <= 2.0,
+            "with the cursor on row 0 the thumb's top ({}) should sit at \
+             the track's top ({}), ±2 px",
+            thumb.top(),
+            track.top()
+        );
+
+        // After End (cursor on the last row): the thumb's bottom should sit
+        // at the track's bottom.
+        panel.cursor = panel.entries.len() - 1;
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+        let track = rects_filled_with(&shapes, palette.background)
+            .into_iter()
+            .next()
+            .expect("the scrollbar track should still be painted");
+        let thumb = rects_filled_with(&shapes, palette.muted_text)
+            .into_iter()
+            .next()
+            .expect("the scrollbar thumb should still be painted");
+        assert!(
+            (thumb.bottom() - track.bottom()).abs() <= 2.0,
+            "after End the thumb's bottom ({}) should sit at the track's \
+             bottom ({}), ±2 px",
+            thumb.bottom(),
+            track.bottom()
+        );
+    }
+
+    /// 5.5 "Panel scrollbar": with too few entries to overflow the panel,
+    /// `TableBuilder::vscroll(false)` disables vertical scrolling on the
+    /// `ScrollArea` it still builds internally, so neither the track nor
+    /// the thumb is painted.
+    #[test]
+    fn scrollbar_track_and_thumb_are_not_painted_without_overflow() {
+        let (_dir, panel) = panel_with_files(4);
+        assert_eq!(
+            panel.entries.len(),
+            5,
+            "sanity: 4 files + '..' should be 5 entries, well short of a \
+             300 px panel's capacity"
+        );
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        assert!(
+            rects_filled_with(&shapes, palette.muted_text).is_empty(),
+            "a panel with no overflow should not paint a scrollbar thumb"
+        );
+        assert!(
+            rects_filled_with(&shapes, palette.background).is_empty(),
+            "a panel with no overflow should not paint a scrollbar track \
+             either"
+        );
+    }
+
+    /// 5.5 "Panel scrollbar": the override is set via `ui.visuals_mut()` on
+    /// the `StripBuilder` cell's own child `Ui` (the same pattern as the
+    /// `selection.bg_fill` override just above it), so it must not leak out.
+    /// After `show` returns, both the calling `Ui`'s own
+    /// `extreme_bg_color`/`widgets.{inactive,hovered,active}.bg_fill` and
+    /// `ctx.style_of(..)`'s must still be `visuals_for(theme)`'s base,
+    /// unmodified values (all `widget_background`-derived), not the
+    /// scrollbar's `background`/`muted_text`. This is T48's counterpart to
+    /// T47's `buttons_mode_does_not_leak_the_on_accent_override_out_of_its_
+    /// row` above: the same mistake (an app-wide override reaching
+    /// unrelated widgets, here every other scrollbar and every `TextEdit`)
+    /// would otherwise go unnoticed.
+    #[test]
+    fn show_does_not_leak_the_scrollbar_override_out_of_the_table() {
+        let (_dir, panel) = panel_with_files(46);
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme);
+
+            let mut calling_ui_visuals = None;
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            palette: &palette,
+                        },
+                    );
+                    calling_ui_visuals = Some(ui.visuals().clone());
+                });
+            });
+            output.textures_delta.clear();
+
+            let calling_ui_visuals = calling_ui_visuals.expect("show was called");
+            assert_eq!(
+                calling_ui_visuals.extreme_bg_color, expected.extreme_bg_color,
+                "the calling Ui's extreme_bg_color should not be changed by \
+                 show's table-scoped scrollbar override, for {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_visuals.widgets.inactive.bg_fill, expected.widgets.inactive.bg_fill,
+                "the calling Ui's widgets.inactive.bg_fill should not be \
+                 changed by show's table-scoped scrollbar override, for \
+                 {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_visuals.widgets.hovered.bg_fill, expected.widgets.hovered.bg_fill,
+                "the calling Ui's widgets.hovered.bg_fill should not be \
+                 changed by show's table-scoped scrollbar override, for \
+                 {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_visuals.widgets.active.bg_fill, expected.widgets.active.bg_fill,
+                "the calling Ui's widgets.active.bg_fill should not be \
+                 changed by show's table-scoped scrollbar override, for \
+                 {theme:?}"
+            );
+
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                let style = ctx.style_of(ui_theme);
+                assert_eq!(
+                    style.visuals.extreme_bg_color, expected.extreme_bg_color,
+                    "ctx.style_of({ui_theme:?})'s extreme_bg_color should not \
+                     be changed by show's table-scoped scrollbar override, \
+                     for {theme:?}"
+                );
+                assert_eq!(
+                    style.visuals.widgets.inactive.bg_fill, expected.widgets.inactive.bg_fill,
+                    "ctx.style_of({ui_theme:?})'s widgets.inactive.bg_fill \
+                     should not be changed by show's table-scoped scrollbar \
+                     override, for {theme:?}"
+                );
+                assert_eq!(
+                    style.visuals.widgets.hovered.bg_fill, expected.widgets.hovered.bg_fill,
+                    "ctx.style_of({ui_theme:?})'s widgets.hovered.bg_fill \
+                     should not be changed by show's table-scoped scrollbar \
+                     override, for {theme:?}"
+                );
+                assert_eq!(
+                    style.visuals.widgets.active.bg_fill, expected.widgets.active.bg_fill,
+                    "ctx.style_of({ui_theme:?})'s widgets.active.bg_fill \
+                     should not be changed by show's table-scoped scrollbar \
+                     override, for {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// Regression test for a bug the T48 scrollbar fix introduced: the
+    /// scrollbar's table-scoped `widgets.hovered/active.bg_fill` override
+    /// (set on `ui` just above `TableBuilder::new(ui)`) is read not only by
+    /// the scrollbar's own thumb but also by `egui_extras`'s own row-hover
+    /// highlight, painted from a descendant of that same `Ui`
+    /// (`egui_extras` 0.36.2 `layout::StripLayout::add`, `layout.rs:
+    /// 145-150`, gated on the table's `Sense::CLICK` - set via `.sense(..)`
+    /// above - being interactive). Without restoring the base `widgets`/
+    /// `extreme_bg_color` on `TableBody::ui_mut()` before painting rows,
+    /// hovering any non-cursor row filled it with the scrollbar's thumb-
+    /// hover colour (`blend_towards(muted_text, text, 0.3)`) instead of the
+    /// base `widgets.hovered.bg_fill` - a severe contrast regression,
+    /// especially for marked/red-text rows. This hovers row index 5 (not
+    /// row 0, so it can't be confused with cursor-row/`selection.bg_fill`
+    /// styling) and checks both halves of the fix in the same frame: the
+    /// row keeps the base hover tint, and the scrollbar still shows its new
+    /// thumb/track colours.
+    ///
+    /// `selectable_labels` must be turned off (`main.rs`'s
+    /// `eframe::run_native` closure, see `ui/mod.rs`'s
+    /// `disabling_selectable_labels_lets_the_row_see_the_click`) for a row's
+    /// hover to ever register at all here: with the default style, each
+    /// cell's `ui.label(..)` adds its own `Sense::click_and_drag()` text-
+    /// selection region on top of the row's own `Sense::CLICK`, and since
+    /// it is registered after (so on top of) the row, it - not the row -
+    /// wins egui's hit-test, leaving `row.response().hovered()` false no
+    /// matter how many passes run. This is the same pointer-hit-testing
+    /// quirk `ui/mod.rs`'s `selectable_label_text_can_steal_a_click_from_
+    /// its_row` documents for clicks; it affects hover identically.
+    #[test]
+    fn hovering_a_row_keeps_the_base_hover_tint_not_the_scrollbar_override() {
+        let (_dir, mut panel) = panel_with_files(46);
+        panel.cursor = 0;
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let expected = crate::ui::palette::visuals_for(theme);
+            let scrollbar_hover_color = blend_towards(palette.muted_text, palette.text, 0.3);
+
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            // Let the scroll-to-cursor animation settle first (same helper
+            // the scrollbar geometry tests above use), then find row 5's
+            // Name-column text ("f004": entries[0] is ".." and entries[1..]
+            // are "f000.txt".."f045.txt" sorted, `fs::listing::
+            // sort_entries`; the Name column shows the base name without
+            // its extension, F1.4/F1.7) painted rect to hover.
+            let shapes0 = show_until_scroll_settles(&ctx, &panel, &palette);
+            let row_rect = text_rect(&shapes0, "f004").expect("row 5's name painted");
+
+            let render = |ctx: &egui::Context, input: egui::RawInput| {
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                        let _ = show(
+                            ui,
+                            &panel,
+                            Side::Left,
+                            true,
+                            false,
+                            PanelChrome {
+                                search: None,
+                                mode: MatchMode::Prefix,
+                                drive_selector: DriveSelector::Combo,
+                                drives: &[],
+                                palette: &palette,
+                            },
+                        );
+                    });
+                });
+                let shapes = std::mem::take(&mut output.shapes);
+                output.textures_delta.clear();
+                shapes
+            };
+
+            // Pass 1: move the pointer onto row 5. `egui_extras` only
+            // captures this pass's hover into its own per-row `Ui` data for
+            // *next* pass's paint (`TableBody::capture_hover_state`,
+            // `table.rs:1231-1238`), so this pass's own output does not yet
+            // reflect the hover - see pass 2 below.
+            let mut hover_input = windowed_input();
+            hover_input
+                .events
+                .push(egui::Event::PointerMoved(row_rect.center()));
+            let _ = render(&ctx, hover_input);
+
+            // Pass 2: no new pointer event, so the pointer stays where pass
+            // 1 left it (`PointerState::begin_pass` only overwrites
+            // `latest_pos` on an actual `Event::PointerMoved`, as the
+            // path-header tooltip tests above also rely on) - this is the
+            // pass whose output actually paints row 5 as hovered.
+            let shapes = render(&ctx, windowed_input());
+
+            // `egui_extras` paints the hover fill once per *cell*, not once
+            // for the whole row (`StripLayout::add` is called from
+            // `TableRow::col`, once per column) - so all 4 of row 5's
+            // columns (Name/Ext/Size/Date) should show this fill, each
+            // sharing row 5's y-range.
+            let hovered_rects = rects_filled_with(&shapes, expected.widgets.hovered.bg_fill);
+            assert_eq!(
+                hovered_rects.len(),
+                4,
+                "expected row 5's 4 cells to be painted with the base \
+                 widgets.hovered.bg_fill ({:?}) once row 5 is hovered, for \
+                 {theme:?}, got {hovered_rects:?}",
+                expected.widgets.hovered.bg_fill
+            );
+            for rect in &hovered_rects {
+                assert!(
+                    (rect.center().y - row_rect.center().y).abs() <= 3.0,
+                    "the base-hover-tinted rect {rect:?} should be row 5 \
+                     ({row_rect:?}), for {theme:?}"
+                );
+            }
+
+            let leaked_rects = rects_filled_with(&shapes, scrollbar_hover_color);
+            assert!(
+                leaked_rects
+                    .iter()
+                    .all(|r| (r.center().y - row_rect.center().y).abs() > 1.0),
+                "row 5 must not be painted with the scrollbar's thumb-hover \
+                 colour ({scrollbar_hover_color:?}) - the scrollbar-only \
+                 override leaked into row hover highlighting, for \
+                 {theme:?}: {leaked_rects:?}"
+            );
+
+            // The scrollbar itself must still show its T48 track/thumb
+            // colours in this same frame - the fix must not trade row-hover
+            // correctness for a broken scrollbar.
+            assert_eq!(
+                rects_filled_with(&shapes, palette.background).len(),
+                1,
+                "the scrollbar track (palette.background) should still be \
+                 painted while row 5 is hovered, for {theme:?}"
+            );
+            assert_eq!(
+                rects_filled_with(&shapes, palette.muted_text).len(),
+                1,
+                "the scrollbar thumb (palette.muted_text) should still be \
+                 painted while row 5 is hovered, for {theme:?}"
+            );
+        }
     }
 }
