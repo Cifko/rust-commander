@@ -1334,6 +1334,72 @@ mod tests {
         }
     }
 
+    /// T54 (5.7, Q59 revised)/5.5 "Not global": the running job's progress
+    /// bar percentage text (`ProgressBar::show_percentage()`, egui 0.36.2's
+    /// `widgets/progress_bar.rs`, reads `visuals.selection.stroke.color`)
+    /// must still be painted in `palette::visuals_for(theme).selection.
+    /// stroke.color` after T54 - proof that neither `set_text_field_
+    /// selection` nor `set_list_selection` reach this `Ui` (5.7's "Blast
+    /// radius" list explicitly calls this out: "nothing touches ... so
+    /// these do not change: the progress-bar percentages in the ops
+    /// strip").
+    #[test]
+    fn running_jobs_progress_percentage_still_uses_the_base_selection_stroke() {
+        use crate::theme::{DARK, LIGHT};
+        use crate::ui::palette::{apply_theme, visuals_for, Palette};
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let now = Instant::now();
+            let ops = OpsStripState {
+                running: Some(RunningJob {
+                    id: fresh_job_id(),
+                    meta: meta(OpKind::Move, 1),
+                    progress: Some(crate::jobs::Progress {
+                        current: PathBuf::from("file.txt"),
+                        files_done: 3,
+                        files_total: 10,
+                        bytes_done: 30,
+                        bytes_total: 100,
+                    }),
+                }),
+                ..Default::default()
+            };
+
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+
+            let expected = visuals_for(theme).selection.stroke.color;
+            // `ProgressBar::show_percentage()` paints its text via
+            // `Painter::galley(pos, galley, text_color)` - a *fallback*
+            // colour substituted only where the galley's own sections are
+            // still `Color32::PLACEHOLDER` (`epaint::TextShape::
+            // fallback_color`, not `galley.job.sections[0].format.color`;
+            // see `settings_view.rs`'s `painted_text_fallback_color` for the
+            // same distinction).
+            let percentage_color = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) if text_shape.galley.job.text == "30%" => {
+                        Some(text_shape.fallback_color)
+                    }
+                    _ => None,
+                })
+                .expect("the progress bar's \"30%\" text should be painted");
+
+            assert_eq!(
+                percentage_color, expected,
+                "the progress-bar percentage text should stay in the base \
+                 selection.stroke colour for {theme:?}, not a T54 override"
+            );
+        }
+    }
+
     /// F3.6/F15.2: clicking the running job's own `Cancel` button reports
     /// `OpsStripAction::Cancel` with *that* job's id - the click-wiring
     /// itself was never exercised before (only `Details` was), just the

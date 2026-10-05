@@ -170,47 +170,73 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-/// The built-in `Light` theme (F9's colour table, "Light" column).
+/// The built-in `Light` theme (F19.1's colour table, "Light" column - the
+/// approved "Soft Light" mockup, refreshed from the pre-F19 palette in T49).
 pub const LIGHT: ThemeColors = ThemeColors {
-    background: Rgb::new(0xF3, 0xF3, 0xF3),
-    text: Rgb::new(0x1A, 0x1A, 0x1A),
-    muted_text: Rgb::new(0x7A, 0x7A, 0x7A),
-    active_header: Rgb::new(0x0A, 0x5F, 0xC8),
+    background: Rgb::new(0xF6, 0xF4, 0xF0),
+    text: Rgb::new(0x2B, 0x28, 0x24),
+    muted_text: Rgb::new(0x71, 0x6C, 0x62),
+    active_header: Rgb::new(0x2F, 0x55, 0xD4),
     list_background: Rgb::new(0xFF, 0xFF, 0xFF),
-    list_stripe: Rgb::new(0xF5, 0xF7, 0xFA),
-    cursor_background: Rgb::new(0xCC, 0xE4, 0xF7),
-    cursor_text: Rgb::new(0x00, 0x00, 0x00),
-    marked_text: Rgb::new(0xD0, 0x00, 0x00),
-    accent: Rgb::new(0x0A, 0x64, 0xD2),
-    widget_background: Rgb::new(0xE6, 0xE6, 0xE6),
-    dialog_background: Rgb::new(0xFA, 0xFA, 0xFA),
-    border: Rgb::new(0xC8, 0xC8, 0xC8),
-    error_text: Rgb::new(0xC0, 0x00, 0x00),
+    list_stripe: Rgb::new(0xF9, 0xF7, 0xF3),
+    cursor_background: Rgb::new(0xEA, 0xF0, 0xFE),
+    cursor_text: Rgb::new(0x1E, 0x3A, 0x8A),
+    marked_text: Rgb::new(0xB4, 0x47, 0x3D),
+    accent: Rgb::new(0x4C, 0x6F, 0xEF),
+    widget_background: Rgb::new(0xEA, 0xE6, 0xDF),
+    dialog_background: Rgb::new(0xFC, 0xFB, 0xF8),
+    border: Rgb::new(0xE6, 0xE1, 0xD7),
+    error_text: Rgb::new(0xB4, 0x47, 0x3D),
 };
 
-/// The built-in `Dark` theme (F9's colour table, "Dark" column).
+/// The built-in `Dark` theme (F19.1's colour table, "Dark" column - the
+/// approved "Refined Dark" mockup, refreshed from the pre-F19 palette in
+/// T49).
 pub const DARK: ThemeColors = ThemeColors {
-    background: Rgb::new(0x1E, 0x1E, 0x1E),
-    text: Rgb::new(0xDC, 0xDC, 0xDC),
-    muted_text: Rgb::new(0x8C, 0x8C, 0x8C),
-    active_header: Rgb::new(0x5A, 0xA0, 0xFF),
-    list_background: Rgb::new(0x18, 0x18, 0x18),
-    list_stripe: Rgb::new(0x20, 0x20, 0x20),
-    cursor_background: Rgb::new(0x26, 0x4F, 0x78),
-    cursor_text: Rgb::new(0xFF, 0xFF, 0xFF),
-    marked_text: Rgb::new(0xFF, 0x50, 0x50),
-    accent: Rgb::new(0x3C, 0x8C, 0xE6),
-    widget_background: Rgb::new(0x2D, 0x2D, 0x2D),
-    dialog_background: Rgb::new(0x25, 0x25, 0x26),
-    border: Rgb::new(0x3C, 0x3C, 0x3C),
-    error_text: Rgb::new(0xFF, 0x64, 0x64),
+    background: Rgb::new(0x14, 0x16, 0x1B),
+    text: Rgb::new(0xE7, 0xE4, 0xDD),
+    muted_text: Rgb::new(0x9A, 0x96, 0x90),
+    active_header: Rgb::new(0x37, 0xD6, 0xC4),
+    list_background: Rgb::new(0x20, 0x23, 0x2B),
+    list_stripe: Rgb::new(0x25, 0x28, 0x30),
+    cursor_background: Rgb::new(0x1B, 0x37, 0x32),
+    cursor_text: Rgb::new(0xBF, 0xF7, 0xEE),
+    marked_text: Rgb::new(0xF0, 0x84, 0x7A),
+    accent: Rgb::new(0x37, 0xD6, 0xC4),
+    widget_background: Rgb::new(0x2A, 0x2E, 0x37),
+    dialog_background: Rgb::new(0x23, 0x26, 0x2E),
+    border: Rgb::new(0x2E, 0x32, 0x3C),
+    error_text: Rgb::new(0xF0, 0x84, 0x7A),
 };
 
-/// The two non-`System` built-ins, in the F9.3 combo order (`System` itself
-/// comes first there, but has no entry here - it has no colours of its own,
-/// F9.2). [`ThemeSettings::os_builtin`] indexes into this by position:
-/// `Builtin(0)` is `Light`, `Builtin(1)` is `Dark`.
-pub const BUILTIN_THEMES: [(&str, ThemeColors); 2] = [("Light", LIGHT), ("Dark", DARK)];
+/// The built-in `Warm Paper` theme (F19.1's colour table, "Warm Paper"
+/// column - the third built-in added in T49, appended after `Light`/`Dark`).
+pub const WARM_PAPER: ThemeColors = ThemeColors {
+    background: Rgb::new(0xF2, 0xEE, 0xE6),
+    text: Rgb::new(0x33, 0x2B, 0x22),
+    muted_text: Rgb::new(0x86, 0x79, 0x6A),
+    active_header: Rgb::new(0x6D, 0x28, 0xD9),
+    list_background: Rgb::new(0xFF, 0xFD, 0xF8),
+    list_stripe: Rgb::new(0xF9, 0xF5, 0xEC),
+    cursor_background: Rgb::new(0xF1, 0xEB, 0xFE),
+    cursor_text: Rgb::new(0x4C, 0x1D, 0x95),
+    marked_text: Rgb::new(0xC2, 0x48, 0x3D),
+    accent: Rgb::new(0x6D, 0x28, 0xD9),
+    widget_background: Rgb::new(0xE6, 0xE0, 0xD5),
+    dialog_background: Rgb::new(0xFB, 0xF8, 0xF2),
+    border: Rgb::new(0xE8, 0xE1, 0xD2),
+    error_text: Rgb::new(0xB0, 0x3E, 0x33),
+};
+
+/// The three non-`System` built-ins, in the F9.3 combo order (`System`
+/// itself comes first there, but has no entry here - it has no colours of
+/// its own, F9.2). [`ThemeSettings::os_builtin`] indexes into this by
+/// position: `Builtin(0)` is `Light`, `Builtin(1)` is `Dark`. `Warm Paper`
+/// is appended at index 2 (T49/F19): it is never `System`'s target, so
+/// `Light`'s and `Dark`'s indices - and every place that depends on them -
+/// are unaffected by its presence (DESIGN.md 5.6 "The third built-in").
+pub const BUILTIN_THEMES: [(&str, ThemeColors); 3] =
+    [("Light", LIGHT), ("Dark", DARK), ("Warm Paper", WARM_PAPER)];
 
 /// The reserved name of the `System` entry (F9.2): follows the OS light/dark
 /// setting live and has no colours or name of its own.
@@ -265,11 +291,12 @@ impl Default for ThemeSettings {
     }
 }
 
-/// Which theme is selected: the reserved `System` entry, one of the two
-/// built-ins (indexing [`BUILTIN_THEMES`]), or one of `ThemeSettings::custom`
-/// (indexing that `Vec`). Both indices are only ever handed out by
-/// `ThemeSettings`'s own methods (`find`, `active_sel`, `duplicate`), so they
-/// stay in bounds for the `ThemeSettings` they came from.
+/// Which theme is selected: the reserved `System` entry, one of the three
+/// built-ins (indexing [`BUILTIN_THEMES`]: `Light`, `Dark` or `Warm Paper`,
+/// F19), or one of `ThemeSettings::custom` (indexing that `Vec`). Both
+/// indices are only ever handed out by `ThemeSettings`'s own methods
+/// (`find`, `active_sel`, `duplicate`), so they stay in bounds for the
+/// `ThemeSettings` they came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeSel {
     System,
@@ -386,8 +413,8 @@ impl ThemeSettings {
     /// F9.6: checks every custom theme's name, trimmed. An empty name (after
     /// trimming) fails with `"Theme name cannot be empty"`; a name equal
     /// (case-insensitively, once trimmed) to a built-in name (`System`,
-    /// `Light` or `Dark`) or to another theme's name fails with
-    /// `"A theme named \"<name>\" already exists"`, using the trimmed name in
+    /// `Light`, `Dark` or `Warm Paper`, F19) or to another theme's name fails
+    /// with `"A theme named \"<name>\" already exists"`, using the trimmed name in
     /// the message. Returns the first failure found, in `self.custom`'s
     /// order. This only checks; trimming the *stored* names (so what's saved
     /// matches what was validated, F9.6) happens in step 2 of `AppState::

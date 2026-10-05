@@ -289,7 +289,12 @@ impl CommanderApp {
         // from `self.state` at once.
         let command_line_prompt_path = self.state.active_panel().path.clone();
         egui::Panel::bottom("command_line").show(ui, |ui| {
-            command_line::show(ui, &command_line_prompt_path, &mut self.state.command_line);
+            command_line::show(
+                ui,
+                &command_line_prompt_path,
+                &mut self.state.command_line,
+                &palette,
+            );
         });
 
         let left_active = self.state.active == Side::Left;
@@ -3891,7 +3896,7 @@ mod command_line_keyboard_tests {
         let mut out = ctx.run_ui(raw_input, |ui| {
             handle_keyboard(ctx, state);
             let path = state.active_panel().path.clone();
-            command_line::show(ui, &path, &mut state.command_line);
+            command_line::show(ui, &path, &mut state.command_line, &test_palette());
         });
         out.textures_delta.clear();
     }
@@ -4307,7 +4312,7 @@ mod command_line_keyboard_tests {
 mod theme_frame_tests {
     use super::*;
     use crate::panel::PanelState;
-    use crate::theme::{Rgb, ThemeSel, DARK, LIGHT};
+    use crate::theme::{Rgb, ThemeSel, DARK, LIGHT, WARM_PAPER};
 
     fn windowed_input(system_theme: Option<egui::Theme>) -> egui::RawInput {
         egui::RawInput {
@@ -4452,6 +4457,33 @@ mod theme_frame_tests {
             out.platform_output.num_completed_passes, 1,
             "F13.3: a frame with no theme change is back to a single pass"
         );
+    }
+
+    /// F19/T49, in the same F13.2-form shape as the test above: switching
+    /// `active` to the third built-in, `Warm Paper`, in a single frame (OK
+    /// in Settings, in the real app) paints only `WARM_PAPER`'s colours in
+    /// that frame, none of the old theme's - proving the new built-in's
+    /// fills actually appear through the same atomic switch F13 already
+    /// guarantees for `Light`/`Dark`.
+    #[test]
+    fn settings_theme_change_to_warm_paper_is_atomic() {
+        let (_left_dir, _right_dir, mut app) = app_with_left_files(&[]);
+        app.state.settings.theme.active = "Light".to_string();
+        let ctx = egui::Context::default();
+
+        // Frame 1: settle on LIGHT.
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Frame 2: the change frame, Light -> Warm Paper.
+        app.state.settings.theme.active = "Warm Paper".to_string();
+        let mut out = ctx.run_ui(windowed_input(None), |ui| app.frame(ui));
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "F13.3: the frame the theme actually changes on takes an extra pass"
+        );
+        assert_atomically_switched(&out, &WARM_PAPER, &LIGHT);
+        out.textures_delta.clear();
     }
 
     /// F13.2/F13.3/F9.11, for an OS light/dark switch while `System` is

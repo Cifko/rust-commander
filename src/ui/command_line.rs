@@ -14,6 +14,7 @@
 use eframe::egui;
 
 use crate::format::cd_prompt;
+use crate::ui::palette::{set_text_field_selection, Palette};
 use crate::ui::panel_view::measure_text;
 
 /// The command line's `TextEdit`'s stable id (F12.1-F12.4). Shared between
@@ -30,10 +31,17 @@ pub fn command_line_id() -> egui::Id {
 /// `ui/mod.rs` passes `state.active_panel().path`, so the prompt follows
 /// the active panel (F12.1's "The prompt follows the active panel, so after
 /// Tab it shows the other panel's path"). `text` is `AppState::command_line`,
-/// edited in place. Colours are left entirely to `egui`'s current style
-/// (set every pass by `ui/palette.rs::apply_theme`), so the bar always shows
-/// the theme currently applied (F12.10, F9.1) with no extra plumbing here.
-pub fn show(ui: &mut egui::Ui, active_path: &std::path::Path, text: &mut String) {
+/// edited in place. Colours are left to `egui`'s current style (set every
+/// pass by `ui/palette.rs::apply_theme`), so the bar always shows the theme
+/// currently applied (F12.10, F9.1) with no extra plumbing here - except the
+/// field's own selection/focus-border/caret colours, which `palette` (T54,
+/// 5.7, Q59 revised) overrides on a scope around just that field.
+pub fn show(
+    ui: &mut egui::Ui,
+    active_path: &std::path::Path,
+    text: &mut String,
+    palette: &Palette,
+) {
     ui.horizontal(|ui| {
         // T44/F12.1 (UX review finding 1): the prompt elides from the
         // *front* (keeping the closing `>` visible) instead of cutting the
@@ -71,32 +79,39 @@ pub fn show(ui: &mut egui::Ui, active_path: &std::path::Path, text: &mut String)
                 response.on_hover_text(full_prompt);
             }
         });
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .id(command_line_id())
-                .desired_width(ui.available_width())
-                // `TextEdit`'s own default event filter doesn't capture
-                // Escape (`escape: false` - see its own doc comment: "tab
-                // and escape [move focus away] by default"), so `egui`
-                // itself would otherwise surrender this field's focus the
-                // instant it sees an `Event::Key(Escape)`, in
-                // `Context::begin_pass` - *before* `handle_keyboard` (which
-                // runs inside the very same pass, but afterwards) ever gets
-                // to look at `ctx.memory(|m| m.has_focus(..))` to decide
-                // whether F12.4's own Esc handling (which must also clear
-                // the field's *text*, not just its focus) applies this
-                // frame. Capturing Escape here leaves that decision to
-                // `handle_keyboard` alone, which already calls
-                // `Memory::surrender_focus` itself once it has cleared the
-                // text (F12.4) - `TextEdit` has no Escape behaviour of its
-                // own to lose by capturing it.
-                .event_filter(egui::EventFilter {
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    tab: false,
-                    escape: true,
-                }),
-        );
+        // T54 (5.7, Q59 revised): scoped to this field alone, so its
+        // selection highlight, focus border and caret read like the panel's
+        // own cursor row instead of egui's low-contrast base pair - not
+        // app-wide (`set_text_field_selection`'s own doc comment).
+        ui.scope(|ui| {
+            set_text_field_selection(ui.visuals_mut(), palette);
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(command_line_id())
+                    .desired_width(ui.available_width())
+                    // `TextEdit`'s own default event filter doesn't capture
+                    // Escape (`escape: false` - see its own doc comment: "tab
+                    // and escape [move focus away] by default"), so `egui`
+                    // itself would otherwise surrender this field's focus the
+                    // instant it sees an `Event::Key(Escape)`, in
+                    // `Context::begin_pass` - *before* `handle_keyboard` (which
+                    // runs inside the very same pass, but afterwards) ever gets
+                    // to look at `ctx.memory(|m| m.has_focus(..))` to decide
+                    // whether F12.4's own Esc handling (which must also clear
+                    // the field's *text*, not just its focus) applies this
+                    // frame. Capturing Escape here leaves that decision to
+                    // `handle_keyboard` alone, which already calls
+                    // `Memory::surrender_focus` itself once it has cleared the
+                    // text (F12.4) - `TextEdit` has no Escape behaviour of its
+                    // own to lose by capturing it.
+                    .event_filter(egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        tab: false,
+                        escape: true,
+                    }),
+            );
+        });
     });
 }
 
@@ -128,7 +143,7 @@ pub fn focus_and_move_cursor_to_end(ctx: &egui::Context, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DARK, LIGHT};
+    use crate::theme::{DARK, LIGHT, WARM_PAPER};
     use crate::ui::palette::{apply_theme, visuals_for};
 
     fn windowed_input() -> egui::RawInput {
@@ -198,26 +213,56 @@ mod tests {
             .collect()
     }
 
-    /// T47/F18.2's regression test (5.5 "Not global"): a focused command-line
-    /// `TextEdit`'s border is painted in `ui.visuals().selection.stroke`
-    /// (egui 0.36.2's `widgets/text_edit/builder.rs`), which after T47 is
-    /// still `visuals_for(theme).selection.stroke.color` - the base,
-    /// unmodified value - not `palette.on_accent`. Before this task's fix,
-    /// the first version of T47 set `selection.stroke.color` to `on_accent`
-    /// app-wide in `visuals_for`, which would have made this border nearly
-    /// invisible (about 1.25:1 contrast against the field's own background,
-    /// 5.5's own worked numbers).
+    /// Every `Shape::LineSegment`'s two points and stroke, walking into
+    /// `Shape::Vec` nesting - mirrors `rect_shapes` above, for the caret
+    /// (`text_selection::visuals::paint_cursor_end`'s `painter.
+    /// line_segment`), which (like the border) has no text shape of its own
+    /// to key off.
+    fn line_segments(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<([egui::Pos2; 2], egui::Stroke)>) {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => out.push((*points, *stroke)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// T54 (5.7, Q59 revised): replaces T47's
+    /// `focused_field_border_uses_the_base_selection_stroke_not_on_accent`.
+    /// That test checked the focused field's border stayed at the
+    /// unmodified base `selection.stroke` value; this task deliberately
+    /// moves it, scoped to this field only via `set_text_field_selection`,
+    /// to `cursor_text` instead (5.7 "Text fields: where"), so the
+    /// positive assertion changes to match, while T47's original "not
+    /// on_accent" half is kept. Also checks the caret, painted as a
+    /// `Shape::LineSegment` inside the field's rect (see `line_segments`
+    /// above) - a headless, newly-focused pass with `RawInput::focused`
+    /// defaulting to `true` and a fresh `TextEditState`'s
+    /// `last_interaction_time` both at their zero defaults does actually
+    /// paint it (`text_cursor.blink`'s `on_duration` window covers `0.0`).
     #[test]
-    fn focused_field_border_uses_the_base_selection_stroke_not_on_accent() {
-        for theme in [&LIGHT, &DARK] {
+    fn focused_field_border_and_caret_use_cursor_text_not_on_accent_or_the_base_selection_stroke() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
             let ctx = egui::Context::default();
             apply_theme(&ctx, theme);
             ctx.memory_mut(|m| m.request_focus(command_line_id()));
 
+            let palette = Palette::from(theme);
             let mut text = String::new();
             let path = std::path::Path::new(r"D:\Code\proj");
             let mut output = ctx.run_ui(windowed_input(), |ui| {
-                show(ui, path, &mut text);
+                show(ui, path, &mut text, &palette);
             });
             output.textures_delta.clear();
 
@@ -226,9 +271,8 @@ mod tests {
                 .expect("the TextEdit's response should have been recorded this pass")
                 .rect;
 
-            let expected = visuals_for(theme).selection.stroke.color;
-            let on_accent = theme.on_accent();
-            let on_accent_color32 = egui::Color32::from_rgb(on_accent.r, on_accent.g, on_accent.b);
+            let base_selection_stroke = visuals_for(theme).selection.stroke.color;
+            let on_accent = palette.on_accent;
 
             let border = rect_shapes(&output.shapes)
                 .into_iter()
@@ -240,16 +284,97 @@ mod tests {
                 });
 
             assert_eq!(
-                border.1.color, expected,
-                "the focused field's border should be the base \
-                 selection.stroke colour for {theme:?}, got {:?}",
+                border.1.color, palette.cursor_text,
+                "the focused field's border should be cursor_text for \
+                 {theme:?}, got {:?}",
                 border.1
             );
             assert_ne!(
-                border.1.color, on_accent_color32,
+                border.1.color, on_accent,
                 "the focused field's border must not be on_accent for \
                  {theme:?} (the T47 regression this guards against)"
             );
+            assert_ne!(
+                border.1.color, base_selection_stroke,
+                "the focused field's border must no longer be the \
+                 unmodified base selection.stroke colour for {theme:?} \
+                 either - T54 moves it to cursor_text instead"
+            );
+
+            let caret = line_segments(&output.shapes)
+                .into_iter()
+                .find(|(points, stroke)| {
+                    stroke.width > 0.0 && points.iter().all(|p| field_rect.expand(1.0).contains(*p))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected a stroked line segment (the caret) inside the \
+                         focused field's rect {field_rect:?} for {theme:?} - if \
+                         this is egui not painting one in a headless frame at \
+                         all, that should be noted and checked manually instead"
+                    )
+                });
+            assert_eq!(
+                caret.1.color, palette.cursor_text,
+                "the caret should be cursor_text for {theme:?}, got {:?}",
+                caret.1
+            );
+        }
+    }
+
+    /// T54 (5.7)'s "Blast radius" rule (the T47/T48 lesson): `show`'s
+    /// `set_text_field_selection` override is scoped to the `ui.scope`
+    /// wrapping just the `TextEdit`, so it must not leak out - after `show`
+    /// returns, both the calling `Ui`'s own `visuals().selection`/
+    /// `text_cursor` and `ctx.style_of(..)`'s (both slots, since
+    /// `apply_theme` sets both) must still be the base, unmodified
+    /// `visuals_for(theme)` values, not `palette.cursor_background`/
+    /// `cursor_text`.
+    #[test]
+    fn show_does_not_leak_the_text_field_selection_override_out_of_its_scope() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            let palette = Palette::from(theme);
+            let expected = visuals_for(theme);
+
+            let mut text = String::new();
+            let path = std::path::Path::new(r"D:\Code\proj");
+            let mut calling_ui_selection = None;
+            let mut calling_ui_text_cursor = None;
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                show(ui, path, &mut text, &palette);
+                calling_ui_selection = Some(ui.visuals().selection);
+                calling_ui_text_cursor = Some(ui.visuals().text_cursor.clone());
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_selection,
+                Some(expected.selection),
+                "the calling Ui's selection should not be changed by show's \
+                 scoped override, for {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_text_cursor,
+                Some(expected.text_cursor.clone()),
+                "the calling Ui's text_cursor should not be changed by \
+                 show's scoped override, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection,
+                    expected.selection,
+                    "ctx.style_of({ui_theme:?})'s selection should not be \
+                     changed by show's scoped override, for {theme:?}"
+                );
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.text_cursor,
+                    expected.text_cursor,
+                    "ctx.style_of({ui_theme:?})'s text_cursor should not be \
+                     changed by show's scoped override, for {theme:?}"
+                );
+            }
         }
     }
 
@@ -261,9 +386,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut text = "cd src".to_string();
         let path = std::path::Path::new(r"D:\Code\proj");
+        let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
-            show(ui, path, &mut text);
+            show(ui, path, &mut text, &palette);
         });
         output.textures_delta.clear();
 
@@ -293,11 +419,12 @@ mod tests {
     fn focus_and_move_cursor_to_end_focuses_and_positions_the_cursor() {
         let ctx = egui::Context::default();
         let mut text = "cd sr".to_string();
+        let palette = Palette::from(&LIGHT);
 
         focus_and_move_cursor_to_end(&ctx, &text);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
-            show(ui, std::path::Path::new(r"D:\x"), &mut text);
+            show(ui, std::path::Path::new(r"D:\x"), &mut text, &palette);
         });
         output.textures_delta.clear();
 
@@ -331,10 +458,11 @@ mod tests {
             r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one",
         );
         let row_width: f32 = 500.0;
+        let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
             ui.allocate_ui(egui::vec2(row_width, 24.0), |ui| {
-                show(ui, &long_path, &mut text);
+                show(ui, &long_path, &mut text, &palette);
             });
         });
         output.textures_delta.clear();
@@ -371,10 +499,11 @@ mod tests {
         );
         let row_width: f32 = 400.0;
         let half_width = row_width * 0.5;
+        let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
             ui.allocate_ui(egui::vec2(row_width, 24.0), |ui| {
-                show(ui, &long_path, &mut text);
+                show(ui, &long_path, &mut text, &palette);
             });
         });
         output.textures_delta.clear();
@@ -413,9 +542,10 @@ mod tests {
         mut input: egui::RawInput,
     ) -> egui::FullOutput {
         input.screen_rect = windowed_input().screen_rect;
+        let palette = Palette::from(&LIGHT);
         let mut output = ctx.run_ui(input, |ui| {
             ui.allocate_ui(egui::vec2(300.0, 24.0), |ui| {
-                show(ui, active_path, text);
+                show(ui, active_path, text, &palette);
             });
         });
         output.textures_delta.clear();

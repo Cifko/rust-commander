@@ -53,7 +53,10 @@ pub struct Palette {
     /// set this on their own row's child `Ui` only
     /// (`panel_view::drive_buttons_row`, `settings_view::show_tab_row`), not
     /// app-wide (`visuals_for` does not touch `selection.stroke` - see its
-    /// own doc comment and the revision note in 5.5).
+    /// own doc comment and the revision note in 5.5). T54 (5.7, Q59 revised)
+    /// reuses it for the same purpose in a combo list's highlighted item,
+    /// via [`set_list_selection`] (`panel_view::path_header`'s drive combo,
+    /// `settings_view::show_theme_section`'s theme combo).
     pub on_accent: egui::Color32,
 }
 
@@ -167,15 +170,18 @@ pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
     visuals.widgets.hovered.bg_stroke.color = accent;
     visuals.widgets.active.bg_stroke.color = accent;
 
-    // `selection.stroke` is deliberately left at the base visuals' own
-    // value (T47, 5.5 "Text on an `accent` fill", "Not global"): in egui
-    // 0.36.2 this field is also read by a focused `TextEdit`'s border and
-    // `ProgressBar::show_percentage()`'s text, neither of which this app
-    // wants painted in `on_accent`. The two rows that need `on_accent` for a
-    // selected `selectable_label` (the drive buttons, F18.2, and the
-    // Settings tab row, F14) set `palette.on_accent` on their own row's
-    // child `Ui` instead (`panel_view::drive_buttons_row`,
-    // `settings_view::show_tab_row`).
+    // `selection.stroke` and `text_cursor` are deliberately left at the base
+    // visuals' own value (T47/T54, 5.5 "Text on an `accent` fill", "Not
+    // global", 5.7): in egui 0.36.2 `selection.stroke` is also read by a
+    // focused `TextEdit`'s border and by `ProgressBar::show_percentage()`'s
+    // text, neither of which this app wants painted in `on_accent` or
+    // `cursor_text` app-wide. The rows/fields/lists that need a different
+    // colour instead set it on their own child `Ui` only: the drive buttons
+    // (F18.2) and the Settings tab row (F14) set `palette.on_accent`
+    // directly (`panel_view::drive_buttons_row`,
+    // `settings_view::show_tab_row`); the two combo lists and four text
+    // fields T54 (5.7, Q59 revised) fixes use [`set_list_selection`]/
+    // [`set_text_field_selection`] below for the same reason.
 
     // `widgets.noninteractive.bg_stroke.color`, `window_stroke.color` |
     // `border`.
@@ -197,6 +203,35 @@ pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
 pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
     let visuals = visuals_for(theme);
     ctx.all_styles_mut(|style| style.visuals = visuals.clone());
+}
+
+/// T54 (5.7, Q59 revised): sets a focused `TextEdit`'s selection/border and
+/// caret colours on `visuals` - call only on a `Ui` that holds nothing but
+/// one enabled text field (`ui.scope(|ui| { set_text_field_selection(ui.
+/// visuals_mut(), palette); <field> })`), never app-wide (`visuals_for`/
+/// `apply_theme` do not call this). `selection.bg_fill` becomes
+/// `palette.cursor_background`, and both `selection.stroke.color` (the
+/// selected text's own colour and the focused field's border) and
+/// `text_cursor.stroke.color` (the caret, a separate field egui does not
+/// recolour along with `selection.stroke`) become `palette.cursor_text` -
+/// so selected text, the border and the caret all read like the panel's own
+/// cursor row. Stroke widths and every other field are left unchanged. The
+/// four call sites are listed in 5.7 "Text fields: where".
+pub fn set_text_field_selection(visuals: &mut egui::Visuals, palette: &Palette) {
+    visuals.selection.bg_fill = palette.cursor_background;
+    visuals.selection.stroke.color = palette.cursor_text;
+    visuals.text_cursor.stroke.color = palette.cursor_text;
+}
+
+/// T54 (5.7, Q59 revised): sets a combo list's highlighted-item text colour
+/// on `visuals` - call as the first statement inside a `ComboBox::show_ui`
+/// closure (`set_list_selection(ui.visuals_mut(), palette);`), never
+/// app-wide. Only `selection.stroke.color` changes, to `palette.on_accent`;
+/// `selection.bg_fill` is left at `visuals_for`'s own `accent` value (this is
+/// the T47 rule, kept here on the list's own `Ui` instead of app-wide). The
+/// two call sites are listed in 5.7 "Combo lists: where".
+pub fn set_list_selection(visuals: &mut egui::Visuals, palette: &Palette) {
+    visuals.selection.stroke.color = palette.on_accent;
 }
 
 /// `theme.rs`'s `egui`-free mirror of `egui::Context::system_theme()`'s
@@ -293,7 +328,7 @@ impl ThemeSync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DARK, LIGHT};
+    use crate::theme::{DARK, LIGHT, WARM_PAPER};
 
     #[test]
     fn os_theme_from_all_three_inputs() {
@@ -322,37 +357,43 @@ mod tests {
         assert_eq!(palette.on_accent, color32(LIGHT.on_accent()));
     }
 
-    /// T47/F18.2: `Palette::from`'s `on_accent` field matches the F9 table's
-    /// built-in values for both themes (`ThemeColors::on_accent` itself is
-    /// covered by `tests/theme.rs`).
+    /// T47/F18.2 (F19.1 for `Warm Paper`): `Palette::from`'s `on_accent`
+    /// field matches the F9/F19.1 table's built-in values for all three
+    /// built-ins (`ThemeColors::on_accent` itself is covered by
+    /// `tests/theme.rs`).
     #[test]
-    fn palette_from_theme_colors_sets_on_accent_for_both_built_ins() {
+    fn palette_from_theme_colors_sets_on_accent_for_all_built_ins() {
         assert_eq!(
             Palette::from(&LIGHT).on_accent,
             egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
         );
         assert_eq!(
             Palette::from(&DARK).on_accent,
-            egui::Color32::from_rgb(0x18, 0x18, 0x18)
+            egui::Color32::from_rgb(0x20, 0x23, 0x2B)
+        );
+        assert_eq!(
+            Palette::from(&WARM_PAPER).on_accent,
+            egui::Color32::from_rgb(0xFF, 0xFD, 0xF8)
         );
     }
 
     /// F9.9: `DARK`'s low-luminance `background` picks the dark base
-    /// visuals; `LIGHT`'s picks the light one.
+    /// visuals; `LIGHT`'s and `WARM_PAPER`'s (F19) pick the light one.
     #[test]
     fn visuals_for_picks_the_right_base() {
         assert!(visuals_for(&DARK).dark_mode);
         assert!(!visuals_for(&LIGHT).dark_mode);
+        assert!(!visuals_for(&WARM_PAPER).dark_mode);
     }
 
-    /// The 5.2 mapping table's fields, for both built-ins: every field set
-    /// straight from a role equals that role's colour, and the accent-styled
-    /// hovered/active `bg_stroke` colours also match `accent` even though
-    /// their `width` is left at the base visuals' own value (F9.10: only
-    /// colours change).
+    /// The 5.2 mapping table's fields, for every built-in (F19: including
+    /// `WARM_PAPER`): every field set straight from a role equals that
+    /// role's colour, and the accent-styled hovered/active `bg_stroke`
+    /// colours also match `accent` even though their `width` is left at the
+    /// base visuals' own value (F9.10: only colours change).
     #[test]
     fn visuals_for_sets_every_mapped_field() {
-        for theme in [&LIGHT, &DARK] {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
             let visuals = visuals_for(theme);
             assert_eq!(visuals.panel_fill, color32(theme.background));
             assert_eq!(visuals.window_fill, color32(theme.dialog_background));
@@ -409,7 +450,12 @@ mod tests {
     /// `egui::Visuals::light()`/`::dark()` value - the guard against the
     /// global `on_accent` override (the first version of this task, which
     /// broke a focused `TextEdit`'s border and the ops-strip progress bar's
-    /// percentage text) coming back.
+    /// percentage text) coming back. Also run for `WARM_PAPER` (F19/T49),
+    /// which picks the same light base as `LIGHT`.
+    /// T54: extended to also guard `text_cursor` (the caret's own field,
+    /// separate from `selection.stroke` - see [`set_text_field_selection`]'s
+    /// doc comment), so a regression that moved the old `on_accent`-everywhere
+    /// mistake onto `text_cursor` instead would also be caught.
     #[test]
     fn visuals_for_does_not_touch_selection_stroke() {
         assert_eq!(
@@ -420,6 +466,93 @@ mod tests {
             visuals_for(&DARK).selection.stroke,
             egui::Visuals::dark().selection.stroke
         );
+        assert_eq!(
+            visuals_for(&WARM_PAPER).selection.stroke,
+            egui::Visuals::light().selection.stroke
+        );
+        assert_eq!(
+            visuals_for(&LIGHT).text_cursor,
+            egui::Visuals::light().text_cursor
+        );
+        assert_eq!(
+            visuals_for(&DARK).text_cursor,
+            egui::Visuals::dark().text_cursor
+        );
+        assert_eq!(
+            visuals_for(&WARM_PAPER).text_cursor,
+            egui::Visuals::light().text_cursor
+        );
+    }
+
+    /// A custom theme for the T54 helper tests below: `LIGHT`'s values with
+    /// a bright yellow `accent` (the DESIGN.md task entry's own example),
+    /// which neither helper even reads - only `cursor_background`/
+    /// `cursor_text` (`set_text_field_selection`) and `on_accent`
+    /// (`set_list_selection`) matter to them.
+    fn custom_theme_with_bright_accent() -> ThemeColors {
+        ThemeColors {
+            accent: Rgb::new(0xFF, 0xFF, 0x00),
+            ..LIGHT
+        }
+    }
+
+    /// T54 (5.7): `set_text_field_selection` sets `selection.bg_fill` to
+    /// `cursor_background`, and `selection.stroke.color` and
+    /// `text_cursor.stroke.color` to `cursor_text` - and the result equals
+    /// `visuals_for(theme)` with only those three colours replaced, so
+    /// stroke widths and every other field are unchanged. Run for every
+    /// `BUILTIN_THEMES` entry and a custom theme.
+    #[test]
+    fn set_text_field_selection_overrides_only_the_three_fields() {
+        let custom = custom_theme_with_bright_accent();
+        for theme in [&LIGHT, &DARK, &WARM_PAPER, &custom] {
+            let palette = Palette::from(theme);
+            let base = visuals_for(theme);
+            let mut visuals = base.clone();
+
+            set_text_field_selection(&mut visuals, &palette);
+
+            assert_eq!(visuals.selection.bg_fill, palette.cursor_background);
+            assert_eq!(visuals.selection.stroke.color, palette.cursor_text);
+            assert_eq!(visuals.text_cursor.stroke.color, palette.cursor_text);
+
+            let mut expected = base;
+            expected.selection.bg_fill = palette.cursor_background;
+            expected.selection.stroke.color = palette.cursor_text;
+            expected.text_cursor.stroke.color = palette.cursor_text;
+            assert_eq!(
+                visuals, expected,
+                "set_text_field_selection must change only those three \
+                 colours, nothing else (stroke widths included)"
+            );
+        }
+    }
+
+    /// T54 (5.7): `set_list_selection` sets `selection.stroke.color` to
+    /// `on_accent`; `selection.bg_fill` stays `accent` (the base
+    /// `visuals_for` value) and nothing else changes. Run for every
+    /// `BUILTIN_THEMES` entry and a custom theme.
+    #[test]
+    fn set_list_selection_overrides_only_the_stroke_colour() {
+        let custom = custom_theme_with_bright_accent();
+        for theme in [&LIGHT, &DARK, &WARM_PAPER, &custom] {
+            let palette = Palette::from(theme);
+            let base = visuals_for(theme);
+            let mut visuals = base.clone();
+
+            set_list_selection(&mut visuals, &palette);
+
+            assert_eq!(visuals.selection.stroke.color, palette.on_accent);
+            assert_eq!(visuals.selection.bg_fill, color32(theme.accent));
+
+            let mut expected = base;
+            expected.selection.stroke.color = palette.on_accent;
+            assert_eq!(
+                visuals, expected,
+                "set_list_selection must change only selection.stroke.color, \
+                 nothing else"
+            );
+        }
     }
 
     #[test]

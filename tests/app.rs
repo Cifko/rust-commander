@@ -27,7 +27,7 @@ use commander::panel::PanelState;
 use commander::settings::{
     self, same_folder, DriveSelector, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
 };
-use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel};
+use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
 
 /// Builds an `AppState` whose left and right panels are two distinct,
 /// non-empty temp directories, so cursor movement has more than one row to
@@ -3526,6 +3526,36 @@ fn confirm_settings_after_selecting_dark_writes_active_dark() {
         LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "Dark"),
         other => panic!("expected the settings file to load back, got {other:?}"),
     }
+}
+
+/// F19/T49: selecting the third built-in, `Warm Paper` (`Builtin(2)`), in
+/// the draft and pressing OK writes `active = "Warm Paper"`, and with that
+/// active, `current_theme()` resolves to `WARM_PAPER` regardless of the OS
+/// report (`Dark` or `Light`) - `Warm Paper` is never pinned to the OS the
+/// way `System` is.
+#[test]
+fn confirm_settings_after_selecting_warm_paper_writes_active_warm_paper() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.selected = ThemeSel::Builtin(2);
+    }
+    state.confirm_settings();
+
+    assert_eq!(state.settings.theme.active, "Warm Paper");
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => assert_eq!(saved.theme.active, "Warm Paper"),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+
+    state.os_theme = OsTheme::Dark;
+    assert_eq!(state.current_theme(), WARM_PAPER);
+    state.os_theme = OsTheme::Light;
+    assert_eq!(state.current_theme(), WARM_PAPER);
 }
 
 /// F9.13's full example: after selecting `Dark` and confirming OK (writing

@@ -71,7 +71,7 @@ use crate::app::{AppState, SettingsDraft, SettingsTab};
 use crate::settings::{self, DriveSelector, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
 use crate::ui::dialogs::DialogOutcome;
-use crate::ui::palette::{Palette, ThemeSync};
+use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette, ThemeSync};
 
 /// DESIGN.md section 5.4 "Windows": shows the Settings window as an egui
 /// immediate viewport (`ctx.show_viewport_immediate`) - a real, separate OS
@@ -495,8 +495,9 @@ fn show_quick_search_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
 }
 
 /// The `Theme` tab's whole content (F14.2): F9.3-F9.7's theme editor - a
-/// combo box (`System`, `Light`, `Dark`, then the custom themes in creation
-/// order, F9.3), `New`/`Delete` buttons, a name field and the 14 role rows.
+/// combo box (`System`, then every [`BUILTIN_THEMES`] entry - `Light`,
+/// `Dark`, `Warm Paper`, F19 - then the custom themes in creation order,
+/// F9.3), `New`/`Delete` buttons, a name field and the 14 role rows.
 ///
 /// `New` and `Delete` change `draft.settings.theme` through
 /// `ThemeSettings::duplicate`/`delete` and follow their returned selection
@@ -507,7 +508,7 @@ fn show_quick_search_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
 /// built-in it currently shows (F9.4's "With Windows in dark mode, New on
 /// `System` gives `Dark copy` with the `Dark` values").
 ///
-/// For `System`, `Light` and `Dark` (i.e. `draft.selected` is anything but
+/// For `System` and every built-in (i.e. `draft.selected` is anything but
 /// `ThemeSel::Custom`), the name field, every colour button and `Delete` are
 /// disabled and the F9.5 hint is shown; the rows display - but can't edit -
 /// `draft.settings.theme.colors(draft.selected, os_theme)`, which for
@@ -528,6 +529,12 @@ fn show_theme_section(
         egui::ComboBox::from_id_salt("settings_theme_combo")
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
+                // T54 (5.7, Q59 revised): the first statement, before
+                // anything else in the closure - so the highlighted
+                // current item reads like the F18.2 drive buttons/F14 tab
+                // row (`palette.on_accent`) instead of egui's low-contrast
+                // base pair, scoped to this list's own `Ui` only.
+                set_list_selection(ui.visuals_mut(), palette);
                 if ui
                     .selectable_label(
                         matches!(draft.selected, ThemeSel::System),
@@ -558,8 +565,8 @@ fn show_theme_section(
             draft.selected = draft.settings.theme.duplicate(draft.selected, os_theme);
         }
 
-        // F9.7: disabled for `System`/`Light`/`Dark` - only a custom theme
-        // can be deleted.
+        // F9.7: disabled for `System` and every built-in (F19: `Light`,
+        // `Dark`, `Warm Paper`) - only a custom theme can be deleted.
         let can_delete = matches!(draft.selected, ThemeSel::Custom(_));
         if ui
             .add_enabled(can_delete, egui::Button::new("Delete"))
@@ -575,7 +582,14 @@ fn show_theme_section(
         ui.label("Name:");
         match draft.selected {
             ThemeSel::Custom(idx) => {
-                ui.text_edit_singleline(&mut draft.settings.theme.custom[idx].name);
+                // T54 (5.7, Q59 revised): scoped to this field alone - see
+                // `set_text_field_selection`'s own doc comment. The disabled
+                // built-in-name field in the other arm below is unaffected
+                // (5.7 "The two disabled fields ... do not change").
+                ui.scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    ui.text_edit_singleline(&mut draft.settings.theme.custom[idx].name);
+                });
             }
             _ => {
                 // F9.5: the name field is shown but disabled for a built-in
@@ -653,7 +667,12 @@ fn show_settings_file_section(
         Some(loc) => {
             ui.horizontal(|ui| {
                 ui.label("Folder:");
-                ui.text_edit_singleline(&mut draft.folder_text);
+                // T54 (5.7, Q59 revised): scoped to this field alone - see
+                // `set_text_field_selection`'s own doc comment.
+                ui.scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    ui.text_edit_singleline(&mut draft.folder_text);
+                });
             });
             let folder = settings::parse_folder_text(&draft.folder_text, &loc.app_dir)
                 .unwrap_or_else(|_| PathBuf::from(draft.folder_text.trim()));
@@ -737,7 +756,7 @@ fn theme_role_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb, editable: boo
 mod theme_wiring_tests {
     use super::*;
     use crate::settings::Settings;
-    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT};
+    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT, WARM_PAPER};
     use crate::ui::palette::Palette;
 
     fn windowed_input() -> egui::RawInput {
@@ -790,6 +809,40 @@ mod theme_wiring_tests {
                 .map(|s| s.format.color),
             _ => None,
         })
+    }
+
+    /// The colour a plain, unstyled widget's text (e.g. a `Button`'s label)
+    /// is actually painted in. Unlike [`painted_text_color`]'s
+    /// `galley.job.sections[0].format.color` - which such a widget leaves as
+    /// `egui::Color32::PLACEHOLDER`, resolved only at paint time - this
+    /// reads [`egui::epaint::TextShape::fallback_color`], the field egui
+    /// substitutes for that placeholder (and the one `Ui::disable`'s opacity
+    /// fade actually mutates, `epaint::shape_transform::adjust_colors`).
+    fn painted_text_fallback_color(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<egui::Color32> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                Some(text_shape.fallback_color)
+            }
+            _ => None,
+        })
+    }
+
+    /// Counts the painted text shapes whose text is exactly `text` - unlike
+    /// [`painted_text_color`]/`painted`'s "is it painted anywhere at all",
+    /// this tells apart "painted once" (e.g. only by the theme combo box's
+    /// own selected-value text) from "painted twice" (also by some other
+    /// widget showing the same string, such as the disabled name field for a
+    /// built-in theme whose name matches the combo's).
+    fn painted_text_count(shapes: &[egui::epaint::ClippedShape], text: &str) -> usize {
+        shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text_shape) if text_shape.galley.job.text == text)
+            })
+            .count()
     }
 
     #[test]
@@ -973,6 +1026,113 @@ mod theme_wiring_tests {
         assert!(
             painted_text_color(&custom_output.shapes, hint).is_none(),
             "the read-only hint should not be shown while a custom theme is selected"
+        );
+    }
+
+    /// F19.3/T49: `Warm Paper` (`Builtin(2)`) behaves exactly like `Light`/
+    /// `Dark` - the F9.5 hint is shown, the disabled name field shows its own
+    /// name (checked by counting, not merely finding, the painted "Warm
+    /// Paper" text - the combo box's own selected-value text already paints
+    /// one copy regardless of the name field, so only a count of 2 proves
+    /// the name field itself is populated), and `Delete` is painted in
+    /// `egui`'s own disabled (faded) colour, unlike the enabled colour it's
+    /// painted in for a custom theme (F9.7: `Delete` is disabled for every
+    /// built-in).
+    #[test]
+    fn theme_section_for_warm_paper_selection_is_read_only_and_shows_its_name() {
+        let hint = "Built-in themes are read-only - use New to customize.";
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::Builtin(2), // "Warm Paper"
+            folder_text: String::new(),
+            error: None,
+            tab: SettingsTab::Theme,
+        };
+
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut layout = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+        });
+        layout.textures_delta.clear();
+
+        assert!(
+            painted_text_color(&layout.shapes, hint).is_some(),
+            "the read-only hint should be shown while Warm Paper is selected"
+        );
+        assert_eq!(
+            painted_text_count(&layout.shapes, "Warm Paper"),
+            2,
+            "Warm Paper should be painted twice - once by the theme combo \
+             box's own selected-value text, and once by the disabled name \
+             field showing its own (uneditable) name - a regression that \
+             left the name field blank or wrong would still leave the \
+             combo's own copy, so only this count (not a mere \"was Warm \
+             Paper painted anywhere\" check) can catch it"
+        );
+
+        let delete_color_disabled = painted_text_fallback_color(&layout.shapes, "Delete")
+            .expect("Delete's own text shape should be painted while Warm Paper is selected");
+
+        // Render the same `Delete` button with a custom theme selected,
+        // where F9.7 leaves it enabled, as the comparison point: `egui`
+        // fades a disabled widget's painted colours by `Visuals::
+        // disabled_alpha()` (`ui.add_enabled`'s own mechanism), so Warm
+        // Paper's `Delete` should come out exactly that much fainter than
+        // this enabled rendering's - not merely "some other colour".
+        let custom_ctx = egui::Context::default();
+        let mut custom_settings = Settings::default();
+        custom_settings.theme.custom.push(CustomTheme {
+            name: "Mine".to_string(),
+            colors: ThemeColors::default(),
+        });
+        let mut custom_draft = SettingsDraft {
+            settings: custom_settings,
+            selected: ThemeSel::Custom(0),
+            folder_text: String::new(),
+            error: None,
+            tab: SettingsTab::Theme,
+        };
+        let mut custom_warm_up = custom_ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(
+                &custom_ctx,
+                &mut custom_draft,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
+        });
+        custom_warm_up.textures_delta.clear();
+        let mut custom_output = custom_ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show_in_window(
+                &custom_ctx,
+                &mut custom_draft,
+                OsTheme::Unknown,
+                None,
+                &palette,
+            );
+        });
+        custom_output.textures_delta.clear();
+        let delete_color_enabled = painted_text_fallback_color(&custom_output.shapes, "Delete")
+            .expect("Delete's own text shape should be painted while a custom theme is selected");
+
+        assert_ne!(
+            delete_color_disabled, delete_color_enabled,
+            "Delete should be painted in a visibly faded colour while Warm \
+             Paper is selected, unlike its enabled colour while a custom \
+             theme is selected"
+        );
+        assert_eq!(
+            delete_color_disabled,
+            delete_color_enabled.gamma_multiply(egui::Style::default().visuals.disabled_alpha()),
+            "Delete's colour while Warm Paper is selected should be \
+             exactly egui's own disabled_alpha() fade of its enabled \
+             colour - the fade ui.add_enabled(false, ..) applies - not a \
+             coincidental difference"
         );
     }
 
@@ -1185,6 +1345,135 @@ mod theme_wiring_tests {
              edit made on Panels before the click must survive it"
         );
     }
+
+    /// T54 (5.7, Q59 revised): the theme combo's highlighted current item
+    /// (`settings_theme_combo`, F9.3) must read like the drive buttons/tab
+    /// row - `palette.on_accent` on the unchanged `accent` fill - via
+    /// `set_list_selection`, scoped to the popup list's own `Ui` only. Opens
+    /// the popup with a real synthetic click on the combo button (the same
+    /// `click_input`/`painted_text_rect` technique
+    /// `clicking_the_panels_tab_label_switches_to_it_and_keeps_its_edit`
+    /// above uses), then renders past both the popup's own first-ever-open
+    /// sizing pass and `egui::Area`'s fade-in (0.36.2's `containers/
+    /// area.rs`, see `ui/dialogs.rs`'s `render_dialog_three_times_past_the_
+    /// fade_in` for the same mechanism and why it matters for a colour
+    /// check like this one). `draft.selected` stays `Builtin(2)` ("Warm
+    /// Paper") throughout; only the *applied* `palette` passed in varies
+    /// between `Warm Paper`'s own and `Dark`'s, proving the list follows
+    /// whichever `Palette` `show_content`'s caller actually hands it rather
+    /// than a colour tied to the selection itself.
+    #[test]
+    fn settings_theme_combo_highlighted_item_uses_on_accent_in_warm_paper_and_dark() {
+        for applied_theme in [&WARM_PAPER, &DARK] {
+            let palette = Palette::from(applied_theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, applied_theme);
+            let mut draft = SettingsDraft {
+                settings: Settings::default(),
+                selected: ThemeSel::Builtin(2), // "Warm Paper"
+                folder_text: String::new(),
+                error: None,
+                tab: SettingsTab::Theme,
+            };
+
+            let mut input = windowed_input();
+            input.time = Some(0.0);
+
+            let mut warm_up = ctx.run_ui(input.clone(), |_ui| {
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            warm_up.textures_delta.clear();
+            let mut layout = ctx.run_ui(input.clone(), |_ui| {
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            layout.textures_delta.clear();
+
+            let combo_rect = painted_text_rect(&layout.shapes, "Warm Paper");
+            let mut click = click_input(combo_rect.center());
+            click.time = Some(0.0);
+            let mut opened = ctx.run_ui(click, |_ui| {
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            opened.textures_delta.clear();
+
+            // The popup's own `Area` first-ever appearance is a sizing
+            // pass (mirroring `egui::Modal`'s - `ui/dialogs.rs`'s
+            // `text_input_modal`'s own doc comment), so the list is only
+            // actually visible from the *next* frame onward.
+            let mut first_visible = ctx.run_ui(input, |_ui| {
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            first_visible.textures_delta.clear();
+
+            let mut later = windowed_input();
+            later.time = Some(1.0);
+            let mut output = ctx.run_ui(later, |_ui| {
+                let _ = show_in_window(&ctx, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            output.textures_delta.clear();
+
+            // `selectable_label`'s own colour is laid out with a
+            // placeholder-coloured section and only resolved at paint
+            // time, via `override_text_color`/`fallback_color` - the same
+            // precedence `selected_tab_label_is_painted_in_on_accent_once_
+            // the_theme_is_applied` (`layout_tests`, below) uses.
+            let mut texts: Vec<(String, egui::Color32, f32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) => Some((
+                        text_shape.galley.job.text.clone(),
+                        text_shape
+                            .override_text_color
+                            .unwrap_or(text_shape.fallback_color),
+                        text_shape.pos.y,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            texts.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+            for other in ["System", "Light", "Dark"] {
+                let color = texts
+                    .iter()
+                    .find(|(t, ..)| t == other)
+                    .map(|(_, c, _)| *c)
+                    .unwrap_or_else(|| panic!("expected {other:?} among the painted list items"));
+                assert_eq!(
+                    color, palette.text,
+                    "the unselected list item {other:?} should be painted \
+                     in text, got {color:?}"
+                );
+            }
+
+            // "Warm Paper" is painted three times, top to bottom (`texts`
+            // is sorted by `pos.y`): the combo button's own label (`text`),
+            // the disabled built-in-name field below it (F9.5, faded via
+            // `disabled_alpha` - not part of what this task changes, so
+            // not asserted here beyond being in between), and the list's
+            // highlighted current item, below both (`on_accent`).
+            let warm_paper_occurrences: Vec<&(String, egui::Color32, f32)> =
+                texts.iter().filter(|(t, ..)| t == "Warm Paper").collect();
+            assert_eq!(
+                warm_paper_occurrences.len(),
+                3,
+                "expected \"Warm Paper\" painted exactly three times (the \
+                 combo button's own label, the disabled name field, and \
+                 the list's highlighted item), got {warm_paper_occurrences:?}"
+            );
+            let button_color = warm_paper_occurrences[0].1;
+            let list_item_color = warm_paper_occurrences[2].1;
+            assert_eq!(
+                button_color, palette.text,
+                "the combo button's own label should stay text, got {button_color:?}"
+            );
+            assert_eq!(
+                list_item_color, palette.on_accent,
+                "the list's highlighted \"Warm Paper\" item should be \
+                 on_accent, got {list_item_color:?}"
+            );
+        }
+    }
 }
 
 /// T46 (F14.1, UX review finding 3): the error line and OK/Cancel are pinned
@@ -1352,6 +1641,33 @@ mod layout_tests {
              content's bottom edge (640)",
             cancel_rect.bottom()
         );
+    }
+
+    /// F19/T49's own T46 regression check: with `Warm Paper` (`Builtin(2)`)
+    /// selected instead of a custom theme, all 14 role rows are still
+    /// visible without scrolling at 560x640 - the third built-in's read-only
+    /// rows take no more vertical space than a custom theme's editable ones.
+    #[test]
+    fn theme_tab_at_default_size_shows_all_rows_for_warm_paper() {
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft {
+            settings: Settings::default(),
+            selected: ThemeSel::Builtin(2), // "Warm Paper"
+            folder_text: String::new(),
+            error: None,
+            tab: SettingsTab::Theme,
+        };
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        for label in ROLE_LABELS {
+            assert!(
+                painted(&output.shapes, label),
+                "role row {label:?} should be visible without scrolling at \
+                 560x640 with Warm Paper selected"
+            );
+        }
     }
 
     /// F14.1 ("the same on every tab"): at 560x640, OK's rect is identical
@@ -1780,7 +2096,7 @@ mod layout_tests {
     /// to be plain white/near-black - which could pass even if the row's
     /// code painted a hardcoded colour instead of genuinely reading
     /// `palette.on_accent`. A custom theme (Light's values with
-    /// `accent = #FFFF00`) picks `text` (`#1A1A1A`), not `list_background`
+    /// `accent = #FFFF00`) picks `text` (`#2B2824`), not `list_background`
     /// (`#FFFFFF`) - a value distinct from both built-ins' `on_accent` - so
     /// this rules out that failure mode.
     #[test]
@@ -1876,6 +2192,96 @@ mod layout_tests {
                     "ctx.style_of({ui_theme:?})'s selection.stroke.color should \
                      not be changed by show_tab_row's scoped override, \
                      for {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// T54 (5.7)'s "Blast radius" rule (the T47/T48 lesson): neither
+    /// `set_text_field_selection` (the custom theme's name field) nor
+    /// `set_list_selection` (the theme combo's popup list, opened here with
+    /// a real synthetic click, the same `click_input` technique
+    /// `theme_wiring_tests` uses) may leak out of their own child `Ui`s -
+    /// after `show_content` returns, both the calling `Ui`'s own
+    /// `visuals().selection`/`text_cursor` and `ctx.style_of(..)`'s (both
+    /// slots) must still be the base, unmodified `visuals_for(theme)`
+    /// values.
+    #[test]
+    fn show_content_does_not_leak_the_text_field_or_list_selection_overrides() {
+        fn click_input(pos: egui::Pos2) -> egui::RawInput {
+            let mut input = default_sized_input();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        }
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme);
+
+            let mut draft = custom_theme_draft(SettingsTab::Theme);
+
+            let mut warm_up = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            warm_up.textures_delta.clear();
+            let mut layout = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            layout.textures_delta.clear();
+
+            // "Mine" is `custom_theme_draft`'s own theme name - both the
+            // combo button's own label and the (now editable) name field
+            // show it, but only the first (smallest `pos.y`, the combo
+            // button above the name field) is needed to open the popup.
+            let combo_rect = painted_rect(&layout.shapes, "Mine")
+                .expect("the combo button's own label \"Mine\" should be painted");
+
+            let mut calling_ui_selection = None;
+            let mut calling_ui_text_cursor = None;
+            let mut output = ctx.run_ui(click_input(combo_rect.center()), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+                calling_ui_selection = Some(ui.visuals().selection);
+                calling_ui_text_cursor = Some(ui.visuals().text_cursor.clone());
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_selection,
+                Some(expected.selection),
+                "the calling Ui's selection should not be changed by \
+                 show_content's scoped overrides, for {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_text_cursor,
+                Some(expected.text_cursor.clone()),
+                "the calling Ui's text_cursor should not be changed by \
+                 show_content's scoped overrides, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection,
+                    expected.selection,
+                    "ctx.style_of({ui_theme:?})'s selection should not be \
+                     changed by show_content's scoped overrides, for {theme:?}"
+                );
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.text_cursor,
+                    expected.text_cursor,
+                    "ctx.style_of({ui_theme:?})'s text_cursor should not be \
+                     changed by show_content's scoped overrides, for {theme:?}"
                 );
             }
         }

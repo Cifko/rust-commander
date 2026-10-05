@@ -36,7 +36,7 @@ use crate::app::{
     Dialog,
 };
 use crate::ops::OpKind;
-use crate::ui::palette::Palette;
+use crate::ui::palette::{set_text_field_selection, Palette};
 
 /// What the user did with the dialog this frame, or `None` if nothing
 /// happened yet.
@@ -334,7 +334,17 @@ fn text_input_modal_with_focus_snapshot(
             ui.label(prompt);
         }
 
-        let response = egui::TextEdit::singleline(text).id(field_id).show(ui);
+        // T54 (5.7, Q59 revised): scoped to this field alone, so its
+        // pre-selected text (F2.1/F3.1's "fully selected") reads like the
+        // panel's own cursor row instead of egui's low-contrast base pair -
+        // not app-wide (`set_text_field_selection`'s own doc comment). The
+        // scope's return value becomes `response` below, unchanged.
+        let response = ui
+            .scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                egui::TextEdit::singleline(text).id(field_id).show(ui)
+            })
+            .inner;
         focused_at_build = response.response.has_focus();
         if just_opened {
             // See this function's doc comment for why this (also) happens
@@ -643,7 +653,8 @@ pub(crate) fn show_confirm_exit_with_ids(
 #[cfg(test)]
 mod theme_wiring_tests {
     use super::*;
-    use crate::theme::{DARK, LIGHT};
+    use crate::theme::{DARK, LIGHT, WARM_PAPER};
+    use crate::ui::palette::visuals_for;
 
     fn windowed_input() -> egui::RawInput {
         egui::RawInput {
@@ -753,6 +764,199 @@ mod theme_wiring_tests {
                 "Dialog::Transfer's inline error should be painted in palette.error_text \
                  for theme {theme:?}"
             );
+        }
+    }
+
+    /// The painted `Shape::Text`'s own `Galley`, for the shape whose full
+    /// text equals `text` - unlike [`painted_text_color`] (which only reads
+    /// the galley's *job* section colour, `Color32::PLACEHOLDER` for a plain
+    /// `TextEdit`), this hands back the galley itself so a caller can walk
+    /// into `galley.rows[..].row.visuals.mesh.vertices` for the selection
+    /// rectangle/glyph vertex colours `text_selection::visuals::
+    /// paint_text_selection` (egui 0.36.2) bakes directly into the row mesh.
+    fn text_shape_galley(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<std::sync::Arc<egui::epaint::Galley>> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                Some(text_shape.galley.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// Like [`render_dialog_twice`], but runs a *third* pass at a much
+    /// later `RawInput::time` and returns that one instead: `egui::Area`
+    /// (which `egui::Modal` builds on, 0.36.2's `containers/area.rs`) fades
+    /// a newly-visible area in by `ui.multiply_opacity` over `Style::
+    /// animation_time` (0.2s default) - real enough to matter here, since
+    /// `multiply_opacity` (`epaint::shape_transform::adjust_colors`) bakes
+    /// straight into the returned shapes' own `TextShape` galley row mesh
+    /// *vertex* colours (unlike a plain `galley.job.sections[..].format.
+    /// color`, which every other dialog test above reads instead and which
+    /// opacity never touches) - so a vertex-colour check like the one below
+    /// needs the fade settled first, or it would see a part-faded blend of
+    /// the real colour instead of the real colour itself.
+    fn render_dialog_three_times_past_the_fade_in(
+        dialog: &mut Dialog,
+        palette: &Palette,
+    ) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input.time = Some(0.0);
+        let mut warm_up = ctx.run_ui(input.clone(), |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut first_visible = ctx.run_ui(input, |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+        });
+        first_visible.textures_delta.clear();
+
+        let mut later_input = windowed_input();
+        later_input.time = Some(1.0);
+        let mut output = ctx.run_ui(later_input, |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, palette);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// T54 (5.7, Q59 revised)'s reported reproduction: the Copy dialog
+    /// (`Dialog::Transfer`, F3.1) pre-selects the whole destination path on
+    /// the frame it opens. The selected text's own `Shape::Text` galley must
+    /// have a selection-rectangle vertex in `palette.cursor_background` and
+    /// glyph vertices in `palette.cursor_text`, and no vertex at all in
+    /// `palette.accent` or in the unmodified base `selection.stroke.color`
+    /// (the pair Q59 found unreadable - 1.17:1 in `Warm Paper`).
+    #[test]
+    fn transfer_dialog_preselected_destination_uses_cursor_colours_not_accent() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![PathBuf::from("a.txt")],
+                text: "dest".to_string(),
+                error: None,
+            };
+            let output = render_dialog_three_times_past_the_fade_in(&mut dialog, &palette);
+
+            let galley = text_shape_galley(&output.shapes, "dest")
+                .expect("the prefilled, fully-selected destination text should be painted");
+
+            let base_selection_stroke = visuals_for(theme).selection.stroke.color;
+
+            let mut saw_background = false;
+            let mut saw_glyph = false;
+            for placed_row in &galley.rows {
+                for vertex in &placed_row.row.visuals.mesh.vertices {
+                    if vertex.color == palette.cursor_background {
+                        saw_background = true;
+                    }
+                    if vertex.color == palette.cursor_text {
+                        saw_glyph = true;
+                    }
+                    assert_ne!(
+                        vertex.color, palette.accent,
+                        "no vertex of the selected destination text should \
+                         be accent for {theme:?}, got {:?}",
+                        vertex.color
+                    );
+                    assert_ne!(
+                        vertex.color, base_selection_stroke,
+                        "no vertex of the selected destination text should \
+                         be the unmodified base selection.stroke colour for \
+                         {theme:?} either, got {:?}",
+                        vertex.color
+                    );
+                }
+            }
+            assert!(
+                saw_background,
+                "expected a cursor_background selection-rectangle vertex for {theme:?}"
+            );
+            assert!(
+                saw_glyph,
+                "expected a cursor_text glyph vertex for {theme:?}"
+            );
+        }
+    }
+
+    /// T54 (5.7)'s "Blast radius" rule (the T47/T48 lesson): `text_input_
+    /// modal_with_focus_snapshot`'s `set_text_field_selection` override is
+    /// scoped to the `ui.scope` wrapping just its `TextEdit`, so it must not
+    /// leak out - after the dialog frame returns, both the calling `Ui`'s
+    /// own `visuals().selection`/`text_cursor` and `ctx.style_of(..)`'s
+    /// (both slots) must still be the base, unmodified `visuals_for(theme)`
+    /// values.
+    #[test]
+    fn transfer_dialog_does_not_leak_the_text_field_selection_override() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = visuals_for(theme);
+            let mut dialog = Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![PathBuf::from("a.txt")],
+                text: "dest".to_string(),
+                error: None,
+            };
+
+            let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = show(
+                    &ctx,
+                    &mut dialog,
+                    std::path::Path::new(r"C:\"),
+                    true,
+                    &palette,
+                );
+            });
+            warm_up.textures_delta.clear();
+
+            let mut calling_ui_selection = None;
+            let mut calling_ui_text_cursor = None;
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = show(
+                    &ctx,
+                    &mut dialog,
+                    std::path::Path::new(r"C:\"),
+                    true,
+                    &palette,
+                );
+                calling_ui_selection = Some(ui.visuals().selection);
+                calling_ui_text_cursor = Some(ui.visuals().text_cursor.clone());
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_selection,
+                Some(expected.selection),
+                "the calling Ui's selection should not be changed by the \
+                 dialog's scoped override, for {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_text_cursor,
+                Some(expected.text_cursor.clone()),
+                "the calling Ui's text_cursor should not be changed by the \
+                 dialog's scoped override, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection,
+                    expected.selection,
+                    "ctx.style_of({ui_theme:?})'s selection should not be \
+                     changed by the dialog's scoped override, for {theme:?}"
+                );
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.text_cursor,
+                    expected.text_cursor,
+                    "ctx.style_of({ui_theme:?})'s text_cursor should not be \
+                     changed by the dialog's scoped override, for {theme:?}"
+                );
+            }
         }
     }
 }

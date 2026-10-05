@@ -24,7 +24,7 @@ use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
-use crate::ui::palette::{blend_towards, Palette};
+use crate::ui::palette::{blend_towards, set_list_selection, Palette};
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -495,6 +495,12 @@ fn path_header(
             })
             .selected_text(drive_combo_label(current_drive.as_deref()))
             .show_ui(ui, |ui| {
+                // T54 (5.7, Q59 revised): the first statement, before
+                // anything else in the closure - so the highlighted
+                // current drive reads like the F18.2 drive buttons/F14 tab
+                // row (`palette.on_accent`) instead of egui's low-contrast
+                // base pair, scoped to this list's own `Ui` only.
+                set_list_selection(ui.visuals_mut(), palette);
                 // Only re-probe every drive letter's `.exists()` (list_drives,
                 // which can stall on a disconnected network drive, Q7) on the
                 // frame the popup actually opens, not on every frame it merely
@@ -2344,7 +2350,7 @@ mod tests {
     /// `palette.on_accent`. A custom theme (Light's values with
     /// `accent = #FFFF00`, the same one `tests/theme.rs::
     /// on_accent_of_a_custom_theme_with_a_bright_accent_picks_text_not_list_background`
-    /// uses) picks `text` (`#1A1A1A`), not `list_background` (`#FFFFFF`) -
+    /// uses) picks `text` (`#2B2824`), not `list_background` (`#FFFFFF`) -
     /// a value distinct from both built-ins' `on_accent` - so this rules out
     /// that failure mode.
     #[test]
@@ -2512,6 +2518,158 @@ mod tests {
              box's own selected-text button, not also a separate drive \
              button - got {texts:?}"
         );
+    }
+
+    /// T54 (5.7, Q59 revised): the drive combo's highlighted current item
+    /// (F1.15) must read like the drive buttons/F14 tab row -
+    /// `palette.on_accent` on the unchanged `accent` fill - via
+    /// `set_list_selection`, scoped to the popup list's own `Ui` only.
+    /// Opens the popup with a real synthetic click on the closed combo's
+    /// own button, then renders past both the popup's own first-ever-open
+    /// sizing pass and `egui::Area`'s fade-in (0.36.2's `containers/
+    /// area.rs`, see `ui/dialogs.rs`'s `render_dialog_three_times_past_the_
+    /// fade_in` for the same mechanism and why it matters for a colour
+    /// check like this one).
+    #[test]
+    fn combo_mode_drive_combo_highlighted_item_uses_on_accent() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives: Vec<PathBuf> = Vec::new(); // ignored by DriveSelector::Combo
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            let mut input = windowed_input();
+            input.time = Some(0.0);
+
+            let mut warm_up = ctx.run_ui(input.clone(), |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &drives,
+                    &palette,
+                );
+            });
+            warm_up.textures_delta.clear();
+            let mut layout = ctx.run_ui(input.clone(), |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &drives,
+                    &palette,
+                );
+            });
+            layout.textures_delta.clear();
+
+            let button_rect = text_rect(&layout.shapes, "C:")
+                .expect("the closed combo's own \"C:\" button should be painted");
+
+            let mut click = click_input(button_rect.center());
+            click.time = Some(0.0);
+            let mut opened = ctx.run_ui(click, |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &drives,
+                    &palette,
+                );
+            });
+            opened.textures_delta.clear();
+
+            // The popup's own `Area` first-ever appearance is a sizing
+            // pass (mirroring `egui::Modal`'s), so the list is only
+            // actually visible from the *next* frame onward.
+            let mut first_visible = ctx.run_ui(input, |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &drives,
+                    &palette,
+                );
+            });
+            first_visible.textures_delta.clear();
+
+            let mut later = windowed_input();
+            later.time = Some(1.0);
+            let mut output = ctx.run_ui(later, |ui| {
+                let _ = path_header(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &drives,
+                    &palette,
+                );
+            });
+            output.textures_delta.clear();
+
+            let mut texts: Vec<(String, egui::Color32, f32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text_shape) => Some((
+                        text_shape.galley.job.text.clone(),
+                        text_shape
+                            .override_text_color
+                            .unwrap_or(text_shape.fallback_color),
+                        text_shape.pos.y,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            texts.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+            // "C:" is painted at least twice, top to bottom: the closed
+            // combo's own button label (smallest pos.y) in `text`, and the
+            // list's highlighted current item (below the button, so the
+            // largest pos.y among "C:" occurrences) in `on_accent`.
+            let c_occurrences: Vec<&(String, egui::Color32, f32)> =
+                texts.iter().filter(|(t, ..)| t == "C:").collect();
+            assert!(
+                c_occurrences.len() >= 2,
+                "expected \"C:\" painted at least twice (the combo button's \
+                 own label and the list's highlighted item), got {c_occurrences:?}"
+            );
+            let button_color = c_occurrences[0].1;
+            let list_item_color = c_occurrences[c_occurrences.len() - 1].1;
+            assert_eq!(
+                button_color, palette.text,
+                "the combo button's own label should stay text, got {button_color:?}"
+            );
+            assert_eq!(
+                list_item_color, palette.on_accent,
+                "the list's highlighted \"C:\" item should be on_accent, \
+                 got {list_item_color:?}"
+            );
+
+            // Any other drive item actually on this machine (a real
+            // probe, `list_drives`, so which letters exist varies) stays
+            // text.
+            for (text, color, _) in &texts {
+                if text == "C:" || !(text.len() == 2 && text.ends_with(':')) {
+                    continue;
+                }
+                assert_eq!(
+                    *color, palette.text,
+                    "unselected drive item {text:?} should stay text, \
+                     got {color:?}"
+                );
+            }
+        }
     }
 
     /// F18.4: with far more drives than fit on one line of a narrow panel,
@@ -2954,6 +3112,92 @@ mod tests {
                     "ctx.style_of({ui_theme:?})'s widgets.active.bg_fill \
                      should not be changed by show's table-scoped scrollbar \
                      override, for {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// T54 (5.7)'s "Blast radius" rule (the T47/T48 lesson): the drive
+    /// combo's `set_list_selection` override is scoped to the popup list's
+    /// own `Ui` only, so it must not leak out of `show` either - opens the
+    /// popup with a real synthetic click (the same technique
+    /// `combo_mode_drive_combo_highlighted_item_uses_on_accent` above
+    /// uses), then checks that after `show` returns, both the calling
+    /// `Ui`'s own `visuals().selection`/`text_cursor` and
+    /// `ctx.style_of(..)`'s (both slots) still equal the base, unmodified
+    /// `visuals_for(theme)` values.
+    #[test]
+    fn show_does_not_leak_the_list_selection_override_out_of_the_drive_combo() {
+        let (_dir, panel) = panel_on_drive_c();
+
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme);
+
+            let chrome = || PanelChrome {
+                search: None,
+                mode: MatchMode::Prefix,
+                drive_selector: DriveSelector::Combo,
+                drives: &[],
+                palette: &palette,
+            };
+
+            let mut input = windowed_input();
+            input.time = Some(0.0);
+
+            let mut warm_up = ctx.run_ui(input.clone(), |ui| {
+                let _ = show(ui, &panel, Side::Left, true, false, chrome());
+            });
+            warm_up.textures_delta.clear();
+            let mut layout = ctx.run_ui(input.clone(), |ui| {
+                let _ = show(ui, &panel, Side::Left, true, false, chrome());
+            });
+            layout.textures_delta.clear();
+
+            let button_rect = text_rect(&layout.shapes, "C:")
+                .expect("the closed combo's own \"C:\" button should be painted");
+
+            let mut click = click_input(button_rect.center());
+            click.time = Some(0.0);
+            let mut opened = ctx.run_ui(click, |ui| {
+                let _ = show(ui, &panel, Side::Left, true, false, chrome());
+            });
+            opened.textures_delta.clear();
+
+            let mut calling_ui_selection = None;
+            let mut calling_ui_text_cursor = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = show(ui, &panel, Side::Left, true, false, chrome());
+                calling_ui_selection = Some(ui.visuals().selection);
+                calling_ui_text_cursor = Some(ui.visuals().text_cursor.clone());
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_selection,
+                Some(expected.selection),
+                "the calling Ui's selection should not be changed by the \
+                 drive combo's scoped override, for {theme:?}"
+            );
+            assert_eq!(
+                calling_ui_text_cursor,
+                Some(expected.text_cursor.clone()),
+                "the calling Ui's text_cursor should not be changed by the \
+                 drive combo's scoped override, for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                let style = ctx.style_of(ui_theme);
+                assert_eq!(
+                    style.visuals.selection, expected.selection,
+                    "ctx.style_of({ui_theme:?})'s selection should not be \
+                     changed by the drive combo's scoped override, for {theme:?}"
+                );
+                assert_eq!(
+                    style.visuals.text_cursor, expected.text_cursor,
+                    "ctx.style_of({ui_theme:?})'s text_cursor should not be \
+                     changed by the drive combo's scoped override, for {theme:?}"
                 );
             }
         }
