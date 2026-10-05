@@ -144,11 +144,51 @@ sense of how far through the list they are, and nothing to reliably grab and dra
 - [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so
   scroll position and the fact that the list is scrollable are visible at a glance.
 
+### 6. The mouse-hover row outranks the keyboard-cursor row in all three F19 themes (Low-Medium)
+
+**What's wrong:** Found during T49's (F19) UX review. The panel list's hover tint is
+`widget_background` blended 15% toward `text`; against each theme's `list_background` that now
+measures 1.64:1 (Light), 1.74:1 (Dark) and 1.69:1 (Warm Paper) - all higher than the keyboard
+cursor row's own contrast (1.14:1, 1.23:1, 1.14:1). In the pre-F19 Dark theme it was the other way
+round (cursor 2.09:1 vs hover 1.91:1). Reproduced: after a mouse click elsewhere in the panel, the
+row under the pointer reads as more "selected" than the row keyboard commands (Enter, F5, Delete,
+...) actually act on.
+
+**Why it matters:** A user glancing at the panel to see which file a keyboard action will hit can
+be misled by whichever row the mouse happens to be sitting over.
+
+**Proposed fix:** Reduce the hover tint's blend (e.g. `list_background` blended ~5% toward `text`
+instead of `widget_background` blended 15%), applied where `panel_view.rs` restores the row
+widgets (around the row-hover handling), so the cursor row reads as more prominent than hover in
+every built-in theme. Not blocking F19.
+
+- [ ] T52 (F1/F19): Reduce the panel list's mouse-hover row tint so it no longer outranks the
+  keyboard-cursor row's contrast in any built-in theme.
+
+### 7. In Warm Paper, the text-field focus border and caret use egui's default teal-navy, clashing with the violet palette (Low)
+
+**What's wrong:** Found during T49's (F19) UX review. Focused text fields' border/caret color is
+not one of the 14 theme roles - it's `selection.stroke`, left at egui's built-in default
+(`src/ui/palette.rs:170`, per Q59's original resolution) rather than drawn from the active
+palette. In Light and Dark this blends in reasonably; in Warm Paper's warmer, violet-accented
+palette it visibly clashes. Contrast against the field background is fine (6.7:1) - this is a
+cohesion issue, not a legibility one.
+
+**Why it matters:** Minor polish only; doesn't block F19, and may already be addressed as a side
+effect of however Finding 1 (selected-text contrast, filed directly against T49) gets fixed, since
+both read from `selection.stroke`.
+
+- [ ] T53 (F19): Once Finding 1's selection-color fix lands, confirm (or otherwise separately fix)
+  that Warm Paper's text-field focus border/caret uses a theme-derived color instead of egui's
+  default teal-navy.
+
 ## Summary
 
-5 findings: 3 High, 1 Medium-High, 1 Medium. All are concrete, reproduced issues (not style
-preferences) found by driving the real app; none ask for scope the spec didn't already commit to
-(truncation legibility, Settings layout matching F14.1's own contract, and colour contrast for
-roles the theme table already names). Candidate tasks T44-T48 are listed above in the same
-format as `docs/DESIGN.md`'s own task list, each citing the feature it extends; none of them are
-added to DESIGN.md by this review.
+7 findings: 3 High, 1 Medium-High, 1 Medium, 1 Low-Medium, 1 Low. All are concrete, reproduced
+issues (not style preferences) found by driving the real app; none ask for scope the spec didn't
+already commit to (truncation legibility, Settings layout matching F14.1's own contract, and
+colour contrast for roles the theme table already names). Candidate tasks T44-T48 and T52-T53 are
+listed above in the same format as `docs/DESIGN.md`'s own task list, each citing the feature it
+extends; none of them are added to DESIGN.md by this review. (Finding/task numbering jumps from
+T48 to T52 because T49-T51's own implementation tasks were already added directly to DESIGN.md's
+task list for F19, outside this review file.)

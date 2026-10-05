@@ -994,10 +994,10 @@ F19):
 | `active_header` | Active panel's path header text (F1.9) | `#2F55D4` | `#37D6C4` | `#6D28D9` |
 | `list_background` | Background of the file table's rows (the panel's rounded table area, F19) | `#FFFFFF` | `#20232B` | `#FFFDF8` |
 | `list_stripe` | Background of every other (striped) row | `#F9F7F3` | `#252830` | `#F9F5EC` |
-| `cursor_background` | Cursor row fill (F1.9) | `#EAF0FE` | `#1B3732` | `#F1EBFE` |
-| `cursor_text` | Text of an unmarked cursor row | `#1E3A8A` | `#BFF7EE` | `#4C1D95` |
+| `cursor_background` | Cursor row fill (F1.9), selected-text highlight in text fields (T54) | `#EAF0FE` | `#1B3732` | `#F1EBFE` |
+| `cursor_text` | Text of an unmarked cursor row; selected text, focus border and caret in text fields (T54) | `#1E3A8A` | `#BFF7EE` | `#4C1D95` |
 | `marked_text` | Text of marked rows, including a marked cursor row (F1.12) | `#B4473D` | `#F0847A` | `#C2483D` |
-| `accent` | Text selection in fields, progress bar fill, focused/selected widget highlight | `#4C6FEF` | `#37D6C4` | `#6D28D9` |
+| `accent` | Progress bar fill, focused/selected widget highlight (drive buttons, Settings tabs, highlighted combo-list item) | `#4C6FEF` | `#37D6C4` | `#6D28D9` |
 | `widget_background` | Buttons, text fields, combo boxes, radio buttons | `#EAE6DF` | `#2A2E37` | `#E6E0D5` |
 | `dialog_background` | Modal dialogs, popups, combo lists, colour-picker popups | `#FCFBF8` | `#23262E` | `#FBF8F2` |
 | `border` | Panel divider, separators, widget and dialog outlines | `#E6E1D7` | `#2E323C` | `#E8E1D2` |
@@ -1485,6 +1485,16 @@ Acceptance criteria:
   | `active_header` on `background` | 4.5 | 5.7 | 10.0 | 6.1 |
   | `muted_text` on `background` (T48) | 3.0 | 4.8 | 6.2 | 3.7 |
   | `on_accent` on `accent` (T47) | 4.5 | **4.35** (below, Q61) | 8.7 | 7.0 |
+  | Selected text in a focused field: `cursor_text` on `cursor_background` (T54) | 4.5 | 9.1 | 10.8 | 9.4 |
+  | Highlighted item in an open combo list: `on_accent` on `accent` (T54) | 4.5 | **4.35** (below, Q61) | 8.7 | 7.0 |
+  | Focused field border and caret: `cursor_text` on `widget_background` (T54) | 3.0 | 8.3 | 11.5 | 8.3 |
+
+  The last three rows are the colours T54 sets, scoped, on text fields and combo lists (5.7,
+  Q59). The first two use the same pairs as the cursor row and the T47 row, so they have the same
+  values. They are listed separately because they cover different widgets. Before T54, egui drew
+  both with its base `selection.stroke` on `accent`, at 1.91, 1.31 and 1.17:1, and nothing
+  checked that. The border row uses the 3:1 guideline for non-text UI, as T48 does. T54's tests
+  check these three rows; T49's do not.
 - F19.5 Corner radii. There are two app-wide constants, the same in every theme (built-in and
   custom): `CONTAINER_RADIUS` = 8 px and `CONTROL_RADIUS` = 4 px. These are recommended values,
   to be confirmed (Q60).
@@ -1994,7 +2004,8 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   `dialogs`/`settings_view`/`ops_strip` and the F8.6 suffix use `error_text`. `Color32::RED` and
   all other literal colours are removed. `selection.stroke` is deliberately not in the mapping:
   it keeps the F9.9 base value app-wide, and T47 overrides it only inside two rows (5.5 "Text on
-  an `accent` fill").
+  an `accent` fill"). T54 also overrides it, together with `text_cursor`, but only inside text
+  fields and combo lists (5.7).
 - **Regex safety (F8):** build the regex with `RegexBuilder::case_insensitive(true)` and a
   `size_limit` of about 1 MiB. A build error of any kind counts as `InvalidPattern` (F8.6). The
   regex is rebuilt on every query change (it is short), and never on the worker thread.
@@ -2336,8 +2347,8 @@ assumptions below are what the tasks implement unless the user decides otherwise
       strip's progress bar (F15.2), and in the Queue window's if it uses `show_percentage` too
       (F16.2), that text sits over the unfilled track for roughly the first 25-30% of an
       operation, and in `on_accent` it would be unreadable there;
-    - selected items in combo-box popups and selected text inside a `TextEdit`. Here `on_accent`
-      would read well, but they are not part of this fix (Q59).
+    - selected items in combo-box popups and selected text inside a `TextEdit`. They are not part
+      of this fix. T54 later gives each its own scoped colours (Q59, 5.7).
     A global override fixes F18.2 by creating new low-contrast bugs of the kind T44-T48 remove.
   - **Mechanism (implement this).** Set the field on the row's own child `Ui`, the same pattern
     as the table's `selection.bg_fill = cursor_background` override (5.2 "Colours (F9)") and
@@ -2520,6 +2531,108 @@ pub const CONTROL_RADIUS: u8 = 4;    // Q60
   `Frame` inner or outer margin, panel, column or row sizes, `HEADER_HEIGHT`, `ROW_PADDING`,
   `COLUMN_PADDING`, or the window sizes (F10.1, F16.1). In egui, the corner radius never affects
   layout, so every rect stays where it is.
+
+### 5.7 Rules for the selection-highlight fix (T54)
+
+This comes from T49's UX review (Q59, revised) and also fixes `docs/UX_REVIEW.md` finding 7. It
+changes which colours egui uses for selected text in text fields and for the highlighted item in
+combo lists. It adds no feature, setting, colour role or crate, and the settings file does not
+change.
+
+- **What egui reads (0.36.2).**
+  - Selected text in a `TextEdit` (`text_selection/visuals.rs`, `paint_text_selection`): a
+    `selection.bg_fill` rectangle, with the selected glyphs recoloured to
+    `selection.stroke.color`.
+  - The border of a focused, editable `TextEdit` (`widgets/text_edit/builder.rs`):
+    `selection.stroke`.
+  - The caret (`paint_text_cursor`): `text_cursor.stroke`, which is a separate field. Its base
+    colour is the same as egui's base `selection.stroke`, so changing `selection.stroke` alone
+    does not recolour it.
+  - A selected `selectable_label`, including the highlighted item in an open combo list
+    (`widget_style.rs`): text in `selection.stroke.color` on a `selection.bg_fill` fill.
+  - The `ProgressBar::show_percentage()` text: `selection.stroke.color`. This must not change
+    (5.5 "Not global").
+- **Two scoped settings, never global.** A text field and a combo list need different values, so
+  one global value cannot serve both. A global value would also reach the progress-bar
+  percentage text, which sits on both the `accent` fill and the unfilled track. So `visuals_for`
+  and `apply_theme` do not change. `selection.stroke` and `text_cursor` keep the F9.9 base
+  value app-wide, and the 5.2 mapping table gets no new row. `ui/palette.rs` gets two helpers
+  that write into a `Ui`'s own copy of the visuals:
+
+  ```rust
+  /// T54 (5.7): text-field colours. Call only on a `Ui` that holds nothing but one text field.
+  /// selection.bg_fill = cursor_background; selection.stroke.color = cursor_text;
+  /// text_cursor.stroke.color = cursor_text. Stroke widths are not changed.
+  pub fn set_text_field_selection(visuals: &mut egui::Visuals, palette: &Palette);
+  /// T54 (5.7): combo-list colours. Call only as the first statement inside a
+  /// `ComboBox::show_ui` closure. selection.stroke.color = on_accent; bg_fill stays `accent`.
+  pub fn set_list_selection(visuals: &mut egui::Visuals, palette: &Palette);
+  ```
+
+  Because the helpers take `&mut egui::Visuals`, unit tests can check them without a `Ui`. A call
+  site passes `ui.visuals_mut()`.
+- **Text fields: where (exactly these four).** Wrap each enabled field, and nothing else, in
+  `ui.scope(|ui| { set_text_field_selection(ui.visuals_mut(), palette); <field> })`:
+  1. `command_line::show` (`src/ui/command_line.rs`): the
+     `ui.add(egui::TextEdit::singleline(text).id(command_line_id())..)` call, after the prompt's
+     own `ui.scope`. `show` gets a `palette: &Palette` parameter, which it does not have today.
+     Its callers pass the `Palette` they already have:
+     - `CommanderApp`'s frame in `ui/mod.rs`
+       (`command_line::show(ui, &command_line_prompt_path, ..)`; `palette` is built at the top of
+       that frame);
+     - the `ui/mod.rs` test that calls `command_line::show`;
+     - the tests in `command_line.rs`.
+     The field's `desired_width(ui.available_width())` is read inside the scope and gives the same
+     width as before.
+  2. `dialogs::text_input_modal_with_focus_snapshot` (`src/ui/dialogs.rs`):
+     `egui::TextEdit::singleline(text).id(field_id).show(ui)` becomes the scope's return value
+     (`ui.scope(..).inner`), so `response` and the focus/select-all code after it do not change.
+     This one site covers F7 Create directory and the F5 Copy / F6 Move dialogs
+     (`Dialog::Transfer`), which all go through `text_input_modal`.
+  3. `settings_view::show_theme_section`: the custom theme's name field,
+     `ui.text_edit_singleline(&mut draft.settings.theme.custom[idx].name)` in the
+     `ThemeSel::Custom(idx)` arm. The `Name:` label stays outside the scope.
+  4. `settings_view::show_settings_file_section`: the `Folder:` field,
+     `ui.text_edit_singleline(&mut draft.folder_text)` in the `Some(loc)` arm. The label stays
+     outside.
+  The two disabled fields (`ui.add_enabled(false, egui::TextEdit::singleline(..))`: a built-in
+  theme's name, and the F6.9 "Not available" text) do not change. A disabled field cannot take
+  focus or a selection, so it never draws the border or the highlight. `ui.scope` places its
+  content exactly where the field alone would go, so no rect moves (F19.7).
+- **Combo lists: where (both).** The first statement inside the `show_ui` closure, before
+  anything else in it, is `set_list_selection(ui.visuals_mut(), palette);`:
+  1. the drive combo in `panel_view::path_header` (`panel_left_drive_combo` /
+     `panel_right_drive_combo`, F1.15), before the drive-list cache code. `path_header` already
+     has `palette`;
+  2. the theme combo in `settings_view::show_theme_section` (`settings_theme_combo`, F9.3),
+     before the `System` item. That function already has `palette`, built from the applied theme,
+     so the list follows the live preview.
+  The `Ui` that `show_ui` passes to the closure belongs to the popup's own `Area`, which egui
+  builds from the context's style, not from the calling `Ui`. So an override set on the calling
+  `Ui` before the `ComboBox` would not reach the list. The override inside the closure does not
+  reach the combo button or anything else. Both lists hold only `selectable_label`s. A search of
+  `src/` finds no other `ComboBox`, `menu_button` or `Popup` with selectable items. egui's
+  colour-picker popup is not covered (Q67).
+- **Blast radius (the T47/T48 lesson).** 5.5's revision note says: ask which widgets a style
+  change reaches, not which code path draws the widget being fixed. T48's row-hover restore (5.5
+  "Panel scrollbar") applies the same lesson to a descendant `Ui`. Here:
+  - each text-field scope holds one `TextEdit`. In it, only the targets read the three changed
+    fields: the selection highlight, the focused border and the caret;
+  - each list `Ui` holds only `selectable_label`s. The selected one is the target. The other
+    items and the list's scroll bar do not read `selection.stroke`;
+  - nothing touches `ctx.style()`, `ctx.set_style`, `ctx.all_styles_mut`, `visuals_for` or
+    `apply_theme`. So these do not change: the progress-bar percentages in the ops strip and the
+    Queue window, the drive-button and Settings-tab rows (T47), and the panel table's own
+    `selection.bg_fill = cursor_background` scope (5.2);
+  - never call either helper on a `Ui` that also holds a `ProgressBar` or a `selectable_label`
+    row outside a combo list. Never call `set_list_selection` on a `Ui` that holds a `TextEdit`;
+  - `panel_view::drive_buttons_row` and `settings_view::show_tab_row` may switch their T47
+    one-line assignment to `set_list_selection`, which does the same thing. This is optional.
+- **Resulting contrast** (F19.4's last three rows; Light / Dark / Warm Paper):
+  - selected text: 9.1 / 10.8 / 9.4:1;
+  - focus border and caret on `widget_background`: 8.3 / 11.5 / 8.3:1;
+  - highlighted combo-list item: 4.35 / 8.7 / 7.0:1. Light is the accepted Q61 exception.
+  Custom themes get the same pairs from their own roles.
 
 ## 6. Tasks
 
@@ -2818,7 +2931,8 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
 
 ### Tasks for F19 (T49-T51)
 
-Do these in the order listed. T49 is colours only. T50 sets the app-wide radii. T51 rounds the
+Do these in the order listed, with T54 (below) done between T49 and T50. T49 is colours only.
+T50 sets the app-wide radii. T51 rounds the
 panel table area and checks that nothing moved. The open questions (section 11, Q60-Q66) each
 change only a constant, a table value or a test expectation, so the tasks can go ahead on the
 stated assumptions. Every existing test must still pass, except where a task says it is updated.
@@ -2933,6 +3047,99 @@ stated assumptions. Every existing test must still pass, except where a task say
       the drive combo list open over a panel (not covered by the mask), a dialog, and the
       operations strip's progress bar.
   - Deps: T50.
+
+### Tasks for the selection-highlight fix (T54)
+
+T54 comes from T49's UX review (Q59, revised). It also covers `docs/UX_REVIEW.md` finding 7, so
+that file's candidate T53 needs no task of its own. T52 is the ID of that file's finding-6
+candidate, which this document does not include yet. T54 depends only on T49. It is listed
+after T51 to keep the IDs in order, but do it directly after T49 and before T50, because T49's
+UX review is blocked on it. Every existing test must still pass, except the one test this task
+replaces.
+
+- [ ] T54 (F19, F9): Fix selection-highlight contrast for text fields and dropdown lists per revised Q59.
+  - `ui/palette.rs`: add `set_text_field_selection` and `set_list_selection` (5.7). `visuals_for`
+    and `apply_theme` do not change. Update `visuals_for`'s comment on `selection.stroke` and the
+    `Palette::on_accent` doc comment to name the T54 call sites.
+  - Text fields, per 5.7 "Text fields: where". Put each enabled field, and nothing else, in its
+    own `ui.scope` with `set_text_field_selection`:
+    - `command_line::show`. It gets a new `palette: &Palette` parameter, and its callers change
+      to pass it. Update its doc comment, which says colours are left entirely to egui's style;
+    - `dialogs::text_input_modal_with_focus_snapshot`;
+    - the custom-theme name field in `settings_view::show_theme_section`;
+    - the `Folder:` field in `settings_view::show_settings_file_section`.
+    The disabled fields do not change.
+  - Combo lists, per 5.7 "Combo lists: where": `set_list_selection` is the first statement in
+    the `show_ui` closure of the drive combo in `panel_view::path_header` and of the theme combo
+    in `settings_view::show_theme_section`.
+  - Never call `ctx.style()`, `set_style` or `all_styles_mut` for this. Change no spacing, size or
+    radius (F19.7).
+  - Tests:
+    - unit tests in `ui/palette.rs`, for every `BUILTIN_THEMES` entry and a custom theme (Light's
+      values with `accent = #FFFF00`):
+      - `set_text_field_selection` on `visuals_for(theme)` sets `selection.bg_fill` to
+        `cursor_background`, and `selection.stroke.color` and `text_cursor.stroke.color` to
+        `cursor_text`. The result equals `visuals_for(theme)` with only those three colours
+        replaced, so stroke widths and every other field are unchanged;
+      - `set_list_selection` on `visuals_for(theme)` sets `selection.stroke.color` to
+        `on_accent`. `selection.bg_fill` is still `accent`, and nothing else changes;
+      - the T47 guard is extended: for all three built-ins, `visuals_for(theme).selection.stroke`
+        and `visuals_for(theme).text_cursor` still equal the F9.9 base
+        (`egui::Visuals::light()`/`dark()`);
+    - `tests/theme.rs`: F19.4's three new rows, for all three built-ins (iterate
+      `BUILTIN_THEMES`), with the minimums shown:
+      - `cursor_text` on `cursor_background` >= 4.5;
+      - `cursor_text` on `widget_background` >= 3.0;
+      - `on_accent` on `accent` >= 4.5 for `Dark` and `Warm Paper` only, with the same Q61
+        comment as in T49. `Light` is checked against 3.0.
+      Where a row uses the same pair as an existing check, one shared assertion is enough if its
+      comment names both rows;
+    - headless command line (`command_line::show`) with the field focused, for each built-in,
+      after `apply_theme`:
+      - the field's border stroke is `cursor_text`, and is neither `on_accent` nor
+        `visuals_for(theme).selection.stroke.color`. This replaces T47's
+        `focused_field_border_uses_the_base_selection_stroke_not_on_accent` and keeps its
+        "not `on_accent`" assertion;
+      - if the frame paints the caret (a stroked line segment inside the field's rect), it is in
+        `cursor_text`. If egui paints no caret in a headless frame, say so in the task report and
+        check the caret manually;
+    - headless Copy dialog (`Dialog::Transfer`, F3.1) on the frame it opens, with its prefilled
+      destination fully selected, for each built-in. The field's text shape has vertices in
+      `cursor_background` (the selection rectangle) and glyphs in `cursor_text`. It has no
+      vertex in `accent` or in `visuals_for(theme).selection.stroke.color`. This is the
+      reported reproduction;
+    - headless Settings content (the T36/T46 helper), `Theme` tab, `draft.selected = Builtin(2)`,
+      in `Warm Paper` and in `Dark`. Open the theme combo with a synthetic click, as the existing
+      `settings_view` tests do, and render the next frame:
+      - the list's `Warm Paper` item is painted in `on_accent` on an `accent` fill;
+      - the other items are painted in `text`;
+      - the combo button's own label is still painted in `text`;
+    - headless `panel_view` in combo mode with the drive combo open, in Light and in Dark. The
+      item for the panel's drive is painted in `on_accent`, and any other items in `text`;
+    - no leak (the T47 pattern). After each of these returns:
+      - `command_line::show`;
+      - the dialog frame;
+      - the Settings content;
+      - `panel_view::show` with the combo open.
+      Then the calling `Ui`'s `visuals().selection` and `visuals().text_cursor` still equal
+      `visuals_for(theme)`'s, and so do `ctx.style()`'s;
+    - the ops strip with a running job that has progress: the percentage text is still painted
+      in `visuals_for(theme).selection.stroke.color`, because the global value did not change;
+    - these still pass unchanged: the T47 drive-button and Settings-tab tests, the T29 mapping
+      test, and the T44 and T46 layout tests.
+  - Manual checks, in `Light`, `Dark` and `Warm Paper`:
+    - F5 with a file under the cursor: the pre-selected destination path is clearly legible, and
+      so is a selection made with Shift+Home. Check the same in F6 and F7;
+    - the command line, the custom-theme name field and the `Folder:` field: text selected with
+      Shift+arrows is legible. A focused field shows its border and caret in `cursor_text`
+      (violet in `Warm Paper`, no longer teal-navy: UX finding 7);
+    - the Settings theme combo, and the drive combo in combo mode: the highlighted current item
+      is legible (in `Light`, at the accepted Q61 level);
+    - nothing else changed: the selected drive button and Settings tab, the ops-strip percentage
+      at the start of a large copy, and the position of every widget;
+    - the colour picker's R/G/B fields still use egui's colours (Q67). Record what you see in the
+      task report.
+  - Deps: T49.
 
 ## 7. Open questions (resolved)
 
@@ -3363,7 +3570,8 @@ elision, and deriving `on_accent` from existing roles rather than adding a new t
 Q57 and Q58 are minor implementation-detail assumptions, not raised with the user; T44-T48 go
 ahead on them as stated below. Q59 was added when T47 was revised after code review (the
 `on_accent` override was narrowed from the whole app to two rows). It has not been raised with
-the user, and T47 goes ahead on its assumption.
+the user, and T47 goes ahead on its assumption. Q59 was revised after T49's UX review, because
+the F19 accents made its first assumption unreadable. T54 implements the revision.
 
 - **Q54 - Front or middle elision of paths (T44, T45).** The review proposes "front (or middle)".
   Front elision gives `…\testdir\src`. Middle elision keeps the drive, as Windows'
@@ -3401,16 +3609,36 @@ the user, and T47 goes ahead on its assumption.
   `background` track (about 3.9:1 in Light and 5.0:1 in Dark, above the 3:1 guideline for
   non-text UI), with the hovered or dragged thumb blended 30% toward `text`. No new role is
   added. The table-scoped overrides leave every other widget unchanged.
-- **Q59 - Other selected labels on an `accent` fill (T47).** Selected items in combo-box popups
-  (the F1.15 drive combo and the Settings theme combo) are also drawn on `accent`, and also take
-  their label colour from `selection.stroke`. So does selected text inside a `TextEdit`. With
-  the first, global version of T47 they used `on_accent` and read better. With the scoped fix
-  they go back to egui's base colour, which is how they looked before T47. *Assumption:* leave
-  them as they were before T47. The UX review did not report them, and T47 only names the drive
-  buttons (plus the Settings tabs, which share the exact widget and problem). If the user wants
-  them changed too, a follow-up task can put the same one-line override at the top of each
-  combo's `show_ui` closure. That `Ui` holds only the popup's `selectable_label`s; the override
-  must never be set on a `Ui` that also holds a `TextEdit` or a `ProgressBar`.
+- **Q59 - Selected text in fields and the highlighted item in combo lists (T47; revised for
+  T54).** Selected items in combo-box popups (the F1.15 drive combo and the Settings theme combo)
+  are drawn on `accent`, with their label colour taken from `selection.stroke`. Selected text
+  inside a `TextEdit` uses the same pair: glyphs in `selection.stroke.color` on a
+  `selection.bg_fill` rectangle. The border of a focused field is `selection.stroke` as well, and
+  the caret is the separate `text_cursor.stroke` (5.7).
+  - *First assumption (T47, with the pre-F19 palettes):* leave them at egui's base
+    `selection.stroke` on `accent`, as they were before T47. The UX review had not reported them,
+    and T47 only named the drive buttons and the Settings tabs.
+  - *Why it changed:* that assumption relied on the pre-F19 accents. Even then the contrast was
+    poor: 1.49:1 in the old `Light` and 2.49:1 in the old `Dark`. With F19's accents, egui's base
+    stroke on `accent` is 1.91:1 in `Light` (`#00537D` on `#4C6FEF`), 1.31:1 in `Dark`
+    (`#C0DEFF` on `#37D6C4`) and 1.17:1 in `Warm Paper` (`#00537D` on `#6D28D9`). T49's UX review
+    reported this as a major bug. The Copy/Move dialog pre-selects the whole destination path
+    (F3.1), and that path becomes nearly invisible. The Settings theme combo's highlighted item
+    has the same problem. The review also found (`docs/UX_REVIEW.md` finding 7) that `Warm
+    Paper`'s focus border and caret use egui's teal-navy, which does not match the palette.
+  - *Resolution (T54):* set the selection colours per context and scope them, never app-wide
+    (5.7):
+    - text fields: `selection.bg_fill = cursor_background`, `selection.stroke.color =
+      cursor_text` and `text_cursor.stroke.color = cursor_text`. Selected text then reads like
+      the panel's cursor row (9.1, 10.8 and 9.4:1). The focus border and caret are `cursor_text`
+      on `widget_background` (8.3, 11.5 and 8.3:1);
+    - combo lists: `selection.stroke.color = on_accent` on the unchanged `accent` fill. This is
+      the T47 rule (4.35, 8.7 and 7.0:1; `Light` is the Q61 exception).
+    The overrides are set inside each combo's `show_ui` closure and around each enabled text
+    field only. They are never set on a `Ui` that also holds a `ProgressBar`. `visuals_for` still
+    does not set `selection.stroke` or `text_cursor`, so the progress-bar percentage text and
+    every other reader keep the F9.9 base value. No colour role is added, so Q56 still holds.
+    This was not raised with the user separately. T54 goes ahead on it.
 
 ## 11. Open questions - F19 refreshed themes and rounded corners (resolved)
 
@@ -3481,3 +3709,21 @@ judgment calls the way Q60/Q61 are); T49-T51 go ahead on their stated assumption
   `A theme named "Warm Paper" already exists` and switches to the `Theme` tab (F14.4) until the
   custom theme is renamed. *Assumption:* no migration, since this case is rare. Also, a custom
   theme that is missing some roles now takes them from the new `Light` values (F9.12).
+
+## 12. Open questions - selection-highlight fix T54
+
+Q67 came up while designing T54. It was not raised with the user, and T54 goes ahead on the
+stated assumption.
+
+- **Q67 - The colour picker's number fields.** On the Theme tab, a custom theme's colour button
+  opens egui's colour-picker popup (`color_edit_button_srgb`). That popup has R, G and B
+  `DragValue` fields. While one of them is being edited, it is a text field that uses egui's base
+  selection colours on `accent`, which is the pair Q59 found unreadable. egui builds this popup's
+  `Ui` inside `color_edit_button_srgb`, from the context's style, so there is no `show_ui`
+  closure to put a scoped override in (5.7). *Assumption:* leave it out of T54 as a known
+  limitation:
+  - it shows only while a custom theme is being edited;
+  - the value is a few digits;
+  - the swatch and the `#RRGGBB` text next to the button show the result.
+  Fixing it would need either a global override, which 5.7 rules out, or our own colour-picker
+  popup in place of egui's.
