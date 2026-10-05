@@ -3412,11 +3412,12 @@ the user, and T47 goes ahead on its assumption.
   combo's `show_ui` closure. That `Ui` holds only the popup's `selectable_label`s; the override
   must never be set on a `Ui` that also holds a `TextEdit` or a `ProgressBar`.
 
-## 11. Open questions - F19 refreshed themes and rounded corners (open)
+## 11. Open questions - F19 refreshed themes and rounded corners (resolved)
 
-These came up while turning the approved mockups into F19. None has been answered by the user
-yet. T49-T51 implement the assumption stated in each one. Every answer changes only a constant,
-a table value or a test expectation, not the task structure.
+These came up while turning the approved mockups into F19. Q60 and Q61 were reviewed with the
+user and confirmed to match the stated assumption - 8px/4px radii, and `#4C6FEF` kept exactly
+for Light's accent. Q62-Q66 were not separately raised with the user (none of them are visual
+judgment calls the way Q60/Q61 are); T49-T51 go ahead on their stated assumptions below.
 
 - **Q60 - Corner radius values.** *Recommendation and assumption:* `CONTAINER_RADIUS` = 8 px for
   dialogs, popups and the panel table areas, and `CONTROL_RADIUS` = 4 px for buttons, fields,
