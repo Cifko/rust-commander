@@ -182,12 +182,72 @@ both read from `selection.stroke`.
   that Warm Paper's text-field focus border/caret uses a theme-derived color instead of egui's
   default teal-navy.
 
+### 8. The progress-bar percentage text is unreadable over the `accent` fill in Dark and Warm Paper (Low-Medium)
+
+**What's wrong:** Found during the T49+T54 re-review. `ProgressBar::show_percentage()`'s digits
+use egui's base `selection.stroke` colour (by design: 5.7 explicitly keeps this untouched so T54's
+scoped fix doesn't reach it). Once the bar fills past the label (roughly 10% onward), those digits
+sit on the theme's `accent` fill. Measured: Dark 1.31:1 (`#C0DEFF` on `#37D6C4`), Warm Paper 1.17:1
+(`#00537D` on `#6D28D9` - the exact pair Q59 rejected elsewhere), Light 1.91:1 (slightly better
+than before T49, but still poor).
+
+**Why it matters:** The ops strip and the Queue window both show this during any running copy/move
+job. It's the same legibility problem Q59/T54 just fixed elsewhere, just not fixed here because
+`ProgressBar` isn't a text field or a combo list. Not blocking F19: the same progress is also shown
+as "N / M files" next to the bar, and the fill length itself shows progress, so no information is
+actually lost - this is readability polish, not a functional or information-loss bug.
+
+**Proposed fix:** Needs a designer decision between two options: (a) a lighter bar fill (e.g.
+`accent` blended toward `widget_background`) so the existing `text` colour reads on both the fill
+and the track, or (b) drop `show_percentage()` and paint the percentage text ourselves with a
+theme-derived colour - which would need a check that F19.7's layout invariant still holds.
+
+- [ ] T55 (F19): Make the progress-bar percentage text legible over the `accent` fill in every
+  built-in theme.
+
+### 9. Enter can race the last keystroke in an open dialog's text field, silently dropping it (Medium)
+
+**What's wrong:** Found by the tester while investigating a UX-review report during T49/T54's
+testing pass. `CommanderApp::frame` (`src/ui/mod.rs`) runs `handle_keyboard` before `dialogs::show`
+in the same frame. When a `Dialog::Transfer`/MkDir text field is open, `handle_keyboard`'s Enter
+branch calls `AppState::confirm_dialog()` synchronously, which reads the dialog's `text: String`
+field *as it stands before this frame's `TextEdit` runs* - the `TextEdit::show` call that actually
+applies this frame's pending `Event::Text` keystrokes into that field happens later in the same
+frame, inside `dialogs::show`. If a character keystroke and the Enter keypress arrive in the same
+`RawInput` batch (plausible when typing fast, or via any automation/paste that outruns a frame),
+`confirm_dialog()` submits the job using the pre-frame value of `text` and immediately closes the
+dialog - by the time `dialogs::show` would apply the last keystroke, there is no dialog left to
+apply it to. The character is not delayed, it is permanently lost. Reproduced with a real,
+non-headless `CommanderApp::frame`-driven test (see below): typing a destination path and pressing
+Enter with the final character in the same input batch submits the job missing that last
+character (e.g. `...\renamed_file.bin` submitted as `...\renamed_file.bi`).
+
+**Why it matters:** This can silently corrupt a user-typed destination path, directory name, or
+any other dialog text input, with no error shown - the job just runs against the truncated path.
+It is unrelated to T49/T54 (the same event-ordering bug exists independently of this feature) and
+was not introduced by them.
+
+**Proposed fix:** Reorder `CommanderApp::frame` so the open dialog's own `TextEdit` processes this
+frame's events before `handle_keyboard`'s Enter check reads `text` - or defer the Enter-triggered
+`confirm_dialog()` call until after `dialogs::show` has run for the same frame.
+
+**Regression test already written (ignored, not run by default):**
+`tests/transfer_dialog_enter_race.rs::enter_in_the_same_batch_as_the_final_keystroke_must_not_drop_it`
+- drives a real `CommanderApp::frame`, reproduces the drop, and is marked
+`#[ignore = "confirmed pre-existing bug, not part of T49/T54; see module doc comment"]` so
+`cargo test` stays green until this is fixed. Run with
+`cargo test --test transfer_dialog_enter_race -- --ignored` to confirm the repro.
+
+- [ ] T56 (F3/F4/F7): Fix `CommanderApp::frame`'s event ordering so Enter cannot submit a dialog
+  using a text-field value that is stale by one same-frame keystroke. Un-ignore
+  `tests/transfer_dialog_enter_race.rs`'s test once fixed.
+
 ## Summary
 
-7 findings: 3 High, 1 Medium-High, 1 Medium, 1 Low-Medium, 1 Low. All are concrete, reproduced
+9 findings: 3 High, 1 Medium-High, 2 Medium, 1 Low-Medium (x2), 1 Low. All are concrete, reproduced
 issues (not style preferences) found by driving the real app; none ask for scope the spec didn't
 already commit to (truncation legibility, Settings layout matching F14.1's own contract, and
-colour contrast for roles the theme table already names). Candidate tasks T44-T48 and T52-T53 are
+colour contrast for roles the theme table already names). Candidate tasks T44-T48 and T52-T56 are
 listed above in the same format as `docs/DESIGN.md`'s own task list, each citing the feature it
 extends; none of them are added to DESIGN.md by this review. (Finding/task numbering jumps from
 T48 to T52 because T49-T51's own implementation tasks were already added directly to DESIGN.md's
