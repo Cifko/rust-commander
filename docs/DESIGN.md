@@ -5,8 +5,9 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 ## 1. Summary
 
 We are building a small Windows desktop app in Rust. It is a dual-panel ("orthodox") file
-manager modelled on the observed behavior of Total Commander, limited to eighteen things (items
-6-9 were added in the second pass, see F6-F9, and items 10-18 in the third pass, see F10-F18):
+manager modelled on the observed behavior of Total Commander, limited to nineteen things (items
+6-9 were added in the second pass, see F6-F9, items 10-18 in the third pass, see F10-F18, and
+item 19 in the fourth pass, see F19):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -21,10 +22,11 @@ manager modelled on the observed behavior of Total Commander, limited to eightee
 7. Mark and unmark items with Shift+Up/Down and Shift+PageUp/PageDown.
 8. Quick search: Alt + typing moves the cursor to an item whose name matches the typed text. The
    match mode (prefix, substring or regex) is a setting.
-9. Colour themes: two built-in themes plus user themes where every colour can be edited, all
-   managed in Settings. A third built-in entry, `System`, follows the Windows light/dark setting
-   live and is the default. Picking `Light`, `Dark` or a user theme fixes the colours, and
-   picking `System` again goes back to following Windows (user decisions on Q33 and Q39).
+9. Colour themes: three built-in themes (`Light`, `Dark` and, from F19, `Warm Paper`) plus user
+   themes where every colour can be edited, all managed in Settings. One more built-in entry,
+   `System`, follows the Windows light/dark setting live (it shows `Light` or `Dark`) and is the
+   default. Picking `Light`, `Dark`, `Warm Paper` or a user theme fixes the colours, and picking
+   `System` again goes back to following Windows (user decisions on Q33 and Q39).
 10. Settings opens in its own OS window instead of a modal dialog. The main window stays fully
     usable while Settings is open.
 11. Ctrl+PageUp goes to the parent directory. At the user's request (Q53), Ctrl+PageDown also
@@ -40,6 +42,9 @@ manager modelled on the observed behavior of Total Commander, limited to eightee
 17. Closing the app asks for confirmation. It always asks while an operation is running or
     queued. Otherwise it asks with a "Don't ask again" option.
 18. A setting chooses between the drive combo box and one button per drive.
+19. Refreshed built-in colours: new palettes for `Light` and `Dark`, and a third built-in theme,
+    `Warm Paper`. Panels, dialogs, buttons and other controls get moderately rounded corners
+    across the whole app. Every existing spacing, padding and gap stays exactly as it is.
 
 It works on local drives only.
 
@@ -91,6 +96,22 @@ It works on local drives only.
 - A confirmation on Windows log-off or shutdown. F17 covers the window's close button, Alt+F4
   and Close from the taskbar (Q51).
 - Theming the native title bars. Windows draws them (Q45).
+
+**Non-goals added with F19:**
+- Any change to spacing, padding, gaps, margins or sizes. Only corner shapes and colours change
+  (F19.7, the user's explicit request).
+- A per-theme or user-editable corner radius. The radii are two app-wide constants. They are not
+  a theme role and not a setting, so the Theme tab and the settings file do not change (Q60).
+- New colour roles. The 14 roles, plus the derived `on_accent` (5.5), stay as they are. The
+  mockups' separate scrollbar colours are not adopted (Q64).
+- Renaming the built-ins to "Soft Light"/"Refined Dark", or keeping the pre-F19 `Light`/`Dark`
+  palettes as extra built-ins (Q62).
+- Rounding the table rows (cursor row, stripes, hover tint), the column header, the panel
+  divider, separators, or the full-width backgrounds of the menu bar, command-line bar and
+  operations strip. Their controls are rounded instead (Q65). Native window corners and title
+  bars are drawn by Windows (Q45).
+- Other style changes from the mockups: shadows, fonts, an outline around the panels, and the
+  lighter decorative violet (`#8B5CF6`) of the Warm Paper mockup.
 
 ## 2. Reference analysis
 
@@ -373,6 +394,46 @@ Not observed: the wording for several items or for directories, a permanent-dele
   (for example after plugging in a USB drive). Both are our own design, confirmed by the user
   (F18.4, F18.5, Q52).
 
+### 2.18 Refreshed themes and rounded corners (F19). Source: SPEC item 19 and user-approved mockups (not in `reference/`)
+
+- SPEC item 19 comes from a visual-direction review. A previous session made three HTML mockups
+  (sketches only, no code), and the user approved a combination of them. **The mockups are not
+  in `reference/` or anywhere else in the repository.** Every value taken from them is recorded
+  in F19.1, which is now the only record of them. Nothing here comes from the reference app, so
+  there is no branding concern.
+- The mockups were sketches mapped loosely onto this app's roles, not an export of them. They
+  give eleven colours per theme, mapped like this:
+
+  | Mockup colour | Role |
+  |---|---|
+  | Window/canvas background | `background` |
+  | Panel background | `list_background` (the file table area, which is the panel's visible surface) |
+  | Panel border | `border` |
+  | Default text / muted text | `text` / `muted_text` |
+  | Accent (links, active elements, selected drive/tab fill) | `accent` |
+  | Selected row background / text | `cursor_background` / `cursor_text` |
+  | Marked/error text | `marked_text`, and `error_text` (Q63) |
+  | Scrollbar track / thumb | Not used: T48's rule stays (Q64) |
+
+  The other roles (`active_header`, `list_stripe`, `widget_background`, `dialog_background`,
+  and Warm Paper's `error_text`) are derived using the same relationships as the pre-F19 `Light`
+  and `Dark` palettes (F19.4, Q63).
+- What the user approved:
+  - `Light` gets the "Soft Light" colours and `Dark` gets the "Refined Dark" colours;
+  - `System` still picks between those two;
+  - a third built-in theme, "Warm Paper", can be selected the same way as `Light` and `Dark`.
+  For Warm Paper's accent the user chose the deep violet `#6D28D9`, because it contrasts well
+  with light label text. The mockup's lighter `#8B5CF6` was only decoration and is not used.
+- Rounded corners: one moderate radius for large surfaces and one for controls, the same in
+  every theme. The user explicitly likes the current spacing, so the mockups' wider gaps and
+  larger padding are **not** adopted. Existing elements only get rounded corners.
+- What "rounded" can mean in this app:
+  - The visible panel surface is the file table area, painted in `list_background` on the
+    `background` canvas (5.2), so that area is what gets rounded.
+  - The menu bar, command-line bar and operations strip are full-width egui panels, filled with
+    the canvas colour and touching the window edges. They have no visible edge of their own, so
+    their controls (field, buttons, progress bar) are rounded instead (Q65).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -444,6 +505,21 @@ unknown, and F9.2 then uses `Light`. The value is only filled once a frame start
   (`logical_key.or(physical_key)`). So on a layout where the key in the US `\` position types
   another letter, Ctrl+that key is still expected to arrive as `Key::Backslash`. T33 checks this
   by hand.
+
+**F19 adds no crates.** Corner rounding uses what the pinned egui 0.36.2 already has (checked in
+its source):
+- `egui::Visuals` has `window_corner_radius`, `menu_corner_radius` and
+  `widgets.{noninteractive,inactive,hovered,active,open}.corner_radius`. All are `CornerRadius`
+  values in whole pixels (`u8`).
+- `Frame::popup` and `Frame::menu` read `menu_corner_radius`. `egui::Modal` uses `Frame::popup`
+  by default, and so do combo-box lists and tooltips.
+- `Frame::window` (used by `egui::Window`) reads `window_corner_radius`.
+- Buttons, selectable labels, combo boxes, text fields, checkboxes and scroll bars read the
+  widget-state `corner_radius`.
+- `egui::ProgressBar` reads none of these. Its default radius is half its height, unless
+  `.corner_radius(..)` is set.
+- egui's own defaults are 2-3 px for widgets and 6 px for windows and menus.
+- `Painter::rect_stroke` takes an `epaint::StrokeKind`, which the panel corner mask uses (5.6).
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -887,30 +963,45 @@ Acceptance criteria:
   open with the same query. It does not re-run until the next query change or Up/Down.
 
 ### F9 - Customizable colour themes
-A theme is a named set of colour roles. There are three read-only built-in entries: `System`,
-`Light` and `Dark`. `System` has no colours of its own: it shows `Light` or `Dark` to match the
-Windows light/dark setting, live, and it is the default (F9.2). Users can make any number of
-their own themes, and every role in them can be edited. Everything is managed in Settings (F6)
-and saved in the settings file.
+A theme is a named set of colour roles. There are four read-only built-in entries: `System`,
+`Light`, `Dark` and `Warm Paper`. `System` has no colours of its own: it shows `Light` or `Dark`
+to match the Windows light/dark setting, live, and it is the default (F9.2). Users can make any
+number of their own themes, and every role in them can be edited. Everything is managed in
+Settings (F6) and saved in the settings file.
 
-Colour roles (the TOML key is the role name; values are `#RRGGBB`):
+*(Changed by F19: `Light` and `Dark` have new values, and `Warm Paper` is a third built-in theme
+with colours of its own (F19.1-F19.3). Where F9.2-F9.8 list the built-ins as "`System`, `Light`
+and `Dark`", read "`System`, `Light`, `Dark` and `Warm Paper`". This applies to:
+- the combo order in F9.3 (`Warm Paper` comes after `Dark`);
+- the read-only rule and hint in F9.5;
+- the reserved names in F9.6;
+- `Delete` being disabled in F9.7;
+- the values of `theme.active` in F9.8.
+`System` still only ever shows `Light` or `Dark` (F9.2, F9.11). F9.10 still holds for colours:
+`visuals_for` now also sets the F19 corner radii, but they are the same constants for every
+theme, so applying or previewing a theme never changes them. F9.12's fallback uses the new
+`Light` values. The built-in contrast numbers quoted in 5.5 (T47, T48) are for the pre-F19
+palettes; the current ones are in F19.4.)*
 
-| Role | Used for | Light | Dark |
-|---|---|---|---|
-| `background` | Window and panel background, menu bar, operations strip, panel scrollbar track (T48) | `#F3F3F3` | `#1E1E1E` |
-| `text` | Default text: list rows, column headers, status line, labels, buttons | `#1A1A1A` | `#DCDCDC` |
-| `muted_text` | Inactive panel's path header, hints, disabled text, panel scrollbar thumb (T48) | `#7A7A7A` | `#8C8C8C` |
-| `active_header` | Active panel's path header text (F1.9) | `#0A5FC8` | `#5AA0FF` |
-| `list_background` | Background of the file table's rows | `#FFFFFF` | `#181818` |
-| `list_stripe` | Background of every other (striped) row | `#F5F7FA` | `#202020` |
-| `cursor_background` | Cursor row fill (F1.9) | `#CCE4F7` | `#264F78` |
-| `cursor_text` | Text of an unmarked cursor row | `#000000` | `#FFFFFF` |
-| `marked_text` | Text of marked rows, including a marked cursor row (F1.12) | `#D00000` | `#FF5050` |
-| `accent` | Text selection in fields, progress bar fill, focused/selected widget highlight | `#0A64D2` | `#3C8CE6` |
-| `widget_background` | Buttons, text fields, combo boxes, radio buttons | `#E6E6E6` | `#2D2D2D` |
-| `dialog_background` | Modal dialogs, popups, combo lists, colour-picker popups | `#FAFAFA` | `#252526` |
-| `border` | Panel divider, separators, widget and dialog outlines | `#C8C8C8` | `#3C3C3C` |
-| `error_text` | Error lines in dialogs, error summary in the ops strip, quick-search no-match/invalid (F8.6) | `#C00000` | `#FF6464` |
+Colour roles (the TOML key is the role name; values are `#RRGGBB`; built-in values as changed by
+F19):
+
+| Role | Used for | Light | Dark | Warm Paper |
+|---|---|---|---|---|
+| `background` | Window and panel background, menu bar, operations strip, panel scrollbar track (T48) | `#F6F4F0` | `#14161B` | `#F2EEE6` |
+| `text` | Default text: list rows, column headers, status line, labels, buttons | `#2B2824` | `#E7E4DD` | `#332B22` |
+| `muted_text` | Inactive panel's path header, hints, disabled text, panel scrollbar thumb (T48) | `#716C62` | `#9A9690` | `#86796A` |
+| `active_header` | Active panel's path header text (F1.9) | `#2F55D4` | `#37D6C4` | `#6D28D9` |
+| `list_background` | Background of the file table's rows (the panel's rounded table area, F19) | `#FFFFFF` | `#20232B` | `#FFFDF8` |
+| `list_stripe` | Background of every other (striped) row | `#F9F7F3` | `#252830` | `#F9F5EC` |
+| `cursor_background` | Cursor row fill (F1.9) | `#EAF0FE` | `#1B3732` | `#F1EBFE` |
+| `cursor_text` | Text of an unmarked cursor row | `#1E3A8A` | `#BFF7EE` | `#4C1D95` |
+| `marked_text` | Text of marked rows, including a marked cursor row (F1.12) | `#B4473D` | `#F0847A` | `#C2483D` |
+| `accent` | Text selection in fields, progress bar fill, focused/selected widget highlight | `#4C6FEF` | `#37D6C4` | `#6D28D9` |
+| `widget_background` | Buttons, text fields, combo boxes, radio buttons | `#EAE6DF` | `#2A2E37` | `#E6E0D5` |
+| `dialog_background` | Modal dialogs, popups, combo lists, colour-picker popups | `#FCFBF8` | `#23262E` | `#FBF8F2` |
+| `border` | Panel divider, separators, widget and dialog outlines | `#E6E1D7` | `#2E323C` | `#E8E1D2` |
+| `error_text` | Error lines in dialogs, error summary in the ops strip, quick-search no-match/invalid (F8.6) | `#B4473D` | `#F0847A` | `#B03E33` |
 
 Acceptance criteria:
 - F9.1 Every colour the app chooses itself comes from the active theme's roles, as in the table
@@ -1320,6 +1411,118 @@ Acceptance criteria:
 - F18.7 Storage: `[panels]` with `drive_selector = "buttons"`. Any other value makes the file
   invalid (F6.6). A file without it loads as `"combo"`.
 
+### F19 - Refreshed built-in themes and rounded corners
+`Light` and `Dark` get new colours, and a third built-in theme, `Warm Paper`, is added. The whole
+app gets moderately rounded corners, and all spacing stays unchanged. Source: 2.18.
+
+Acceptance criteria:
+- F19.1 The built-in themes have exactly these values (the F9 table shows the same ones). In the
+  Source column, "mockup" means the approved mockup gave the value, and "derived" means it was
+  derived per F19.4 (Q63).
+
+  | Role | Light | Dark | Warm Paper | Source |
+  |---|---|---|---|---|
+  | `background` | `#F6F4F0` | `#14161B` | `#F2EEE6` | mockup |
+  | `text` | `#2B2824` | `#E7E4DD` | `#332B22` | mockup |
+  | `muted_text` | `#716C62` | `#9A9690` | `#86796A` | mockup |
+  | `active_header` | `#2F55D4` | `#37D6C4` | `#6D28D9` | derived |
+  | `list_background` | `#FFFFFF` | `#20232B` | `#FFFDF8` | mockup |
+  | `list_stripe` | `#F9F7F3` | `#252830` | `#F9F5EC` | derived |
+  | `cursor_background` | `#EAF0FE` | `#1B3732` | `#F1EBFE` | mockup |
+  | `cursor_text` | `#1E3A8A` | `#BFF7EE` | `#4C1D95` | mockup |
+  | `marked_text` | `#B4473D` | `#F0847A` | `#C2483D` | mockup |
+  | `accent` | `#4C6FEF` | `#37D6C4` | `#6D28D9` | mockup |
+  | `widget_background` | `#EAE6DF` | `#2A2E37` | `#E6E0D5` | derived |
+  | `dialog_background` | `#FCFBF8` | `#23262E` | `#FBF8F2` | derived |
+  | `border` | `#E6E1D7` | `#2E323C` | `#E8E1D2` | mockup |
+  | `error_text` | `#B4473D` | `#F0847A` | `#B03E33` | derived (Light/Dark: the mockup's marked/error colour) |
+
+  Also derived, by the T47 rule (it is not a role): `on_accent` is `#FFFFFF` for `Light`,
+  `#20232B` for `Dark` and `#FFFDF8` for `Warm Paper`. F9.9 picks egui's light base for `Light`
+  and `Warm Paper`, and the dark base for `Dark`.
+- F19.2 The built-in names, in order, are `System`, `Light`, `Dark` and `Warm Paper`. The names
+  `Light` and `Dark` do not change (Q62). A settings file with `active = "Light"` or
+  `active = "Dark"` keeps working and shows the new colours. Custom themes keep their stored
+  colours.
+- F19.3 `Warm Paper` behaves exactly like `Light` and `Dark`:
+  - it is listed in the Settings theme combo after `Dark` and before the custom themes (F9.3);
+  - selecting it previews it in every open window in one step (F9.3, F13.1);
+  - OK saves `active = "Warm Paper"`, and `active = "warm paper"` in the file also selects it
+    (F9.8);
+  - its colour buttons, name field and `Delete` are disabled, and the F9.5 hint is shown;
+  - `New` on it creates `Warm Paper copy` with its values (F9.4);
+  - a custom theme named `warm paper` (in any case) gives
+    `A theme named "warm paper" already exists` on OK (F9.6);
+  - an OS light/dark switch does not change it (F9.11).
+  `System` never shows `Warm Paper`. With Windows in dark mode it shows the new `Dark`. In light
+  mode, or with no OS report, it shows the new `Light` (F9.2).
+- F19.4 The derived roles keep the relationships of the pre-F19 palettes (Q63):
+  - `active_header` is `accent` when `accent` reaches 4.5:1 against `background` (`Dark` and
+    `Warm Paper`). Otherwise it is a darker shade of the same hue that does reach it. For
+    `Light`, `accent` is only 4.0:1, so `active_header` is `#2F55D4`. The pre-F19 `Light` also
+    used a slightly darker accent for the header;
+  - `list_stripe` is `list_background` moved a few steps toward the canvas (light themes), or a
+    few steps lighter (dark theme), like the pre-F19 `#F5F7FA` and `#202020`;
+  - `widget_background` is `background` moved about 12-15 steps toward `text`, like the pre-F19
+    `#E6E6E6` and `#2D2D2D`;
+  - `dialog_background` is a raised surface. In the light themes it is between `background` and
+    `list_background`. In the dark theme it is slightly lighter than `list_background`. This is
+    the same as the pre-F19 `#FAFAFA` and `#252526`;
+  - `error_text` is the mockup's marked/error colour, except in `Warm Paper`. There, `#C2483D` is
+    only 4.2:1 on `background`, where the operations strip's error summary and the F8.6 suffix
+    are drawn, so it is darkened to `#B03E33`. The pre-F19 `Light` also had an error red a little
+    darker than its marked red.
+
+  The following contrast checks hold (WCAG ratio, `theme::contrast_ratio`):
+
+  | Check | Minimum | Light | Dark | Warm Paper |
+  |---|---|---|---|---|
+  | `text` on `list_background` | 4.5 | 14.7 | 12.4 | 13.7 |
+  | `cursor_text` on `cursor_background` | 4.5 | 9.1 | 10.8 | 9.4 |
+  | `marked_text` on `list_background` | 4.5 | 5.4 | 6.2 | 4.8 |
+  | `error_text` on `background` | 4.5 | 4.9 | 7.1 | 5.1 |
+  | `error_text` on `dialog_background` | 4.5 | 5.2 | 6.0 | 5.5 |
+  | `active_header` on `background` | 4.5 | 5.7 | 10.0 | 6.1 |
+  | `muted_text` on `background` (T48) | 3.0 | 4.8 | 6.2 | 3.7 |
+  | `on_accent` on `accent` (T47) | 4.5 | **4.35** (below, Q61) | 8.7 | 7.0 |
+- F19.5 Corner radii. There are two app-wide constants, the same in every theme (built-in and
+  custom): `CONTAINER_RADIUS` = 8 px and `CONTROL_RADIUS` = 4 px. These are recommended values,
+  to be confirmed (Q60).
+  - Container radius:
+    - every modal dialog: Error, Create directory, Copy, Move, Delete and the close
+      confirmation;
+    - combo-box lists and tooltips;
+    - the embedded `egui::Window` fallback of the Settings and Queue windows (F10.9);
+    - each panel's file table area (its `list_background` surface).
+  - Control radius:
+    - every button: the menu bar's `Settings`, dialog buttons, the operations strip's buttons and
+      `Queue: N`, `New`/`Delete`, and the Queue window's buttons;
+    - the drive buttons and Settings tabs (selectable labels), including the selected `accent`
+      fill;
+    - the drive and theme combo boxes;
+    - every text field: the command line, dialog fields and Settings fields;
+    - checkboxes and colour-picker buttons;
+    - the progress bars in the operations strip and the Queue window;
+    - scroll bars, both track and thumb.
+  - A panel's table area keeps its rounded bottom corners when rows reach its bottom edge. No
+    stripe, cursor-row fill, hover tint or scroll-bar thumb shows a square corner outside the
+    rounded edge (5.6).
+- F19.6 These are not rounded:
+  - the table rows inside the table area (cursor row, stripes, hover tint) and the column header
+    row;
+  - the panel divider and separators;
+  - radio buttons, which stay circles;
+  - the full-width backgrounds of the menu bar, command-line bar and operations strip (Q65);
+  - the native Settings and Queue windows and their title bars, which Windows draws.
+- F19.7 Spacing does not change. No spacing, padding, gap, margin, size or position changes
+  anywhere. At the same window size, every widget and panel takes exactly the same rectangle as
+  before F19. Examples: the two table areas, the path headers, the drive combo or drive buttons,
+  the command-line field, the menu bar's `Settings` button, the operations strip's controls, and
+  a dialog's text field and buttons. Only corner shapes and colours differ.
+- F19.8 The radii are in place from the first painted frame. They are the same before and after
+  any theme change, so F13's one-step switching is not affected. A custom theme gets the same
+  radii as the built-ins.
+
 ## 5. Architecture
 
 ```
@@ -1608,7 +1811,9 @@ impl Rgb { pub fn from_hex(s: &str) -> Result<Rgb, String>; pub fn to_hex(&self)
     pub widget_background: Rgb, pub dialog_background: Rgb, pub border: Rgb, pub error_text: Rgb }
                                                                 // Default == LIGHT
 pub const LIGHT: ThemeColors; pub const DARK: ThemeColors;      // values from the F9 table
-pub const BUILTIN_THEMES: [(&str, ThemeColors); 2];             // [("Light", LIGHT), ("Dark", DARK)]
+pub const WARM_PAPER: ThemeColors;                              // F19: the third built-in
+pub const BUILTIN_THEMES: [(&str, ThemeColors); 3];             // [("Light", LIGHT), ("Dark", DARK),
+                                                                //  ("Warm Paper", WARM_PAPER)] (F19)
 pub const SYSTEM_THEME_NAME: &str = "System";                   // the reserved System entry (F9.2)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum OsTheme { #[default] Unknown, Light, Dark }            // egui-free mirror of Option<egui::Theme>
@@ -2206,6 +2411,116 @@ assumptions below are what the tasks implement unless the user decides otherwise
   `settings_view::content(ui: &mut egui::Ui, state: &mut AppState, palette: &Palette)`, or
   reuse an existing equivalent.
 
+### 5.6 Rules for F19 (refreshed themes and rounded corners)
+
+There are no new files, no new crates, and no change to the settings file schema. Changed files:
+
+```
+src/
+  theme.rs                 # new LIGHT/DARK values; + WARM_PAPER; BUILTIN_THEMES gets 3 entries
+  ui/
+    palette.rs             # + CONTAINER_RADIUS, CONTROL_RADIUS; visuals_for sets the radii
+    panel_view.rs          # rounded table area + bottom-corner mask
+    ops_strip.rs           # ProgressBar corner radius
+    queue_view.rs          # ProgressBar corner radius
+tests/
+  theme.rs                 # new built-in values + Warm Paper cases
+```
+
+Interfaces added (see also 5.1):
+
+```rust
+// theme.rs
+pub const WARM_PAPER: ThemeColors;   // F19.1 "Warm Paper" column
+pub const BUILTIN_THEMES: [(&str, ThemeColors); 3] =
+    [("Light", LIGHT), ("Dark", DARK), ("Warm Paper", WARM_PAPER)];
+// ui/palette.rs (egui-specific, so not in the egui-free theme.rs)
+pub const CONTAINER_RADIUS: u8 = 8;  // Q60
+pub const CONTROL_RADIUS: u8 = 4;    // Q60
+```
+
+- **The third built-in (T49).** How built-ins work today:
+  - `ThemeSel::Builtin(i)` is a position in `BUILTIN_THEMES`. Only theme *names* are stored in
+    the settings file (F9.8), never indices, so adding an entry has no effect on files.
+  - `Warm Paper` is **appended** at index 2. `Light` (0) and `Dark` (1) keep their indices, so
+    `ThemeSettings::os_builtin` (`Dark` -> `Builtin(1)`, otherwise `Builtin(0)`) and every
+    existing test that uses `Builtin(0)`/`Builtin(1)` stay correct. Never insert a built-in
+    before them.
+  - `find`, `name`, `colors`, `duplicate`, `delete`, `validate_names` and the Settings theme
+    combo (`settings_view`) all iterate `BUILTIN_THEMES` or match `Builtin(_)` generically. So
+    with no further code, `Warm Paper` appears in the combo after `Dark`, is a reserved name, is
+    read-only, cannot be deleted, and duplicates as `Warm Paper copy`.
+  The "two built-ins" assumption is therefore only in these places, and they are what change:
+  - the array length;
+  - doc comments that say "two built-ins" or list only `Light`/`Dark`: `BUILTIN_THEMES`,
+    `ThemeSel` and `validate_names` in `theme.rs`, and the `Delete` comment in `settings_view`;
+  - tests that assert the array is exactly `[Light, Dark]`, or that check a built-in guarantee by
+    iterating only `[&LIGHT, &DARK]`. These must iterate all of `BUILTIN_THEMES` (with the one
+    Q61 exception in T49).
+  `System` resolution does not change, and it never resolves to `Warm Paper`.
+  `ThemeColors::default()` stays `LIGHT`, which now has the new values (F9.12).
+- **Radii in `visuals_for` (T50).** `apply_theme` replaces the whole `Visuals`, and
+  `visuals_for` starts from `egui::Visuals::light()`/`dark()`, whose radii are egui's defaults.
+  If the radii were set only once, for example in `main.rs`, the first `apply_theme` would
+  overwrite them. So `visuals_for` sets them every time, after the colour mapping, with the same
+  values for every theme:
+  - `widgets.{noninteractive,inactive,hovered,active,open}.corner_radius =
+    CornerRadius::same(CONTROL_RADIUS)`. This covers buttons, selectable labels (drive buttons,
+    Settings tabs, combo-list items), combo-box buttons, text fields, checkboxes, colour-picker
+    buttons, scroll-bar track and thumb (egui's `ScrollArea` reads the widget-state radius, which
+    T48's table-scoped overrides do not touch), and `Frame::group`/`Frame::canvas`;
+  - `window_corner_radius = CornerRadius::same(CONTAINER_RADIUS)`, for `egui::Window` (the
+    Settings and Queue embedded fallback);
+  - `menu_corner_radius = CornerRadius::same(CONTAINER_RADIUS)`, for `Frame::popup`/`menu`. That
+    covers every `egui::Modal` (all dialogs; egui 0.36.2's `Modal` defaults to `Frame::popup`),
+    combo-box lists and tooltips. egui has one field for all three, so small popups get the
+    container radius too (Q60).
+  Because the radii never differ between themes, a theme switch still changes only colours.
+  `ThemeSync`/F13 needs no change, and the first frame already has the radii, because the first
+  `begin_pass` applies `visuals_for`. The native Settings and Queue windows' `CentralPanel`
+  content is flush with the window edges and is not rounded; Windows draws the window corners.
+- **Progress bars (T50).** `egui::ProgressBar` does not read the style radius. In 0.36.2 its
+  default is half its height, a pill. Every `ProgressBar` (the operations strip, F15.2, and the
+  Queue window, F16.2) gets `.corner_radius(CONTROL_RADIUS)`. Its width, height and
+  `show_percentage` stay as they are.
+- **Panel table area (T51).** In `panel_view::show`'s table cell:
+  1. Take `let list_rect = ui.available_rect_before_wrap();`.
+  2. Paint it with `rect_filled(list_rect, CornerRadius::same(CONTAINER_RADIUS),
+     palette.list_background)`, replacing today's radius `0.0`.
+  3. egui does not clip content to rounded shapes. Without step 4, a stripe, the cursor-row fill,
+     the row hover tint or the scroll-bar thumb in the last visible row would show a square
+     corner outside the rounded edge (up to about 3.3 px diagonally at 8 px).
+  4. After `table.body(..)` returns (rows and scroll bar are painted by then), paint the corner
+     mask:
+     ```rust
+     let r = CONTAINER_RADIUS;
+     let bottom_band = Rect::from_min_max(pos2(list_rect.left(), list_rect.bottom() - r as f32), list_rect.max);
+     ui.painter_at(bottom_band).rect_stroke(
+         list_rect, CornerRadius::same(r),
+         Stroke::new(r as f32 / 2.0, palette.background), StrokeKind::Outside);
+     ```
+     An outside stroke whose width is at least `r * (sqrt(2) - 1)` (about `0.42 * r`) covers the
+     area between the rounded edge and the square corner. Clipped to the bottom band of the list
+     rect, it paints only the two bottom corner slivers, because the rest of the stroke lies
+     outside the clip. `palette.background` is the fill around the table area (the
+     `CentralPanel`'s `panel_fill`).
+  - The top corners need no mask. The header row has no fill, and the table's scroll area is
+    clipped below the header.
+  - The mask is painted with the panel's own `ui` painter, on the same layer as the table. Never
+    use a context-level or foreground painter for it, so popups (the drive combo list) and
+    dialogs are never covered.
+  - A glyph flush with the left edge in the very last visible row may lose a sub-pixel at the
+    extreme corner. This is accepted.
+- **Spacing invariant (F19.7).** F19 changes only:
+  - the `corner_radius` fields above;
+  - the progress bars' radius;
+  - the table area's fill shape and mask.
+  It must not touch any of these: `Style::spacing` and its fields (`item_spacing`,
+  `button_padding`, `interact_size`, `window_margin`, `menu_margin`, `ScrollStyle`), any
+  `Frame` inner or outer margin, panel, column or row sizes, `HEADER_HEIGHT`, `ROW_PADDING`,
+  `COLUMN_PADDING`, or the window sizes (F10.1, F16.1). In egui, the corner radius never affects
+  layout, so every rect stays where it is.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -2500,6 +2815,124 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
     - widgets outside the table keep `widget_background` (for example the command-line field), and the F1.7 column shift is unchanged (the existing T7 checks).
   - Manual check: a folder with about 50 files in `Light`, `Dark` and a custom theme. The thumb is visible at a glance, follows the position, and can be dragged.
   - Deps: T7, T29, T47.
+
+### Tasks for F19 (T49-T51)
+
+Do these in the order listed. T49 is colours only. T50 sets the app-wide radii. T51 rounds the
+panel table area and checks that nothing moved. The open questions (section 11, Q60-Q66) each
+change only a constant, a table value or a test expectation, so the tasks can go ahead on the
+stated assumptions. Every existing test must still pass, except where a task says it is updated.
+
+- [ ] T49 (F19): Refreshed built-in palettes and the `Warm Paper` built-in.
+  - `theme.rs`:
+    - give `LIGHT` and `DARK` the F19.1 values, and add `WARM_PAPER`;
+    - `BUILTIN_THEMES` gets three entries, with `Warm Paper` appended (5.6 "The third
+      built-in");
+    - update the doc comments that assume two built-ins (`BUILTIN_THEMES`, `ThemeSel`,
+      `validate_names`), and the `Delete` comment in `settings_view`.
+    No logic change is expected in `find`, `name`, `colors`, `duplicate`, `delete`,
+    `validate_names`, `os_builtin` or the Theme combo. If any code assumes exactly two entries,
+    change it to iterate `BUILTIN_THEMES`.
+  - Tests (`tests/theme.rs` unless noted):
+    - replace the F9.2 value test with the F19.1 table, for every role of all three constants;
+    - `BUILTIN_THEMES == [("Light", LIGHT), ("Dark", DARK), ("Warm Paper", WARM_PAPER)]`;
+    - `os_builtin` is unchanged: `Dark` -> `Builtin(1)`, and `Light`/`Unknown` -> `Builtin(0)`.
+      `colors(System, Dark) == DARK`, `colors(System, Light | Unknown) == LIGHT`, and it is never
+      `WARM_PAPER`;
+    - `find("warm paper")` and `find("WARM PAPER")` give `Some(Builtin(2))`.
+      `name(Builtin(2)) == "Warm Paper"`. `colors(Builtin(2), os) == WARM_PAPER` for every `os`.
+      A file with `active = "Warm Paper"` loads with `active_sel() == Builtin(2)` and round-trips;
+    - `duplicate(Builtin(2), Unknown)` gives `Warm Paper copy` with the `WARM_PAPER` values, and
+      a second call gives `Warm Paper copy 2`;
+    - `validate_names` with a custom theme named `warm paper` gives
+      `A theme named "warm paper" already exists`;
+    - `delete(Builtin(2))` returns `Builtin(2)` and changes nothing;
+    - F19.4: every contrast check in the table, for all three built-ins (iterate
+      `BUILTIN_THEMES`), with the minimums shown. One exception, until Q61 is decided: `on_accent`
+      on `accent` is checked against 4.5 only for `Dark` and `Warm Paper`, with a comment that
+      points to Q61. The exact `on_accent` values (`#FFFFFF`, `#20232B`, `#FFFDF8`) are asserted
+      for all three. The existing T47 (4.5:1) and T48 (3:1) built-in tests change to iterate
+      `BUILTIN_THEMES`, with the same exception;
+    - `ui/palette.rs` unit tests: `visuals_for(&WARM_PAPER).dark_mode` is false. The T29 mapping
+      test and the T47 `selection.stroke` guard also run for `WARM_PAPER`. The
+      `Palette::from(..).on_accent` expectations are updated (Dark: `#20232B`);
+    - `tests/app.rs` (tempfile settings location): selecting `Builtin(2)` in the draft and
+      pressing OK writes `active = "Warm Paper"`. With that active, `current_theme()` is
+      `WARM_PAPER` for `os_theme` `Dark` and for `Light`;
+    - headless Settings content (the T36/T46 helper), `Theme` tab, with
+      `draft.selected = Builtin(2)`:
+      - the F9.5 hint is shown;
+      - `Delete` is disabled;
+      - the name field shows `Warm Paper` and is disabled;
+      - at 560×640 all 14 role rows are still visible (T46);
+    - headless F13.2-form test: in a frame where the theme being shown changes from `Light` to
+      `Warm Paper` (OK in Settings), the output has `WARM_PAPER`'s `background` and
+      `list_background` fills and none of `LIGHT`'s;
+    - existing tests that hard-code pre-F19 built-in values change to the F19.1 values, for
+      example `LIGHT.on_accent()` and `Palette::from(&DARK).on_accent`. Tests that use old hex
+      strings only as arbitrary custom-theme input (for example F9.12's `#1E1E1E`) stay as they
+      are.
+  - Manual checks:
+    - each of the three built-ins, and `System` with Windows in dark mode and in light mode;
+    - in each theme, the selected drive button's label and the selected Settings tab's label are
+      legible;
+    - in `Warm Paper`, the F8.6 no-match suffix and an operations-strip error summary are
+      readable.
+  - Deps: T48.
+- [ ] T50 (F19): App-wide corner radii.
+  - `ui/palette.rs`: add `CONTAINER_RADIUS` and `CONTROL_RADIUS`. `visuals_for` sets the five
+    widget-state `corner_radius` fields to `CONTROL_RADIUS`, and `window_corner_radius` and
+    `menu_corner_radius` to `CONTAINER_RADIUS`, for every theme (5.6 "Radii in `visuals_for`").
+    Update its doc comment: F9.10 now holds "for colours".
+  - `ops_strip.rs` and `queue_view.rs`: every `ProgressBar` gets
+    `.corner_radius(CONTROL_RADIUS)`. Nothing else about them changes.
+  - No other file sets a radius, and nothing touches spacing (F19.7).
+  - Tests:
+    - unit: for `LIGHT`, `DARK`, `WARM_PAPER` and a custom theme (Light's values with
+      `accent = #FFFF00`), `visuals_for` gives `CornerRadius::same(CONTROL_RADIUS)` on all five
+      widget states and `CornerRadius::same(CONTAINER_RADIUS)` for window and menu. Its
+      `selection.stroke` still equals the base value (the T47 guard);
+    - unit: `apply_theme` sets the radii on both style slots, and leaves `Style::spacing` equal
+      to what it was before the call;
+    - headless frame with `Dialog::MkDir` open:
+      - the modal's frame shape (filled with `dialog_background`) has the container radius;
+      - its OK button's and text field's shapes have the control radius;
+    - headless frame: the menu bar's `Settings` button shape and the command-line field's frame
+      shape have the control radius;
+    - headless operations strip with a running job that has progress: the progress bar's
+      background shape has the control radius, not half its height;
+    - headless Settings content, `Theme` tab: the selected tab's `accent` fill has the control
+      radius, and the T47 label-colour test still passes.
+  - Deps: T49.
+- [ ] T51 (F19): Rounded panel table area, and the spacing check.
+  - `panel_view::show` paints the table area with the container radius and then, after
+    `table.body` returns, the bottom-corner mask (5.6 "Panel table area").
+  - Tests:
+    - headless `panel_view` in Light, with 47 entries and the cursor on the last entry (after
+      End). The frame output contains:
+      - the `list_background` fill shape, with `CornerRadius::same(CONTAINER_RADIUS)` and the
+        table area as its rect;
+      - after the last row's shapes, a stroke shape in `background` with the same rect and
+        radius, `StrokeKind::Outside`, a width of at least 0.42 × `CONTAINER_RADIUS`, and a clip
+        rect that covers only the bottom `CONTAINER_RADIUS` px of the table area;
+    - the T48 scrollbar track/thumb test and the F1.7 column-shift test still pass;
+    - F19.7 layout check: headless main window, about 900×600, a few entries, the F7 dialog open,
+      run once in drive-buttons mode and once in combo mode:
+      - record the rects of both table areas, both path headers, the drive combo or buttons, the
+        command-line field, the menu bar's `Settings` button, and the dialog's field and
+        OK/Cancel;
+      - set every corner radius in the context's style to zero (`all_styles_mut`). `ThemeSync`
+        does not re-apply, because the theme has not changed;
+      - render again: every rect is identical;
+      - do the same check for the operations strip's controls with a running job.
+  - Manual checks:
+    - before T50, take a screenshot of the main window at its default size in `Light`. After
+      T51, take the same screenshot. Every edge and text baseline is in the same place; only the
+      corners differ;
+    - in all three themes, check both panels' corners with the cursor on the last visible row,
+      the drive combo list open over a panel (not covered by the mask), a dialog, and the
+      operations strip's progress bar.
+  - Deps: T50.
 
 ## 7. Open questions (resolved)
 
@@ -2978,3 +3411,72 @@ the user, and T47 goes ahead on its assumption.
   them changed too, a follow-up task can put the same one-line override at the top of each
   combo's `show_ui` closure. That `Ui` holds only the popup's `selectable_label`s; the override
   must never be set on a `Ui` that also holds a `TextEdit` or a `ProgressBar`.
+
+## 11. Open questions - F19 refreshed themes and rounded corners (open)
+
+These came up while turning the approved mockups into F19. None has been answered by the user
+yet. T49-T51 implement the assumption stated in each one. Every answer changes only a constant,
+a table value or a test expectation, not the task structure.
+
+- **Q60 - Corner radius values.** *Recommendation and assumption:* `CONTAINER_RADIUS` = 8 px for
+  dialogs, popups and the panel table areas, and `CONTROL_RADIUS` = 4 px for buttons, fields,
+  combo boxes, drive buttons, tabs, progress bars and scroll bars.
+  - 8 px is clearly rounded but moderate on the dialogs and table areas.
+  - 4 px makes buttons and fields visibly rounded (egui's default is 2 px) without making
+    egui's roughly 18 px tall controls look like pills.
+  - A softer alternative is 10 px / 6 px.
+  - egui uses one field (`menu_corner_radius`) for dialogs, combo lists and tooltips, so small
+    popups get the container radius too. Giving them a different radius would need a custom
+    frame on every `Modal`.
+  - The panel corner mask scales with the radius automatically.
+- **Q61 - `Light` accent and its label contrast.** The approved `#4C6FEF` with white
+  `on_accent` text is 4.35:1. That is below the 4.5:1 that T47 requires for the selected drive
+  button and Settings tab labels, though it meets the 3:1 guideline for large text and UI parts.
+  *Assumption:* keep the approved `#4C6FEF` exactly. T49 asserts the exact `on_accent` value and
+  leaves `Light` out of the 4.5:1 check. *Alternative:* `#4A6CEC`, which is visually almost the
+  same and gives 4.8:1. Please choose.
+- **Q62 - Built-in names and the old palettes.** *Assumption:*
+  - The names stay `Light` and `Dark`. "Soft Light" and "Refined Dark" are only the mockup
+    names. Existing settings files (`active = "Light"`/`"Dark"`) and the `System` wording keep
+    working.
+  - The pre-F19 palettes are dropped, not kept as extra built-ins. A user who wants one back can
+    recreate it as a custom theme, using the F9 table in DESIGN.md at commit fb0bc49.
+  *Alternatives:* rename the built-ins (existing `active = "Light"` would then fall back to
+  `System` unless the old name is kept as an alias), or keep the old palettes as, for example,
+  `Classic Light`/`Classic Dark`.
+- **Q63 - Values not given by the mockups.** These were derived by the F19.4 rules. Please
+  confirm them or give values:
+  - `active_header`: Light `#2F55D4`; Dark and Warm Paper use `accent`;
+  - `list_stripe`: `#F9F7F3`, `#252830`, `#F9F5EC`;
+  - `widget_background`: `#EAE6DF`, `#2A2E37`, `#E6E0D5`;
+  - `dialog_background`: `#FCFBF8`, `#23262E`, `#FBF8F2`;
+  - `error_text`: the same as `marked_text` in Light and Dark; Warm Paper `#B03E33`, because the
+    mockup's `#C2483D` is only 4.2:1 on its canvas.
+  The mockups give a single "marked/error" colour. The assumption is that `marked_text` is
+  exactly that colour. `on_accent` is not a role: it follows from the T47 rule.
+- **Q64 - The mockups' scrollbar colours.** The mockups' track/thumb pairs have low contrast:
+  - Light: `#C9C3B6` on `#F2EFE8`, about 1.5:1;
+  - Dark: `#4A4F5B` on `#262A33`, about 1.75:1;
+  - Warm Paper: `#D3C7AF` on `#F3EEE1`, about 1.45:1.
+  These are well below T48's 3:1 floor, which fixed UX finding 5 (a thumb that was hard to see).
+  *Assumption:* keep T48's rule: the track is `background` and the thumb is `muted_text` (4.8,
+  6.2 and 3.7:1). The mockups' track colours are close to their canvas colours anyway, so the
+  track looks much as in the mockups, and only the thumb is darker. *Alternative:* adopting the
+  mockup values needs either two new roles (a schema change, as discussed in Q56) or values
+  hard-coded per built-in that custom themes would not have. It would also bring back the faint
+  thumb.
+- **Q65 - Bars with no visible container, and the panel outline.** The menu bar, command-line
+  bar and operations strip are full-width egui panels in the canvas colour that touch the window
+  edges. To make them rounded "cards" like the mockups, they would need outer margins, which is
+  a spacing change the user ruled out. Rounding their own frames would only show at the window's
+  bottom corners, where eframe's clear colour would show through. *Assumption:* round their
+  controls only. No outline is added around the table areas either. The mockups' panel border
+  maps to `border`, which keeps its existing uses (panel divider, separators, dialog and widget
+  outlines). Light's new `#E6E1D7` is fainter than the old `#C8C8C8`, so the divider and
+  separators become subtler, which seems to be what the mockup intends.
+- **Q66 - An existing custom theme named "Warm Paper".** After F19, `active = "Warm Paper"`
+  resolves to the built-in, because built-ins are matched first (F9.8). The custom theme is
+  still listed and can be selected. But OK in Settings shows
+  `A theme named "Warm Paper" already exists` and switches to the `Theme` tab (F14.4) until the
+  custom theme is renamed. *Assumption:* no migration, since this case is rare. Also, a custom
+  theme that is missing some roles now takes them from the new `Light` values (F9.12).

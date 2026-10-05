@@ -39,6 +39,7 @@ Rust re-implementation of Total Commander, but only with basic functionality.
 16. when user clicks on the queue, there should be a new window (again non-modal) where the user can see the details of the queue
 17. when closing application with running task, always ask the user, when no running task ask the user and add a possibility not to ask again (only applies when no tasks is running)
 18. currently drive is combobox, user should be able to change it in the settings to have buttons instead of combobox. single button for each drive
+19. refresh the look, as approved from the visual-direction mockups: the built-in Light theme gets the "Soft Light" colours and the built-in Dark theme gets the "Refined Dark" colours (System still picks whichever of these two matches the OS), and there is a third built-in theme, "Warm Paper", selectable the same way as Light and Dark. Round the corners of panels, dialogs, buttons and the other controls across the whole app with a moderate radius that is the same in every theme. Keep every existing spacing, padding and gap exactly as it is now - only the corners get rounded, the layout must not become more spacious.
 
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
