@@ -897,9 +897,9 @@ Colour roles (the TOML key is the role name; values are `#RRGGBB`):
 
 | Role | Used for | Light | Dark |
 |---|---|---|---|
-| `background` | Window and panel background, menu bar, operations strip | `#F3F3F3` | `#1E1E1E` |
+| `background` | Window and panel background, menu bar, operations strip, panel scrollbar track (T48) | `#F3F3F3` | `#1E1E1E` |
 | `text` | Default text: list rows, column headers, status line, labels, buttons | `#1A1A1A` | `#DCDCDC` |
-| `muted_text` | Inactive panel's path header, hints, disabled text | `#7A7A7A` | `#8C8C8C` |
+| `muted_text` | Inactive panel's path header, hints, disabled text, panel scrollbar thumb (T48) | `#7A7A7A` | `#8C8C8C` |
 | `active_header` | Active panel's path header text (F1.9) | `#0A5FC8` | `#5AA0FF` |
 | `list_background` | Background of the file table's rows | `#FFFFFF` | `#181818` |
 | `list_stripe` | Background of every other (striped) row | `#F5F7FA` | `#202020` |
@@ -2184,6 +2184,14 @@ assumptions below are what the tasks implement unless the user decides otherwise
   about 5.0:1. Both are above the 3:1 guideline for non-text UI (Q58). The F9 roles table's
   "Used for" column therefore gains "panel scrollbar track" for `background` and "panel
   scrollbar thumb" for `muted_text`.
+  - **Row hover/active tint stays unchanged.** `widgets.hovered.bg_fill`/`widgets.active.bg_fill`
+    are not only read by the scrollbar's own thumb: `egui_extras` paints a non-`set_selected` row's
+    hover/press highlight by reading those same fields from the table's row-painting `Ui`, a
+    descendant of the scope these overrides are set on. The implementation must restore the
+    pre-override `widgets`/`extreme_bg_color` on that specific descendant `Ui` (`egui_extras`'s
+    `TableBody::ui_mut()`) before any row is painted, so rows keep the base, unmodified hover/active
+    tint from 5.2 "Colours (F9)" while the scrollbar (painted separately, after the table body, from
+    the outer `Ui`) keeps the overrides above.
 - **Settings window layout (T46; F14.1).** The content of the Settings window, in both the
   native viewport's `CentralPanel` and the embedded fallback, is laid out like this:
   - the tab row is at the top;
@@ -2480,7 +2488,7 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
     - the existing T29 tests still pass, so the cursor row text is still `cursor_text` and marked rows are still `marked_text`.
   - Manual check: buttons mode with `Light`, `Dark` and a custom theme; the selected letter reads at normal size, and the selected Settings tab's label is legible. Then check that nothing else changed from before T47: the focused command line and a focused dialog field (for example F7 Create directory) show a clearly visible focus border, and the percentage on the ops-strip progress bar is readable at the start of a large copy.
   - Deps: T38, T29.
-- [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so scroll position and the fact that the list is scrollable are visible at a glance. (UX review finding 5.)
+- [x] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so scroll position and the fact that the list is scrollable are visible at a glance. (UX review finding 5.)
   - `panel_view` sets the table-scope overrides from 5.5 "Panel scrollbar".
   - Tests:
     - unit: `contrast_ratio(muted_text, background) >= 3.0` for LIGHT and DARK;
