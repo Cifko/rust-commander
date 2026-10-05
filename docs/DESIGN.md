@@ -1677,7 +1677,7 @@ pub fn map_search_key(key: egui::Key, mods: egui::Modifiers) -> Option<Command>;
 pub fn alt_fallback_char(key: egui::Key) -> Option<char>;       // A-Z -> 'a'..'z', Num0-9 -> '0'..'9'
 
 // ui/palette.rs
-pub struct Palette { /* one egui::Color32 per ThemeColors role */ }
+pub struct Palette { /* one egui::Color32 per ThemeColors role, plus on_accent (T47, 5.5) */ }
 impl From<&ThemeColors> for Palette { .. }
 pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals;       // F9.9 base + role mapping below
 pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors);   // all_styles_mut(|s| s.visuals = ..)
@@ -1787,7 +1787,9 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   separate. Cell labels use `marked_text` for marked rows, `cursor_text` for the unmarked cursor
   row, and `text` otherwise. The path header uses `active_header`/`muted_text`. Error lines in
   `dialogs`/`settings_view`/`ops_strip` and the F8.6 suffix use `error_text`. `Color32::RED` and
-  all other literal colours are removed.
+  all other literal colours are removed. `selection.stroke` is deliberately not in the mapping:
+  it keeps the F9.9 base value app-wide, and T47 overrides it only inside two rows (5.5 "Text on
+  an `accent` fill").
 - **Regex safety (F8):** build the regex with `RegexBuilder::case_insensitive(true)` and a
   `size_limit` of about 1 MiB. A build error of any kind counts as `InvalidPattern` (F8.6). The
   regex is rebuilt on every query change (it is short), and never on the worker thread.
@@ -2068,7 +2070,7 @@ pub fn show(ui: &mut egui::Ui, text: &mut String, prompt: &str, palette: &Palett
 
 These come from the first UX sweep, `docs/UX_REVIEW.md` (findings 1-5). They change how features
 that already exist look and read on screen. They add no feature, no setting and no crate, and the
-settings file does not change. The points that were open are in section 10 (Q54-Q58). The
+settings file does not change. The points that were open are in section 10 (Q54-Q59). The
 assumptions below are what the tasks implement unless the user decides otherwise.
 
 - **Front elision of paths (T44, T45; F1.9, F12.1, F15.2).** One shared, egui-free helper in
@@ -2108,11 +2110,63 @@ assumptions below are what the tasks implement unless the user decides otherwise
   roles, not a 15th role, so the Theme tab and the settings file do not change (Q56). Built-ins:
   `Light` gives `#FFFFFF` (about 5.6:1 on `#0A64D2`), and `Dark` gives `#181818` (about 5.2:1 on
   `#3C8CE6`). `theme.rs` gets `pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32` and
-  `impl ThemeColors { pub fn on_accent(&self) -> Rgb }`. `visuals_for` adds one row to the 5.2
-  mapping: `selection.stroke.color` = `on_accent`. egui draws the label of a selected button
-  and of a selected `selectable_value` (the Settings tabs) in that colour. The table `Ui`'s
-  `selection.bg_fill = cursor_background` override is not affected, because cell labels set
-  their colours explicitly (5.2 "Colours (F9)").
+  `impl ThemeColors { pub fn on_accent(&self) -> Rgb }`. `ui/palette.rs`'s `Palette` gets one
+  more field, `pub on_accent: egui::Color32`, which `Palette::from` fills with
+  `color32(theme.on_accent())`. UI code reads it from the `Palette` it already receives, the
+  same way it reads every other colour it paints directly.
+  - **Where it applies: two rows only.** The drive-buttons row (F18.2) and the Settings tab row
+    (F14.1, whose selected tab had the same low-contrast label). Both are drawn with
+    `ui.selectable_label`, so egui paints a selected label's text in
+    `visuals.selection.stroke.color` on a `selection.bg_fill` (`accent`) background. That field
+    is what T47 changes, but only inside those two rows.
+  - **Not global.** `visuals_for` does not set `selection.stroke`, and the 5.2 mapping table has
+    no row for it. The app-wide `selection.stroke` stays the value of the F9.9 base
+    (`egui::Visuals::light()` or `egui::Visuals::dark()`). The reason is that in egui 0.36.2 this
+    one field is read by several unrelated widgets, not only by selected labels:
+    - the border of a focused, editable `TextEdit` (`widgets/text_edit/builder.rs`): the command
+      line, every dialog field and the custom-theme name field. In `on_accent` that border would
+      be `#FFFFFF` on Light's `#E6E6E6` field and `#181818` on Dark's `#2D2D2D` field, about
+      1.25:1, so keyboard focus would become almost invisible;
+    - the text of `ProgressBar::show_percentage()` (`widgets/progress_bar.rs`): in the ops
+      strip's progress bar (F15.2), and in the Queue window's if it uses `show_percentage` too
+      (F16.2), that text sits over the unfilled track for roughly the first 25-30% of an
+      operation, and in `on_accent` it would be unreadable there;
+    - selected items in combo-box popups and selected text inside a `TextEdit`. Here `on_accent`
+      would read well, but they are not part of this fix (Q59).
+    A global override fixes F18.2 by creating new low-contrast bugs of the kind T44-T48 remove.
+  - **Mechanism (implement this).** Set the field on the row's own child `Ui`, the same pattern
+    as the table's `selection.bg_fill = cursor_background` override (5.2 "Colours (F9)") and
+    T48's table-scoped scrollbar overrides:
+    - `panel_view::drive_buttons_row` gets a `palette: &Palette` parameter (`path_header`, its
+      only caller, already has one). The first statement inside its existing
+      `ui.horizontal_wrapped(|ui| { .. })` closure, before the loop of `selectable_label`s, is
+      `ui.visuals_mut().selection.stroke.color = palette.on_accent;`.
+    - `settings_view::show_tab_row` gets a `palette: &Palette` parameter (its caller
+      `show_content_with_ids` already has one, built from the theme that is actually applied, so
+      the tab label follows the live preview, F9.3). The first statement inside its existing
+      `ui.horizontal(|ui| { .. })` closure is the same assignment.
+    `horizontal_wrapped` and `horizontal` already give the closure a child `Ui` with its own copy
+    of the style, so the change ends with the closure. Wrapping the row in an explicit
+    `ui.scope(|ui| { .. })` instead is equally fine. Either way, nothing but the row's
+    `selectable_label`s may be drawn inside the overridden `Ui`, and the code must not touch
+    `ctx.style()`, `ctx.set_style` or `ctx.all_styles_mut` for this.
+  - **Alternative, only if the mechanism above cannot be made to work:** give the selected label
+    an explicit colour, `ui.selectable_label(true, RichText::new(text).color(palette.on_accent))`,
+    and pass plain text for the unselected labels. An explicit `RichText` colour overrides egui's
+    per-state text colour for that one widget, so the screen looks the same. It is not the first
+    choice: it bypasses egui's selected style instead of configuring it, needs an `is_selected`
+    branch at each call site, and differs from the scoped-visuals pattern used elsewhere in
+    `panel_view`. If it is used, say why in the task report.
+  - The table `Ui`'s `selection.bg_fill = cursor_background` override is not affected, because
+    cell labels set their colours explicitly (5.2 "Colours (F9)").
+  - *Revision note.* The first version of this rule set `selection.stroke.color = on_accent` in
+    `visuals_for`, and T47 had a fallback for the case where "the drive buttons are not drawn
+    through egui's selected style". That fallback guarded against the wrong risk. The drive
+    buttons are drawn through egui's selected style (`selectable_label`), so the global override
+    did reach them and did fix them. The problem was how far the mechanism reached: changing the
+    app-wide `Style` changed every other reader of `selection.stroke` as well. Review found this
+    in the focused `TextEdit` border and the progress-bar percentage. So the question to ask is
+    not which code path draws the buttons, but which widgets a style change reaches.
 - **Panel scrollbar (T48; F1.7, F9.10).** Likely cause, not verified: the 5.2 mapping gives both
   `extreme_bg_color` (which egui uses for the scrollbar track) and `widgets.inactive.bg_fill`
   (the thumb) the value `widget_background`, so the thumb cannot be seen against the track. Fix:
@@ -2409,17 +2463,22 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
   - Manual check: at its default size, the native Settings window shows the whole `Theme` tab with no scrollbar. At the minimum size, scrolling moves only the tab content, and OK/Cancel stay at the bottom.
   - Deps: T36.
 - [ ] T47 (F18): Fix the selected/current drive button's label contrast in drive-buttons mode so the letter is legible against the `accent` fill. (UX review finding 4.)
-  - `theme.rs` gets `contrast_ratio` and `ThemeColors::on_accent`, and `visuals_for` sets `selection.stroke.color` to `on_accent` (5.5 "Text on an `accent` fill"). If the drive buttons are not drawn through egui's selected style, `panel_view` colours the selected button's label with `on_accent` explicitly.
+  - `theme.rs` gets `contrast_ratio` and `ThemeColors::on_accent`, and `Palette` gets an `on_accent` field (5.5 "Text on an `accent` fill"). `visuals_for` does not change and must not set `selection.stroke`. `panel_view::drive_buttons_row` and `settings_view::show_tab_row` each take a `&Palette` and set `ui.visuals_mut().selection.stroke.color = palette.on_accent` on their own row's child `Ui` only, as the first statement inside their existing `horizontal_wrapped`/`horizontal` closure (5.5, "Mechanism"). The explicit-`RichText` alternative in 5.5 is allowed only if this cannot be made to work.
+  - Revised after review. The first version of this task set `selection.stroke.color` to `on_accent` for the whole app in `visuals_for`, with a fallback for drive buttons "not drawn through egui's selected style". They are drawn through it (`selectable_label`), so that fallback never applied. The real problem was that the app-wide `Style` change also reached the focused `TextEdit` border and the progress-bar percentage text, which became nearly invisible (5.5 "Not global" and its revision note). If the global version is already in the tree: remove the `visuals_for` assignment and its comment, replace the T29 mapping-test assertion that it equals `on_accent` (see the tests below), and move the colour to the two rows.
   - Tests:
     - unit tests in `tests/theme.rs`:
       - `LIGHT.on_accent()` is `#FFFFFF` and `DARK.on_accent()` is `#181818`;
       - `contrast_ratio(on_accent, accent) >= 4.5` for both;
       - `contrast_ratio` of black and white is 21 (±0.01), and of a colour with itself is 1;
       - a custom theme with Light's values but `accent = #FFFF00` gives `#1A1A1A` (`text`);
-    - `visuals_for(&LIGHT)` and `visuals_for(&DARK)` set `selection.stroke.color` to their `on_accent` colours (extend T29's mapping test);
+    - `Palette::from(&LIGHT).on_accent` is `#FFFFFF` and `Palette::from(&DARK).on_accent` is `#181818`;
+    - in T29's mapping test: `visuals_for(&LIGHT).selection.stroke == egui::Visuals::light().selection.stroke` and `visuals_for(&DARK).selection.stroke == egui::Visuals::dark().selection.stroke`. This is the guard against the global override coming back;
     - headless `panel_view` in buttons mode, with the T38 fake drive list (which includes the tempdir's drive), in Light and in Dark: the selected button's label is painted in `on_accent`, and the other button's label in `text`;
+    - in that same frame, after `panel_view::show` returns, both the calling `Ui`'s `visuals().selection.stroke.color` and `ctx.style().visuals.selection.stroke.color` still equal `visuals_for(theme).selection.stroke.color` (the override does not leak out of the row);
+    - headless Settings content (the T36/T46 render helper), in Light and in Dark: the selected tab's label is painted in `on_accent`, and the other two tab labels in `text`;
+    - headless command line (`command_line::show`) with its field focused, in Light and in Dark, after `apply_theme`: the field's border is stroked in `visuals_for(theme).selection.stroke.color`, not in `on_accent` (the focused-`TextEdit` regression);
     - the existing T29 tests still pass, so the cursor row text is still `cursor_text` and marked rows are still `marked_text`.
-  - Manual check: buttons mode with `Light`, `Dark` and a custom theme; the selected letter reads at normal size. The Settings tab row (`selectable_value`) uses the same selected style, so also check that the selected tab's label is now drawn in `on_accent` and is legible.
+  - Manual check: buttons mode with `Light`, `Dark` and a custom theme; the selected letter reads at normal size, and the selected Settings tab's label is legible. Then check that nothing else changed from before T47: the focused command line and a focused dialog field (for example F7 Create directory) show a clearly visible focus border, and the percentage on the ops-strip progress bar is readable at the start of a large copy.
   - Deps: T38, T29.
 - [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so scroll position and the fact that the list is scrollable are visible at a glance. (UX review finding 5.)
   - `panel_view` sets the table-scope overrides from 5.5 "Panel scrollbar".
@@ -2861,7 +2920,9 @@ These came up while turning `docs/UX_REVIEW.md` into tasks. Q54 and Q56 have bee
 the user and both confirmed to match the assumption already written into 5.5 and T44-T48 - front
 elision, and deriving `on_accent` from existing roles rather than adding a new theme role. Q55,
 Q57 and Q58 are minor implementation-detail assumptions, not raised with the user; T44-T48 go
-ahead on them as stated below.
+ahead on them as stated below. Q59 was added when T47 was revised after code review (the
+`on_accent` override was narrowed from the whole app to two rows). It has not been raised with
+the user, and T47 goes ahead on its assumption.
 
 - **Q54 - Front or middle elision of paths (T44, T45).** The review proposes "front (or middle)".
   Front elision gives `…\testdir\src`. Middle elision keeps the drive, as Windows'
@@ -2885,9 +2946,10 @@ ahead on them as stated below.
   automatically, but the user cannot set the colour directly. The alternative is a 15th role,
   `accent_text`. It would be editable, but it changes the settings schema, the Theme tab, the F9
   table and the "14 roles" wording in several places, and existing custom themes would take it
-  from `Light` (F9.12), which can be wrong for a dark custom theme. Note that because the fix goes
-  through `selection.stroke`, it also changes the label of the selected Settings tab. That is
-  intended (it had the same problem), but it is a visible change outside F18.
+  from `Light` (F9.12), which can be wrong for a dark custom theme. The fix is applied to the
+  Settings tab row as well as the drive buttons, because the selected tab had the same problem.
+  That is intended, but it is a visible change outside F18. It is applied only to those two rows,
+  never to the app-wide style (5.5 "Text on an `accent` fill").
 - **Q57 - How wide the command-line prompt may be (T44).** F12.1 says the field "fills the rest
   of the width", but not how much of the bar the prompt may take. *Assumption:* at most half of
   the bar's width. The prompt is elided to fit in that, and the field always gets at least the
@@ -2898,3 +2960,13 @@ ahead on them as stated below.
   `background` track (about 3.9:1 in Light and 5.0:1 in Dark, above the 3:1 guideline for
   non-text UI), with the hovered or dragged thumb blended 30% toward `text`. No new role is
   added. The table-scoped overrides leave every other widget unchanged.
+- **Q59 - Other selected labels on an `accent` fill (T47).** Selected items in combo-box popups
+  (the F1.15 drive combo and the Settings theme combo) are also drawn on `accent`, and also take
+  their label colour from `selection.stroke`. So does selected text inside a `TextEdit`. With
+  the first, global version of T47 they used `on_accent` and read better. With the scoped fix
+  they go back to egui's base colour, which is how they looked before T47. *Assumption:* leave
+  them as they were before T47. The UX review did not report them, and T47 only names the drive
+  buttons (plus the Settings tabs, which share the exact widget and problem). If the user wants
+  them changed too, a follow-up task can put the same one-line override at the top of each
+  combo's `show_ui` closure. That `Ui` holds only the popup's `selectable_label`s; the override
+  must never be set on a `Ui` that also holds a `TextEdit` or a `ProgressBar`.
