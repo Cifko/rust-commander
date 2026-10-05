@@ -2937,7 +2937,7 @@ panel table area and checks that nothing moved. The open questions (section 11, 
 change only a constant, a table value or a test expectation, so the tasks can go ahead on the
 stated assumptions. Every existing test must still pass, except where a task says it is updated.
 
-- [ ] T49 (F19): Refreshed built-in palettes and the `Warm Paper` built-in.
+- [x] T49 (F19): Refreshed built-in palettes and the `Warm Paper` built-in.
   - `theme.rs`:
     - give `LIGHT` and `DARK` the F19.1 values, and add `WARM_PAPER`;
     - `BUILTIN_THEMES` gets three entries, with `Warm Paper` appended (5.6 "The third
@@ -3057,7 +3057,7 @@ after T51 to keep the IDs in order, but do it directly after T49 and before T50,
 UX review is blocked on it. Every existing test must still pass, except the one test this task
 replaces.
 
-- [ ] T54 (F19, F9): Fix selection-highlight contrast for text fields and dropdown lists per revised Q59.
+- [x] T54 (F19, F9): Fix selection-highlight contrast for text fields and dropdown lists per revised Q59.
   - `ui/palette.rs`: add `set_text_field_selection` and `set_list_selection` (5.7). `visuals_for`
     and `apply_theme` do not change. Update `visuals_for`'s comment on `selection.stroke` and the
     `Palette::on_accent` doc comment to name the T54 call sites.
