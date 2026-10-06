@@ -503,6 +503,20 @@ fn builtin_muted_text_on_background_meets_the_3_to_1_guideline() {
     }
 }
 
+// ---- T51/Q68 (F19.6): the scrollbar track inside the rounded table area is list_background ----
+
+#[test]
+fn builtin_muted_text_on_list_background_meets_the_3_to_1_guideline() {
+    for (name, theme) in BUILTIN_THEMES {
+        let ratio = contrast_ratio(theme.muted_text, theme.list_background);
+        assert!(
+            ratio >= 3.0,
+            "{name}: the panel scrollbar's muted_text thumb on its \
+             list_background track (T51, Q68) should be at least 3:1, got {ratio}"
+        );
+    }
+}
+
 // ---- F19.4/T49: the full contrast-check table, for every built-in -----
 
 #[test]

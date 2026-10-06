@@ -6212,3 +6212,234 @@ mod corner_radius_tests {
         );
     }
 }
+
+/// F19.7/T51: spacing does not change. Every painted rect (each `Shape::Rect`'s
+/// rect and each `Shape::Text`'s painted rect, in paint order) must be the same
+/// with the F19 corner radii as with every corner radius set to zero - corner
+/// shapes are the only thing F19 changes. The "without" side is the same
+/// frame with the style's radii zeroed (the only layout-neutral baseline
+/// reachable headlessly: egui's corner radius never affects layout, and the
+/// table area's own radius is painted by `panel_view::show`, not read from
+/// the style). Run in both drive selector modes, with and without a running
+/// job (so the operations strip's controls are in the layout too), with the
+/// F7 mkdir dialog open.
+#[cfg(test)]
+mod spacing_invariant_tests {
+    use super::*;
+    use crate::app::{AppState, JobMeta, RunningJob};
+    use crate::jobs::{JobOutcome, JobQueue};
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use crate::settings::DriveSelector;
+
+    /// A 900x600 window, the size F19.7's layout check asks for.
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// `windowed_input` plus one F7 press, which opens `Dialog::MkDir` during
+    /// the frame it is handled in (`handle_keyboard`, as in the F7 tests).
+    fn f7_input() -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::F7,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// A job id from a throwaway `JobQueue`, the same way `ops_strip`'s own
+    /// tests build one (`JobId`'s constructor is private to `jobs`).
+    fn fresh_job_id() -> crate::jobs::JobId {
+        let queue = JobQueue::new(Box::new(|| {}));
+        queue.submit(Box::new(|_ctx| JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        }))
+    }
+
+    /// A `CommanderApp` over two real tempdirs (three files under the left
+    /// one, so the table has a few rows), with the given drive selector mode.
+    /// Buttons mode gets a fixed `[C:\, D:\]` drive list, as `drive_buttons_
+    /// tab_tests` does. `with_job` puts a running copy job in
+    /// `state.ops.running`, so the operations strip is shown.
+    fn app_for(
+        mode: DriveSelector,
+        with_job: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::File::create(left_dir.path().join(name)).unwrap();
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings.panels.drive_selector = mode;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        if with_job {
+            state.ops.running = Some(RunningJob {
+                id: fresh_job_id(),
+                meta: JobMeta {
+                    kind: OpKind::Copy,
+                    sources: vec![PathBuf::from("src")],
+                    destination: None,
+                },
+                progress: None,
+            });
+        }
+        (left_dir, right_dir, CommanderApp::new(state))
+    }
+
+    /// Every painted rect in paint order: a `Shape::Rect`'s rect, or a
+    /// `Shape::Text`'s painted rect (walking into `Shape::Vec` nesting).
+    fn painted_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.rect),
+                egui::Shape::Text(text_shape) => out.push(egui::Rect::from_min_size(
+                    text_shape.pos,
+                    text_shape.galley.size(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// How many painted `Shape::Rect`s (walking into `Shape::Vec` nesting)
+    /// have a non-zero corner radius.
+    fn rounded_rect_count(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    usize::from(rect_shape.corner_radius != egui::CornerRadius::ZERO)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().map(walk).sum(),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|clipped| walk(&clipped.shape)).sum()
+    }
+
+    /// How many painted `Shape::Rect`s are filled with exactly `fill`.
+    fn rects_filled_with(shapes: &[egui::epaint::ClippedShape], fill: egui::Color32) -> usize {
+        fn walk(shape: &egui::Shape, fill: egui::Color32) -> usize {
+            match shape {
+                egui::Shape::Rect(rect_shape) => usize::from(rect_shape.fill == fill),
+                egui::Shape::Vec(shapes) => shapes.iter().map(|s| walk(s, fill)).sum(),
+                _ => 0,
+            }
+        }
+        shapes
+            .iter()
+            .map(|clipped| walk(&clipped.shape, fill))
+            .sum()
+    }
+
+    /// Runs `passes` whole frames of `app` with no input, returning the last
+    /// one's output (so layout, scroll offsets and the dialog's own
+    /// animation have all settled).
+    fn settle(ctx: &egui::Context, app: &mut CommanderApp, passes: usize) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            last = Some(out);
+        }
+        last.expect("at least one pass")
+    }
+
+    fn assert_spacing_unchanged_by_corner_radii(mode: DriveSelector, with_job: bool) {
+        let (_left, _right, mut app) = app_for(mode, with_job);
+        let ctx = egui::Context::default();
+
+        let mut opened = ctx.run_ui(f7_input(), |ui| app.frame(ui));
+        opened.textures_delta.clear();
+        assert!(
+            app.state.dialog.is_some(),
+            "F7 should have opened the mkdir dialog"
+        );
+        if with_job {
+            assert!(
+                app.state.ops.is_visible(std::time::Instant::now()),
+                "a running job should show the operations strip"
+            );
+        }
+
+        let before = settle(&ctx, &mut app, 40);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert_eq!(
+            rects_filled_with(&before.shapes, palette.list_background),
+            2,
+            "both panels' table areas should be painted"
+        );
+        let rects_before = painted_rects(&before.shapes);
+        let rounded_before = rounded_rect_count(&before.shapes);
+
+        ctx.all_styles_mut(|style| {
+            let widgets = &mut style.visuals.widgets;
+            for visuals in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                visuals.corner_radius = egui::CornerRadius::ZERO;
+            }
+            style.visuals.window_corner_radius = egui::CornerRadius::ZERO;
+            style.visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        });
+        let after = settle(&ctx, &mut app, 5);
+
+        assert!(
+            rounded_rect_count(&after.shapes) < rounded_before,
+            "sanity: zeroing the style's radii should remove some painted corner radii \
+             ({rounded_before} rounded before, {} after)",
+            rounded_rect_count(&after.shapes)
+        );
+        assert_eq!(
+            painted_rects(&after.shapes),
+            rects_before,
+            "no painted rect (panel, table area, header, drive control, command line, \
+             Settings button, dialog field or buttons, operations strip) may move or \
+             change size when only the corner radii change"
+        );
+    }
+
+    #[test]
+    fn drive_buttons_mode_spacing_is_unchanged_by_corner_radii() {
+        assert_spacing_unchanged_by_corner_radii(DriveSelector::Buttons, false);
+    }
+
+    #[test]
+    fn drive_combo_mode_spacing_is_unchanged_by_corner_radii() {
+        assert_spacing_unchanged_by_corner_radii(DriveSelector::Combo, false);
+    }
+
+    #[test]
+    fn drive_buttons_mode_with_a_running_job_spacing_is_unchanged_by_corner_radii() {
+        assert_spacing_unchanged_by_corner_radii(DriveSelector::Buttons, true);
+    }
+
+    #[test]
+    fn drive_combo_mode_with_a_running_job_spacing_is_unchanged_by_corner_radii() {
+        assert_spacing_unchanged_by_corner_radii(DriveSelector::Combo, true);
+    }
+}

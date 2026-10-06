@@ -24,7 +24,7 @@ use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
-use crate::ui::palette::{blend_towards, set_list_selection, Palette};
+use crate::ui::palette::{blend_towards, set_list_selection, Palette, CONTAINER_RADIUS};
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -193,11 +193,30 @@ pub fn show(
                 // from the panel's own `background` (`visuals_for`'s
                 // `panel_fill`) - a plain rect fill behind everything else
                 // this cell builds below.
+                //
+                // F19.5/T51: the table area is a rounded container (the
+                // container radius), so its bottom corners are masked after
+                // the body is painted - see the `corner mask` block below
+                // `table.body`.
+                let list_rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(
-                    ui.available_rect_before_wrap(),
-                    0.0,
+                    list_rect,
+                    egui::CornerRadius::same(CONTAINER_RADIUS),
                     palette.list_background,
                 );
+
+                // F19.5/5.6 "Clip the table to its area" (T51 code review):
+                // `egui_extras` paints each row's stripe/cursor/hover fill a
+                // few px wider than its column rect on both sides (its own
+                // overhang, independent of the bottom-corner mask below),
+                // so without this clip those fills could show past the
+                // rounded table area's left/right edges. Shrinking this
+                // `Ui`'s clip rect to `list_rect` confines everything painted
+                // by the table/`ScrollArea` built from it - rows, stripes,
+                // hover tint and the scrollbar - to the table area. This
+                // changes painting only, not layout: nothing below reads the
+                // clip rect to size or place anything.
+                ui.shrink_clip_rect(list_rect);
 
                 // `builder.header(HEADER_HEIGHT, ..)` below allocates the
                 // header row via an internal `ui.allocate_rect`, which
@@ -273,7 +292,13 @@ pub fn show(
                 // sees the overrides set just below.
                 let base_widgets = ui.visuals().widgets.clone();
                 let base_extreme = ui.visuals().extreme_bg_color;
-                ui.visuals_mut().extreme_bg_color = palette.background;
+                // F19.6/5.5 "Track colour inside the rounded table area"
+                // (T51, Q68): the track is `list_background`, not
+                // `background` - since T51 the table area behind it is a
+                // rounded `list_background` surface, and a `background`
+                // track would square off that rounded corner where the two
+                // meet at the top right and bottom.
+                ui.visuals_mut().extreme_bg_color = palette.list_background;
                 ui.visuals_mut().widgets.inactive.bg_fill = palette.muted_text;
                 let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
                 ui.visuals_mut().widgets.hovered.bg_fill = active_thumb;
@@ -397,6 +422,31 @@ pub fn show(
                         }
                     });
                 });
+
+                // F19.5/5.6 "Panel table area" (T51): egui does not clip
+                // content to a rounded container, so the square corners of
+                // a row's stripe/cursor fill, hover tint or the scrollbar
+                // thumb in the last visible row would poke out past the
+                // rounded bottom edge. Paint an outside stroke in the
+                // canvas colour (`palette.background`) over just the bottom
+                // band of the table area: it covers the slivers between the
+                // rounded edge and the square corners, and the clip keeps
+                // the rest of the stroke (outside the table) from being
+                // painted. The stroke is at least 0.42 * radius wide, which
+                // is what reaches the sliver's furthest point. The top
+                // corners need no mask (the header has no fill and the body
+                // is clipped below it).
+                let r = CONTAINER_RADIUS;
+                let bottom_band = egui::Rect::from_min_max(
+                    egui::pos2(list_rect.left(), list_rect.bottom() - r as f32),
+                    list_rect.max,
+                );
+                ui.painter_at(bottom_band).rect_stroke(
+                    list_rect,
+                    egui::CornerRadius::same(r),
+                    egui::Stroke::new(r as f32 / 2.0, palette.background),
+                    egui::StrokeKind::Outside,
+                );
             });
             strip.cell(|ui| {
                 // F1.14's status line, horizontally centered within the
@@ -867,7 +917,7 @@ pub fn click_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{DARK, LIGHT};
+    use crate::theme::{BUILTIN_THEMES, DARK, LIGHT};
     use std::time::{Duration, SystemTime};
 
     /// A fixed `Palette` (built from the `LIGHT` built-in) for tests below
@@ -2801,9 +2851,10 @@ mod tests {
     /// Every `Shape::Rect` (walking into `Shape::Vec` nesting, the same way
     /// `text_rect`/`tightest_containing_rect` above do) whose fill is
     /// exactly `fill`, as a screen-space rect. Used below to find the
-    /// scrollbar's track (painted with `palette.background`) and thumb
-    /// (`palette.muted_text`) by colour, since - unlike every other shape
-    /// `show` paints - neither has any text of its own to anchor on.
+    /// scrollbar's thumb (`palette.muted_text`) by colour, since - unlike
+    /// every other shape `show` paints - it has no text of its own to anchor
+    /// on. The track is `list_background` since T51 (Q68), so it has its own
+    /// helper, [`scrollbar_track_rects`].
     fn rects_filled_with(
         shapes: &[egui::epaint::ClippedShape],
         fill: egui::Color32,
@@ -2822,6 +2873,50 @@ mod tests {
             walk(&clipped.shape, fill, &mut out);
         }
         out
+    }
+
+    /// T51 (5.6 "Panel table area"): the rounded table area's own
+    /// `list_background` fill - the one with the container radius. Used
+    /// instead of [`rects_filled_with`] now that the scrollbar track (Q68)
+    /// is `list_background` too.
+    fn table_area_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &Palette,
+    ) -> Vec<egui::Rect> {
+        flat_shapes(shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.list_background
+                        && r.corner_radius == egui::CornerRadius::same(CONTAINER_RADIUS) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// T51 (5.5 "Panel scrollbar", Q68): the scrollbar track, painted in
+    /// `list_background` like the table area. egui paints the track with
+    /// the inactive widget's corner radius (`CONTROL_RADIUS`), not the table
+    /// area's `CONTAINER_RADIUS`, so the two are told apart by that radius.
+    fn scrollbar_track_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &Palette,
+    ) -> Vec<egui::Rect> {
+        flat_shapes(shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.list_background
+                        && r.corner_radius != egui::CornerRadius::same(CONTAINER_RADIUS) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// A tempdir with `file_count` files plus the panel's own `..` row
@@ -2879,17 +2974,18 @@ mod tests {
         shapes
     }
 
-    /// 5.5 "Panel scrollbar" (T48), real-rendering check: with enough
+    /// 5.5 "Panel scrollbar" (T48, Q68), real-rendering check: with enough
     /// entries to overflow a ~300 px-tall panel, the table's vertical
-    /// scrollbar paints a `palette.background`-filled track and a shorter,
-    /// `palette.muted_text`-filled thumb inside it (not both
-    /// `widget_background`, indistinguishable from each other - UX review
-    /// finding 5). With the cursor on row 0 the thumb sits at the track's
-    /// top; after moving the cursor to the last row (as End would), the
-    /// thumb sits at the track's bottom - proving the thumb really tracks
-    /// scroll position, not just a fixed decoration.
+    /// scrollbar paints a `palette.list_background`-filled track (T51, Q68:
+    /// it was `background` under T48) and a shorter, `palette.muted_text`-
+    /// filled thumb inside it (not both `widget_background`,
+    /// indistinguishable from each other - UX review finding 5). With the
+    /// cursor on row 0 the thumb sits at the track's top; after moving the
+    /// cursor to the last row (as End would), the thumb sits at the track's
+    /// bottom - proving the thumb really tracks scroll position, not just a
+    /// fixed decoration.
     #[test]
-    fn scrollbar_track_and_thumb_use_background_and_muted_text() {
+    fn scrollbar_track_and_thumb_use_list_background_and_muted_text() {
         let (_dir, mut panel) = panel_with_files(46);
         assert_eq!(
             panel.entries.len(),
@@ -2902,13 +2998,13 @@ mod tests {
         let ctx = egui::Context::default();
         let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
 
-        let mut track_rects = rects_filled_with(&shapes, palette.background);
+        let mut track_rects = scrollbar_track_rects(&shapes, &palette);
         let mut thumb_rects = rects_filled_with(&shapes, palette.muted_text);
         assert_eq!(
             track_rects.len(),
             1,
             "expected exactly one scrollbar track rect filled with \
-             palette.background, got {track_rects:?}"
+             palette.list_background, got {track_rects:?}"
         );
         assert_eq!(
             thumb_rects.len(),
@@ -2926,7 +3022,7 @@ mod tests {
         // before_wrap()`, right at the top of `show`'s strip cell) spans the
         // table's full width, so its right edge is the panel's right edge
         // to compare the track against.
-        let mut table_rects = rects_filled_with(&shapes, palette.list_background);
+        let mut table_rects = table_area_rects(&shapes, &palette);
         assert_eq!(
             table_rects.len(),
             1,
@@ -2973,7 +3069,7 @@ mod tests {
         panel.cursor = panel.entries.len() - 1;
         let ctx = egui::Context::default();
         let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
-        let track = rects_filled_with(&shapes, palette.background)
+        let track = scrollbar_track_rects(&shapes, &palette)
             .into_iter()
             .next()
             .expect("the scrollbar track should still be painted");
@@ -2988,6 +3084,361 @@ mod tests {
             thumb.bottom(),
             track.bottom()
         );
+    }
+
+    /// Every painted shape in paint order, with `Shape::Vec` nesting
+    /// flattened and each shape's clip rect kept alongside it.
+    fn flat_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, &egui::Shape)> {
+        fn walk<'a>(
+            clip: egui::Rect,
+            shape: &'a egui::Shape,
+            out: &mut Vec<(egui::Rect, &'a egui::Shape)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(clip, s, out)),
+                other => out.push((clip, other)),
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// T51 (F19.5, 5.6 "Panel table area"): with 47 entries (more than fit,
+    /// so the scrollbar is painted) and the cursor on the last entry (as
+    /// End would leave it), the table area's `list_background` fill has the
+    /// container radius, and after the last row's shapes and the scrollbar
+    /// thumb, a stroke in `palette.background` with the same rect and
+    /// radius - the corner mask - is painted with `StrokeKind::Outside`, a
+    /// width of at least 0.42 * `CONTAINER_RADIUS`, and a clip rect that
+    /// covers only the bottom `CONTAINER_RADIUS` px of the table area.
+    #[test]
+    fn table_area_has_container_radius_and_a_bottom_corner_mask_after_the_last_row() {
+        let (_dir, mut panel) = panel_with_files(46);
+        assert_eq!(panel.entries.len(), 47, "sanity: 46 files + '..'");
+        let palette = Palette::from(&LIGHT);
+        panel.cursor = panel.entries.len() - 1;
+
+        let ctx = egui::Context::default();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+        let flat = flat_shapes(&shapes);
+
+        // The scrollbar track is `list_background` too (Q68), so only the
+        // fill with the container radius is the table area.
+        let fills: Vec<(usize, egui::Rect, egui::CornerRadius)> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, s))| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.list_background
+                        && r.corner_radius == egui::CornerRadius::same(CONTAINER_RADIUS) =>
+                {
+                    Some((i, r.rect, r.corner_radius))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills.len(),
+            1,
+            "expected exactly one list_background table-area fill, got {fills:?}"
+        );
+        let (fill_idx, table, fill_radius) = fills[0];
+        assert_eq!(
+            fill_radius,
+            egui::CornerRadius::same(CONTAINER_RADIUS),
+            "the table area should have the container radius"
+        );
+
+        let last_text = panel.entries.last().map(row_name_text).expect("entries");
+        let last_row_idx = flat
+            .iter()
+            .rposition(|(_, s)| matches!(s, egui::Shape::Text(t) if t.galley.job.text == last_text))
+            .expect("the last row's name should be painted");
+        let thumb_idx = flat
+            .iter()
+            .rposition(|(_, s)| matches!(s, egui::Shape::Rect(r) if r.fill == palette.muted_text))
+            .expect("the scrollbar thumb should be painted at 47 entries");
+        assert!(fill_idx < last_row_idx, "the table fill is painted first");
+
+        let masks: Vec<(usize, egui::Rect, &egui::epaint::RectShape)> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (clip, s))| match s {
+                egui::Shape::Rect(r) if r.rect == table && r.stroke.color == palette.background => {
+                    Some((i, *clip, r))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            masks.len(),
+            1,
+            "expected exactly one corner-mask stroke over the table area, got {}",
+            masks.len()
+        );
+        let (mask_idx, clip, mask) = masks[0];
+        assert!(
+            mask_idx > last_row_idx && mask_idx > thumb_idx,
+            "the corner mask ({mask_idx}) must be painted after the last row \
+             ({last_row_idx}) and the scrollbar thumb ({thumb_idx})"
+        );
+        assert_eq!(
+            mask.corner_radius,
+            egui::CornerRadius::same(CONTAINER_RADIUS)
+        );
+        assert_eq!(mask.stroke_kind, egui::StrokeKind::Outside);
+        let min_width = 0.42 * CONTAINER_RADIUS as f32;
+        assert!(
+            mask.stroke.width >= min_width,
+            "the mask stroke width ({}) should be at least {min_width}",
+            mask.stroke.width
+        );
+        assert!(
+            (clip.top() - (table.bottom() - CONTAINER_RADIUS as f32)).abs() <= 0.5,
+            "the mask's clip top ({}) should be CONTAINER_RADIUS px above the \
+             table's bottom ({})",
+            clip.top(),
+            table.bottom()
+        );
+        assert!(
+            clip.bottom() >= table.bottom() - 0.5 && clip.bottom() <= table.bottom() + 0.5,
+            "the mask's clip bottom ({}) should be the table's bottom ({})",
+            clip.bottom(),
+            table.bottom()
+        );
+        assert!(
+            clip.x_range().contains(table.left()) && clip.x_range().contains(table.right() - 0.5),
+            "the mask's clip {clip:?} should span the table's width {table:?}"
+        );
+        // T51 code review: the clip must not extend past the table area's
+        // left/right edges either - it should sit flush with them, not
+        // merely cover them.
+        assert!(
+            clip.left() >= table.left() - 0.5,
+            "the mask's clip left ({}) should not extend past the table's \
+             left edge ({})",
+            clip.left(),
+            table.left()
+        );
+        assert!(
+            clip.right() <= table.right() + 0.5,
+            "the mask's clip right ({}) should not extend past the table's \
+             right edge ({})",
+            clip.right(),
+            table.right()
+        );
+
+        // Q68 track check, in this same End frame: the scrollbar track is
+        // `list_background` and flush with the table's right edge, and the
+        // thumb inside it is still `muted_text`.
+        let tracks = scrollbar_track_rects(&shapes, &palette);
+        assert_eq!(
+            tracks.len(),
+            1,
+            "expected exactly one scrollbar track filled with list_background, got {tracks:?}"
+        );
+        let track = tracks[0];
+        assert!(
+            (track.right() - table.right()).abs() <= 0.5,
+            "the scrollbar track's right edge ({}) should equal the table area's right edge ({})",
+            track.right(),
+            table.right()
+        );
+        let thumbs = rects_filled_with(&shapes, palette.muted_text);
+        assert_eq!(
+            thumbs.len(),
+            1,
+            "expected exactly one scrollbar thumb filled with muted_text, got {thumbs:?}"
+        );
+        assert!(
+            track.contains(thumbs[0].center()),
+            "the thumb {:?} should sit inside the track {track:?}",
+            thumbs[0]
+        );
+    }
+
+    /// Asserts the T51 row-clip rule (5.6 "Clip the table to its area", Q68)
+    /// for one painted frame: every shape painted after the table area's
+    /// `list_background` fill and before its corner mask has a clip rect
+    /// inside the table area (±0.5 px). Each fill in `must_see` (the cursor
+    /// row, stripes, a hover tint) must be present in that range, and each
+    /// such rect, intersected with its clip rect, must start no further left
+    /// than the table's left edge - 0.5 px and end no further right than its
+    /// right edge + 0.5 px.
+    fn assert_table_rows_are_clipped(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &Palette,
+        must_see: &[(&str, egui::Color32)],
+        frame: &str,
+    ) {
+        let flat = flat_shapes(shapes);
+        let table_fills: Vec<(usize, egui::Rect)> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, s))| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.list_background
+                        && r.corner_radius == egui::CornerRadius::same(CONTAINER_RADIUS) =>
+                {
+                    Some((i, r.rect))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            table_fills.len(),
+            1,
+            "{frame}: expected exactly one table-area fill, got {table_fills:?}"
+        );
+        let (fill_idx, table) = table_fills[0];
+        let mask_idx = flat
+            .iter()
+            .position(|(_, s)| {
+                matches!(s, egui::Shape::Rect(r)
+                    if r.rect == table && r.stroke.color == palette.background)
+            })
+            .expect("the corner mask should be painted");
+        assert!(
+            fill_idx < mask_idx,
+            "{frame}: the table fill precedes the mask"
+        );
+
+        let inside = |clip: egui::Rect| {
+            clip.left() >= table.left() - 0.5
+                && clip.right() <= table.right() + 0.5
+                && clip.top() >= table.top() - 0.5
+                && clip.bottom() <= table.bottom() + 0.5
+        };
+        for (i, (clip, shape)) in flat.iter().enumerate() {
+            if i <= fill_idx || i >= mask_idx {
+                continue;
+            }
+            assert!(
+                inside(*clip),
+                "{frame}: shape #{i} ({shape:?}) is clipped to {clip:?}, which is \
+                 outside the table area {table:?}"
+            );
+        }
+
+        for (name, fill) in must_see {
+            let mut seen = 0;
+            for (i, (clip, shape)) in flat.iter().enumerate() {
+                if i <= fill_idx || i >= mask_idx {
+                    continue;
+                }
+                let egui::Shape::Rect(r) = shape else {
+                    continue;
+                };
+                if r.fill != *fill {
+                    continue;
+                }
+                seen += 1;
+                let visible = r.rect.intersect(*clip);
+                assert!(
+                    visible.left() >= table.left() - 0.5 && visible.right() <= table.right() + 0.5,
+                    "{frame}: the {name} fill {visible:?} (its rect {:?}, clipped to {clip:?}) \
+                     extends past the table area {table:?}",
+                    r.rect
+                );
+            }
+            assert!(
+                seen > 0,
+                "{frame}: expected at least one {name} fill, got none"
+            );
+        }
+    }
+
+    /// T51 (5.6 "Clip the table to its area", Q68; the row clip fix): with
+    /// the cursor on the last entry (End) and, in a second frame, the
+    /// pointer over the visible row above it (so the hover tint is painted),
+    /// every shape painted between the table area fill and its corner mask
+    /// is clipped to the table area. The cursor-row, stripe and hover-tint
+    /// fills stay inside its left and right edges. Checked for every
+    /// built-in theme.
+    #[test]
+    fn table_rows_are_clipped_to_the_table_area_in_end_and_hover_frames() {
+        let (_dir, mut panel) = panel_with_files(46);
+        assert_eq!(panel.entries.len(), 47, "sanity: 46 files + '..'");
+        panel.cursor = panel.entries.len() - 1;
+
+        for (name, theme) in BUILTIN_THEMES {
+            let palette = Palette::from(&theme);
+            let hover_fill = crate::ui::palette::visuals_for(&theme)
+                .widgets
+                .hovered
+                .bg_fill;
+
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+            crate::ui::palette::apply_theme(&ctx, &theme);
+
+            let end_shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+            assert_table_rows_are_clipped(
+                &end_shapes,
+                &palette,
+                &[
+                    ("cursor-row", palette.cursor_background),
+                    ("stripe", palette.list_stripe),
+                ],
+                &format!("{name}, End frame"),
+            );
+
+            // Hover the visible row "f044" (directly above the cursor row
+            // "f045"; `sort_entries` puts `f000.txt`..`f045.txt` after `..`).
+            let row_rect = text_rect(&end_shapes, "f044").expect("row f044 painted");
+            let render = |ctx: &egui::Context, input: egui::RawInput| {
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                        let _ = show(
+                            ui,
+                            &panel,
+                            Side::Left,
+                            true,
+                            false,
+                            PanelChrome {
+                                search: None,
+                                mode: MatchMode::Prefix,
+                                drive_selector: DriveSelector::Combo,
+                                drives: &[],
+                                palette: &palette,
+                            },
+                        );
+                    });
+                });
+                let shapes = std::mem::take(&mut output.shapes);
+                output.textures_delta.clear();
+                shapes
+            };
+            // Pass 1 moves the pointer onto the row; pass 2 (no new pointer
+            // event) paints the hover tint, as the hover test above does.
+            let mut hover_input = windowed_input();
+            hover_input
+                .events
+                .push(egui::Event::PointerMoved(row_rect.center()));
+            let _ = render(&ctx, hover_input);
+            let hover_shapes = render(&ctx, windowed_input());
+
+            let hovered = rects_filled_with(&hover_shapes, hover_fill);
+            assert!(
+                hovered
+                    .iter()
+                    .any(|r| (r.center().y - row_rect.center().y).abs() <= 3.0),
+                "{name}: row f044 should be hover-tinted in the second frame, got {hovered:?}"
+            );
+            assert_table_rows_are_clipped(
+                &hover_shapes,
+                &palette,
+                &[
+                    ("cursor-row", palette.cursor_background),
+                    ("stripe", palette.list_stripe),
+                    ("hover-tint", hover_fill),
+                ],
+                &format!("{name}, hover frame"),
+            );
+        }
     }
 
     /// 5.5 "Panel scrollbar": with too few entries to overflow the panel,
@@ -3012,7 +3463,7 @@ mod tests {
             "a panel with no overflow should not paint a scrollbar thumb"
         );
         assert!(
-            rects_filled_with(&shapes, palette.background).is_empty(),
+            scrollbar_track_rects(&shapes, &palette).is_empty(),
             "a panel with no overflow should not paint a scrollbar track \
              either"
         );
@@ -3025,7 +3476,7 @@ mod tests {
     /// `extreme_bg_color`/`widgets.{inactive,hovered,active}.bg_fill` and
     /// `ctx.style_of(..)`'s must still be `visuals_for(theme)`'s base,
     /// unmodified values (all `widget_background`-derived), not the
-    /// scrollbar's `background`/`muted_text`. This is T48's counterpart to
+    /// scrollbar's `list_background`/`muted_text`. This is T48's counterpart to
     /// T47's `buttons_mode_does_not_leak_the_on_accent_override_out_of_its_
     /// row` above: the same mistake (an app-wide override reaching
     /// unrelated widgets, here every other scrollbar and every `TextEdit`)
@@ -3334,9 +3785,9 @@ mod tests {
             // colours in this same frame - the fix must not trade row-hover
             // correctness for a broken scrollbar.
             assert_eq!(
-                rects_filled_with(&shapes, palette.background).len(),
+                scrollbar_track_rects(&shapes, &palette).len(),
                 1,
-                "the scrollbar track (palette.background) should still be \
+                "the scrollbar track (palette.list_background, T51/Q68) should still be \
                  painted while row 5 is hovered, for {theme:?}"
             );
             assert_eq!(
