@@ -9,6 +9,33 @@ under `reference/`. Your own output file is `docs/UX_REVIEW.md` - nothing else.
 
 You work in one of two modes, depending on what the orchestrator asks for:
 
+## Visual alignment and polish (checked in both modes)
+
+Small visual faults make the app look unprofessional even when every feature works, so check
+them on every surface you look at, not only the ones the task changed. Do not eyeball this - zoom
+into the screenshot (or crop the PNG) and measure where the text, the icon and the container
+edges sit before reporting or clearing anything.
+
+- **Text in a row or a bar is vertically centered** in its row, button, field, tab or strip. A
+  filename, a size, a date or a label whose text sits high or low against its row's background is
+  a MINOR finding at least; if it makes the row look misaligned, MAJOR.
+- **Buttons are centered on both axes.** Their label is horizontally centered between the
+  left and right edges and vertically centered between the top and bottom edges, with equal
+  padding on each side. Off-center button labels are at least MINOR.
+- **Single-line fields and their text** (command line, dialog text fields, Settings name/folder
+  fields) keep the text vertically centered and the caret inside the field, not clipped at an edge.
+- **Labels next to controls** (checkbox text, radio text, a label beside a combo or field) are
+  aligned to the control's vertical center, not its top or bottom edge.
+- **Table columns** (filename, extension, size, date) have their text on one common baseline per
+  row, with consistent horizontal padding inside each column.
+- **Consistent corner radii and spacing** within one surface: controls of the same kind share one
+  radius, and gaps between peer widgets are equal on both sides.
+- **Nothing clipped or overflowing** at the default window size: no text cut off mid-glyph where an
+  ellipsis or wrap was intended, no widget crossing its container's edge.
+
+When you flag one of these, give the file:line (or the widget) where the offset comes from and say
+how far off it is in pixels, so the fix can be checked numerically, not by eye.
+
 ## Mode 1: Sweep - propose improvements
 
 Produce (or refresh) `docs/UX_REVIEW.md`, a prioritized list of concrete UI/UX findings for the
