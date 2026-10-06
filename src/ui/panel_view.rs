@@ -476,23 +476,26 @@ pub fn show(
     }
 }
 
-/// Runs `add_contents` in a `Ui` whose layout horizontally centers its
-/// children (F1.14's status line, which sits in its own strip cell rather
-/// than in the table). `Layout::top_down(Align::Center)` only changes
-/// horizontal placement (the cross axis for a top-down layout); it does not
-/// affect a single line of text's vertical position, so this is not for
-/// table cells - see [`table_cell_centered`].
+/// Runs `add_contents` in a `Ui` whose layout centers its children both
+/// horizontally and vertically within the `Ui`'s rect (F1.14's status line,
+/// which sits in its own strip cell rather than in the table). Centring on
+/// the main (vertical) axis matters here: a plain `Layout::top_down` pins the
+/// line of text to the cell's top edge and leaves the whole spare height
+/// below it, so the status band looked about twice as tall as its text. This
+/// is the same layout [`table_cell_centered`] uses.
 fn centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    ui.with_layout(Layout::top_down(Align::Center), add_contents);
+    ui.with_layout(
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        add_contents,
+    );
 }
 
 /// Runs `add_contents` in a table cell's `Ui`, centring its children
 /// horizontally and vertically within the cell (F1.7's Ext/Size/Date column
-/// header and cell text). `Layout::top_down` (what [`centered`] uses) pins a
-/// line of text to the cell's top edge, so it is not vertically centred in
-/// the row; `centered_and_justified` centres on both axes and keeps the
-/// horizontal position `centered` gives. The Name column keeps the table's
-/// own left-aligned `cell_layout` (see `show`), which centres vertically only.
+/// header and cell text). This is the same layout [`centered`] uses for the
+/// status line; a plain `Layout::top_down` would pin a line of text to the
+/// cell's top edge. The Name column keeps the table's own left-aligned
+/// `cell_layout` (see `show`), which centres vertically only.
 fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     ui.with_layout(
         Layout::centered_and_justified(egui::Direction::TopDown),
@@ -1275,10 +1278,13 @@ mod tests {
     /// columns and status bar" bug fix. [`centered`] now serves only the
     /// status line; table cells use [`table_cell_centered`], which is covered
     /// by the table rendering tests. This drives `centered` through a real,
-    /// headless `egui::Context` rather than asserting on
-    /// `Layout::top_down(Align::Center)` in isolation, so it fails if a future
-    /// egui upgrade changes what that layout does to a child's horizontal
-    /// placement.
+    /// headless `egui::Context` and measures the *painted* text (the
+    /// `Shape::Text` for "Ext" in `output.shapes`), not the label's
+    /// `Response::rect`: under `Layout::centered_and_justified` that rect is
+    /// the whole justified cell, so its centre is always the cell's centre
+    /// whatever the text alignment. The test fails if a future egui upgrade,
+    /// or a change to `centered`'s layout, stops placing the text's ink
+    /// horizontally centred.
     #[test]
     fn centered_centers_its_content_horizontally_within_the_given_width() {
         let ctx = egui::Context::default();
@@ -1287,39 +1293,47 @@ mod tests {
         // Control: the same label, same width, but *not* routed through
         // `centered` - i.e. `Ui`'s own default (left-aligned/top-down)
         // layout, the behavior the bug report described.
-        let mut left_aligned_center_x: f32 = 0.0;
+        let mut area_left = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
-                let area_left = ui.max_rect().left();
-                let resp = ui.label("Ext");
-                left_aligned_center_x = resp.rect.center().x - area_left;
+                area_left = ui.max_rect().left();
+                ui.label("Ext");
             });
         });
         output.textures_delta.clear();
+        let left_aligned_center_x = painted_text_ink(&output.shapes, "Ext")
+            .expect("\"Ext\" must be painted")
+            .center()
+            .x
+            - area_left;
 
         // The same label and width, this time through `centered`.
-        let mut centered_center_x: f32 = 0.0;
+        let mut area_left = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
-                let area_left = ui.max_rect().left();
+                area_left = ui.max_rect().left();
                 centered(ui, |ui| {
-                    let resp = ui.label("Ext");
-                    centered_center_x = resp.rect.center().x - area_left;
+                    ui.label("Ext");
                 });
             });
         });
         output.textures_delta.clear();
+        let centered_center_x = painted_text_ink(&output.shapes, "Ext")
+            .expect("\"Ext\" must be painted")
+            .center()
+            .x
+            - area_left;
 
         assert!(
             (centered_center_x - width / 2.0).abs() < 5.0,
             "a short label routed through `centered` in a {width}-wide area \
-             should land at roughly the horizontal center ({}), not {centered_center_x}",
+             should paint its text at roughly the horizontal center ({}), not {centered_center_x}",
             width / 2.0
         );
         assert!(
             centered_center_x - left_aligned_center_x > 20.0,
-            "`centered` should place its content meaningfully to the right \
-             of the same content's default left-aligned position \
+            "`centered` should paint its text meaningfully to the right \
+             of the same text's default left-aligned position \
              (centered: {centered_center_x}, left-aligned: {left_aligned_center_x}) \
              - otherwise this test can't actually tell `centered` apart from \
              a no-op"
@@ -1334,37 +1348,45 @@ mod tests {
         let ctx = egui::Context::default();
         let width: f32 = 200.0;
 
-        let mut left_aligned_center_x: f32 = 0.0;
+        let mut area_left = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
-                let area_left = ui.max_rect().left();
-                let resp = ui.label("Ext");
-                left_aligned_center_x = resp.rect.center().x - area_left;
+                area_left = ui.max_rect().left();
+                ui.label("Ext");
             });
         });
         output.textures_delta.clear();
+        let left_aligned_center_x = painted_text_ink(&output.shapes, "Ext")
+            .expect("\"Ext\" must be painted")
+            .center()
+            .x
+            - area_left;
 
-        let mut cell_center_x: f32 = 0.0;
+        let mut area_left = 0.0;
         let mut output = ctx.run_ui(Default::default(), |ui| {
             ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
-                let area_left = ui.max_rect().left();
+                area_left = ui.max_rect().left();
                 table_cell_centered(ui, |ui| {
-                    let resp = ui.label("Ext");
-                    cell_center_x = resp.rect.center().x - area_left;
+                    ui.label("Ext");
                 });
             });
         });
         output.textures_delta.clear();
+        let cell_center_x = painted_text_ink(&output.shapes, "Ext")
+            .expect("\"Ext\" must be painted")
+            .center()
+            .x
+            - area_left;
 
         assert!(
             (cell_center_x - width / 2.0).abs() < 5.0,
-            "a short label in a table cell in a {width}-wide area should land \
-             at roughly the horizontal center ({}), not {cell_center_x}",
+            "a short label in a table cell in a {width}-wide area should paint \
+             its text at roughly the horizontal center ({}), not {cell_center_x}",
             width / 2.0
         );
         assert!(
             cell_center_x - left_aligned_center_x > 20.0,
-            "`table_cell_centered` should place its content meaningfully to the \
+            "`table_cell_centered` should paint its text meaningfully to the \
              right of the default left-aligned position (cell: {cell_center_x}, \
              left-aligned: {left_aligned_center_x})"
         );
@@ -1755,6 +1777,114 @@ mod tests {
              it was given (so its status line stays pinned to the bottom, \
              not stranded right under an empty table): consumed \
              {consumed_height} of {given_height}"
+        );
+    }
+
+    /// Most padding the status band may add on each side of its one line of
+    /// text (F1.14). The band's own reserved height is the text height plus
+    /// `2 * item_spacing.y` (3px per side today), so this allowance sits just
+    /// above that and well below a second line of text.
+    const STATUS_BAND_MAX_PADDING_PER_SIDE: f32 = 4.0;
+
+    /// Regression test for the status band looking about twice its text's
+    /// height: drives the real `show` (with a few files, so the table and the
+    /// status line both paint), then measures the painted geometry. The
+    /// status band is the strip cell below the table; the `StripBuilder` puts
+    /// `item_spacing.y` between the table and that cell, so the cell spans
+    /// from the table background's bottom plus that gap down to the panel's
+    /// bottom edge. Asserts that (a) that cell is no taller than the body
+    /// text line plus `STATUS_BAND_MAX_PADDING_PER_SIDE` on each side, and (b)
+    /// the status text has the same spare space above it as below it (within
+    /// 1px), i.e. it is vertically centred rather than pinned to the top, and
+    /// (c) the status text's painted glyph ink is horizontally centred on the
+    /// list's rect (the status cell spans the same width as the list above
+    /// it), within 1px.
+    #[test]
+    fn status_band_is_one_text_line_tall_with_even_padding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let status = format_status(&panel.summary());
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        let mut text_height = 0.0;
+        let mut strip_gap = 0.0;
+        let mut given_bottom = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            text_height = ui.text_style_height(&TextStyle::Body);
+            strip_gap = ui.spacing().item_spacing.y;
+            let resp = ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        palette: &palette,
+                    },
+                );
+            });
+            given_bottom = resp.response.rect.bottom();
+        });
+        output.textures_delta.clear();
+
+        let mut table_rect: Option<egui::Rect> = None;
+        let mut status_text = None;
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(r) if r.fill == palette.list_background => {
+                    table_rect = Some(r.rect);
+                }
+                egui::Shape::Text(t) if t.galley.job.text == status => {
+                    status_text = Some((
+                        t.pos.y,
+                        t.pos.y + t.galley.size().y,
+                        t.visual_bounding_rect(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let table_rect = table_rect.expect("the table background must be painted");
+        let table_bottom = table_rect.bottom();
+        let (text_top, text_bottom, status_ink) =
+            status_text.expect("the status text must be painted");
+
+        // The status cell sits under the list and spans its width, so the
+        // painted status text (its glyph ink, not the galley's layout box)
+        // must be centred on the list rect's horizontal centre (within 1px).
+        let status_center_x = status_ink.center().x;
+        assert!(
+            (status_center_x - table_rect.center().x).abs() <= 1.0,
+            "the status text should be horizontally centred under the list \
+             (list centre x {}), but its painted centre is at {status_center_x}",
+            table_rect.center().x
+        );
+
+        let band_top = table_bottom + strip_gap;
+        let band_height = given_bottom - band_top;
+        let max_height = text_height + 2.0 * STATUS_BAND_MAX_PADDING_PER_SIDE;
+        assert!(
+            band_height <= max_height,
+            "the status band should be one text line tall plus at most \
+             {STATUS_BAND_MAX_PADDING_PER_SIDE}px per side (<= {max_height}px), \
+             got {band_height}px (text line {text_height}px)"
+        );
+
+        let space_above = text_top - band_top;
+        let space_below = given_bottom - text_bottom;
+        assert!(
+            (space_above - space_below).abs() <= 1.0,
+            "the status text should be vertically centred in its band, but \
+             has {space_above}px above and {space_below}px below"
         );
     }
 
@@ -2201,6 +2331,25 @@ mod tests {
                 egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
                     egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
                 ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The screen-space *ink* bounds (`TextShape::visual_bounding_rect`, i.e.
+    /// the galley's glyph mesh bounds offset by the shape's position) of the
+    /// first `Shape::Text` whose text is exactly `text`, or `None`. Unlike
+    /// [`text_rect`], which uses the galley's layout box, this is where the
+    /// glyphs are actually painted, so it is the right measure for where text
+    /// sits horizontally in a centred or aligned layout.
+    fn painted_text_ink(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    Some(text_shape.visual_bounding_rect())
+                }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
                 _ => None,
             }
