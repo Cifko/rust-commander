@@ -319,6 +319,14 @@ pub fn show(
                     // `Sense::FOCUSABLE`, so table rows never become egui
                     // focus-traversal targets for Tab/arrow keys.
                     .sense(egui::Sense::CLICK)
+                    // Each cell's `Ui` takes this layout (egui_extras
+                    // `TableBuilder::new` otherwise inherits the enclosing
+                    // `Ui`'s top-down layout, which pins every cell's text
+                    // to the cell's top edge). `left_to_right(Align::Center)`
+                    // centres the text vertically; the Name column stays
+                    // left-aligned, the Ext/Size/Date cells centre
+                    // horizontally in `table_cell_centered`.
+                    .cell_layout(Layout::left_to_right(Align::Center))
                     .vscroll(needs_scroll)
                     .column(Column::remainder().at_least(40.0).clip(true))
                     .column(Column::exact(ext_w))
@@ -340,17 +348,17 @@ pub fn show(
                         ui.strong("Name");
                     });
                     header.col(|ui| {
-                        centered(ui, |ui| {
+                        table_cell_centered(ui, |ui| {
                             ui.strong("Ext");
                         })
                     });
                     header.col(|ui| {
-                        centered(ui, |ui| {
+                        table_cell_centered(ui, |ui| {
                             ui.strong("Size");
                         })
                     });
                     header.col(|ui| {
-                        centered(ui, |ui| {
+                        table_cell_centered(ui, |ui| {
                             ui.strong("Date");
                         })
                     });
@@ -387,12 +395,12 @@ pub fn show(
                             cell_label(ui, &row_name_text(entry), marked, is_cursor_row, palette)
                         });
                         row.col(|ui| {
-                            centered(ui, |ui| {
+                            table_cell_centered(ui, |ui| {
                                 cell_label(ui, entry.ext(), marked, is_cursor_row, palette)
                             })
                         });
                         row.col(|ui| {
-                            centered(ui, |ui| {
+                            table_cell_centered(ui, |ui| {
                                 cell_label(
                                     ui,
                                     &row_size_text(entry),
@@ -403,7 +411,7 @@ pub fn show(
                             })
                         });
                         row.col(|ui| {
-                            centered(ui, |ui| {
+                            table_cell_centered(ui, |ui| {
                                 cell_label(
                                     ui,
                                     &row_date_text(entry),
@@ -469,14 +477,27 @@ pub fn show(
 }
 
 /// Runs `add_contents` in a `Ui` whose layout horizontally centers its
-/// children (F1.7's Ext/Size/Date column header and cell text, and F1.14's
-/// status line - everything except the Name column, which stays left-
-/// aligned since it holds file/directory names of varying length).
-/// `Layout::top_down(Align::Center)` only changes horizontal placement (the
-/// cross axis for a top-down layout); it does not otherwise affect a single
-/// line of text's vertical position within the row/cell height.
+/// children (F1.14's status line, which sits in its own strip cell rather
+/// than in the table). `Layout::top_down(Align::Center)` only changes
+/// horizontal placement (the cross axis for a top-down layout); it does not
+/// affect a single line of text's vertical position, so this is not for
+/// table cells - see [`table_cell_centered`].
 fn centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     ui.with_layout(Layout::top_down(Align::Center), add_contents);
+}
+
+/// Runs `add_contents` in a table cell's `Ui`, centring its children
+/// horizontally and vertically within the cell (F1.7's Ext/Size/Date column
+/// header and cell text). `Layout::top_down` (what [`centered`] uses) pins a
+/// line of text to the cell's top edge, so it is not vertically centred in
+/// the row; `centered_and_justified` centres on both axes and keeps the
+/// horizontal position `centered` gives. The Name column keeps the table's
+/// own left-aligned `cell_layout` (see `show`), which centres vertically only.
+fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.with_layout(
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        add_contents,
+    );
 }
 
 /// Draws the path header line, highlighted with the accent colour when this
@@ -1251,19 +1272,13 @@ mod tests {
     }
 
     /// Regression test for the "missing center alignment on Ext/Size/Date
-    /// columns and status bar" bug fix: [`centered`] is the one helper every
-    /// one of those call sites routes through (header cells, row cells and
-    /// the status line - see the diff adding it), so a single direct,
-    /// pure-layout check of the helper itself, plus the code-reading audit
-    /// in the module's own tests confirming every one of those call sites
-    /// (and no others - Name deliberately stays left-aligned) wraps its
-    /// content in `centered`, covers this bug without needing to reach into
-    /// `TableBuilder`'s internal cell `Ui`s (which don't expose their
-    /// content's `Response` back out through `show`). Drives `centered`
-    /// through a real, headless `egui::Context` rather than asserting on
-    /// `Layout::top_down(Align::Center)` in isolation, so this fails if a
-    /// future egui upgrade changes what that layout actually does to a
-    /// child's horizontal placement.
+    /// columns and status bar" bug fix. [`centered`] now serves only the
+    /// status line; table cells use [`table_cell_centered`], which is covered
+    /// by the table rendering tests. This drives `centered` through a real,
+    /// headless `egui::Context` rather than asserting on
+    /// `Layout::top_down(Align::Center)` in isolation, so it fails if a future
+    /// egui upgrade changes what that layout does to a child's horizontal
+    /// placement.
     #[test]
     fn centered_centers_its_content_horizontally_within_the_given_width() {
         let ctx = egui::Context::default();
@@ -1308,6 +1323,50 @@ mod tests {
              (centered: {centered_center_x}, left-aligned: {left_aligned_center_x}) \
              - otherwise this test can't actually tell `centered` apart from \
              a no-op"
+        );
+    }
+
+    /// Ext/Size/Date table cells (F1.7) must stay horizontally centred within
+    /// their column. The rendering test checks vertical placement only, so
+    /// this checks `table_cell_centered` directly in a fixed-width area.
+    #[test]
+    fn table_cell_centered_centers_its_content_horizontally_within_the_given_width() {
+        let ctx = egui::Context::default();
+        let width: f32 = 200.0;
+
+        let mut left_aligned_center_x: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
+                let area_left = ui.max_rect().left();
+                let resp = ui.label("Ext");
+                left_aligned_center_x = resp.rect.center().x - area_left;
+            });
+        });
+        output.textures_delta.clear();
+
+        let mut cell_center_x: f32 = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(width, 40.0), |ui| {
+                let area_left = ui.max_rect().left();
+                table_cell_centered(ui, |ui| {
+                    let resp = ui.label("Ext");
+                    cell_center_x = resp.rect.center().x - area_left;
+                });
+            });
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            (cell_center_x - width / 2.0).abs() < 5.0,
+            "a short label in a table cell in a {width}-wide area should land \
+             at roughly the horizontal center ({}), not {cell_center_x}",
+            width / 2.0
+        );
+        assert!(
+            cell_center_x - left_aligned_center_x > 20.0,
+            "`table_cell_centered` should place its content meaningfully to the \
+             right of the default left-aligned position (cell: {cell_center_x}, \
+             left-aligned: {left_aligned_center_x})"
         );
     }
 
@@ -2972,6 +3031,72 @@ mod tests {
             output.textures_delta.clear();
         }
         shapes
+    }
+
+    /// F1.7 table rows, vertical centring: every cell's text in a row must sit
+    /// centred on the row's own vertical middle, not pinned to its top edge.
+    /// Real-rendering check on `f001.txt`: row 2 (`..` is row 0), which
+    /// egui_extras stripes (even rows), with the cursor parked on `..` so
+    /// the selection fill does not stand in for the stripe. The stripe is
+    /// `faint_bg_color`, which egui's default visuals make fully transparent
+    /// (so it is never painted), so this test opts into an opaque stripe
+    /// colour to find the row's rect. The Name, Ext, Size and Date texts'
+    /// centre y must each equal the row rect's centre y within 0.5 px.
+    #[test]
+    fn table_row_text_is_vertically_centered_in_its_row() {
+        let (_dir, mut panel) = panel_with_files(3);
+        panel.cursor = 0;
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| e.display_name() == "f001")
+            .expect("f001 present");
+        let texts = [
+            row_name_text(entry),
+            entry.ext().to_string(),
+            row_size_text(entry),
+            row_date_text(entry),
+        ];
+        let stripe = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+        let palette = Palette::from(&LIGHT);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.visuals.faint_bg_color = stripe);
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        let name_rect = text_rect(&shapes, &texts[0]).expect("name text painted");
+        let row = flat_shapes(&shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Rect(r) if r.fill == stripe && r.rect.contains(name_rect.center()) => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("the striped row's rect around the name text");
+
+        for text in texts.iter().filter(|t| !t.is_empty()) {
+            // `text_rect` returns the first match, and every row here shares
+            // the `txt` extension, so look for this text inside this row.
+            let text_rect = flat_shapes(&shapes)
+                .iter()
+                .filter_map(|(_, s)| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == *text => {
+                        Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .find(|r| row.top() <= r.center().y && r.center().y <= row.bottom())
+                .unwrap_or_else(|| panic!("cell text {text:?} should be painted in the row"));
+            let offset = text_rect.center().y - row.center().y;
+            assert!(
+                offset.abs() <= 0.5,
+                "cell text {text:?} should be vertically centred in its row: \
+                 text centre y {} vs row centre y {} (offset {offset} px)",
+                text_rect.center().y,
+                row.center().y,
+            );
+        }
     }
 
     /// 5.5 "Panel scrollbar" (T48, Q68), real-rendering check: with enough
