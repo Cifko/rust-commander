@@ -242,6 +242,23 @@ frame's events before `handle_keyboard`'s Enter check reads `text` - or defer th
   using a text-field value that is stale by one same-frame keystroke. Un-ignore
   `tests/transfer_dialog_enter_race.rs`'s test once fixed.
 
+### 10. Settings > Theme colour swatches stay square under F19 (Low)
+
+**What's wrong:** Found during T50's UX review. egui 0.36.2's `color_edit_button_srgb` hard-limits
+its button radius to 2px (`widgets/color_picker.rs`, `color_button`) and paints its fill with
+radius 0, ignoring `visuals.widgets.*.corner_radius`. So the custom-theme colour swatches stay
+square even though F19.5 lists colour-picker buttons among the CONTROL_RADIUS elements.
+
+**Why it matters:** Cosmetic only. Everything else on the Theme tab rounds correctly; the swatches
+are the one visible exception.
+
+**Proposed fix:** Either (a) drop colour-picker buttons from F19.5's control-radius list and note the
+egui limit there, or (b) replace `color_edit_button_srgb` in `settings_view.rs` with a small custom
+swatch button that paints a CONTROL_RADIUS fill at the same size (so F19.7 still holds).
+
+- [ ] T57 (F19): Decide and apply the colour-swatch radius per Finding 10 (either drop the swatch
+  from F19.5's list, or replace the egui swatch with a CONTROL_RADIUS-rounded one of identical size).
+
 ## Summary
 
 9 findings: 3 High, 1 Medium-High, 2 Medium, 1 Low-Medium (x2), 1 Low. All are concrete, reproduced

@@ -2993,7 +2993,7 @@ stated assumptions. Every existing test must still pass, except where a task say
     - in `Warm Paper`, the F8.6 no-match suffix and an operations-strip error summary are
       readable.
   - Deps: T48.
-- [ ] T50 (F19): App-wide corner radii.
+- [x] T50 (F19): App-wide corner radii.
   - `ui/palette.rs`: add `CONTAINER_RADIUS` and `CONTROL_RADIUS`. `visuals_for` sets the five
     widget-state `corner_radius` fields to `CONTROL_RADIUS`, and `window_corner_radius` and
     `menu_corner_radius` to `CONTAINER_RADIUS`, for every theme (5.6 "Radii in `visuals_for`").
