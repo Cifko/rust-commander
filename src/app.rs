@@ -862,6 +862,58 @@ impl AppState {
                     self.choose_drive(index);
                 }
             }
+            // F22.1-F22.4: F3 and F4 open the cursor's file (5.8 "Dispatch").
+            Command::View => self.open_cursor_file(OpenKey::View),
+            Command::Edit => self.open_cursor_file(OpenKey::Edit),
+        }
+    }
+
+    /// F22: opens the active panel's cursor file in the viewer (F3) or the
+    /// editor (F4), per 5.8 "Dispatch". Marks are ignored (Q77). A directory,
+    /// `[..]` or an empty panel does nothing and shows no error (F22.1). A file
+    /// that no longer exists gives the F22.6 error. With the default setting, a
+    /// program file (F22.3) gives its error instead of being run. Otherwise the
+    /// launcher gets the request, and a refused start shows its message. The
+    /// panels are not refreshed afterwards (F22.5).
+    fn open_cursor_file(&mut self, key: OpenKey) {
+        let panel = self.active_panel();
+        let Some(entry) = panel.entries.get(panel.cursor) else {
+            return;
+        };
+        if entry.kind != EntryKind::File {
+            return;
+        }
+        let name = entry.name.clone();
+        let cwd = panel.path.clone();
+        let path = cwd.join(&name);
+        if !path.is_file() {
+            self.show_error(format!("The file \"{}\" does not exist.", path.display()));
+            return;
+        }
+
+        let setting = match key {
+            OpenKey::View => self.settings.programs.viewer.clone(),
+            OpenKey::Edit => self.settings.programs.editor.clone(),
+        };
+        let pathext = std::env::var("PATHEXT").ok();
+        if launch::program_text(&setting).is_none()
+            && launch::is_program_file(&name, pathext.as_deref())
+        {
+            let message = match key {
+                OpenKey::View => format!(
+                    "\"{name}\" is a program and F3 does not run programs. To view it, set a viewer program in Settings > Programs."
+                ),
+                OpenKey::Edit => format!(
+                    "\"{name}\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
+                ),
+            };
+            self.show_error(message);
+            return;
+        }
+
+        let request = launch::file_request(&setting, &path, &cwd);
+        if let Err(message) = self.launcher.launch(&request) {
+            self.show_error(message);
         }
     }
 
@@ -1901,6 +1953,14 @@ impl AppState {
             }
         }
     }
+}
+
+/// Which F22 key opened a file: F3 (`View`, the `viewer` setting) or F4
+/// (`Edit`, the `editor` setting). Private to `open_cursor_file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenKey {
+    View,
+    Edit,
 }
 
 /// Whether `cmd` is one of the `Command::QuickSearch*` variants - `dispatch`'s

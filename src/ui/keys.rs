@@ -19,7 +19,8 @@ use crate::command::Command;
 /// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
 /// goes to the drive root respectively (F11, Q53); **Shift (only)** together
-/// with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7, T24); every
+/// with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7, T24); plain
+/// F3/F4 view and edit the cursor's file (F22.1); every
 /// other modifier combination (Shift+Alt, Ctrl+Alt, Ctrl+Shift,
 /// Ctrl+anything-else, Shift+anything-but-the-four-movement-keys, ...) maps
 /// to `None` here -
@@ -88,6 +89,9 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
         Key::F5 => Some(Command::Copy),
         Key::F6 => Some(Command::Move),
         Key::F8 | Key::Delete => Some(Command::Delete),
+        // F22.1: F3 views and F4 edits the cursor's file.
+        Key::F3 => Some(Command::View),
+        Key::F4 => Some(Command::Edit),
         _ => None,
     }
 }
@@ -692,5 +696,37 @@ mod tests {
         assert_eq!(map_drive_menu_key(Key::F3, Modifiers::ALT), None);
         assert_eq!(map_drive_menu_key(Key::F1, Modifiers::NONE), None);
         assert_eq!(map_drive_menu_key(Key::ArrowDown, Modifiers::CTRL), None);
+    }
+
+    /// F22.1: plain F3 views and plain F4 edits the cursor's file.
+    #[test]
+    fn plain_f3_and_f4_map_to_view_and_edit() {
+        assert_eq!(map_key(Key::F3, Modifiers::NONE), Some(Command::View));
+        assert_eq!(map_key(Key::F4, Modifiers::NONE), Some(Command::Edit));
+    }
+
+    /// F22.1: Shift, Ctrl and Alt with F3/F4 do nothing new (Alt+F4 still
+    /// closes the window, through F17, not through `map_key`).
+    #[test]
+    fn f3_and_f4_with_shift_ctrl_or_alt_give_none() {
+        for key in [Key::F3, Key::F4] {
+            assert_eq!(map_key(key, Modifiers::SHIFT), None);
+            assert_eq!(map_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_key(key, Modifiers::ALT), None);
+            assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::ALT), None);
+            assert_eq!(map_key(key, Modifiers::SHIFT | Modifiers::ALT), None);
+        }
+    }
+
+    /// F22.1/F12.3: the command line keeps F3/F4 for its field, so
+    /// `map_command_line_key` gives them `None`, with or without modifiers.
+    #[test]
+    fn map_command_line_key_leaves_f3_and_f4_to_the_field() {
+        for key in [Key::F3, Key::F4] {
+            assert_eq!(map_command_line_key(key, Modifiers::NONE), None);
+            assert_eq!(map_command_line_key(key, Modifiers::ALT), None);
+            assert_eq!(map_command_line_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_command_line_key(key, Modifiers::SHIFT), None);
+        }
     }
 }

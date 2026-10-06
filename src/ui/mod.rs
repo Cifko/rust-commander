@@ -3987,7 +3987,10 @@ mod ctrl_navigation_keyboard_tests {
 mod command_line_keyboard_tests {
     use super::*;
     use crate::app::AppState;
+    use crate::launch::{LaunchRequest, Launcher};
     use crate::panel::PanelState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn windowed_input() -> egui::RawInput {
         egui::RawInput {
@@ -4428,6 +4431,47 @@ mod command_line_keyboard_tests {
         assert_eq!(state.left.path, sub);
         assert_eq!(state.command_line, "");
         assert!(!has_command_line_focus(&ctx));
+    }
+
+    /// F22.1: with the command line focused, F3 and F4 are not mapped - they
+    /// start nothing, open no dialog, leave the cursor alone, and the field
+    /// keeps its focus. `a.txt` is under the cursor, so a mapped key would
+    /// have something to act on.
+    #[test]
+    fn view_and_edit_with_the_command_line_focused_start_nothing() {
+        struct RecordingLauncher {
+            requests: Rc<RefCell<Vec<LaunchRequest>>>,
+        }
+        impl Launcher for RecordingLauncher {
+            fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+                self.requests.borrow_mut().push(request.clone());
+                Ok(())
+            }
+        }
+
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        state.left.focus_name("a.txt");
+        let cursor_before = state.left.cursor;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+        // A neutral pass that builds the field while it has focus, so the
+        // key presses below see it as focused (as in the real app).
+        run(&mut state, &ctx, windowed_input());
+        assert!(has_command_line_focus(&ctx), "sanity: the field has focus");
+
+        press(&mut state, &ctx, egui::Key::F3, egui::Modifiers::NONE);
+        press(&mut state, &ctx, egui::Key::F4, egui::Modifiers::NONE);
+
+        assert_eq!(requests.borrow().len(), 0, "F3 and F4 start nothing");
+        assert!(state.dialog.is_none(), "no dialog opens");
+        assert_eq!(state.left.cursor, cursor_before, "the cursor is unchanged");
+        assert!(has_command_line_focus(&ctx), "the field keeps its focus");
     }
 }
 

@@ -22,6 +22,7 @@ use commander::app::{
     SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
+use commander::fs::EntryKind;
 use commander::jobs::{JobEvent, JobOutcome};
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::ops::delete::Trasher;
@@ -7378,4 +7379,354 @@ fn dispatching_another_command_while_the_menu_is_open_closes_it_first() {
 
     assert!(state.drive_menu.is_none(), "the menu closes first");
     assert_eq!(state.left.cursor, 1, "then CursorDown runs as usual");
+}
+
+// ---- T64 (F22): F3 views and F4 edits the cursor's file --------------------
+
+/// F22.8's folder: `[sub]`, `a.txt`, `b.txt` and `setup.exe` in a tempdir (the
+/// left panel, active), a right panel of its own, and a `RecordingLauncher`
+/// whose start result is `result`. The returned handle is the list of requests
+/// the launcher has seen. The tempdir is returned so it lives as long as the
+/// test needs it.
+fn view_state(
+    result: Result<(), String>,
+) -> (tempfile::TempDir, AppState, Rc<RefCell<Vec<LaunchRequest>>>) {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(root.path().join("sub")).expect("create sub");
+    for name in ["a.txt", "b.txt", "setup.exe"] {
+        File::create(root.path().join(name)).expect("create file");
+    }
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(root.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result,
+    });
+    (root, state, requests)
+}
+
+/// The row index of `name` in the left panel, for `double_click_row` and marks.
+fn left_row(state: &AppState, name: &str) -> usize {
+    state
+        .left
+        .entries
+        .iter()
+        .position(|entry| entry.name == name)
+        .expect("the name is listed")
+}
+
+/// F22.2/F22.8: cursor on `a.txt`, F3 opens it with its association.
+#[test]
+fn view_on_a_file_opens_it_with_its_association() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::View);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: root.path().join("a.txt"),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+    assert_eq!(state.dialog, None);
+}
+
+/// F22.4/F22.8: F4 with the `editor` setting `notepad.exe` starts it with the
+/// file's full path, quoted, in the panel's folder.
+#[test]
+fn edit_with_an_editor_setting_starts_the_program_with_the_file() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.settings.programs.editor = "notepad.exe".to_string();
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Edit);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: PathBuf::from("notepad.exe"),
+            args: LaunchArgs::File(root.path().join("a.txt")),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+}
+
+/// F4 with the default `editor` setting uses the file association, the same as
+/// F3 does (Q78).
+#[test]
+fn edit_with_the_default_setting_uses_the_association() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Edit);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: root.path().join("a.txt"),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+}
+
+/// F22.1/Q77: marks are ignored - `b.txt` marked and the cursor on `a.txt`
+/// opens `a.txt` only.
+#[test]
+fn view_ignores_marks_and_uses_the_cursor_file() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    let b = left_row(&state, "b.txt");
+    state.left.toggle_mark_at(b);
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::View);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: root.path().join("a.txt"),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+}
+
+/// F22.1: a directory, `[..]` or an empty panel does nothing, and shows no
+/// error, for both keys.
+#[test]
+fn view_and_edit_on_a_directory_parent_or_empty_panel_do_nothing() {
+    let (_root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("sub");
+    state.dispatch(Command::View);
+    state.dispatch(Command::Edit);
+
+    state.left.cursor = 0; // `[..]` in a subfolder
+    assert_eq!(
+        state.left.entries[0].kind,
+        EntryKind::Parent,
+        "sanity: row 0 is `[..]`"
+    );
+    state.dispatch(Command::View);
+    state.dispatch(Command::Edit);
+
+    assert!(requests.borrow().is_empty(), "nothing is started");
+    assert_eq!(state.dialog, None, "no error is shown");
+
+    let empty = tempfile::tempdir().expect("tempdir");
+    let (_root2, mut empty_state, empty_requests) = view_state(Ok(()));
+    empty_state.left = PanelState::open(empty.path().to_path_buf()).expect("open empty");
+    // `read_dir` lists `[..]` even in an empty folder, so drop it to get a
+    // panel with no entries at all, which is the case this half is about.
+    empty_state.left.entries.clear();
+    empty_state.left.cursor = 0;
+    assert!(
+        empty_state.left.entries.is_empty(),
+        "sanity: the panel has no entries"
+    );
+    empty_state.dispatch(Command::View);
+    empty_state.dispatch(Command::Edit);
+
+    assert!(empty_requests.borrow().is_empty());
+    assert_eq!(empty_state.dialog, None);
+}
+
+/// F22.6: a cursor file deleted outside the app gives the "does not exist"
+/// error, and nothing is started.
+#[test]
+fn view_on_a_deleted_file_shows_does_not_exist() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    std::fs::remove_file(root.path().join("a.txt")).expect("delete a.txt");
+
+    state.dispatch(Command::View);
+
+    assert!(requests.borrow().is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                root.path().join("a.txt").display()
+            ),
+        })
+    );
+}
+
+/// F22.3: with the default settings, a program file gives the F3 error and
+/// starts nothing.
+#[test]
+fn view_on_a_program_file_with_default_settings_shows_the_f3_error() {
+    let (_root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("setup.exe");
+
+    state.dispatch(Command::View);
+
+    assert!(requests.borrow().is_empty(), "nothing is started");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "\"setup.exe\" is a program and F3 does not run programs. To view it, set a viewer program in Settings > Programs.".to_string(),
+        })
+    );
+}
+
+/// F22.3: the F4 wording, with the default `editor` setting.
+#[test]
+fn edit_on_a_program_file_with_default_settings_shows_the_f4_error() {
+    let (_root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("setup.exe");
+
+    state.dispatch(Command::Edit);
+
+    assert!(requests.borrow().is_empty(), "nothing is started");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "\"setup.exe\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs.".to_string(),
+        })
+    );
+}
+
+/// F22.3: a custom viewer gets every file, programs included (F22.8's
+/// `notepad.exe "D:\x\setup.exe"`).
+#[test]
+fn view_with_a_custom_viewer_gets_a_program_file() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.settings.programs.viewer = "notepad.exe".to_string();
+    state.left.focus_name("setup.exe");
+
+    state.dispatch(Command::View);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: PathBuf::from("notepad.exe"),
+            args: LaunchArgs::File(root.path().join("setup.exe")),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+    assert_eq!(state.dialog, None);
+}
+
+/// F22.8: the viewer typed with its quotes, `"C:\Program Files\View\v.exe"`,
+/// is started as `C:\Program Files\View\v.exe`.
+#[test]
+fn view_with_a_quoted_viewer_strips_one_pair_of_quotes() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.settings.programs.viewer = "\"C:\\Program Files\\View\\v.exe\"".to_string();
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::View);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: PathBuf::from(r"C:\Program Files\View\v.exe"),
+            args: LaunchArgs::File(root.path().join("a.txt")),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+}
+
+/// F22.6: a refused start shows the launcher's message in an Error dialog,
+/// and the panel does not change.
+#[test]
+fn view_launcher_error_shows_its_message() {
+    let (_root, mut state, requests) =
+        view_state(Err("Cannot start \"x.exe\": missing".to_string()));
+    state.left.focus_name("a.txt");
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+
+    state.dispatch(Command::View);
+
+    assert_eq!(requests.borrow().len(), 1, "the launch was attempted once");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "Cannot start \"x.exe\": missing".to_string(),
+        })
+    );
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.left.cursor, cursor_before);
+}
+
+/// F22.1: F3 closes an open quick search first, and then opens the file.
+#[test]
+fn view_closes_an_open_quick_search_and_opens_the_file() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.search = Some(QuickSearch {
+        query: "a".to_string(),
+        status: SearchStatus::Found,
+    });
+
+    state.dispatch(Command::View);
+
+    assert!(state.search.is_none(), "the search must close");
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: root.path().join("a.txt"),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+}
+
+/// F22.1: F3 ends a Shift sweep. While a sweep runs, its `s` stays fixed. Here
+/// `a.txt` starts unmarked, so the sweep has `s = true` and marks it. F3 then
+/// lands on `b.txt`, which is marked by hand. A sweep still running would keep
+/// `b.txt` marked on the next Shift+Down; a fresh sweep works `s` out from
+/// `b.txt`'s mark (true, so false here) and unmarks it.
+#[test]
+fn view_ends_a_shift_sweep() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::SelectDown);
+    let b = left_row(&state, "b.txt");
+    assert_eq!(state.left.cursor, b);
+
+    state.dispatch(Command::View);
+    state.left.toggle_mark_at(b);
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(b),
+        "a fresh sweep recomputes s from b.txt's mark and unmarks it"
+    );
+}
+
+/// F22.1: a dialog is open, so F3 and F4 are ignored and nothing starts.
+#[test]
+fn view_and_edit_are_ignored_while_a_dialog_is_open() {
+    let (_root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    let dialog = Dialog::MkDir {
+        text: "new".to_string(),
+        error: None,
+    };
+    state.dialog = Some(dialog.clone());
+
+    state.dispatch(Command::View);
+    state.dispatch(Command::Edit);
+
+    assert!(requests.borrow().is_empty());
+    assert_eq!(state.dialog, Some(dialog));
+}
+
+/// F22.1: Enter and double-click on a file still do nothing.
+#[test]
+fn enter_and_double_click_on_a_file_still_start_nothing() {
+    let (_root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Enter);
+    let row = left_row(&state, "a.txt");
+    state.double_click_row(Side::Left, row);
+
+    assert!(requests.borrow().is_empty());
+    assert_eq!(state.dialog, None);
 }

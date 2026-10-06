@@ -3967,7 +3967,7 @@ pass, except the T42 unknown-command cases, which T63 replaces.
     - a non-existent custom program shows Windows' own message;
     - closing the app leaves the terminal open.
   - Deps: T62, T43.
-- [ ] T64 (F22): F3 view and F4 edit.
+- [x] T64 (F22): F3 view and F4 edit.
   - `Command::View` and `Command::Edit`, `map_key` F3/F4, and dispatch per 5.8 "Dispatch".
   - Tests:
     - `keys.rs`: F3 gives `View` and F4 gives `Edit`. Shift, Ctrl and Alt with F3 or F4 give
