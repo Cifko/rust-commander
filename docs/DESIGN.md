@@ -988,11 +988,11 @@ F19):
 
 | Role | Used for | Light | Dark | Warm Paper |
 |---|---|---|---|---|
-| `background` | Window and panel background, menu bar, operations strip, panel scrollbar track (T48) | `#F6F4F0` | `#14161B` | `#F2EEE6` |
+| `background` | Window and panel background, menu bar, operations strip | `#F6F4F0` | `#14161B` | `#F2EEE6` |
 | `text` | Default text: list rows, column headers, status line, labels, buttons | `#2B2824` | `#E7E4DD` | `#332B22` |
 | `muted_text` | Inactive panel's path header, hints, disabled text, panel scrollbar thumb (T48) | `#716C62` | `#9A9690` | `#86796A` |
 | `active_header` | Active panel's path header text (F1.9) | `#2F55D4` | `#37D6C4` | `#6D28D9` |
-| `list_background` | Background of the file table's rows (the panel's rounded table area, F19) | `#FFFFFF` | `#20232B` | `#FFFDF8` |
+| `list_background` | Background of the file table's rows (the panel's rounded table area, F19), panel scrollbar track (T48; since T51, Q68) | `#FFFFFF` | `#20232B` | `#FFFDF8` |
 | `list_stripe` | Background of every other (striped) row | `#F9F7F3` | `#252830` | `#F9F5EC` |
 | `cursor_background` | Cursor row fill (F1.9), selected-text highlight in text fields (T54) | `#EAF0FE` | `#1B3732` | `#F1EBFE` |
 | `cursor_text` | Text of an unmarked cursor row; selected text, focus border and caret in text fields (T54) | `#1E3A8A` | `#BFF7EE` | `#4C1D95` |
@@ -1484,6 +1484,7 @@ Acceptance criteria:
   | `error_text` on `dialog_background` | 4.5 | 5.2 | 6.0 | 5.5 |
   | `active_header` on `background` | 4.5 | 5.7 | 10.0 | 6.1 |
   | `muted_text` on `background` (T48) | 3.0 | 4.8 | 6.2 | 3.7 |
+  | Panel scrollbar thumb on its track: `muted_text` on `list_background` (T48, Q68) | 3.0 | 5.2 | 5.3 | 4.2 |
   | `on_accent` on `accent` (T47) | 4.5 | **4.35** (below, Q61) | 8.7 | 7.0 |
   | Selected text in a focused field: `cursor_text` on `cursor_background` (T54) | 4.5 | 9.1 | 10.8 | 9.4 |
   | Highlighted item in an open combo list: `on_accent` on `accent` (T54) | 4.5 | **4.35** (below, Q61) | 8.7 | 7.0 |
@@ -1495,6 +1496,9 @@ Acceptance criteria:
   both with its base `selection.stroke` on `accent`, at 1.91, 1.31 and 1.17:1, and nothing
   checked that. The border row uses the 3:1 guideline for non-text UI, as T48 does. T54's tests
   check these three rows; T49's do not.
+  The panel scrollbar row was added with Q68, when the track became `list_background`. T51's
+  tests check it. The `muted_text` on `background` row still applies, because muted text is
+  still drawn on the canvas (the inactive path header, hints).
 - F19.5 Corner radii. There are two app-wide constants, the same in every theme (built-in and
   custom): `CONTAINER_RADIUS` = 8 px and `CONTROL_RADIUS` = 4 px. These are recommended values,
   to be confirmed (Q60).
@@ -1516,7 +1520,9 @@ Acceptance criteria:
     - scroll bars, both track and thumb.
   - A panel's table area keeps its rounded bottom corners when rows reach its bottom edge. No
     stripe, cursor-row fill, hover tint or scroll-bar thumb shows a square corner outside the
-    rounded edge (5.6).
+    rounded edge (5.6). This holds whether or not the list scrolls: both bottom corners are
+    rounded, and the scroll bar does not square off the bottom-right one (Q68). No row fill
+    (stripe, cursor row, hover tint) shows outside the table area's left or right edge.
 - F19.6 These are not rounded:
   - the table rows inside the table area (cursor row, stripes, hover tint) and the column header
     row;
@@ -2389,7 +2395,8 @@ assumptions below are what the tasks implement unless the user decides otherwise
   set these overrides in a scope that holds only the file table (the scope that already
   overrides `selection.bg_fill`). The path header, the drive buttons, the status line and the
   quick-search line stay outside that scope.
-  - `extreme_bg_color` = `background` (track);
+  - `extreme_bg_color` = `list_background` (track). T48 first used `background`; T51 changed it
+    (see "Track colour inside the rounded table area" below, Q68);
   - `widgets.inactive.bg_fill` = `muted_text` (thumb);
   - `widgets.hovered.bg_fill` and `widgets.active.bg_fill` = `muted_text` blended 30% toward
     `text` (thumb under the mouse or being dragged).
@@ -2398,8 +2405,10 @@ assumptions below are what the tasks implement unless the user decides otherwise
   (visible rows / total rows, with egui's minimum length). Built-in contrast between thumb and
   track: `Light` `#7A7A7A` on `#F3F3F3` is about 3.9:1, and `Dark` `#8C8C8C` on `#1E1E1E` is
   about 5.0:1. Both are above the 3:1 guideline for non-text UI (Q58). The F9 roles table's
-  "Used for" column therefore gains "panel scrollbar track" for `background` and "panel
-  scrollbar thumb" for `muted_text`.
+  "Used for" column therefore gains "panel scrollbar thumb" for `muted_text`, and "panel
+  scrollbar track" for the track colour. That was `background` until T51 and is
+  `list_background` since then (Q68). The figures in this paragraph are for the pre-F19
+  palettes and the `background` track; the current ones are below and in F19.4.
   - **Row hover/active tint stays unchanged.** `widgets.hovered.bg_fill`/`widgets.active.bg_fill`
     are not only read by the scrollbar's own thumb: `egui_extras` paints a non-`set_selected` row's
     hover/press highlight by reading those same fields from the table's row-painting `Ui`, a
@@ -2408,6 +2417,25 @@ assumptions below are what the tasks implement unless the user decides otherwise
     `TableBody::ui_mut()`) before any row is painted, so rows keep the base, unmodified hover/active
     tint from 5.2 "Colours (F9)" while the scrollbar (painted separately, after the table body, from
     the outer `Ui`) keeps the overrides above.
+  - **Track colour inside the rounded table area (T51, Q68).** T48 first set the track to
+    `background`. Since T51 the table area is a rounded `list_background` surface (5.6 "Panel
+    table area"), and the scroll bar sits inside it, against its right edge. A canvas-coloured
+    track then covered the surface's bottom-right corner, so the visible surface ended at the
+    track's left edge with a square corner. At the top right, the `list_background` behind the
+    header ran across the track's column and then stepped in to the rows, leaving a ledge. So
+    the track is `list_background`:
+    - the rows' surface reaches the table area's real right edge, and the corner mask rounds
+      the bottom-right corner exactly like the bottom-left;
+    - the ledge goes away;
+    - the thumb sits on the surface. The track no longer shows as a separate strip. The thumb
+      alone shows that the list scrolls and where it is, and it exists only when the list
+      overflows (F1.7).
+    Thumb-on-track contrast, `muted_text` on `list_background`: 5.2 / 5.3 / 4.2:1 (`Light` /
+    `Dark` / `Warm Paper`), against 4.8 / 6.2 / 3.7:1 on the old `background` track. All are
+    above T48's 3:1 (Q58). The hovered or dragged thumb is blended toward `text`, which moves it
+    further from `list_background` in all three themes, so its contrast is at least as high.
+    Custom themes are not checked, as with T48. Only the value of `extreme_bg_color` changes.
+    The scope, the thumb colours and the `TableBody::ui_mut()` restore stay as above.
 - **Settings window layout (T46; F14.1).** The content of the Settings window, in both the
   native viewport's `CentralPanel` and the embedded fallback, is laid out like this:
   - the tab row is at the top;
@@ -2522,10 +2550,35 @@ pub const CONTROL_RADIUS: u8 = 4;    // Q60
     dialogs are never covered.
   - A glyph flush with the left edge in the very last visible row may lose a sub-pixel at the
     extreme corner. This is accepted.
+  - **The panel scrollbar track is `list_background`** (5.5 "Panel scrollbar", Q68), not the
+    canvas colour. Otherwise the track covers the rounded bottom-right corner, and that corner
+    looks square whenever the list scrolls.
+  - **Clip the table to its area.** Directly after step 2, and before `TableBuilder::new(ui)`,
+    call `ui.shrink_clip_rect(list_rect)` (or an equivalent that clips everything the table
+    paints to `list_rect`). The reason:
+    - `egui_extras` paints each row's stripe, cursor-row fill and hover tint over the row's rect
+      grown by half of `item_spacing` on each side (4 px across at the default spacing);
+    - in egui 0.36.2, the table's vertical-only scroll area clips vertically to its own rect,
+      but across it keeps the parent `Ui`'s clip, which is wider than the table area;
+    - so a row fill can extend about 4 px past the table area's left edge. At the bottom left it
+      shows outside the rounded corner, where the mask does not reach, because the mask is
+      clipped to the table area.
+    This changes painting only. No rect moves (F19.7): the scroll bar already ends at
+    `list_rect.right()`, and row hit-testing loses only the strip outside the visible surface.
+    The mask's `painter_at(bottom_band)` is unaffected, because `bottom_band` lies inside
+    `list_rect`.
+  - **The thumb at the very bottom (accepted).** When the thumb reaches the end of the track,
+    the mask still trims its end along the container's curve. The thumb is 6 px wide
+    (`ScrollStyle::solid()`) and sits in the 8 px corner, so its outer side loses about 4 px and
+    its inner side well under 1 px. With the track in `list_background`, this is the same
+    clipping the rows get at the corner, so the thumb reads as running into the surface's
+    rounded edge rather than as lopsided against a square track. Avoiding it would need an inset
+    scroll bar (`bar_outer_margin` or a shorter track), which is a spacing change (F19.7). Not
+    masking the thumb would let its end stick out past the rounded edge (F19.5).
 - **Spacing invariant (F19.7).** F19 changes only:
   - the `corner_radius` fields above;
   - the progress bars' radius;
-  - the table area's fill shape and mask.
+  - the table area's fill shape, mask and clip rect (Q68; the clip changes painting only).
   It must not touch any of these: `Style::spacing` and its fields (`item_spacing`,
   `button_padding`, `interact_size`, `window_margin`, `menu_margin`, `ScrollStyle`), any
   `Frame` inner or outer margin, panel, column or row sizes, `HEADER_HEIGHT`, `ROW_PADDING`,
@@ -2926,6 +2979,7 @@ says "visible", the text's or widget's rect must lie inside its clip rect in the
       - after End, the thumb's bottom is at the track's bottom (±2 px);
     - with 5 entries (no overflow) there is no thumb rect;
     - widgets outside the table keep `widget_background` (for example the command-line field), and the F1.7 column shift is unchanged (the existing T7 checks).
+  - *Later change (T51, Q68):* the track is now `list_background`, not `background`. T51 updates the track-colour expectation in the test above. T48 stays done.
   - Manual check: a folder with about 50 files in `Light`, `Dark` and a custom theme. The thumb is visible at a glance, follows the position, and can be dragged.
   - Deps: T7, T29, T47.
 
@@ -3021,6 +3075,18 @@ stated assumptions. Every existing test must still pass, except where a task say
 - [ ] T51 (F19): Rounded panel table area, and the spacing check.
   - `panel_view::show` paints the table area with the container radius and then, after
     `table.body` returns, the bottom-corner mask (5.6 "Panel table area").
+  - Revised after UX review (Q68, decided in this document). The same change also makes these
+    two fixes. Both are required:
+    - track colour: in the table-scope overrides (5.5 "Panel scrollbar"), `extreme_bg_color` is
+      `palette.list_background` instead of `palette.background`. Nothing else in that block
+      changes, including the `TableBody::ui_mut()` restore;
+    - clip: directly after the `list_background` fill and before `TableBuilder::new(ui)`, call
+      `ui.shrink_clip_rect(list_rect)` (or an equivalent that clips everything the table paints
+      to `list_rect`). Then the 4 px `egui_extras` row-background overhang cannot show past the
+      rounded bottom-left corner (5.6 "Clip the table to its area"). This changes painting only,
+      not layout.
+    The mask code itself does not change. The thumb end being trimmed by the corner when it
+    reaches the bottom is accepted (5.6 "The thumb at the very bottom").
   - Tests:
     - headless `panel_view` in Light, with 47 entries and the cursor on the last entry (after
       End). The frame output contains:
@@ -3029,7 +3095,23 @@ stated assumptions. Every existing test must still pass, except where a task say
       - after the last row's shapes, a stroke shape in `background` with the same rect and
         radius, `StrokeKind::Outside`, a width of at least 0.42 × `CONTAINER_RADIUS`, and a clip
         rect that covers only the bottom `CONTAINER_RADIUS` px of the table area;
-    - the T48 scrollbar track/thumb test and the F1.7 column-shift test still pass;
+      - that stroke's clip rect has the table area's left and right edges (±0.5 px). It must not
+        extend past either one (T51 code review);
+    - row clip (Q68), in that frame and in a second frame with the pointer over a visible row
+      that is not the cursor row (so a hover tint is painted):
+      - every shape painted after the `list_background` fill and before the corner mask has a
+        clip rect inside the table area (±0.5 px);
+      - in particular, the cursor-row fill, the stripe fills and the hover-tint fill, each
+        intersected with its clip rect, start no further left than `list_rect.left()` - 0.5 px
+        and end no further right than `list_rect.right()` + 0.5 px;
+    - track (Q68), in that frame: the scrollbar track rect is filled with `list_background`, its
+      right edge is the table area's right edge (±0.5 px), and the thumb rect inside it is still
+      filled with `muted_text`;
+    - unit (`tests/theme.rs`): `contrast_ratio(muted_text, list_background) >= 3.0` for every
+      entry of `BUILTIN_THEMES` (5.2, 5.3 and 4.2:1);
+    - the T48 scrollbar track/thumb test, with its expected track fill changed from
+      `background` to `list_background` (Q68), and the F1.7 column-shift test still pass. T48's
+      `muted_text` on `background` contrast test stays as it is;
     - F19.7 layout check: headless main window, about 900×600, a few entries, the F7 dialog open,
       run once in drive-buttons mode and once in combo mode:
       - record the rects of both table areas, both path headers, the drive combo or buttons, the
@@ -3046,6 +3128,12 @@ stated assumptions. Every existing test must still pass, except where a task say
     - in all three themes, check both panels' corners with the cursor on the last visible row,
       the drive combo list open over a panel (not covered by the mask), a dialog, and the
       operations strip's progress bar.
+    - in all three themes, with a list that scrolls (about 50 files):
+      - the bottom-right corner is rounded like the bottom-left;
+      - there is no step at the top right between the header area and the rows;
+      - no stripe, cursor-row fill or hover tint shows left of the table area's left edge;
+      - the thumb is visible at a glance, and after End its end follows the corner's curve
+        (accepted, 5.6).
   - Deps: T50.
 
 ### Tasks for the selection-highlight fix (T54)
@@ -3694,6 +3782,8 @@ judgment calls the way Q60/Q61 are); T49-T51 go ahead on their stated assumption
   mockup values needs either two new roles (a schema change, as discussed in Q56) or values
   hard-coded per built-in that custom themes would not have. It would also bring back the faint
   thumb.
+  *Later change (Q68):* inside the panel table the track is now `list_background`, so it no
+  longer shows as a strip. The thumb stays `muted_text` (5.2, 5.3 and 4.2:1 on the new track).
 - **Q65 - Bars with no visible container, and the panel outline.** The menu bar, command-line
   bar and operations strip are full-width egui panels in the canvas colour that touch the window
   edges. To make them rounded "cards" like the mockups, they would need outer margins, which is
@@ -3727,3 +3817,50 @@ stated assumption.
   - the swatch and the `#RRGGBB` text next to the button show the result.
   Fixing it would need either a global override, which 5.7 rules out, or our own colour-picker
   popup in place of egui's.
+
+## 13. Open questions - T51 table-area corner (resolved)
+
+Q68 came up in the UX review of T51. It was decided in this document and was not raised with the
+user. The user has already approved the T48 look (a `muted_text` thumb that is visible at a
+glance). This decision only changes what sits under the table area's rounded corner: the thumb
+keeps its colour and stays above T48's 3:1.
+
+- **Q68 - The scrollbar track under the rounded table corner (T51).** Since T48 the panel
+  scrollbar track was `background`, the canvas colour. T51 rounds the table area, and when the
+  list scrolls the track runs along the area's right edge, inside it:
+  - the bottom-right rounded corner is hidden under the canvas-coloured track. The visible
+    surface ends at the track's left edge with a square corner, while the bottom left is
+    rounded;
+  - at the top right, the `list_background` behind the header runs across the track's column
+    and then steps in to the rows, leaving a ledge;
+  - when the thumb reaches the bottom, the mask cuts its outer side on the 8 px curve while its
+    inner side keeps its own round end, next to a square track. Before T51 it was symmetric.
+  *Decision:* inside the table scope only, the track is `list_background` (5.5 "Panel
+  scrollbar", 5.6 "Panel table area"). The surface then reaches the real corner, the mask rounds
+  both bottom corners the same way, and the ledge goes away. Stripes and the cursor-row fill now
+  end at the track's left edge, next to a 6 px `list_background` strip where the thumb runs,
+  instead of next to a canvas-coloured strip. The thumb end at the very bottom is still trimmed
+  by the corner, but now as part of the rounded surface. This is accepted (5.6). Checked against
+  the stated requirements:
+  - F19.6: nothing new is rounded. The rows and the header stay square, and the track keeps the
+    control radius that F19.5 gives it;
+  - F19.7: this is a colour change. No rect moves;
+  - T48's 3:1 rule, `muted_text` thumb on the track:
+
+    | Track | Light | Dark | Warm Paper |
+    |---|---|---|---|
+    | `background` (T48, before) | 4.8 | 6.2 | 3.7 |
+    | `list_background` (Q68, now) | 5.2 | 5.3 | 4.2 |
+
+    `Dark` drops and the two light themes rise. All pass.
+  *Alternatives considered:*
+  - Keep the `background` track and accept the square bottom-right corner and the ledge. F19.5
+    asks for rounded table-area corners, and with this option the corner would look rounded
+    only when the list does not scroll.
+  - Round the track's own bottom end to the container radius. The track is 6 px wide, and epaint
+    limits a corner radius to half the rect's smaller side, so an 8 px curve cannot be drawn on
+    it. The ledge at the top right would also remain.
+  - Inset the scroll bar from the corner. That is a spacing change (F19.7).
+  The same change also clips everything the table paints to the table area (5.6 "Clip the table
+  to its area"), so a row fill no longer shows past the rounded bottom-left corner. That is a bug
+  fix, not a decision, so it needs no question of its own.
