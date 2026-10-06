@@ -4,10 +4,12 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 
 ## 1. Summary
 
-We are building a small Windows desktop app in Rust. It is a dual-panel ("orthodox") file
-manager modelled on the observed behavior of Total Commander, limited to twenty-two things
-(items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third pass, see
-F10-F18, item 19 in the fourth pass, see F19, and items 20-22 in the fifth pass, see F20-F22):
+We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
+also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
+("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
+twenty-three things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
+F20-F22, and item 23 in the sixth pass, see F23):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -52,10 +54,21 @@ F10-F18, item 19 in the fourth pass, see F19, and items 20-22 in the fifth pass,
 22. F3 (view) and F4 (edit) open the file under the cursor in another program. By default that is
     the program Windows associates with the file type. The viewer and the editor are settings.
 
-It works on local drives only.
+23. Samba (SMB) network shares open when their UNC path, such as `\\server\share\folder`, is
+    typed in a panel's path header (which becomes editable on a click) or with `cd`, on Windows,
+    macOS and Linux. A share then works like a local folder: listing, copy, move, delete, view and
+    edit. If the share refuses access, the app asks for a user name and password, keeps them in
+    memory for the rest of the session and never saves them.
+    *(Q81: in this pass shares work on Windows only. On macOS and Linux a UNC path gives an
+    error, see F23.12. macOS and Linux support is a later pass, T73-T75.)*
+
+It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
+  *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
+  other network file systems and drive-letter mapping are still out, see "Non-goals added with
+  F23".)*
 - Menu bar (**changed by F6:** except the single `Settings` entry that F6 adds; there are
   no other menus and no Alt-letter menu mnemonics, see Q20), button bar, drive button bar
   (**changed by F18:** available as a setting), free-space display, command line (**changed by
@@ -136,6 +149,27 @@ It works on local drives only.
   in the program settings, and a Browse button for them (Q76).
 - Volume labels, free space or icons in the drive menu (Q52 still stands), and the drive menu
   from the Settings or Queue window.
+
+**Non-goals added with F23:**
+- Browsing the network: no list of servers, no list of a server's shares (`\\server` alone is an
+  error, F23.1), no network-neighbourhood view (SPEC item 23).
+- Saving credentials anywhere: not in the settings file, not in any other file, not in the
+  Windows Credential Manager, the macOS keychain or a Linux keyring. No "remember password"
+  option (F23.5, Q87).
+- Mapping or unmapping drive letters, shares in the drive combo, drive buttons or drive menu, and
+  a "disconnect" command (Q91).
+- `smb://` URLs, NFS, WebDAV, AFP and other network file systems. FTP, SFTP and FTPS stay
+  "Later".
+- Showing the local mount folder of a share on macOS and Linux in the path header or the
+  command-line prompt. A share is always shown by its UNC path there (F23.6, Q88).
+- A key that cancels a connection that is still pending. A new navigation or the timeout ends it
+  (F23.9, Q90).
+- On macOS and Linux: running command-line commands in a terminal (F21), and any platform work
+  beyond F23.12 (Q81).
+- In this pass (Q81, decided by the user: Windows first): any share support on macOS and Linux.
+  The F23.12 platform layer and the macOS and Linux backends are a later pass (T73-T75). Until
+  then a UNC path there gives the F23.12 error. The other bullets in this list that name macOS
+  or Linux describe that later pass.
 
 ## 2. Reference analysis
 
@@ -523,6 +557,77 @@ Not observed: the wording for several items or for directories, a permanent-dele
   - what happens with files whose association would run them, such as `.exe` (Q79).
 - No artifact for the settings either. Where they go and their shape are our own design (Q76).
 
+### 2.22 Samba shares by UNC path (F23). Source: SPEC item 23 and the user's answers only
+
+- SPEC item 23: "Samba (SMB) network shares can be opened by typing a UNC path such as
+  `\\server\share\folder` in a panel's path (or with `cd` in the command line), on Windows, macOS
+  and Linux. Once open, a share is handled like a local folder (listing, copy, move, delete, view
+  and edit). If the share refuses access, the app asks for a username and password for that
+  server; the credentials are used for the session only and are not saved. Browsing the network
+  to find servers is not part of this item." SPEC "Out of scope" now reads "Local drives and Samba
+  (SMB) shares only (item 23)".
+- Settled by the user: shares are reached by typing a UNC path; on refusal the app asks for a user
+  name and password; Windows, macOS and Linux are all supported.
+- **Later decided by the user (Q81): Windows first.** This pass (T66-T72) supports shares on
+  Windows only. macOS and Linux are a later pass (T73-T75). The macOS and Linux analysis below
+  is kept for that pass and is marked as such.
+- **No artifact.** `reference/` is unchanged (the five F1-F5 screenshots) and there is still no
+  `notes.md`. Nothing shows how the reference app handles network paths, asks for credentials or
+  lets the user edit a panel's path. Everything below is our own design, marked with the open
+  question that records it (Q80-Q95).
+- **Found in the code (commit c83a87f), on Windows:**
+  - `cmdline::resolve_cd_target` rejects any text that starts with `\\` with
+    `Network paths are not supported.` (F12.6). That is the only thing that stops `cd` today.
+  - The path header is a plain label (`panel_view::path_header`). It cannot be typed into, so
+    "typing a UNC path in a panel's path" needs an editable header (F23.2, Q85).
+  - Rust's `std` handles UNC paths on Windows: `fs::read_dir`, `fs::metadata` and `File` work on
+    `\\srv\share\x`. `Path::parent()` of `\\srv\share\` is `None`, so `fs::is_root` (F1.3),
+    `PanelState::go_up` and `go_root` already treat a share root as a root.
+    `resolve_cd_target`'s relative branch anchors at `\\srv\share\` (`ancestors().last()`), and
+    `panel_view::drive_root` already has a unit test saying a UNC path's root is its share root.
+    `app::drive_letter` returns `None` for it.
+  - **Every directory read runs on the UI thread:** `PanelState::open`, `enter`, `go_up`,
+    `go_root`, `change_dir` and `refresh`, the `metadata` check in `run_command_line`, and the
+    F1.16 refresh of both panels after each job. An unreachable server makes such a call wait for
+    the OS's network timeout, which is tens of seconds on Windows, and the window freezes for
+    that long. F23.9 moves network reads to a background thread.
+  - Copy, move and delete already run on the `JobQueue` worker and use plain `std::fs`.
+    `ops::mv`'s `MoveFileExW` wrapper already builds the `\\?\UNC\` long-path form. A rename
+    between a local drive and a share, or between two shares, fails with
+    `ERROR_NOT_SAME_DEVICE` (17), which the move falls back from to copy and remove (F4.4). A
+    rename inside one share is done by the server (F4.3).
+  - Two places assume local disks:
+    - `ops::copy::same_file` compares the volume serial number and the file index from
+      `GetFileInformationByHandle`. Some SMB servers report file index 0 for every file. Two
+      different files on one share would then look like the same file, and a copy between them
+      would be refused. 5.9 treats a zero index as unknown (Q94);
+    - `ops::mv::is_cross_device_error` only knows Windows' code 17. On macOS and Linux a rename
+      from a local folder into a mounted share fails with `EXDEV` (18), which must also fall back
+      to copy and remove (Q94).
+  - Delete goes through the `trash` crate to the Recycle Bin (F5.3). A network folder has no
+    Recycle Bin on Windows, and what the crate does on a share, or on an smbfs or GVfs mount, is
+    neither documented here nor the same on every OS. F23.7 deletes permanently instead (Q89).
+  - `cmd.exe` cannot use a UNC folder as its current directory: it says so and falls back to the
+    Windows folder. F22's launches pass the file's full path, so opening a file still works. F21's
+    terminal starts in the wrong folder (Q93).
+- **The app is Windows-only by design** (section 1; section 3 says "the app is Windows-only"):
+  - the settings folder comes from `APPDATA`;
+  - drives are found by probing `A:\` to `Z:\`;
+  - F12.6 turns every `/` into `\`, so a native macOS or Linux path cannot be resolved;
+  - F21 and F22 start programs through `cmd.exe`, and elsewhere `launch_system` returns
+    `Launching programs is only supported on Windows.`;
+  - `transfer_prefill` appends `\`.
+  The crate compiles elsewhere (there are `cfg(not(windows))` stubs), but `cd` and F3/F4 do not
+  work there. SPEC item 23 asks for macOS and Linux, so F23.12 adds the smallest platform layer
+  that item 23's flows need (Q81).
+  **For the later pass (Q81):** F23.12 and T73 are not built in this pass. For now the app stays
+  Windows-only by design, and the `cfg(not(windows))` stubs stay as they are. In this pass a UNC
+  path on macOS or Linux only gives the F23.12 error.
+- **macOS and Linux have no UNC paths (for the later pass, Q81; T74, T75).** A share must be mounted by the OS or reached through an
+  SMB client library. The options and the recommendation (mount through tools the OS already
+  has: `mount_smbfs` on macOS, GVfs's `gio` on Linux) are in section 3 and Q82.
+- Not copied from the reference: nothing. The credentials dialog's wording and layout are our own.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -630,6 +735,46 @@ its source):
     `start` path anyway.
   - The `CommandExt` calls are behind `#[cfg(windows)]`.
 
+**F23 adds no crates.** How a UNC path becomes a folder the existing code can use, per OS
+(details in 5.9 "Backends", the comparison in Q82 and Q83):
+This pass builds only the Windows backend (T72; the FFI decision is Q83). The macOS and Linux
+approaches below are for the later pass (Q81, T73-T75). They are kept so that pass can start from
+them, and nothing in this pass depends on them.
+- **Windows (this pass, T72; Q83):** the UNC path is used directly. `std::fs` already lists, reads, writes, renames and
+  removes on `\\server\share\...`. When the user gives credentials, the app connects with
+  `WNetAddConnection2W` (`CONNECT_TEMPORARY`, no local drive letter) and disconnects at exit with
+  `WNetCancelConnection2W`. Both come from `mpr.dll` through a small local `extern "system"` block
+  with `#[link(name = "mpr")]`, behind `#[cfg(windows)]`. That is the same pattern as the existing
+  `kernel32` calls in `ops/copy.rs` and `ops/mv.rs`: two small `unsafe` calls, no `windows-sys`.
+  `net use` is not used, because the password would be on a command line that other processes of
+  the same user can read.
+- **macOS (for the later pass, Q81; T74):** `/sbin/mount_smbfs` mounts the share into a folder the app owns, under `$TMPDIR`.
+  Mounting into a folder the user owns needs no administrator rights. `/sbin/mount` (no
+  arguments) lists existing mounts, so a share Finder already mounted is reused, and
+  `/sbin/umount` unmounts at exit. All three come with macOS and run through
+  `std::process::Command`.
+- **Linux (for the later pass, Q81; T75):** GVfs, through its `gio` command: `gio mount smb://server/share/` mounts as the user,
+  and `gio info` reports the folder where GVfs's FUSE daemon exposes the share
+  (`/run/user/<uid>/gvfs/smb-share:...`). GVfs comes with GNOME-based desktops and most other
+  desktop distributions. SMB needs its `gvfs-backends` package, and the folder needs `gvfsd-fuse`.
+  `mount -t cifs` is not used, because it needs root or an `/etc/fstab` entry.
+- **In-process SMB clients were considered and are not used (Q82; for the later macOS and Linux pass, Q81):**
+  - `pavao` binds to Samba's `libsmbclient`. That is a GPL-3.0 C library which the user must
+    install separately (Homebrew on macOS);
+  - `smb` (smb-rs) is pure Rust and MIT-licensed, but asynchronous on `tokio` and still at a young
+    0.x API.
+  Either one would need a file-system layer of its own for listing, copy, move, delete and mkdir,
+  plus temporary local copies so that F22's external viewer and editor can open a file. Their
+  current versions and minimum Rust versions could not be checked in this design pass (there was
+  no network access), so nothing in the design relies on them.
+- Percent-encoding for `smb://` URLs is a small local function, so no `url` or
+  `percent-encoding` crate is needed.
+- Background reads use `std::thread` and `std::sync::mpsc`, as the job queue does.
+- For the later pass (Q81, T73): on macOS and Linux the platform layer (F23.12) also needs no crate. The settings folder comes
+  from `HOME` and `XDG_CONFIG_HOME` through `std::env::var_os`. Files open with `open` (macOS) or
+  `xdg-open` (Linux) through `std::process::Command`. The executable bit comes from
+  `std::os::unix::fs::PermissionsExt`.
+
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
 
@@ -650,7 +795,8 @@ Acceptance criteria:
   and system items are shown. Example: a non-root directory containing the files `b.txt`, `a.md`,
   `.gitignore` and `C.log`, and the directories `zeta`, `.hidden` (hidden attribute) and `Alpha`,
   is listed as `[..]`, `[.hidden]`, `[Alpha]`, `[zeta]`, `.gitignore`, `a.md`, `b.txt`, `C.log`.
-- F1.3 A drive root such as `C:\` has no `[..]` row.
+- F1.3 A drive root such as `C:\` has no `[..]` row. *(F23.4: neither has the root of a network
+  share, such as `\\srv\share\`.)*
 - F1.4 Name/Ext split (files only, at the last dot, with a leading dot not counting as a
   separator): `CLAUDE.md` -> (`CLAUDE`, `md`); `archive.tar.gz` -> (`archive.tar`, `gz`);
   `.gitignore` -> (`.gitignore`, ``); `README` -> (`README`, ``); `x.` -> (`x.`, ``). Directories
@@ -800,7 +946,8 @@ Acceptance criteria:
   see Q10.)
 - F5.3 Yes queues a delete job in the operations strip (`Deleting`, progress = items done / total)
   and the UI stays responsive. Each target (a file, or a directory with all its contents) goes to
-  the Windows Recycle Bin. Nothing is permanently deleted.
+  the Windows Recycle Bin. Nothing is permanently deleted. *(Changed by F23.7: in a network
+  share, items are deleted permanently, after a confirmation that says so.)*
 - F5.4 Per-item failures (for example, a file locked by another process) are reported like F3.10.
   The other items still go to the bin.
 - F5.5 After the job both panels refresh. The deleted items are gone and the cursor follows F1.16.
@@ -1321,7 +1468,9 @@ Acceptance criteria:
   - `x\y`, `.`, `..`, `..\..`: relative to the active panel's path;
   - `.` and `..` components are resolved without touching the disk, and `..` at a root stays at
     the root;
-  - `\\server\share\…` (UNC): error `Network paths are not supported.`
+  - `\\server\share\…` (UNC): error `Network paths are not supported.` *(Changed by F23: a UNC
+    path now opens that share, F23.1. This error no longer exists. On macOS and Linux, `/` is not
+    turned into `\`, see F23.12, which is the later pass, Q81.)*
   A trailing `\` is dropped except on a drive root. The resolved path keeps the letter case the
   user typed.
 - F12.7 Success: the active panel shows the resolved directory. If that is the parent of the
@@ -1343,7 +1492,8 @@ Acceptance criteria:
   - `cd ..\..\..\..` -> `D:\`;
   - `cd nosuch` -> `The directory "D:\Code\proj\nosuch" does not exist.`;
   - `cd a.txt` -> `"D:\Code\proj\a.txt" is not a directory.`;
-  - `cd \\srv\share` -> `Network paths are not supported.`;
+  - `cd \\srv\share` -> `Network paths are not supported.`; *(Changed by F23: it opens the share,
+    see F23.13.)*
   - `dir` -> `Unknown command "dir". Only "cd <path>" is supported.`; `cdx` -> the same message
     with `"cdx"`.
   *(Changed by F21: `dir` and `cdx` now run in the terminal, F21.9. Every `cd` example above is
@@ -1880,6 +2030,249 @@ Acceptance criteria:
   - `a.txt` deleted outside the app, then F3: `The file "D:\x\a.txt" does not exist.`;
   - with the command line focused, F3: nothing is opened.
 
+### F23 - Samba (SMB) shares by UNC path
+A network share opens when its UNC path is typed into a panel's path header or given to `cd`.
+After that it works like a local folder. Source: 2.22. The mechanism is in 5.9 (Q80-Q95). In the
+examples, `srv` is a server and `share` one of its shares.
+
+**Scope of this pass (Q81, decided by the user: Windows first).** Shares work on Windows only
+(T66-T72). On macOS and Linux a UNC path gives the error in F23.12. Every macOS or Linux
+behaviour below is marked "later pass" and is built in the later pass (T73-T75).
+
+Acceptance criteria:
+- F23.1 **UNC text.** A typed path is a UNC path when, after trimming and removing one pair of
+  surrounding double quotes, it starts with two backslashes. On Windows `/` counts as `\`
+  (F12.6), so `//srv/share` is the same. On macOS and Linux only `\\` starts a UNC path, and after
+  `\\server\share` both `\` and `/` separate folders.
+  (This parsing rule belongs to the pure parser, so it is built and unit-tested on every OS in
+  this pass, T66. Opening a share off Windows is the later pass, F23.12.)
+  - Form: `\\<server>\<share>[\<folder>...]`. The server is a host name, a full domain name or an
+    IPv4 address. Repeated separators count as one.
+  - `.` and `..` folders are folded without touching the network. `..` at the share root stays
+    at the share root.
+  - The share root is written `\\srv\share\`, with a trailing `\`. A trailing `\` is dropped
+    everywhere else. The letter case is kept as typed (F12.6).
+  - These are rejected with an Error dialog, and nothing is contacted:
+    - `\\srv` or `\\srv\`, with no share:
+      `Type a share name after the server, for example \\srv\share. Browsing a server's shares is not supported.`
+    - `\\` alone, an empty server (`\\\x`), `\\?\...`, `\\.\...`, or a share named `.` or `..`:
+      `"<text>" is not a supported network path.`
+  - Where UNC text is accepted: `cd` (every F12.5 form, for example `cd /d \\srv\share` and
+    `cd "\\srv\my share\x"`), the editable path header (F23.2), and the Copy/Move target field
+    for a share that is already open (F23.6).
+- F23.2 **Editable path header.** A single click on a panel's path text (not on the drive combo
+  or the drive buttons) makes that panel active. The text is replaced by a one-line field in the
+  same place and at the same size (F19.7).
+  - The field is prefilled with the path as shown (F23.6). All of it is selected, and it has
+    keyboard focus. A 1 px `accent` outline shows that it is a field.
+  - Enter: the trimmed text is handled exactly like the argument of `cd` in that panel (F12.6,
+    F12.7, F23.1), and the field closes. Empty text only closes the field. On failure the
+    F12.8/F23.8 Error dialog opens, the panel does not change, and the field is closed.
+  - Esc, Tab or a click anywhere else closes the field and changes nothing. Tab also switches
+    panels (F1.9).
+  - While the field has focus, keys go to the field, as F12.3 says for the command line: no panel
+    command, no quick search, no command-line typing, and Alt+F1/Alt+F2, F3 and F4 do nothing.
+  - It cannot open while a modal dialog is open, and a dialog that opens closes it. Only one
+    path field is open at a time. Opening it closes an open quick search and the drive menu, and
+    ends a Shift sweep.
+  - It also works for local paths: `D:\x`, `..`, `sub`.
+- F23.3 **Opening a share.** When a typed UNC path names a share that is not open yet, the panel
+  stays on its current folder while the app connects and reads in the background (F23.9).
+  - Meanwhile, the panel's status line (F1.14) shows `Connecting to \\srv\share...` in
+    `muted_text`. When the share is already open and only a folder in it is read, it shows
+    `Reading \\srv\share\docs...`.
+  - The `cd` text is cleared and the field gives focus back to the panels as soon as the request
+    starts. An open quick search closes and a Shift sweep ends then too (F12.7). A later failure
+    shows its error, but does not put the text back (Q90).
+  - Success: the panel shows the folder. The cursor lands as in F12.7: on the folder just left
+    when the target is the parent, otherwise on row 0. The marks are cleared.
+- F23.4 **Working in a share.** Inside an open share everything works as in a local folder:
+  - listing, sorting, the status line, marking, Shift marking and quick search (F1, F7, F8);
+  - Enter, double-click, Backspace, Ctrl+PageUp and Ctrl+PageDown (F1.10, F11);
+  - F7 creates a folder (F2);
+  - F5 and F6 copy and move between a share and a local folder, or between two shares, with
+    progress, conflicts, cancel and the per-file error list (F3, F4, F15, F16). A move inside one
+    share is a rename on the server (F4.3). Any other move is copy and remove (F4.4);
+  - F8 and Delete delete (F23.7);
+  - F3 and F4 open the file with its local path (F22). On Windows that is the UNC path; on macOS
+    and Linux (later pass, Q81) it is the file's path in the mount folder;
+  - the panels re-read after every operation (F1.16, F2.7).
+  The share root is a root: it has no `[..]` row (F1.3), Backspace and Ctrl+PageUp do nothing
+  there (F11.2), `cd ..` stays there, and Ctrl+\ goes to the share root (F11.6), doing nothing
+  when already there.
+- F23.5 **Credentials.** When a share refuses access while it is being opened (F23.3), a modal
+  dialog titled `Connect to server` opens in the main window.
+  - Text: `The share "\\srv\share" refused access. Enter a user name and password for the server "srv".`
+  - `User name:`, a text field. It is prefilled with the user name last used for that server in
+    this session, and is otherwise empty. `user`, `DOMAIN\user` and `user@domain` are accepted.
+  - `Password:`, a text field that shows each character as a bullet. It is never prefilled.
+  - `OK` (the default) and `Cancel`. OK is disabled while the user name is blank. Enter = OK
+    (doing nothing while OK is disabled), and Esc = Cancel. Tab moves between the two fields and
+    the buttons. Focus starts in `User name:` when it is empty, and otherwise in `Password:`.
+  - OK closes the dialog and connects again with these credentials (F23.3's status line again).
+    - Accepted: the folder opens. The credentials stay in memory for that server for the rest
+      of the session. Other shares on the same server use them without asking.
+    - Refused again: the dialog opens again with the user name kept, an empty password, and the
+      line `The user name or password was not accepted: <reason>` (`error_text`; without
+      `: <reason>` when the OS gives none).
+  - Cancel closes the dialog. The panel stays where it was, and no error is shown.
+  - The credentials are never saved: not in the settings file, not in any other file, not in
+    the OS credential store, keychain or keyring. They are forgotten when the app exits (F23.10).
+  - The dialog is only for a share being opened. A folder inside an already open share that
+    refuses access gives the F1.11/F12.8 error `Cannot open "<path>": <reason>`, with no dialog
+    (Q86).
+- F23.6 **How a network folder is shown.**
+  - On every OS, the path header (F1.9), the command-line prompt (F12.1), the path field's
+    prefill (F23.2), the Copy/Move target prefill (F3.1, F4.1), the F23.3 status text and the
+    F23.8 messages show a folder in a share as its UNC path: `\\srv\share\` for the root, and
+    `\\srv\share\docs\2026` inside. On macOS and Linux the share is a mounted folder (5.9), but
+    that folder's local path is not shown in these places (later pass, Q81). The front elision of T44 applies.
+  - The Copy/Move target field accepts the UNC path of a share that is open. The UNC path of a
+    share that is not open gives `The share "\\srv\share" is not open. Open it in a panel first.`
+    in the dialog, and the dialog stays open (F3.4 pattern).
+  - The Queue window (F16) and the per-file job errors (F3.10) show the paths the job works on. On
+    macOS and Linux (later pass, Q81) those are mount-folder paths (Q88).
+  - The drive combo shows `\\` while the panel is in a share. No drive is highlighted, in the
+    combo list or among the drive buttons.
+- F23.7 **Delete in a share.** F8 and Delete in a network folder open the F5.1 dialog with these
+  texts:
+  - one file: `Do you really want to permanently delete the selected file <name.ext>? Files in a network folder cannot be moved to the recycle bin.`
+  - one directory: `Do you really want to permanently delete the selected directory <name>? Files in a network folder cannot be moved to the recycle bin.`
+  - several: `Do you really want to permanently delete the <N> selected items? Files in a network folder cannot be moved to the recycle bin.`
+  The buttons and keys are those of F5.1 and F5.2 (Yes is the default). Yes queues a `Deleting`
+  job (F5.3, F5.4). Each item is removed permanently: a file, or a directory with all its
+  contents. A read-only file is made writable first, as Explorer does. Nothing goes to any
+  recycle bin or trash. Local folders keep F5 unchanged (Q89).
+- F23.8 **Errors.** These open an Error dialog in the main window, and the panel stays where it
+  was. If another dialog is open, the error waits until it closes (F10.6, F23.9). `<reason>` is
+  the OS's text.
+  - The server cannot be found or reached: `Cannot reach the server "srv": <reason>`
+  - The server has no such share: `The share "\\srv\share" does not exist.`
+  - The folder does not exist in the share: `The directory "\\srv\share\docs" does not exist.`
+    (F12.8)
+  - The path is a file: `"\\srv\share\a.txt" is not a directory.` (F12.8)
+  - Any other failure to read the folder: `Cannot open "\\srv\share\docs": <reason>` (F1.11,
+    F12.8)
+  - No result within 20 seconds (F23.9): `The server "srv" did not respond within 20 seconds.`
+  - Windows already has a connection to the server under another user name (OS error 1219):
+    `Windows is already connected to the server "srv" with a different user name. Close that connection first, or use the same user name.`
+  - Linux without GVfs (later pass, Q81; T75):
+    `Opening network shares needs GVfs: "gio" could not be started (<reason>). Install the gvfs and gvfs-backends packages.`
+  - Linux when GVfs mounts the share but gives it no local folder (later pass, Q81; T75):
+    `GVfs opened "\\srv\share" but gave it no local folder. Make sure gvfsd-fuse is running (package gvfs-fuse).`
+  - macOS when `mount_smbfs` cannot be started (later pass, Q81; T74):
+    `Cannot start "mount_smbfs": <reason>`
+  - In this pass, any UNC path on macOS or Linux: the F23.12 error (Q81).
+- F23.9 **The UI never waits for the network.** Opening a share, reading a folder in a share, and
+  re-reading one after an operation (F1.16, F2.7) all run on a background thread.
+  - While a read is pending, the panel keeps its old listing and stays usable: the cursor moves,
+    marks work, Tab works, the other panel works, and dialogs and the Settings and Queue windows
+    open.
+  - A new navigation in the same panel replaces the pending one: another `cd` or path-field
+    entry, Enter on a row, Backspace, a drive choice. The earlier result is ignored when it
+    arrives.
+  - With no result after 20 seconds, the F23.8 timeout error is shown, and a later result is
+    ignored.
+  - A result that arrives while a modal dialog is open is applied when no dialog is open any
+    more. Several results are applied in the order they arrived.
+  - A re-read after an operation does not start while a navigation is pending in that panel. If
+    it fails, nothing is shown, as for a local folder (F1.16).
+  - Known limit (Q90): a few single checks still run on the UI thread when a dialog is
+    confirmed: F3.3/F3.4's target checks, F2's directory creation, and F22.6's "does the file
+    exist" check. They are quick while the server answers, but can stall if it has just gone
+    away.
+- F23.10 **Session only.** When the app closes (F17's Yes, or F17.4), it closes what it opened:
+  - on Windows, the connections it made with credentials;
+  - on macOS and Linux (later pass, Q81), the shares it mounted.
+  This is best effort, with at most 2 seconds of waiting in total. Shares mounted by someone else
+  (Finder, the desktop's file manager, `net use`) are left alone. Closing never fails and never
+  asks anything because of this. The session's credentials are dropped from memory.
+- F23.11 **Unchanged for shares.**
+  - The drive combo, the drive buttons and the Alt+F1/Alt+F2 drive menu list local drives only.
+    Shares never appear there. In a share the menu highlights its first entry (F20.2), and
+    choosing a drive leaves the share like any other navigation (Q91).
+  - Drive letters mapped to shares (for example `Z:`, mapped with `net use`) stay ordinary drives
+    (Q7).
+  - F21: a command typed while the active panel is in a share runs as F21.2 says. On Windows,
+    `cmd.exe` cannot use a UNC folder as its working directory, so the terminal starts in the
+    Windows folder (Q93).
+- F23.12 **macOS and Linux (the platform layer F23 needs, Q81).**
+  - **In this pass (Windows first, decided by the user, Q81), shares are Windows-only.** Nothing
+    else in F23.12 is built in this pass. macOS and Linux are not a supported or tested target,
+    and the existing `cfg(not(windows))` stubs stay as they are. `main.rs` keeps `NoNetBackend`
+    there (T72). So on macOS or Linux, a UNC path typed in `cd` or in the path field (F23.2)
+    shows the F23.3 `Connecting to ...` status, then an Error dialog, and the panel stays where
+    it was. The error is F23.8's `Cannot open "<UNC path>": <reason>` line with `NoNetBackend`'s
+    reason (5.9). For example, `cd \\srv\share` gives:
+    `Cannot open "\\srv\share\": Network shares are disabled in this build (no network backend configured).`
+    No server is contacted. This is covered by T66's `NoNetBackend` test and T72's
+    `AppState::new` test (the default backend refuses).
+  - **In the later pass (Q81, T73-T75), not in this pass:** the app builds and runs there,
+  and every flow F23.4 lists works with native paths:
+  - paths use `/`. The local path header and prompt show native paths. The Copy/Move prefill ends
+    with `/` for a local folder (F3.1), and with `\` for a share (F23.6);
+  - `cd` (F12.5) and the path field resolve native paths:
+    - `/x/y` is absolute; `x`, `.` and `..` are relative; `..` at `/` stays at `/`;
+    - there are no drive letters, and `/` is not turned into `\`;
+    - `\` is an ordinary character, except for a leading `\\` (F23.1);
+    - `~` and environment variables are still not expanded (Q47);
+  - the drive combo, the drive buttons and the drive menu list one entry, `/`. Letter keys in the
+    menu choose nothing;
+  - the settings folder (F6) defaults to `~/Library/Application Support/Commander` on macOS, and
+    to `$XDG_CONFIG_HOME/commander` (or `~/.config/commander` when that variable is not set) on
+    Linux. The settings folder setting (F6.12) accepts any absolute path, and anything else gives
+    `Settings folder must be an absolute path, such as /home/me/settings`;
+  - F3 and F4 with the default setting (F22.2) open the file with `open <file>` on macOS and
+    `xdg-open <file>` on Linux. A custom viewer or editor (F22.4) is started directly with the
+    file as its only argument, in the panel's folder. F22.3's program check also covers `.app`,
+    `.command`, `.sh`, `.desktop`, `.appimage` and `.run` files, and files with no extension that
+    have an execute permission bit. When `open` or `xdg-open` cannot be started, the message is
+    `Cannot start "<program>": <reason>` (F21.6 pattern);
+  - F21: any non-`cd` command gives the Error dialog
+    `Running commands in a terminal is only supported on Windows.` and the text stays (Q81);
+  - delete in a local folder uses the system trash through the `trash` crate. F5.1's wording is
+    unchanged (Q81);
+  - a move whose rename fails with `EXDEV` falls back to copy and remove (F4.4).
+    (The `EXDEV` rule itself is already added in this pass by T69, 5.9 "Copy engine". It has no
+    effect on Windows.)
+- F23.13 **Examples.** The tests use a fake network backend (5.9 "Test seam"). It maps
+  `\\srv\share` to a tempdir that holds `[docs]` (with `[2026]` inside) and `a.txt` (5 bytes).
+  The left panel is at a local tempdir `L` with `b.txt`, and the left panel is active.
+  - `cd \\srv\share`: the status line shows `Connecting to \\srv\share...` and the field is
+    empty. After the result: the header shows `\\srv\share\`, the rows are `[docs]` and `a.txt`
+    with no `[..]`, and the cursor is on row 0.
+  - Then `cd docs`: `\\srv\share\docs` with `[..]` and `[2026]`. Backspace: `\\srv\share\` with
+    the cursor on `[docs]`. Backspace again: nothing changes. `cd ..`: nothing changes.
+  - From `\\srv\share\docs\2026`, Ctrl+\ shows `\\srv\share\`.
+  - Clicking the header path opens the field with `\\srv\share\` selected. Typing `docs`, Enter:
+    `\\srv\share\docs`.
+  - `cd \\srv`: the F23.1 share-missing error. `cd \\?\C:\x`: the not-supported error. The fake
+    is never called.
+  - The fake reports no share for `\\srv\nosuch`: `cd \\srv\nosuch` gives
+    `The share "\\srv\nosuch" does not exist.`
+  - `cd \\srv\share\nosuch`: `The directory "\\srv\share\nosuch" does not exist.`
+  - The fake requires `bob`/`pw` for `\\srv\private` and `\\srv\other`:
+    - `cd \\srv\private` opens `Connect to server` with an empty user name;
+    - OK with `bob`/`bad`: the dialog again, with `bob`, an empty password and the error line;
+    - OK with `bob`/`pw`: the share opens;
+    - then `cd \\srv\other` opens without a dialog (the fake receives `bob`/`pw`);
+    - the settings file is unchanged, and no file in the settings folder contains `pw`;
+    - `format!("{:?}", credentials)` does not contain `pw`.
+  - Cancel in that dialog: the panel is still at `L`, and no dialog is open.
+  - The fake blocks the connection: while `Connecting...` is shown, Tab, Down and F7 work. After
+    the timeout (shortened in tests) the timeout error is shown, and the panel is at `L`. The
+    late result changes nothing.
+  - `cd \\srv\share`, then `cd <L2>` (a local folder) before the result: the panel is at `L2`, and
+    the share's late result is ignored.
+  - F5 on `b.txt` in `L` with the other panel at `\\srv\share\`: the prefill is
+    `\\srv\share\b.txt`. After the job, the share tempdir holds `b.txt` with the same bytes and
+    modification time, and the share panel lists it.
+  - F8 on `a.txt` in the share: the permanent-delete wording. Yes: `a.txt` is gone, and the
+    trasher was never called.
+  - F3 on `a.txt` in the share: the recording launcher gets the file's real path.
+  - Approving the close: the fake's `disconnect` is called once for each share the fake reported
+    as owned, and never for the others.
+
 ## 5. Architecture
 
 ```
@@ -2023,7 +2416,8 @@ impl AppState {
   directory and `create_directory` run synchronously on the UI thread. Copy, move and delete (and
   their scan/plan step) run on the single `JobQueue` worker thread. The worker calls the `repaint`
   callback (`egui::Context::request_repaint`) after it sends events, and throttles progress events
-  to at most about 20 per second.
+  to at most about 20 per second. *(Changed by F23: a folder in a network share is never read on
+  the UI thread. It is read on a background thread, see 5.9 "Navigation".)*
 - **Chunked copy:** 1 MiB buffer. Check `is_cancelled()` between chunks. On cancel or error, remove
   the partial destination file. After a successful copy, set the modified time
   (`File::set_modified`) and copy the read-only permission.
@@ -3265,6 +3659,436 @@ pub fn map_drive_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Comma
   - the F19 radii apply by themselves: `Frame::popup` uses `menu_corner_radius`, and labels and
     fields use the widget radius.
 
+### 5.9 Additions and rules for F23
+
+**Scope (Q81, decided by the user: Windows first).** This pass builds the Windows parts only
+(T66-T72). The parts marked "later pass" below are for the later macOS and Linux pass (T73-T75).
+They are kept here so that pass can start from them: `net/macos.rs`, `net/linux.rs`, the
+`list_drives`, `cmdline`, `settings` and `launch` changes off Windows, the macOS and Linux parts
+of "Backends", and "Platform layer". In this pass `main.rs` installs `SystemNetBackend` on
+Windows and `NoNetBackend` elsewhere (T72), so a UNC path off Windows gives the F23.12 error.
+
+New and changed files (everything above stays in place):
+
+```
+src/
+  net/
+    mod.rs               # (F23) egui-free: ShareName, UncPath, looks_like_unc(), parse_unc(),
+                         #   Credentials, split_user(), NetError, net_error_message(), Mount,
+                         #   Mounts, NetBackend, NoNetBackend, NET_TIMEOUT
+    worker.rs            # NetJob, NetResult, NetFailure, spawn(): connect + list on a thread
+    windows.rs           # classify_windows_error() (pure, built on every OS);
+                         #   #[cfg(windows)] SystemNetBackend (UNC, WNetAddConnection2W)
+    macos.rs             # (later pass, T74, Q81) pure helpers (built on every OS) + #[cfg(target_os = "macos")] backend
+    linux.rs             # (later pass, T75, Q81) pure helpers (built on every OS) + #[cfg(target_os = "linux")] backend
+  fs/listing.rs          # + read_dir_with_parent(); list_drives() is ["/"] off Windows (F23.12; later pass, T73)
+  panel.rs               # + Landing, floor, plan_enter/plan_up/plan_root, apply_listing
+  cmdline.rs             # resolve_cd_target: the UNC error goes (UNC is handled before it);
+                         #   native rules off Windows (F23.12; later pass, T73)
+  ops/copy.rs            # same_file: a zero file index means "unknown"
+  ops/mv.rs              # is_cross_device_error: + EXDEV (18) on Unix
+  ops/delete.rs          # + PermanentDelete, a Trasher that removes for good (F23.7)
+  ops/mod.rs             # resolve_destination is called with UNC text already mapped (app.rs)
+  settings.rs            # default_app_dir() and parse_folder_text() per OS (F23.12; later pass, T73)
+  launch.rs              # non-Windows launch_system(); is_program_file() Unix additions (later pass, T73)
+  app.rs                 # + navigate(), open_typed_path(), poll_net(), net state,
+                         #   Dialog::Credentials, ConfirmDelete.permanent, PathEdit,
+                         #   session credentials, disconnect_all()
+  main.rs                # + state.net_backend = Arc::new(SystemNetBackend) on Windows; NoNetBackend elsewhere until T74/T75 (T72)
+  ui/
+    mod.rs               # + poll_net every frame, repaint-after for the timeout, the path-field
+                         #   keyboard step, disconnect_all when the exit is approved
+    panel_view.rs        # + editable path header, display path, pending status, `\\` combo label
+    dialogs.rs           # + the Credentials dialog
+    command_line.rs      # prompt from the display path
+tests/
+  net.rs                 # new; app.rs, cmdline.rs, panel.rs, copy.rs, move.rs, delete.rs,
+                         #   launch.rs and settings.rs get F23 cases (launch.rs and settings.rs: later pass, T73)
+```
+
+Key interfaces added or changed (signatures; programmers may add private helpers):
+
+```rust
+// net/mod.rs (egui-free)
+pub const NET_TIMEOUT: Duration = Duration::from_secs(20);           // F23.9
+#[derive(Debug, Clone)]
+pub struct ShareName { pub server: String, pub share: String }       // as first typed
+// PartialEq/Eq: ASCII case-insensitive on both fields (SMB names are case-insensitive)
+impl ShareName { pub fn root_text(&self) -> String; }               // `\\server\share\`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncPath { pub share: ShareName, pub rest: Vec<String> }   // rest: folded folder names
+impl UncPath {
+    pub fn display(&self) -> String;                                 // `\\s\sh\` or `\\s\sh\a\b`
+    pub fn windows_path(&self) -> PathBuf;                           // the same text as a PathBuf
+}
+pub fn looks_like_unc(text: &str) -> bool;                           // F23.1 (trim, one pair of quotes)
+pub fn parse_unc(text: &str) -> Result<UncPath, String>;             // F23.1; Err = the full message
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials { pub user: String, pub password: String }
+impl std::fmt::Debug for Credentials { /* prints the password as "***" */ }
+pub fn split_user(user: &str) -> (Option<&str>, &str);               // `D\u` -> (Some("D"), "u"); else (None, user)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetError {
+    AccessDenied(String),   // the share refused; the OS reason or "" (F23.5)
+    Unreachable(String),    // F23.8
+    NoShare,                // F23.8
+    CredentialConflict,     // Windows error 1219 (F23.8)
+    ToolMissing(String),    // the full F23.8 message (macOS, Linux); only the later-pass backends produce it (Q81)
+    Other(String),          // the OS reason
+}
+pub fn net_error_message(err: &NetError, share: &ShareName) -> String; // the F23.8 texts
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount { pub share: ShareName, pub local_root: PathBuf, pub owned: bool }
+impl Mount { pub fn local_path(&self, unc: &UncPath) -> PathBuf; }   // UNC root: unc.windows_path(); else local_root + rest
+pub trait NetBackend: Send + Sync + 'static {
+    fn connect(&self, share: &ShareName, creds: Option<&Credentials>) -> Result<Mount, NetError>;
+    fn disconnect(&self, mount: &Mount);                             // owned mounts only; best effort
+}
+pub struct NoNetBackend;   // connect: Err(Other("Network shares are disabled in this build (no network backend configured)."))
+pub struct SystemNetBackend;                                         // per OS ("Backends"); main.rs only. This pass: Windows only (T72, Q81)
+#[derive(Debug, Default, Clone)]
+pub struct Mounts { /* Vec<Mount> */ }
+impl Mounts {
+    pub fn add(&mut self, mount: Mount);                             // replaces the entry for the same share
+    pub fn by_share(&self, share: &ShareName) -> Option<&Mount>;
+    pub fn containing(&self, path: &Path) -> Option<&Mount>;         // local_root is a component-wise prefix
+    pub fn is_network(&self, path: &Path) -> bool;                   // containing(), or (Windows) any UNC path
+    pub fn share_root_of(&self, path: &Path) -> Option<PathBuf>;     // the panel floor (F23.4)
+    pub fn display_path(&self, path: &Path) -> String;               // F23.6
+    pub fn to_local(&self, unc: &UncPath) -> Option<PathBuf>;        // None: that share is not open
+    pub fn take_owned(&mut self) -> Vec<Mount>;                      // F23.10
+}
+
+// net/worker.rs
+pub enum NetJob {
+    Open { share: ShareName, unc: UncPath, creds: Option<Credentials> }, // connect, then list
+    List { path: PathBuf, has_parent: bool },
+}
+pub enum NetFailure { Net(NetError), NotFound, NotDir, Read(String) }
+pub struct NetResult {
+    pub id: u64,
+    pub side: Side,
+    pub mount: Option<Mount>,       // set whenever connect succeeded, also when the listing failed
+    pub outcome: Result<(PathBuf, Vec<Entry>), NetFailure>,
+}
+pub fn spawn(id: u64, side: Side, job: NetJob, backend: Arc<dyn NetBackend>,
+             tx: Sender<NetResult>, repaint: Arc<dyn Fn() + Send + Sync>);
+
+// net/windows.rs, net/macos.rs, net/linux.rs: pure helpers, built and tested on every OS; macos.rs and linux.rs are the later pass (T74, T75; Q81)
+pub fn classify_windows_error(code: i32) -> Option<NetError>;        // None: not a network error ("Backends")
+pub fn smbfs_url(share: &ShareName, creds: Option<&Credentials>) -> String; // `//[D;]u[:p]@server/share`, encoded
+pub fn parse_mount_output(text: &str) -> Vec<(ShareName, PathBuf)>;  // smbfs lines of `/sbin/mount`
+pub fn classify_smbfs_error(stderr: &str) -> NetError;
+pub fn gio_uri(share: &ShareName) -> String;                         // `smb://server/share/`, encoded
+pub fn gio_answers(creds: &Credentials) -> String;                   // "user\ndomain\npassword\n"
+pub fn parse_gio_local_path(info: &str) -> Option<PathBuf>;          // the `local path:` line
+pub fn classify_gio_error(stderr: &str) -> NetError;
+
+// fs/listing.rs
+pub fn read_dir_with_parent(path: &Path, has_parent: bool) -> Result<Vec<Entry>, ListError>;
+// read_dir(path) == read_dir_with_parent(path, !is_root(path))
+
+// panel.rs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing { Top, Focus(String), Keep }  // row 0 + marks cleared / that row + marks cleared / F1.16 rules
+pub struct PanelState { /* ...existing... */ pub floor: Option<PathBuf> } // share root (F23.4); None locally
+impl PanelState {
+    pub fn plan_enter(&self) -> Option<(PathBuf, Landing)>;          // F1.10, no disk access
+    pub fn plan_up(&self) -> Option<(PathBuf, Landing)>;             // None at a root or at `floor`
+    pub fn plan_root(&self) -> Option<(PathBuf, Landing)>;           // `floor` if set, else the drive root; None when there
+    pub fn apply_listing(&mut self, path: PathBuf, entries: Vec<Entry>, landing: Landing);
+}
+// enter/go_up/go_root/change_dir/refresh stay (plan + read_dir + apply_listing) for local folders.
+
+// ops/delete.rs
+pub struct PermanentDelete;                     // impl Trasher: removes for good (F23.7)
+
+// app.rs additions
+pub enum Dialog { /* ...existing... */
+    Credentials { side: Side, unc: UncPath, user: String, password: String, error: Option<String> }, // F23.5
+}
+// Dialog::ConfirmDelete gains `permanent: bool` (F23.7).
+// Dialog keeps `derive(Debug)`: the Credentials variant's Debug output must not show `password`
+// (a manual Debug for Dialog, or the password held in a newtype whose Debug prints "***").
+pub struct PathEdit { pub side: Side, pub text: String, pub focus_pending: bool } // F23.2
+pub struct AppState { /* ...existing... */
+    pub net_backend: Arc<dyn NetBackend>,       // NoNetBackend from new()/new_with_repaint()
+    pub mounts: Mounts,
+    pub net_timeout: Duration,                  // NET_TIMEOUT; tests shorten it
+    pub path_edit: Option<PathEdit>,
+    // private: net_pending: [Option<PendingNav>; 2], net_next_id, net_tx/net_rx,
+    //          session_credentials: HashMap<String /* server, lowercased */, Credentials>,
+    //          repaint: Arc<dyn Fn() + Send + Sync> (shared with JobQueue)
+}
+// new_with_repaint now takes `Arc<dyn Fn() + Send + Sync>`. JobQueue::new gets a Box that calls it.
+impl AppState {
+    pub fn navigate(&mut self, side: Side, target: PathBuf, landing: Landing) -> Result<(), String>;
+        // local: synchronous, Err = the F1.11 text; network: starts a List and returns Ok
+    pub fn open_typed_path(&mut self, side: Side, text: &str) -> Result<(), String>; // F23.1/F23.2 and cd
+    pub fn poll_net(&mut self, now: Instant);                       // every frame, after on_job_events
+    pub fn net_repaint_after(&self, now: Instant) -> Option<Duration>; // time to the nearest timeout
+    pub fn pending_status(&self, side: Side) -> Option<&str>;       // the F23.3 status text
+    pub fn display_path(&self, path: &Path) -> String;              // mounts.display_path
+    pub fn begin_path_edit(&mut self, side: Side);                  // F23.2
+    pub fn confirm_path_edit(&mut self);
+    pub fn cancel_path_edit(&mut self);
+    pub fn disconnect_all(&mut self, budget: Duration);             // F23.10
+}
+```
+
+- **UNC parsing (F23.1).** `parse_unc` removes the leading `\\` (on Windows after `/` -> `\`).
+  It splits the rest on `\` (and also on `/` off Windows) and drops empty pieces. The first piece
+  is the server, the second the share, and the rest is folded (`.` dropped, `..` pops and stops
+  at the share). The server `?` or `.`, an empty server, or the share `.` or `..` give the
+  not-supported message. A missing share gives the share-missing message. Examples for
+  `tests/net.rs`:
+  - `\\srv\share` and `\\srv\share\` give (`srv`, `share`, `[]`), shown as `\\srv\share\`;
+  - `\\srv\share\docs\2026` gives `rest = [docs, 2026]`;
+  - `"\\srv\my share\x"` gives the share `my share`;
+  - `\\srv\share\docs\..\..\x` gives `[x]`, and `\\srv\share\.\docs\` gives `[docs]`;
+  - `\\srv\\share` gives `share`;
+  - `\\10.0.0.5\data$` gives the server `10.0.0.5` and the share `data$`;
+  - `//srv/share/docs` is UNC on Windows only (`#[cfg(windows)]` test). Off Windows,
+    `looks_like_unc` is false for it;
+  - `\\srv\share/docs` gives `[docs]` on every OS;
+  - `\\srv` and `\\srv\` give the share-missing message; `\\`, `\\\x`, `\\?\C:\x`, `\\.\pipe\x`
+    and `\\srv\..` give the not-supported message.
+- **Typed paths (F23.1, F23.2, F12).** `open_typed_path(side, text)`:
+  1. Trim, and remove one pair of quotes. Empty text: return `Ok` and do nothing.
+  2. `looks_like_unc`: `unc = parse_unc(..)?`.
+     - If `mounts.by_share(&unc.share)` is `Some(m)`, call `navigate(side, m.local_path(&unc),
+       landing)`. `landing` is `Focus(<name just left>)` when the target is `same_folder` with
+       the panel path's parent, and `Top` otherwise.
+     - Otherwise start an `Open` job (status `Connecting to \\server\share...`). It uses the
+       session credentials for that server when there are any, and none otherwise.
+  3. Otherwise `target = cmdline::resolve_cd_target(&panel.path, text)?`. When the panel has a
+     `floor` and the text is relative (not starting with a separator, a drive or `\\`), a target
+     that is not inside `floor` becomes `floor`. That makes `cd ..` stay at the share root also
+     where the share is a mount folder.
+  4. If `mounts.is_network(&target)`, call `navigate` (the worker does the not-found and
+     not-a-directory checks, with F23.8's texts).
+  5. Otherwise use the existing F12.8 `metadata` checks, then `navigate`.
+  - `run_command_line`'s `Cd(Some(arg))` branch and `confirm_path_edit` both call this. `Ok`
+    (including an async start) counts as success for F12.7: the field is cleared, the search
+    closes and the sweep ends. `Err(m)` goes to `show_error(m)`.
+  - `resolve_cd_target` loses its UNC branch, because UNC text never reaches it any more.
+- **Navigation (F23.3, F23.9).** Every navigation goes through `navigate`. The call sites are:
+  - `Enter` and Ctrl+PageDown (`plan_enter`), `GoUp` (`plan_up`) and `GoRoot` (`plan_root`);
+  - `double_click_row`, `select_drive` (and so `choose_drive`), and `open_typed_path`;
+  - the F2.7 refresh after mkdir (`Focus(new)` for the active panel, `Keep` for the other);
+  - the F1.16 refresh after a job, through a private `refresh_side(side)` (`Keep`).
+  `navigate` first drops the side's pending request, so its late result is ignored. Then:
+  - local target (`!mounts.is_network`): `read_dir` and `apply_listing` with `floor = None`, both
+    synchronous as today. Every existing local behaviour and test is unchanged;
+  - network target: start a `List { path, has_parent }` job, where
+    `has_parent = !is_root(path) && mounts.share_root_of(path) != Some(path)`. The status is
+    `Reading <display path>...`.
+  - `refresh_side` for a network panel does nothing while that side has a pending request.
+    Otherwise it starts a `List` with `Keep`, which shows no status and fails silently.
+  - In `on_job_event(Finished)`, the marks of completed sources are cleared on the current
+    listing first, then `refresh_side` runs for both sides. A late `Keep` result keeps only the
+    marks whose names still exist.
+- **Worker (`net::worker::spawn`).** One `std::thread::spawn` per request.
+  - `Open`: `backend.connect(share, creds)`. On success the `Mount` is put into the result, also
+    when the listing then fails. `path = mount.local_path(&unc)`, and the job continues as
+    `List`.
+  - `List`:
+    - `fs::metadata(path)`: `NotFound` gives `NotFound`, and a file gives `NotDir`;
+    - any other error: on Windows `classify_windows_error(code)` first (a `Some` gives
+      `Net(..)`), otherwise `Read(<OS text>)`;
+    - then `read_dir_with_parent(path, has_parent)`, where an error gives `Read(..)`.
+  - The thread sends the result and then calls `repaint`. A thread stuck in the OS is never
+    joined; its result is dropped when it arrives (Q90).
+- **Polling (`poll_net(now)`, called by `ui/mod.rs` every frame after `on_job_events`).**
+  1. If `dialog` is `Some`, return. Results stay in the channel (F23.9).
+  2. Take results one at a time with `try_recv`. For each one:
+     - `result.mount` is `Some(m)`: `mounts.add(m)`, even when the result is stale, so an owned
+       mount is always closed at exit;
+     - `id` is not the side's pending id: drop it;
+     - otherwise take the pending request and apply the result:
+       - `Ok((path, entries))`: `panel.floor = mounts.share_root_of(&path)`, then
+         `apply_listing(path, entries, landing)`. If the request used credentials, store them in
+         `session_credentials[server.to_lowercase()]`;
+       - `Net(AccessDenied(reason))` from an `Open`: open `Dialog::Credentials`. `user` is the
+         one just tried, or the session's user for that server, or empty. `password` is empty.
+         `error` is set only when credentials were tried;
+       - any other failure: `show_error(<F23.8 text, with the display path>)`. A `Keep` refresh
+         shows nothing.
+     Stop taking results as soon as `dialog` is `Some`.
+  3. Then every side whose pending request is older than `net_timeout` loses it, and gets the
+     timeout error (nothing for a `Keep` refresh). The server name comes from the request.
+  - `ui/mod.rs` calls `ctx.request_repaint_after(d)` with `net_repaint_after(now)`, the same way
+    it does for the finished-summary expiry, so the timeout fires without input.
+- **Credentials (F23.5, Q86, Q87).**
+  - `confirm_dialog` on `Credentials`: a blank `user` does nothing. Otherwise the user (trimmed)
+    and the password are **moved** out of the dialog into `Credentials` (not cloned), the dialog
+    closes, and an `Open` job starts with `Some(creds)`. `cancel_dialog` closes it and does
+    nothing else.
+  - Credentials live only in `Dialog::Credentials`, in the job and in `session_credentials`. The
+    settings types have no field for them, no code logs them, and every `Debug` output redacts
+    the password. `disconnect_all` clears `session_credentials`. Memory is not wiped (no
+    `zeroize` crate, Q87).
+- **Display (F23.6).** `Mounts::display_path(path)`:
+  - no mount contains `path`: `path.display()`;
+  - the mount's `local_root` is a UNC path (Windows' real backend): `path.display()` unchanged,
+    which is already the UNC path;
+  - otherwise `\\server\share\` plus the remaining components joined with `\`, without a
+    trailing `\` (the root keeps its `\`).
+  It is used by the path header, the path-field prefill, `cd_prompt`, `transfer_prefill`, the
+  status text and the F23.8 messages.
+  - `transfer_prefill` uses the cursor entry's `EntryKind` instead of `is_file()`, so it touches
+    no disk. It appends `\` to a display UNC path, and `std::path::MAIN_SEPARATOR` to a local one
+    (F23.12).
+  - `confirm_dialog` on `Transfer`: if the target text `looks_like_unc`, it is parsed and mapped
+    with `to_local`, keeping a trailing separator, before `resolve_destination`. `None` gives the
+    F23.6 not-open error, and the dialog stays open.
+  - The drive combo label is `\\` when `mounts.is_network(panel.path)`.
+- **Delete (F23.7, Q89).**
+  - `Command::Delete` sets `permanent = mounts.is_network(&panel.path)` and picks the F23.7 text
+    for it (a new `confirm_permanent_delete_message`, next to `confirm_delete_message`).
+  - `confirm_dialog` gives `delete_job` a `Box::new(PermanentDelete)` when `permanent`, and
+    `trasher_factory()` otherwise.
+  - `PermanentDelete::trash(path)`: by `symlink_metadata`, a directory gets `fs::remove_dir_all`
+    and anything else `fs::remove_file`. A `PermissionDenied` on a read-only file clears the
+    read-only flag and tries once more. A directory symlink is removed as a link, never followed.
+- **Backends (F23.11, Q82-Q84).** In this pass only the Windows part is built (T72). The macOS
+  and Linux parts, the stderr classifiers and the external-process rule are for the later pass
+  (Q81, T74, T75). `SystemNetBackend::connect`:
+  - Windows:
+    - no credentials: `fs::metadata(r"\\server\share\")`. `Ok` gives
+      `Mount { local_root: r"\\server\share\", owned: false }`. `Err(e)` gives
+      `classify_windows_error(e.raw_os_error())`, or `Other(<OS text>)`;
+    - with credentials: `WNetAddConnection2W` with `NETRESOURCEW { dwType: RESOURCETYPE_DISK (1),
+      lpLocalName: null, lpRemoteName: "\\server\share" }`, the password, the user name as typed,
+      and `dwFlags = CONNECT_TEMPORARY (0x4)`. No `CONNECT_UPDATE_PROFILE`, no
+      `CONNECT_INTERACTIVE` and no saved credentials. Success gives `owned: true`. `disconnect`
+      is `WNetCancelConnection2W(remote, 0, FALSE)`;
+    - `classify_windows_error`:
+      - `AccessDenied`: 5, 86, 1244, 1326, 1327, 1330, 1331, 1909;
+      - `Unreachable`: 51, 53, 59, 64, 121, 1203, 1222, 1231, 1232;
+      - `NoShare`: 67;
+      - `CredentialConflict`: 1219;
+      - anything else: `None`.
+      The reason text is the OS message for the code (`io::Error::from_raw_os_error`).
+  - macOS (later pass, Q81; T74):
+    1. Run `/sbin/mount` and parse its `smbfs` lines (`parse_mount_output`, which accepts
+       `//[user@]server/share on <path> (smbfs, ...)` and percent-decodes). A match, compared
+       case-insensitively, gives `owned: false`.
+    2. Otherwise create `$TMPDIR/commander-smb/<server>/<share>` and run
+       `/sbin/mount_smbfs -N -o nobrowse <smbfs_url> <dir>`. `smbfs_url` percent-encodes the
+       user, domain, password and share. `DOMAIN\user` becomes `DOMAIN;user`. With no
+       credentials it is `//server/share`. Exit 0 gives `owned: true`.
+    3. Otherwise `classify_smbfs_error(stderr)`, and the empty folder is removed.
+    `disconnect` runs `/sbin/umount <dir>` and removes the folder.
+  - Linux (later pass, Q81; T75), with `LC_ALL=C` for every `gio` call:
+    1. `gio info smb://server/share/`: success with a `local path:` line gives `owned: false`.
+    2. Otherwise run `gio mount smb://server/share/`. Stdin is `gio_answers(creds)` (the user, the
+       domain or an empty line, the password, one per line), or null with no credentials. Then
+       run `gio info` again for the local path. Exit 0 gives `owned: true`. Without a
+       `local path:` line it gives `ToolMissing(<the gvfsd-fuse message>)`.
+    3. Failure: `classify_gio_error(stderr)`. A spawn error `NotFound` gives
+       `ToolMissing(<the GVfs message>)`.
+    `disconnect` runs `gio mount -u smb://server/share/`.
+  - The classifiers (later pass, Q81; T74, T75) match lower-cased stderr:
+    - `AccessDenied`: "authentication", "permission denied", "access denied", "password",
+      "logon failure";
+    - `Unreachable`: "no route to host", "unknown host", "could not resolve", "timed out",
+      "connection refused", "unreachable", "server connection failed";
+    - `NoShare`: "share" together with "not exist", "not found" or "no such";
+    - anything else: `Other(<stderr trimmed>)`.
+    The exact texts must be checked on real systems (Q92). The manual checks of T74 and T75
+    record them into the tests.
+  - (Later pass, Q81: the Windows backend starts no process.) Every external process gets null stdout (except where it is read), piped stderr, and stdin
+    as above. It is polled with `try_wait` every 50 ms and killed after `NET_TIMEOUT`, which then
+    gives `Unreachable("timed out")`.
+- **Exit (F23.10).** On the frame where `exit_approved` becomes `true`, `ui/mod.rs` calls
+  `state.disconnect_all(Duration::from_secs(2))` before it sends `ViewportCommand::Close`.
+  - `disconnect_all` drains the result channel, adding any mounts to `mounts`, and takes the
+    owned mounts with `take_owned`.
+  - One thread calls `backend.disconnect` for each of them and then signals on a channel. The
+    caller waits with `recv_timeout(budget)` and returns either way.
+  - It also clears `session_credentials` and every pending request.
+  - A connection started after this (a worker still blocked in the OS) cannot be closed by the
+    app (Q87).
+- **Copy engine (Q94).** No change to the copy, move or delete executors except:
+  - `same_file` treats `nFileIndexHigh == 0 && nFileIndexLow == 0` on either side as unknown and
+    returns `false`. Put the comparison in a pure helper, so it can be tested without a share;
+  - `is_cross_device_error` is also true for raw error 18 (`EXDEV`) under `#[cfg(unix)]`.
+- **Path field (F23.2).**
+  - `panel_view::path_header`: the path label gets `Sense::click()` and a text cursor icon on
+    hover. A click is reported as `PanelOutput::path_clicked`, and `ui/mod.rs` calls
+    `begin_path_edit(side)`, which is ignored while a dialog is open.
+  - While `state.path_edit` is on this side, the label is replaced by
+    `TextEdit::singleline(&mut edit.text)` with `.frame(false)`, `.margin(Margin::ZERO)`, the
+    label's font (`TextStyle::Body`) and `.desired_width(<the width the label had>)`. That keeps
+    the row's height and width, so nothing moves (F19.7, checked in T71).
+  - The outline is painted on top with `ui.painter().rect_stroke(rect, <control radius>,
+    Stroke::new(1.0, palette.accent), StrokeKind::Inside)`. `set_text_field_selection` (5.7)
+    is applied in a scope around the field.
+  - On the first frame (`focus_pending`), the field requests focus and selects all of its text.
+  - **Keyboard (F23.2),** a new step before 5.8 step 4 ("the command line has focus"): when
+    `path_edit` is `Some` and its field has focus, Enter calls `confirm_path_edit`, Esc calls
+    `cancel_path_edit`, and Tab calls `cancel_path_edit` and then dispatches `SwitchPanel`. Every
+    other key and text event stays with the field and reaches nothing else.
+  - On any frame after the first where the field does not have focus, `cancel_path_edit` runs.
+    That covers a click elsewhere. `CommanderApp::frame` clears `path_edit` on every frame where
+    `dialog` is `Some`.
+- **Status and dialog rendering (F23.3, F23.5).**
+  - `PanelChrome` gains `shown_path: String` (the display path) and `pending: Option<&str>`. When
+    `pending` is `Some`, the status line shows it in `muted_text` in place of F1.14's text, on the
+    same line.
+  - `dialogs.rs` renders `Credentials` like `Transfer`: the prompt (wrapped), then two rows with
+    a label and a field (the password field with `.password(true)`), the error line in
+    `error_text` when set, and the OK/Cancel row. It uses the same width, the same scoped
+    `set_text_field_selection` per field, and OK disabled while the user name is blank.
+- **Platform layer (F23.12, Q81) - for the later pass (T73). Nothing in this item is built in this pass.**
+  - `cmdline::resolve_cd_target` keeps its Windows body under `#[cfg(windows)]`. The
+    `#[cfg(not(windows))]` body uses `Path` components natively: `RootDir` anchors at `/`, the
+    rest is folded as now, and there is no `/` -> `\`.
+  - `fs::list_drives` off Windows returns `vec!["/"]`, and `drive_combo_label("/")` is `/`.
+  - `settings::default_app_dir` and `parse_folder_text` get per-OS bodies with F23.12's folders
+    and message.
+  - `launch_system` off Windows:
+    - `Associated` spawns `open` (macOS) or `xdg-open` (Linux) with the file;
+    - `Program { args: File(f) }` spawns the program with `f` as its only argument;
+    - `Program { args: Raw(..) }` returns the F23.12 terminal message;
+    - every spawn uses the panel folder as `cwd` and null stdio. A detached thread `wait()`s for
+      the child so it leaves no zombie process.
+  - `is_program_file` gets the Unix extension list under `#[cfg(not(windows))]`. The
+    execute-bit test is a separate `is_unix_executable(&Metadata)` that `open_cursor_file` calls
+    for files with no extension.
+  - Tests for these bodies are `#[cfg(unix)]`. They run when the suite is run on macOS or Linux
+    (T73's manual step).
+- **Test seam (Q95).**
+  - `AppState::new` and `new_with_repaint` install `NoNetBackend` (the `NoLauncher` and
+    `NoTrasher` pattern). Only `main.rs` installs `SystemNetBackend`, so no test can touch the
+    network.
+  - Tests use a fake backend defined in each test file that needs one:
+    - it maps a `ShareName` to a tempdir (`Mount { local_root: <tempdir>, owned: <scripted> }`);
+    - it returns scripted `NetError`s, and `AccessDenied` until the expected credentials arrive;
+    - it records every `connect` (share and credentials) and `disconnect` in an
+      `Arc<Mutex<Vec<..>>>`. It must be `Send + Sync`, because the worker threads call it;
+    - it can block a `connect` on a channel, to test the pending state, supersession and the
+      timeout.
+  - The fake's tempdir `local_root` is not a UNC path, so tests on Windows go through the same
+    mapping, `floor` and display code as macOS and Linux.
+  - Tests wait for results with the existing `wait_until` helper pattern (poll `poll_net` with a
+    deadline). They never sleep a fixed time.
+  - The pure helpers (`parse_unc`, `Mounts`, `classify_*`, `smbfs_url`, `gio_answers`,
+    `parse_*`) are tested on every OS in `tests/net.rs`. The process-running parts of each
+    backend are only checked by hand (T72, T74, T75).
+    In this pass the macOS and Linux helpers (`smbfs_url`, `parse_mount_output`,
+    `classify_smbfs_error`, `gio_uri`, `gio_answers`, `parse_gio_local_path`,
+    `classify_gio_error`) do not exist yet. They and their tests come with T74 and T75 (later
+    pass, Q81).
+- **Spacing invariant (F19.7).** F23 changes no `Style::spacing` field, margin, frame margin,
+  panel, column, row or window size:
+  - the path field takes exactly the label's rect (above);
+  - the pending status replaces the status text on the same line;
+  - the `\\` combo label fits the combo's existing fixed width;
+  - the Credentials dialog uses the existing dialog frame and spacing;
+  - in local folders every rect is the same as before F23.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -4007,6 +4831,265 @@ pass, except the T42 unknown-command cases, which T63 replaces.
   - Manual check: change each program, press OK, and run a command and F3/F4 without
     restarting.
   - Deps: T62, T46, T54.
+
+### Tasks for F23 (T66-T75)
+
+T65 is the highest existing task, and T52, T53 and T55-T59 stay reserved by `docs/UX_REVIEW.md`,
+so these tasks start at T66. Do them in the order listed.
+- T66-T72 make shares work on Windows and do not depend on how Q81 and Q82 are answered.
+- T73-T75 add macOS and Linux. They are built on the assumptions of Q81 and Q82, and they are the
+  tasks to drop or change if the user decides otherwise.
+- *Decided by the user (Q81): Windows first.* T73-T75 are the later pass and are not done in this
+  pass. This pass ends with T72. Their design (F23.12, 5.9 "Backends" and "Platform layer", Q82,
+  Q84) is kept for that pass.
+- T70 and T71 touch `src/ui/**`, so they also need the ux-reviewer's approval.
+Each one goes ahead on the assumptions in section 15 (Q80-Q95). Every existing test must still
+pass, except the T42 UNC-error case, which T68 replaces.
+
+- [ ] T66 (F23): The `net` module's pure parts.
+  - `net/mod.rs` with every 5.9 `net/mod.rs` item except `SystemNetBackend`: `NET_TIMEOUT`,
+    `ShareName` (case-insensitive `PartialEq`), `UncPath`, `looks_like_unc`, `parse_unc`,
+    `Credentials` (redacting `Debug`), `split_user`, `NetError`, `net_error_message`, `Mount`,
+    `Mount::local_path`, `NetBackend`, `NoNetBackend` and `Mounts`.
+  - `lib.rs` declares `pub mod net`.
+  - Tests, in `tests/net.rs`:
+    - every `parse_unc` example in 5.9 "UNC parsing", including both messages;
+    - `looks_like_unc`, with quotes and surrounding spaces;
+    - `split_user`: `D\u`, `u@d.com` and `u`;
+    - `format!("{:?}", Credentials { user: "bob", password: "pw" })` contains `bob` and not `pw`;
+    - every F23.8 text from `net_error_message`;
+    - `Mounts`, with a tempdir mount for `\\srv\share`:
+      - `display_path` of the root is `\\srv\share\`, and of `<root>/docs/2026` is
+        `\\srv\share\docs\2026`;
+      - a path outside every mount is shown unchanged;
+      - a `#[cfg(windows)]` case: a mount whose `local_root` is `\\srv\share\` shows paths
+        unchanged;
+      - `to_local` of an open share gives the joined path, and of another share `None`;
+      - `by_share` ignores case;
+      - `share_root_of` and `is_network` for inside, root and outside paths;
+      - `add` replaces the entry for the same share;
+      - `take_owned` returns only the owned mounts.
+    - `NoNetBackend::connect` returns the disabled message.
+  - Deps: T42.
+- [ ] T67 (F23): Background navigation.
+  - `fs::read_dir_with_parent`.
+  - `panel.rs`: `Landing`, `floor`, `plan_enter`, `plan_up`, `plan_root` and `apply_listing`.
+    The existing `enter`, `go_up`, `go_root`, `change_dir` and `refresh` are built on them.
+  - `net/worker.rs`: `NetJob`, `NetFailure`, `NetResult` and `spawn`.
+  - `app.rs`:
+    - `net_backend` (`NoNetBackend` by default), `mounts`, `net_timeout`, the private pending
+      state and channel, and the shared `repaint` (`new_with_repaint` takes an `Arc`; update
+      `main.rs` and the tests that call it);
+    - `navigate` and every call site in 5.9 "Navigation", plus `refresh_side`;
+    - `poll_net` (steps 1-3, without the Credentials branch, which is T68), `net_repaint_after`,
+      `pending_status` and `display_path`.
+  - Tests:
+    - `tests/panel.rs`:
+      - the plans for a row, `[..]`, a file, a drive root and a `floor`;
+      - `apply_listing` with each `Landing`. `Keep` follows F1.16's cursor and mark rules;
+    - every existing `tests/panel.rs` and `tests/app.rs` case passes unchanged (local folders
+      stay synchronous);
+    - `tests/app.rs`, with a fake backend whose share is already in `state.mounts`:
+      - `navigate` into the share sets the status, and after `poll_net` the panel shows the
+        tempdir's listing with `floor` set and no `[..]` at the root;
+      - `plan_up` at the floor does nothing;
+      - a blocked fake keeps the old listing, and `dispatch(CursorDown)` and `SwitchPanel` still
+        work;
+      - a second `navigate` before the result wins, and the first result is dropped;
+      - with `net_timeout` set to 50 ms, the timeout error opens and the late result is
+        ignored;
+      - a result that arrives while `Dialog::MkDir` is open is applied only after the dialog
+        is cancelled;
+      - a stale result that carries an owned mount still adds it to `mounts`;
+      - after a job finishes, a network panel's refresh starts in the background and keeps the
+        marks on names that still exist;
+      - a refresh is not started while a navigation is pending in that panel.
+  - Deps: T66.
+- [ ] T68 (F23): Typed UNC paths and the credentials model.
+  - `app.rs`:
+    - `open_typed_path` per 5.9 "Typed paths". `run_command_line`'s `cd` branch uses it;
+    - the `Open` job and the Credentials branch of `poll_net`;
+    - `Dialog::Credentials` with `confirm_dialog` and `cancel_dialog`;
+    - `session_credentials`;
+    - a `Debug` for `Dialog` that hides the password.
+  - `cmdline.rs`: `resolve_cd_target` loses the UNC branch.
+  - Tests:
+    - `tests/cmdline.rs`: the T42 UNC-error case is removed. Every other case is unchanged;
+    - `tests/app.rs`, with a fake backend: every `cd` and credentials example in F23.13, the
+      share-missing, not-supported, no-share, not-found and not-a-directory errors, and:
+      - `cd docs` and `cd ..` land as F12.7 says;
+      - `cd ..` at the share root stays;
+      - a `cd` with a blocked fake clears the field at once;
+      - `Debug` of an open `Dialog::Credentials` does not contain the password;
+      - the fake records `None` credentials for the first attempt, and the typed ones after OK;
+      - a share on a server with session credentials is opened with them, and no dialog
+        appears;
+      - `AccessDenied` from a `List` inside an open share gives the `Cannot open` error and no
+        dialog.
+  - Deps: T67.
+- [ ] T69 (F23): Copy, move, delete and view in shares.
+  - `transfer_prefill` uses the display path and the entry kind, and the separator rule in 5.9
+    "Display".
+  - `Transfer` targets with UNC text are mapped with `to_local`, or give the not-open error.
+  - `ConfirmDelete.permanent`, `confirm_permanent_delete_message` and `PermanentDelete`.
+  - `same_file` zero-index rule and `is_cross_device_error` `EXDEV` (5.9 "Copy engine").
+  - Tests:
+    - `tests/app.rs`, with a fake share:
+      - the F23.13 copy example. The prefill is `\\srv\share\b.txt`, and a several-item prefill
+        is `\\srv\share\`;
+      - a move from `L` into the share leaves nothing in `L`;
+      - the not-open error keeps the dialog open;
+      - the F23.13 delete example, with a recording trasher that stays empty, plus the
+        directory and several-item texts;
+      - a read-only file is deleted;
+      - the F23.13 F3 example, with a recording launcher;
+      - local delete still uses the trasher, with the F5.1 text;
+    - `ops/copy.rs` unit test of the identity helper: two zero indexes on the same volume give
+      `false`, and two equal non-zero indexes give `true`;
+    - `ops/mv.rs` unit tests: raw error 17 is cross-device on Windows, and raw error 18 is
+      cross-device under `#[cfg(unix)]`.
+  - Deps: T68.
+- [ ] T70 (F23): Screens for shares.
+  - `panel_view`:
+    - `PanelChrome.shown_path` and `pending`;
+    - the header and the tooltip use `shown_path`;
+    - the status line shows `pending`;
+    - the combo label is `\\` in a share.
+  - `command_line::show` uses the display path.
+  - `dialogs.rs` draws `Credentials` (5.9 "Status and dialog rendering").
+  - `ui/mod.rs`:
+    - calls `poll_net` after `on_job_events`;
+    - calls `request_repaint_after(net_repaint_after)`;
+    - while the Credentials dialog is open, Enter is OK only when it is enabled, and Esc is
+      Cancel.
+  - Headless tests, with a fake share:
+    - the header reads `\\srv\share\docs`;
+    - the prompt reads `\\srv\share\docs>`;
+    - the status line shows `Connecting to \\srv\share...` while the fake is blocked;
+    - the Credentials dialog shows its text, both labels and bullets for the typed password, and
+      the error line after a refusal;
+    - Tab moves from `User name:` to `Password:`;
+    - Enter with an empty user name keeps the dialog open;
+    - in combo mode the combo label is `\\`, and in buttons mode no drive button is selected;
+    - a timeout fires with no input events, through the repaint-after;
+    - F19.7: in a local folder, the T51 layout helper's rects (both table areas, both path
+      headers, the combo or buttons, the command-line field) are identical to before. With a
+      pending status, the status line's rect is unchanged.
+  - Manual check: the dialog in all three built-in themes, and the share header in both
+    drive-selector modes.
+  - Deps: T68, T54, T61.
+- [ ] T71 (F23): The editable path header.
+  - `PathEdit`, `begin_path_edit`, `confirm_path_edit` and `cancel_path_edit` in `app.rs`.
+  - The label's click, the field and the outline in `panel_view`.
+  - The keyboard step and the focus-loss rule in `ui/mod.rs` (5.9 "Path field").
+  - Tests:
+    - `tests/app.rs`:
+      - `begin_path_edit` makes the panel active and prefills the display path;
+      - it is ignored while a dialog is open;
+      - `confirm_path_edit` with `sub`, `..`, an absolute local path and `\\srv\share` (fake)
+        works as `cd`;
+      - an error closes the edit and opens the dialog;
+      - empty text only closes it;
+    - headless tests:
+      - a click on the header text opens the field with all of it selected and focused;
+      - typing `docs` and Enter navigates;
+      - Esc restores the label;
+      - Tab closes the field and switches panels;
+      - a click on a row closes the field;
+      - while the field has focus, Space, Delete, F7, Alt+F1 and a typed letter reach neither
+        the panels nor the command line;
+      - F19.7: the header's rect, both table areas and the status lines are identical with the
+        field open and with the label;
+      - a click on the drive combo does not open the field.
+  - Manual check: long paths (front elision of the prefill), Slovak or Czech letters in the
+    field, and a click on the inactive panel's header.
+  - Deps: T70.
+- [ ] T72 (F23): The Windows backend, wiring and closing at exit.
+  - `net/windows.rs`: `classify_windows_error` and the `#[cfg(windows)]` `SystemNetBackend`
+    (5.9 "Backends", Windows), with the `mpr` FFI and a `// SAFETY:` comment on each call.
+  - `main.rs` sets `state.net_backend = Arc::new(SystemNetBackend)`. On macOS and Linux, until
+    T74 and T75, it is `NoNetBackend`.
+  - `disconnect_all`, and its call in `ui/mod.rs` when the exit is approved.
+  - Tests:
+    - the `classify_windows_error` table in `tests/net.rs`;
+    - `tests/app.rs`, with a fake backend: the F23.13 exit example. Only owned mounts are
+      disconnected. A fake whose `disconnect` blocks still lets `disconnect_all` return within
+      the budget plus 200 ms. `session_credentials` is empty afterwards;
+    - `app.rs` unit test: `AppState::new`'s backend refuses.
+  - Manual checks on Windows, recorded in the task report:
+    - a share open to the logged-on user, `cd \\server\share` and the header field;
+    - a share that needs other credentials: the dialog, a wrong password, then the right one.
+      After closing the app, `net use` no longer lists the connection, and Credential Manager
+      has no new entry;
+    - error 1219, by first connecting with `net use` as another user;
+    - an unreachable IP (`\\10.255.255.1\x`): the UI stays responsive, and the timeout error
+      appears after 20 s;
+    - a non-existent share and a non-existent folder;
+    - copy and move of a 1 GB file both ways, with progress and cancel, and a conflict;
+    - a move inside the share (instant);
+    - delete with the permanent wording;
+    - F3 and F4 on a share file;
+    - unplugging the network while a share is shown, then Backspace.
+  - Deps: T69, T70.
+- [ ] T73 (F23) (later, not in this pass; Q81): The macOS and Linux platform layer (F23.12).
+  - The per-OS bodies listed in 5.9 "Platform layer": `resolve_cd_target`, `list_drives`,
+    `drive_combo_label`, `default_app_dir`, `parse_folder_text`, `launch_system`,
+    `is_program_file` and `is_unix_executable`.
+  - `transfer_prefill`'s local separator.
+  - F21's terminal message off Windows.
+  - Tests:
+    - `#[cfg(unix)]` cases in `tests/cmdline.rs`:
+      - `cd /tmp` and `cd ..` at `/`;
+      - `cd a/b`;
+      - `cd "x y"`;
+      - `\` inside a name is kept;
+    - `#[cfg(unix)]` cases in `tests/settings.rs`: the default folders, with `HOME` and
+      `XDG_CONFIG_HOME` set by the test, and the folder message;
+    - `#[cfg(unix)]` cases in `tests/launch.rs`: the Unix program list, and an extensionless
+      file with mode 0755 against 0644;
+    - the existing Windows-only tests that cannot hold elsewhere are marked
+      `#[cfg(windows)]`, each listed in the task report.
+  - Manual checks on macOS and on Linux (GNOME or KDE), recorded in the task report:
+    - `cargo build`, `cargo test` and clippy pass;
+    - the app starts in the current folder;
+    - `cd`, Backspace, the drive menu (`/`), F5, F6, F7 and F8 in local folders, F3 and F4 with
+      the default and with a custom program, and Settings saved and loaded again.
+  - Deps: T66, T64, T65.
+- [ ] T74 (F23) (later, not in this pass; Q81): The macOS backend.
+  - `net/macos.rs`: `smbfs_url`, `parse_mount_output`, `classify_smbfs_error` and the
+    `#[cfg(target_os = "macos")]` `SystemNetBackend` (5.9 "Backends", macOS).
+  - `main.rs` sets it on macOS.
+  - Tests, in `tests/net.rs` on every OS:
+    - `smbfs_url` with no credentials, `bob`/`p@ss:w/rd` (encoded) and `CORP\bob`, and a share
+      with a space;
+    - `parse_mount_output` with Finder-style and `mount_smbfs`-style lines, plus a non-smbfs
+      line;
+    - `classify_smbfs_error` for each class, with the texts recorded in the manual check.
+  - Manual checks on macOS:
+    - a guest share, a password share (the dialog), a wrong password and an unreachable host;
+    - a share Finder already mounted is reused and not unmounted at exit;
+    - the app's own mount is gone after exit, and no keychain item was added;
+    - copy, move, delete, F3 and F4 in the share;
+    - `ps` during the mount, recording what it shows (Q84).
+  - Deps: T72, T73.
+- [ ] T75 (F23) (later, not in this pass; Q81): The Linux backend.
+  - `net/linux.rs`: `gio_uri`, `gio_answers`, `parse_gio_local_path`, `classify_gio_error` and
+    the `#[cfg(target_os = "linux")]` `SystemNetBackend` (5.9 "Backends", Linux).
+  - `main.rs` sets it on Linux.
+  - Tests, in `tests/net.rs` on every OS:
+    - `gio_uri` with spaces and `$`;
+    - `gio_answers` for `bob`, `CORP\bob` and `bob@corp.example`;
+    - `parse_gio_local_path` with and without the line;
+    - `classify_gio_error` for each class, with the texts recorded in the manual check.
+  - Manual checks on a GNOME-based distribution:
+    - a guest share, a password share, a wrong password and an unreachable host;
+    - a share the file manager already mounted is reused and kept at exit;
+    - the app's own mount is gone after exit (`gio mount -l`), and the keyring got no new
+      entry;
+    - with `gvfs-fuse` removed, the F23.8 message appears;
+    - on a system without `gio`, the F23.8 message appears;
+    - copy, move, delete, F3 and F4 in the share.
+  - Deps: T72, T73.
 
 ## 7. Open questions (resolved)
 
@@ -4778,3 +5861,174 @@ and the code, not a choice (like Q41).
   files. *Alternatives:*
   - run them as Explorer would;
   - open them in Notepad instead.
+
+## 15. Open questions - F23 (Samba shares)
+
+These came up while turning SPEC item 23 into F23. The user settled three things: shares are
+reached by typing a UNC path, the app asks for a user name and password on refusal, and Windows,
+macOS and Linux are supported. Nothing below has been raised with the user yet. T66-T75 go ahead
+on these assumptions. Q80 is a fact found while analysing `reference/` and the code, not a choice
+(like Q69).
+
+*Update (Q81):* the user has since decided "Windows first, port later". This pass is T66-T72 and
+supports shares on Windows only. macOS and Linux (T73-T75) are a later pass. Q81, Q83 and Q84
+record the user's decisions. Any assumption below that describes macOS or Linux behaviour is for
+that later pass.
+
+- **Q80 - No artifacts for F23, and what the code does with UNC paths today.**
+  - `reference/` has nothing new and still no `notes.md`. Nothing documents how the reference
+    handles network paths or credentials.
+  - The code facts are in 2.22. In short:
+    - on Windows, `std` and most of our code already handle `\\srv\share\x`;
+    - `cd` rejects it explicitly;
+    - the header cannot be typed into;
+    - every directory read blocks the UI thread;
+    - two copy and move details assume local disks;
+    - the whole app is Windows-only by design.
+- **Q81 - Running on macOS and Linux.** The app was designed as Windows-only. SPEC item 23 asks
+  for macOS and Linux, which means the app has to run there.
+  - *Assumption:* add only the platform layer that item 23's flows need (F23.12):
+    - native paths in `cd`, the header field and the dialogs;
+    - `/` as the only drive;
+    - a per-OS settings folder;
+    - F3 and F4 through `open` or `xdg-open`, with a Unix program-file rule;
+    - the `EXDEV` move fallback.
+  - These stay as they are, as known gaps:
+    - F21's terminal says it is Windows-only;
+    - F5.1 keeps the words "recycle bin" for the system trash;
+    - hidden dot-files are not dimmed;
+    - no volume list (`/Volumes`, `/media`) appears in the drive selector.
+  - *Alternatives:*
+    - a full port, including F21 (Terminal.app through `osascript`, `x-terminal-emulator` or
+      `$TERMINAL`), "Trash" wording, and volumes in the drive selector;
+    - Windows only for now, keeping macOS and Linux for a later pass (T73-T75 would wait).
+  *Decided by the user (Q81):* Windows first, port later. T73, T74 and T75 (the macOS and Linux platform layer and backends) are not in this pass. T66-T72 are the Windows pass.
+  In this pass a UNC path on macOS or Linux gives the F23.12 error (`NoNetBackend`'s reason).
+  The *Assumption*, the known gaps and F23.12's later-pass part above describe the later pass.
+- **Q82 - How a share becomes a folder on macOS and Linux (later pass, Q81).** *Recommendation and assumption:*
+  mount it with tools the OS already has: `mount_smbfs` on macOS and GVfs (`gio`) on Linux. The
+  existing listing, copy engine, delete and F22 then work on a normal local folder, with no new
+  crate.
+  - *Trade-offs:*
+    - no root is needed (macOS: a mount folder the user owns; Linux: GVfs mounts per user);
+    - Linux needs `gvfs-backends` and `gvfsd-fuse`, which GNOME-based desktops have and minimal
+      or KDE-only systems may not (F23.8 gives a clear message);
+    - error classification parses tool output (Q92);
+    - mounts can outlive a crashed app.
+  - *Alternatives:*
+    - (a) an in-process client: `smb` (smb-rs; pure Rust, MIT, async on `tokio`, young 0.x API)
+      or `pavao` (Samba's `libsmbclient`, GPL-3.0, a separate install). That needs its own
+      file-system layer for listing, copy, move, delete and mkdir, and temporary copies for F3
+      and F4, so it is much larger. Licensing (GPL) for `pavao`. Versions and minimum Rust
+      versions were not checked (no network access in this pass);
+    - (b) macOS `NetFSMountURLSync` through FFI (mounts at `/Volumes/<share>` like Finder, with
+      error codes instead of text, but `unsafe` FFI plus the `core-foundation` crate);
+    - (c) `open smb://...` or AppleScript `mount volume`. These show the OS's own login dialog
+      (with a keychain option), so the app would not be the one asking, which SPEC requires;
+    - (d) Linux `mount -t cifs`, which needs root or an fstab entry.
+- **Q83 - Windows credentials.** *Assumption:* `WNetAddConnection2W` with `CONNECT_TEMPORARY`
+  and no drive letter, through a local `extern "system"` block (two small `unsafe` calls, the
+  existing `kernel32` FFI pattern, no new crate). The first attempt uses no credentials, so
+  Windows tries the logged-on user and anything the user saved in Credential Manager before.
+  That is the OS's own store, not ours.
+  - *Alternatives:*
+    - `net use \\srv\share <password> /user:<user> /persistent:no` (no `unsafe`, but the
+      password is on a command line other processes of the user can read);
+    - the `windows-sys` crate for the same two calls.
+  *Decided by the user (Q83):* accepted. The two small unsafe calls to WNetAddConnection2W and WNetCancelConnection2W are declared through a local `#[link(name = "mpr")]` block, with no new crate.
+- **Q84 - The password on `mount_smbfs`'s command line (macOS; later pass, Q81).** `mount_smbfs` takes the
+  password only inside its URL argument, and without a terminal it cannot prompt.
+  *Assumption:* accept it. macOS shows another process's arguments only to the same user and to
+  root, who can read the app's memory anyway. The command runs for about a second. T74 records
+  what `ps` shows. *Alternative:* NetFS FFI (Q82 b), which takes the password as a parameter.
+  *Decided by the user (Q84):* accepted. The password goes on the `mount_smbfs` command line (macOS). The NetFS alternative is not used. This applies to the later macOS pass (Q81, T74).
+- **Q85 - Where a UNC path can be typed.** SPEC says "in a panel's path (or with `cd`)".
+  *Assumption:*
+  - a single click on the path header turns it into a field (F23.2), for local paths too;
+  - there is no new key for it, because keyboard users have `cd`;
+  - the Copy/Move target field accepts UNC text only for a share that is already open, so no
+    unknown server is contacted from a dialog.
+  *Alternatives:* a double click; a key (for example Ctrl+L); any UNC path as a copy target.
+- **Q86 - When the app asks for credentials.** *Assumption:*
+  - only while opening a share that is not open yet in this session, and only when the share
+    refuses access;
+  - a folder that refuses access inside an open share gives the normal F1.11 error;
+  - credentials that worked are reused for other shares on the same server during the session,
+    without asking;
+  - the user name is prefilled from the last one used for that server;
+  - Cancel is silent.
+  *Alternatives:* ask on every access-denied error; never reuse across shares.
+- **Q87 - What "used for the session only and not saved" means.** *Assumption:*
+  - the credentials live in the app's memory until it exits, and are never written anywhere;
+  - at exit the app closes the connections and mounts it made (F23.10);
+  - Windows connections are `CONNECT_TEMPORARY`, so they are not restored at the next log-on;
+  - memory is not actively wiped (no `zeroize` crate);
+  - a mount that a stuck worker finishes after exit, or a mount left by a crash, stays until
+    log-out or until it is unmounted by hand.
+  *Alternative:* forget the credentials right after each connection, and ask again for every
+  share.
+- **Q88 - How a network folder is shown.** *Assumption:*
+  - on every OS, the header, prompt, path field, Copy/Move prefill, status and messages show
+    `\\srv\share\...`;
+  - on macOS and Linux (later pass, Q81), the Queue window and job errors show the mount-folder paths the job
+    really works on, because mapping them too would touch the copy engine;
+  - the drive combo shows `\\`.
+  *Alternatives:* show the mount folder everywhere on macOS and Linux (simplest, but the GVfs
+  path is long, for example `/run/user/1000/gvfs/smb-share:server=srv,share=share`); map the
+  Queue window too.
+- **Q89 - Delete in a share.** A network folder has no Recycle Bin on Windows, and the `trash`
+  crate's behaviour on shares and mounts differs per OS. *Assumption:*
+  - delete permanently, with wording that says so (F23.7);
+  - Yes stays the default button, as in F5.1;
+  - read-only files are deleted too.
+  *Alternatives:*
+  - use the `trash` crate anyway and report whatever it does;
+  - make No the default for permanent deletes (the F17.2 pattern);
+  - refuse to delete in shares.
+- **Q90 - Never freezing.** *Assumption:*
+  - network reads run on background threads, one per request;
+  - a new navigation replaces a pending one;
+  - the timeout is 20 s;
+  - results wait while a modal dialog is open;
+  - the `cd` field is cleared when the request starts;
+  - there is no cancel key;
+  - the few single checks that run when a dialog is confirmed (F3.3/F3.4 target checks, F2
+    create, the F22.6 exists check) stay on the UI thread, and are a known limit if a server
+    disappears just then.
+  *Alternatives:* Esc cancels a pending connection; another timeout; move those checks into the
+  job or a worker too (larger change to F2, F3 and F22).
+- **Q91 - Drive selector, drive menu and Alt+F1/Alt+F2.** *Assumption (as suggested):*
+  unchanged. Shares are not drives: they never appear in the combo, the buttons or the menu, and
+  there is no recent-shares list.
+  *Alternative:* list open shares in the drive selector and the menu.
+- **Q92 - Error classification.** *Assumption:*
+  - Windows errors are classified by code (5.9 table);
+  - (later pass, Q81) `mount_smbfs` and `gio` errors are classified by keywords in their English output
+    (`LC_ALL=C` for `gio`);
+  - (later pass, Q81) the exact texts are not documented here and must be recorded during T74 and T75 on real
+    systems;
+  - anything unrecognised shows the tool's own text as `Cannot open "<path>": <text>`.
+- **Q93 - Programs started from a share (F21, F22) on Windows.** `cmd.exe` cannot use a UNC
+  folder as its working directory.
+  *Assumption:* no change:
+  - F22 still opens the file, because it passes the full path;
+  - a custom viewer or editor gets the Windows folder as its working directory;
+  - a terminal command runs in the Windows folder.
+  *Alternative:* start the terminal with `pushd "<unc>" &&` before the command. `pushd` maps a
+  temporary drive letter, so the terminal opens in the share.
+- **Q94 - The copy engine.** *Assumption:*
+  - it is used unchanged for shares, because it only uses `std::fs`, which works on UNC paths
+    and on mount folders;
+  - there are two fixes: a zero file index is "unknown" in `same_file`, and `EXDEV` counts as
+    cross-device;
+  - F4.3's "same volume" means the same share;
+  - cancelling during a read or write that is blocked in the OS takes effect when the OS
+    returns.
+- **Q95 - Test strategy.** *Assumption:*
+  - no test needs a real server;
+  - `NetBackend` is the seam, with `NoNetBackend` as the default and a fake per test file (the
+    `NoLauncher`/recording-launcher pattern of T62, and `list_drives_fn` of T60). The fake maps
+    shares to tempdirs, scripts errors and credentials, can block, and records calls;
+  - the fake's local folders are not UNC paths, so the mapping code is tested on Windows too;
+  - every parser and classifier is a pure function tested on every OS;
+  - the process and FFI parts are checked by hand on each OS (T72, T74, T75).
