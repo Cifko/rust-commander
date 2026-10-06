@@ -60,7 +60,7 @@ use crate::ui::ops_strip::{
     finished_clean_text, finished_error_summary_text, operation_noun, progress_fraction,
     progress_unit_label, OpsStripAction,
 };
-use crate::ui::palette::{Palette, ThemeSync};
+use crate::ui::palette::{Palette, ThemeSync, CONTROL_RADIUS};
 
 /// F16.4's exact empty-state text: nothing running, nothing queued and no
 /// finished summary.
@@ -199,7 +199,11 @@ fn show_content(
                         ui.label(bytes_line(progress));
                     }
                     let frac = progress_fraction(progress.bytes_done, progress.bytes_total);
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .show_percentage()
+                            .corner_radius(CONTROL_RADIUS),
+                    );
                 }
 
                 // F16.2: "With a conflict pending, the F3.8 text and its five

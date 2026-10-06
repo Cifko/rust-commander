@@ -959,4 +959,177 @@ mod theme_wiring_tests {
             }
         }
     }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (same walk as [`painted_text_color`], but the position/size
+    /// rather than the colour) - used below to locate a widget whose frame
+    /// shape should be checked for its corner radius.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting, same as
+    /// `ui/panel_view.rs`'s own `tightest_containing_rect` test helper) that
+    /// fully contains `inner`, together with its corner radius - used below
+    /// to find a button's or a text field's own painted frame from its
+    /// text's rect.
+    fn tightest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::CornerRadius)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::CornerRadius)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner) {
+                        let better = match best {
+                            Some((b, _)) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some((candidate, rect_shape.corner_radius));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// The first `Shape::Rect` (walking into `Shape::Vec` nesting) filled
+    /// with exactly `fill`, together with its corner radius - used below to
+    /// find the modal's own frame (`egui::Frame::popup`, filled with
+    /// `window_fill`/`palette.dialog_background`).
+    fn rect_with_fill(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Option<(egui::Rect, egui::CornerRadius)> {
+        fn walk(
+            shape: &egui::Shape,
+            fill: egui::Color32,
+        ) -> Option<(egui::Rect, egui::CornerRadius)> {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    Some((rect_shape.rect, rect_shape.corner_radius))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, fill)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, fill))
+    }
+
+    /// F19.5/T50: with `Dialog::MkDir` open, the modal's own frame (filled
+    /// with `palette.dialog_background`) has the container radius, and both
+    /// its OK button and its text field have the control radius - for every
+    /// built-in theme, so the radii are not accidentally tied to one base
+    /// `egui::Visuals::light()`/`::dark()` palette. Renders three times,
+    /// advancing `RawInput::time` on the last pass, the same way
+    /// `render_dialog_three_times_past_the_fade_in` does (its own doc
+    /// comment): a modal's `Area` fades its fill in over time, and a
+    /// still-fading-in fill's alpha would not equal
+    /// `palette.dialog_background`'s even though the corner radius this test
+    /// cares about is unaffected either way. Built inline rather than via
+    /// that helper because it also needs [`apply_theme`] called on the same
+    /// `ctx` the dialog is rendered on, which the helper's own fresh
+    /// `egui::Context::default()` does not have.
+    #[test]
+    fn mkdir_dialog_has_the_container_and_control_radii() {
+        use crate::ui::palette::{apply_theme, CONTAINER_RADIUS, CONTROL_RADIUS};
+
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let mut dialog = Dialog::MkDir {
+                text: "newfolder".to_string(),
+                error: None,
+            };
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+
+            let mut input = windowed_input();
+            input.time = Some(0.0);
+            let mut warm_up = ctx.run_ui(input.clone(), |_ui| {
+                let _ = show(
+                    &ctx,
+                    &mut dialog,
+                    std::path::Path::new(r"C:\"),
+                    true,
+                    &palette,
+                );
+            });
+            warm_up.textures_delta.clear();
+            let mut first_visible = ctx.run_ui(input, |_ui| {
+                let _ = show(
+                    &ctx,
+                    &mut dialog,
+                    std::path::Path::new(r"C:\"),
+                    true,
+                    &palette,
+                );
+            });
+            first_visible.textures_delta.clear();
+            let mut later_input = windowed_input();
+            later_input.time = Some(1.0);
+            let mut output = ctx.run_ui(later_input, |_ui| {
+                let _ = show(
+                    &ctx,
+                    &mut dialog,
+                    std::path::Path::new(r"C:\"),
+                    true,
+                    &palette,
+                );
+            });
+            output.textures_delta.clear();
+
+            let (_, modal_radius) = rect_with_fill(&output.shapes, palette.dialog_background)
+                .unwrap_or_else(|| panic!("the modal's own frame should be painted for {theme:?}"));
+            assert_eq!(
+                modal_radius,
+                egui::CornerRadius::same(CONTAINER_RADIUS),
+                "the modal's frame should have the container radius for {theme:?}"
+            );
+
+            let ok_text_rect = text_rect(&output.shapes, "OK").expect("OK should be painted");
+            let (_, ok_radius) = tightest_containing_rect(&output.shapes, ok_text_rect)
+                .expect("the OK button's frame should be painted");
+            assert_eq!(
+                ok_radius,
+                egui::CornerRadius::same(CONTROL_RADIUS),
+                "the OK button should have the control radius for {theme:?}"
+            );
+
+            let field_text_rect = text_rect(&output.shapes, "newfolder")
+                .expect("the text field's contents should be painted");
+            let (_, field_radius) = tightest_containing_rect(&output.shapes, field_text_rect)
+                .expect("the text field's frame should be painted");
+            assert_eq!(
+                field_radius,
+                egui::CornerRadius::same(CONTROL_RADIUS),
+                "the text field should have the control radius for {theme:?}"
+            );
+        }
+    }
 }

@@ -2090,6 +2090,88 @@ mod layout_tests {
         }
     }
 
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
+    /// fully contains `inner`, together with its fill and corner radius -
+    /// mirrors `ui/panel_view.rs`'s own `tightest_containing_rect` test
+    /// helper (used there to find a drive button's own painted frame from
+    /// its label's rect); used below for the Settings tab row's selected
+    /// tab the same way.
+    fn tightest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Color32, egui::CornerRadius)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::Color32, egui::CornerRadius)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner) {
+                        let better = match best {
+                            Some((b, ..)) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some((candidate, rect_shape.fill, rect_shape.corner_radius));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// F19.5/T50: with the `Theme` tab selected, its own row's `accent`
+    /// fill (T47/F14.1's own highlight, unaffected by this task) has the
+    /// control radius - and the T47 label-colour test above still passes
+    /// (both exercised through the same `apply_theme`d, real-rendering
+    /// path).
+    #[test]
+    fn selected_theme_tab_accent_fill_has_the_control_radius() {
+        use crate::ui::palette::{apply_theme, CONTROL_RADIUS};
+
+        for theme in [&LIGHT, &DARK, &crate::theme::WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+
+            let mut draft = draft_with_tab(SettingsTab::Theme);
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            output.textures_delta.clear();
+
+            let theme_text_rect = painted_rect(&output.shapes, "Theme")
+                .expect("the Theme tab's own label should be painted");
+            let (_, fill, radius) = tightest_containing_rect(&output.shapes, theme_text_rect)
+                .expect("the Theme tab's own row frame should be painted");
+
+            assert_eq!(
+                fill, palette.accent,
+                "sanity: the selected Theme tab's row should be filled with \
+                 accent for {theme:?}, got {fill:?}"
+            );
+            assert_eq!(
+                radius,
+                egui::CornerRadius::same(CONTROL_RADIUS),
+                "the selected Theme tab's accent fill should have the \
+                 control radius for {theme:?}"
+            );
+        }
+    }
+
     /// Tester-added companion to
     /// `selected_tab_label_is_painted_in_on_accent_once_the_theme_is_applied`:
     /// that test only exercises the two built-ins, whose `on_accent` happens

@@ -6090,3 +6090,125 @@ mod front_elision_tests {
         );
     }
 }
+
+/// F19.5/T50 (DESIGN.md's "headless frame" test under T50's own entry):
+/// a real `CommanderApp::frame` paints the menu bar's `Settings` button and
+/// the command-line field's frame both with the control radius.
+#[cfg(test)]
+mod corner_radius_tests {
+    use super::*;
+    use crate::panel::PanelState;
+    use crate::ui::palette::CONTROL_RADIUS;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn app_over_one_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting - the same walk every other
+    /// test module in this file uses).
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
+    /// fully contains `inner`, once expanded by up to 2px - mirrors `ui/
+    /// panel_view.rs`'s own `tightest_containing_rect` test helper, used
+    /// here to find the `Settings` button's and the command-line field's
+    /// own painted frame from their text's/response's rect. The 2px
+    /// expansion (mirroring `ui/command_line.rs`'s own `rect.expand(1.0)` in
+    /// its border-finding test) absorbs a `TextEdit`'s own frame being a
+    /// touch smaller than its `Response::rect` (`egui::widgets::text_edit::
+    /// builder`'s `outer_margin(Margin::same(-(visuals.expansion as i8)))`),
+    /// so an exact containment check wouldn't otherwise find it.
+    fn tightest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::CornerRadius)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::CornerRadius)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.expand(2.0).contains_rect(inner) {
+                        let better = match best {
+                            Some((b, _)) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some((candidate, rect_shape.corner_radius));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    #[test]
+    fn menu_bar_settings_button_and_command_line_field_have_the_control_radius() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let settings_text_rect =
+            text_rect(&out.shapes, "Settings").expect("the Settings button should be painted");
+        let (_, settings_radius) = tightest_containing_rect(&out.shapes, settings_text_rect)
+            .expect("the Settings button's frame should be painted");
+        assert_eq!(
+            settings_radius,
+            egui::CornerRadius::same(CONTROL_RADIUS),
+            "the menu bar's Settings button should have the control radius"
+        );
+
+        let field_rect = ctx
+            .read_response(crate::ui::command_line::command_line_id())
+            .expect("the command-line field's response should have been recorded this pass")
+            .rect;
+        let (_, field_radius) = tightest_containing_rect(&out.shapes, field_rect)
+            .expect("the command-line field's frame should be painted");
+        assert_eq!(
+            field_radius,
+            egui::CornerRadius::same(CONTROL_RADIUS),
+            "the command-line field should have the control radius"
+        );
+    }
+}

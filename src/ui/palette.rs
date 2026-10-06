@@ -23,6 +23,20 @@ use eframe::egui;
 
 use crate::theme::{OsTheme, Rgb, ThemeColors};
 
+/// F19.5/T50/Q60: the app-wide container corner radius, in points - every
+/// modal dialog, combo-box lists and tooltips (`menu_corner_radius`), the
+/// embedded `egui::Window` fallback of the Settings/Queue windows
+/// (`window_corner_radius`), and each panel's file table area (T51). The
+/// same value for every theme (built-in and custom) - see [`visuals_for`].
+pub const CONTAINER_RADIUS: u8 = 8;
+/// F19.5/T50/Q60: the app-wide control corner radius, in points - every
+/// button, selectable label (drive buttons, Settings tabs, combo-list
+/// items), combo box, text field, checkbox, colour-picker button, scroll
+/// bar (track and thumb), and progress bar (`.corner_radius`, since
+/// `egui::ProgressBar` does not read the style radius - see `ops_strip.rs`/
+/// `queue_view.rs`). The same value for every theme - see [`visuals_for`].
+pub const CONTROL_RADIUS: u8 = 4;
+
 /// One `egui::Color32` per [`ThemeColors`] role - built once per frame
 /// (`Palette::from`) and handed to `ui/panel_view.rs`/`ui/dialogs.rs`/
 /// `ui/ops_strip.rs`'s `show` functions for the colours DESIGN.md section
@@ -115,9 +129,13 @@ pub(crate) fn blend_towards(color: egui::Color32, target: egui::Color32, t: f32)
 /// F9.9's base visuals plus the DESIGN.md section 5.2 "Colours (F9)" role
 /// mapping table: `egui::Visuals::dark()` when `theme.background`'s relative
 /// luminance is below 0.5, `egui::Visuals::light()` otherwise (F9.9), with
-/// every mapped field overridden from `theme`'s roles on top. Nothing else in
-/// the base `Visuals` changes (F9.10: "Applying or previewing a theme only
-/// changes colours. The other style settings stay as egui's defaults").
+/// every mapped field overridden from `theme`'s roles on top, plus the F19.5
+/// app-wide corner radii (T50, "Radii in `visuals_for`"), set every call so a
+/// theme switch (which rebuilds the whole `Visuals` from scratch) can never
+/// silently drop them. F9.10 now holds "for colours": applying or previewing
+/// a theme never changes the radii, because they are the same [`CONTAINER_RADIUS`]/
+/// [`CONTROL_RADIUS`] constants for every theme. Nothing else in the base
+/// `Visuals` changes.
 pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
     let mut visuals = if theme.background.relative_luminance() < 0.5 {
         egui::Visuals::dark()
@@ -190,6 +208,23 @@ pub fn visuals_for(theme: &ThemeColors) -> egui::Visuals {
 
     // `error_fg_color` | `error_text`.
     visuals.error_fg_color = color32(theme.error_text);
+
+    // F19.5/T50: the app-wide corner radii, the same for every theme. Set
+    // every call (not once elsewhere, e.g. `main.rs`) because `apply_theme`
+    // replaces the whole `Visuals` on every theme switch, which would
+    // otherwise silently drop a once-only setting back to egui's own
+    // defaults (5.6 "Radii in `visuals_for`").
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
+    }
+    visuals.window_corner_radius = egui::CornerRadius::same(CONTAINER_RADIUS);
+    visuals.menu_corner_radius = egui::CornerRadius::same(CONTAINER_RADIUS);
 
     visuals
 }
@@ -445,6 +480,48 @@ mod tests {
         }
     }
 
+    /// F19.5/T50: `visuals_for` sets the two app-wide corner-radius
+    /// constants - `CONTROL_RADIUS` on all five widget states,
+    /// `CONTAINER_RADIUS` for `window_corner_radius`/`menu_corner_radius` -
+    /// the same for every built-in and for a custom theme (the radii never
+    /// differ between themes, 5.6 "Radii in `visuals_for`"). Also re-checks
+    /// the T47 guard: `selection.stroke` is still untouched, so the radius
+    /// change doesn't reopen that regression.
+    #[test]
+    fn visuals_for_sets_the_f19_corner_radii_for_every_theme() {
+        let custom = custom_theme_with_bright_accent();
+        for theme in [&LIGHT, &DARK, &WARM_PAPER, &custom] {
+            let visuals = visuals_for(theme);
+            for widget in [
+                &visuals.widgets.noninteractive,
+                &visuals.widgets.inactive,
+                &visuals.widgets.hovered,
+                &visuals.widgets.active,
+                &visuals.widgets.open,
+            ] {
+                assert_eq!(
+                    widget.corner_radius,
+                    egui::CornerRadius::same(CONTROL_RADIUS)
+                );
+            }
+            assert_eq!(
+                visuals.window_corner_radius,
+                egui::CornerRadius::same(CONTAINER_RADIUS)
+            );
+            assert_eq!(
+                visuals.menu_corner_radius,
+                egui::CornerRadius::same(CONTAINER_RADIUS)
+            );
+
+            let base = if theme.background.relative_luminance() < 0.5 {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            assert_eq!(visuals.selection.stroke, base.selection.stroke);
+        }
+    }
+
     /// T47/F18.2's "Not global" rule (5.5): `visuals_for` must not touch
     /// `selection.stroke` at all, so it stays exactly the base
     /// `egui::Visuals::light()`/`::dark()` value - the guard against the
@@ -608,6 +685,49 @@ mod tests {
         assert_eq!(
             ctx.style_of(egui::Theme::Light).visuals.panel_fill,
             color32(DARK.background)
+        );
+    }
+
+    /// F19.5/T50: `apply_theme` sets the F19 corner radii on both style
+    /// slots (via `all_styles_mut`, like every other `visuals_for` field),
+    /// and - the F19.7 spacing invariant - leaves `Style::spacing` exactly
+    /// as it was before the call, on both slots.
+    #[test]
+    fn apply_theme_sets_the_radii_on_both_slots_and_leaves_spacing_untouched() {
+        let ctx = egui::Context::default();
+        let spacing_before_dark = ctx.style_of(egui::Theme::Dark).spacing.clone();
+        let spacing_before_light = ctx.style_of(egui::Theme::Light).spacing.clone();
+
+        apply_theme(&ctx, &DARK);
+
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(theme);
+            for widget in [
+                &style.visuals.widgets.noninteractive,
+                &style.visuals.widgets.inactive,
+                &style.visuals.widgets.hovered,
+                &style.visuals.widgets.active,
+                &style.visuals.widgets.open,
+            ] {
+                assert_eq!(
+                    widget.corner_radius,
+                    egui::CornerRadius::same(CONTROL_RADIUS)
+                );
+            }
+            assert_eq!(
+                style.visuals.window_corner_radius,
+                egui::CornerRadius::same(CONTAINER_RADIUS)
+            );
+            assert_eq!(
+                style.visuals.menu_corner_radius,
+                egui::CornerRadius::same(CONTAINER_RADIUS)
+            );
+        }
+
+        assert_eq!(ctx.style_of(egui::Theme::Dark).spacing, spacing_before_dark);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).spacing,
+            spacing_before_light
         );
     }
 

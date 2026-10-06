@@ -49,7 +49,7 @@ use crate::app::{FinishedSummary, OpsStripState};
 use crate::format::conflict_message;
 use crate::jobs::{ConflictChoice, JobId};
 use crate::ops::OpKind;
-use crate::ui::palette::Palette;
+use crate::ui::palette::{Palette, CONTROL_RADIUS};
 use crate::ui::panel_view::measure_text;
 
 /// What the user did with the strip this frame, or `None` if nothing
@@ -194,7 +194,8 @@ pub fn show(
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .desired_width(120.0)
-                            .show_percentage(),
+                            .show_percentage()
+                            .corner_radius(CONTROL_RADIUS),
                     );
                     ui.label(format!(
                         "{} / {} {}",
@@ -462,6 +463,32 @@ mod tests {
         shapes
             .iter()
             .find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    /// Every `Shape::Rect`'s rect and corner radius, walking into
+    /// `Shape::Vec` nesting (mirrors `text_rect`/`collect_texts` above) -
+    /// used by the F19.5/T50 progress-bar radius test below, which has no
+    /// text of its own to key off its background shape.
+    fn rect_shapes_with_corner_radius(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Rect, egui::CornerRadius)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::CornerRadius)>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    out.push((rect_shape.rect, rect_shape.corner_radius))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
     }
 
     /// The height of `ops`'s rendered row, measured with a fresh
@@ -1398,6 +1425,60 @@ mod tests {
                  selection.stroke colour for {theme:?}, not a T54 override"
             );
         }
+    }
+
+    /// F19.5/T50: `egui::ProgressBar` does not read the style's corner
+    /// radius at all (its own default, with no `.corner_radius` call, is a
+    /// pill - half its height) - so the running job's progress bar must get
+    /// `show`'s explicit `.corner_radius(CONTROL_RADIUS)` call, not egui's
+    /// default.
+    #[test]
+    fn running_job_progress_bar_has_the_control_radius_not_half_its_height() {
+        use crate::ui::palette::CONTROL_RADIUS;
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let now = Instant::now();
+        let ops = OpsStripState {
+            running: Some(RunningJob {
+                id: fresh_job_id(),
+                meta: meta(OpKind::Copy, 1),
+                progress: Some(crate::jobs::Progress {
+                    current: PathBuf::from("file.txt"),
+                    files_done: 3,
+                    files_total: 10,
+                    bytes_done: 30,
+                    bytes_total: 100,
+                }),
+            }),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = show(ui, &ops, now, &palette);
+        });
+        output.textures_delta.clear();
+
+        // The progress bar's own `.desired_width(120.0)` (`show`'s call
+        // site) makes its background shape the only ~120px-wide rect this
+        // row paints, so its width alone picks it out without needing its
+        // fill colour (which depends on the ambient style, not asserted
+        // here).
+        let (bar_rect, radius) = rect_shapes_with_corner_radius(&output.shapes)
+            .into_iter()
+            .find(|(rect, _)| (rect.width() - 120.0).abs() < 0.5)
+            .expect("the progress bar's 120px-wide background shape should be painted");
+
+        assert_eq!(
+            radius,
+            egui::CornerRadius::same(CONTROL_RADIUS),
+            "the progress bar's background shape should have the control radius, got {radius:?}"
+        );
+        let pill_radius = egui::CornerRadius::same((bar_rect.height() / 2.0).round() as u8);
+        assert_ne!(
+            radius, pill_radius,
+            "the progress bar must not default to a pill shape (half its height)"
+        );
     }
 
     /// F3.6/F15.2: clicking the running job's own `Cancel` button reports
