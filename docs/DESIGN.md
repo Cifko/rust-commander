@@ -3818,7 +3818,7 @@ start at T60. Do them in the order listed:
 Each one goes ahead on the assumptions in section 14 (Q69-Q79). Every existing test must still
 pass, except the T42 unknown-command cases, which T63 replaces.
 
-- [ ] T60 (F20): Drive menu model and key mapping (the egui-free part).
+- [x] T60 (F20): Drive menu model and key mapping (the egui-free part).
   - `command.rs` gets `DriveMenu(Side)`, `DriveMenuUp`, `DriveMenuDown`, `DriveMenuHome`,
     `DriveMenuEnd`, `DriveMenuChoose`, `DriveMenuClose` and `DriveMenuLetter(char)`.
   - `app.rs` gets:
