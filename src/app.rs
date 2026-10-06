@@ -17,7 +17,7 @@ use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::fs::{list_drives, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
-use crate::launch::{LaunchRequest, Launcher};
+use crate::launch::{self, LaunchRequest, Launcher};
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
 use crate::ops::mkdir::create_directory;
@@ -449,8 +449,8 @@ pub struct AppState {
     /// lives directly on `AppState` since the command line is always visible
     /// (F12.1), not gated behind `dialog`. `ui/mod.rs::handle_keyboard`
     /// appends to it when a plain character starts it (F12.2) and clears it
-    /// on Esc (F12.4); `run_command_line` clears it on success (F12.7) or
-    /// `cd` alone (F12.5) and leaves it as-is on any error (F12.8).
+    /// on Esc (F12.4); `run_command_line` clears it on success (F12.7, F21.5)
+    /// or `cd` alone (F12.5) and leaves it as-is on any error (F12.8, F21.6).
     /// `AppState::new`/`new_with_repaint` leave this empty.
     pub command_line: String,
     /// F21/F22: starts external programs (5.8 "Launching"). `new`/
@@ -1192,11 +1192,15 @@ impl AppState {
     /// - bare `cd` (`CommandLine::Cd(None)`) clears the field and does
     ///   nothing else (F12.5's "`cd` alone: does nothing, and the field is
     ///   cleared" - deliberately different from the `Empty` case above);
-    /// - an unknown command, a `resolve_cd_target` error (e.g. a UNC path),
-    ///   a resolved path that doesn't exist or isn't a directory, or a read
-    ///   failure once the target is confirmed to be a real directory, all
-    ///   open an `Error` dialog and leave the field's text in place (F12.5,
-    ///   F12.8);
+    /// - any other text (`CommandLine::Run`) is started in a new terminal
+    ///   window in the active panel's folder (F21.2-F21.4, through
+    ///   `AppState::launcher`). Success clears the field and ends a Shift
+    ///   sweep and an open search, as F12.7 does for `cd` (F21.5). A launcher
+    ///   error opens an `Error` dialog and keeps the text (F21.6);
+    /// - a `resolve_cd_target` error (e.g. a UNC path), a resolved path that
+    ///   doesn't exist or isn't a directory, or a read failure once the
+    ///   target is confirmed to be a real directory, all open an `Error`
+    ///   dialog and leave the field's text in place (F12.5, F12.8);
     /// - success clears the field (F12.7); marks are already cleared by
     ///   `change_dir` itself (the `focus_name_ignore_case` re-focus that may
     ///   follow doesn't touch marks), and an open search/a Shift sweep are
@@ -1214,14 +1218,30 @@ impl AppState {
         }
 
         let arg = match cmdline::parse(&self.command_line) {
-            Ok(CommandLine::Empty) => return,
-            Ok(CommandLine::Cd(None)) => {
+            CommandLine::Empty => return,
+            CommandLine::Cd(None) => {
                 self.command_line.clear();
                 return;
             }
-            Ok(CommandLine::Cd(Some(arg))) => arg,
-            Err(message) => {
-                self.show_error(message);
+            CommandLine::Cd(Some(arg)) => arg,
+            CommandLine::Run(command) => {
+                // F21.2-F21.6: the command runs in a new terminal window in
+                // the active panel's folder. Only a successful start clears
+                // the field, as F12.7 does for `cd` (F21.5).
+                let request = launch::terminal_request(
+                    &self.settings.programs,
+                    &command,
+                    &self.active_panel().path,
+                    &launch::comspec(),
+                );
+                match self.launcher.launch(&request) {
+                    Ok(()) => {
+                        self.end_shift_sweep();
+                        self.search = None; // F8.11
+                        self.command_line.clear();
+                    }
+                    Err(message) => self.show_error(message),
+                }
                 return;
             }
         };

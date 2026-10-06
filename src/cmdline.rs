@@ -1,9 +1,10 @@
-//! Pure, `egui`-free `cd` command-line logic (F12): parsing the text typed
-//! into the command line (F12.4/F12.5) and resolving a `cd` argument against
-//! the active panel's path (F12.6). Neither function touches the file
+//! Pure, `egui`-free command-line logic (F12, F21): parsing the text typed
+//! into the command line (F21.1, F12.4/F12.5) and resolving a `cd` argument
+//! against the active panel's path (F12.6). Neither function touches the file
 //! system - `AppState::run_command_line` (T43) does that, deciding success
 //! (F12.7) or failure (F12.8) from the resolved [`PathBuf`] this module
-//! hands back.
+//! hands back. Text that is not a `cd` form is handed back as
+//! [`CommandLine::Run`] for the terminal (F21).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -19,11 +20,15 @@ pub enum CommandLine {
     /// kept as a separate case so callers can tell the two apart if they
     /// ever need to (e.g. for tests), even though F12 treats them the same.
     Cd(Option<String>),
+    /// Any other text, trimmed, to be run in the terminal exactly as typed
+    /// (F21.1, F21.2). The app does not quote, split or expand it.
+    Run(String),
 }
 
-/// Parses the command line's trimmed text (F12.4/F12.5).
+/// Parses the command line's text (F21.1, F12.4/F12.5). Never fails: any text
+/// that is not empty and not a `cd` form is a [`CommandLine::Run`].
 ///
-/// Accepted forms, matched case-insensitively on the `cd` word:
+/// Accepted `cd` forms, matched case-insensitively on the `cd` word:
 /// - empty or whitespace-only text -> [`CommandLine::Empty`];
 /// - `cd` alone -> [`CommandLine::Cd`]`(None)`;
 /// - `cd <path>` -> [`CommandLine::Cd`]`(Some(<path>))`;
@@ -31,26 +36,26 @@ pub enum CommandLine {
 ///   `cd ..` / `cd \…`;
 /// - `cd /d <path>` (any case): the `/d` switch is accepted and ignored.
 ///
-/// Any other text is an `Err` with the exact F12.5 message: `Unknown command
-/// "<first word>". Only "cd <path>" is supported.`.
-pub fn parse(text: &str) -> Result<CommandLine, String> {
+/// Everything else, including `cdx`, `chdir` and `cd/d x` (Q75), is
+/// [`CommandLine::Run`] with the trimmed text.
+pub fn parse(text: &str) -> CommandLine {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Ok(CommandLine::Empty);
+        return CommandLine::Empty;
     }
 
     let is_cd = trimmed
         .get(..2)
         .is_some_and(|head| head.eq_ignore_ascii_case("cd"));
     if !is_cd {
-        return Err(unknown_command(trimmed));
+        return CommandLine::Run(trimmed.to_string());
     }
     // `get(..2)` only returns `Some` on a char-boundary split, so this slice
     // is safe.
     let rest = &trimmed[2..];
 
     if rest.is_empty() {
-        return Ok(CommandLine::Cd(None));
+        return CommandLine::Cd(None);
     }
 
     let arg = if rest.starts_with(['.', '\\']) {
@@ -60,22 +65,15 @@ pub fn parse(text: &str) -> Result<CommandLine, String> {
         strip_d_switch(rest.trim_start())
     } else {
         // Some other word that merely starts with "cd" (e.g. `cdx`).
-        return Err(unknown_command(trimmed));
+        return CommandLine::Run(trimmed.to_string());
     };
 
     let arg = arg.trim();
     if arg.is_empty() {
-        Ok(CommandLine::Cd(None))
+        CommandLine::Cd(None)
     } else {
-        Ok(CommandLine::Cd(Some(arg.to_string())))
+        CommandLine::Cd(Some(arg.to_string()))
     }
-}
-
-/// Builds the F12.5 `Unknown command` message from the (untrimmed-of-case)
-/// first word of `trimmed`.
-fn unknown_command(trimmed: &str) -> String {
-    let first_word = trimmed.split_whitespace().next().unwrap_or(trimmed);
-    format!("Unknown command \"{first_word}\". Only \"cd <path>\" is supported.")
 }
 
 /// Strips a leading `/d` switch (any case), in any case accepted and

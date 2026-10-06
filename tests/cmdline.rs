@@ -16,54 +16,49 @@ fn cd(arg: &str) -> CommandLine {
 
 #[test]
 fn parse_empty_and_whitespace_only_is_empty() {
-    assert_eq!(parse(""), Ok(CommandLine::Empty));
-    assert_eq!(parse("   "), Ok(CommandLine::Empty));
-    assert_eq!(parse("\t \t"), Ok(CommandLine::Empty));
+    assert_eq!(parse(""), CommandLine::Empty);
+    assert_eq!(parse("   "), CommandLine::Empty);
+    assert_eq!(parse("\t \t"), CommandLine::Empty);
 }
 
 #[test]
 fn parse_bare_cd_is_cd_none() {
-    assert_eq!(parse("cd"), Ok(CommandLine::Cd(None)));
-    assert_eq!(parse("  cd  "), Ok(CommandLine::Cd(None)));
-    assert_eq!(parse("CD"), Ok(CommandLine::Cd(None)));
+    assert_eq!(parse("cd"), CommandLine::Cd(None));
+    assert_eq!(parse("  cd  "), CommandLine::Cd(None));
+    assert_eq!(parse("CD"), CommandLine::Cd(None));
 }
 
 #[test]
 fn parse_cd_path_form() {
-    assert_eq!(parse("cd src"), Ok(cd("src")));
-    assert_eq!(parse("cd   src"), Ok(cd("src")));
+    assert_eq!(parse("cd src"), cd("src"));
+    assert_eq!(parse("cd   src"), cd("src"));
 }
 
 #[test]
 fn parse_is_case_insensitive_on_the_cd_word() {
-    assert_eq!(parse("CD src"), Ok(cd("src")));
-    assert_eq!(parse("Cd src"), Ok(cd("src")));
-    assert_eq!(parse("cD src"), Ok(cd("src")));
+    assert_eq!(parse("CD src"), cd("src"));
+    assert_eq!(parse("Cd src"), cd("src"));
+    assert_eq!(parse("cD src"), cd("src"));
 }
 
 #[test]
 fn parse_cd_dotdot_without_a_space() {
-    assert_eq!(parse("cd.."), Ok(cd("..")));
-    assert_eq!(parse("CD.."), Ok(cd("..")));
+    assert_eq!(parse("cd.."), cd(".."));
+    assert_eq!(parse("CD.."), cd(".."));
 }
 
 #[test]
 fn parse_cd_backslash_without_a_space() {
-    assert_eq!(parse(r"cd\x"), Ok(cd(r"\x")));
-    assert_eq!(parse(r"cd\Code"), Ok(cd(r"\Code")));
+    assert_eq!(parse(r"cd\x"), cd(r"\x"));
+    assert_eq!(parse(r"cd\Code"), cd(r"\Code"));
+    assert_eq!(parse(r"cd \"), cd(r"\"));
 }
 
 #[test]
 fn parse_cd_slash_d_switch_is_accepted_and_ignored_any_case() {
-    assert_eq!(
-        parse(r"cd /d C:\Program Files"),
-        Ok(cd(r"C:\Program Files"))
-    );
-    assert_eq!(
-        parse(r"cd /D C:\Program Files"),
-        Ok(cd(r"C:\Program Files"))
-    );
-    assert_eq!(parse("cd /d src"), Ok(cd("src")));
+    assert_eq!(parse(r"cd /d C:\Program Files"), cd(r"C:\Program Files"));
+    assert_eq!(parse(r"cd /D C:\Program Files"), cd(r"C:\Program Files"));
+    assert_eq!(parse("cd /d src"), cd("src"));
 }
 
 #[test]
@@ -72,44 +67,70 @@ fn parse_cd_with_quoted_path_keeps_the_quotes_for_resolve() {
     // trimmed argument text straight through.
     assert_eq!(
         parse(r#"cd "C:\Program Files""#),
-        Ok(cd(r#""C:\Program Files""#))
+        cd(r#""C:\Program Files""#)
     );
 }
 
-#[test]
-fn parse_unknown_command_message_uses_the_first_word_as_typed() {
-    assert_eq!(
-        parse("dir"),
-        Err(r#"Unknown command "dir". Only "cd <path>" is supported."#.to_string())
-    );
-    assert_eq!(
-        parse("cdx"),
-        Err(r#"Unknown command "cdx". Only "cd <path>" is supported."#.to_string())
-    );
+// ---- parse: the F21.9 examples and Q75 (anything else is Run) ----------
+
+fn run(text: &str) -> CommandLine {
+    CommandLine::Run(text.to_string())
 }
 
 #[test]
-fn parse_cdx_is_not_treated_as_a_cd_typo() {
+fn parse_dir_with_a_switch_is_run() {
+    assert_eq!(parse("dir /b"), run("dir /b"));
+}
+
+#[test]
+fn parse_surrounding_whitespace_is_trimmed_before_run() {
+    // F21.2: the command is the trimmed field text, exactly as typed inside.
+    assert_eq!(parse("  git status  "), run("git status"));
+}
+
+#[test]
+fn parse_metacharacters_are_passed_through_unchanged() {
+    assert_eq!(parse("dir & pause"), run("dir & pause"));
+}
+
+#[test]
+fn parse_cdx_is_run_not_a_cd_typo() {
     // "cdx" starts with "cd" but the rest is neither whitespace nor `.`/`\`,
-    // so it must NOT be parsed as `cd x`.
-    match parse("cdx") {
-        Err(message) => assert!(message.contains("\"cdx\"")),
-        other => panic!("expected an unknown-command error, got {other:?}"),
-    }
+    // so it must NOT be parsed as `cd x` (Q75).
+    assert_eq!(parse("cdx"), run("cdx"));
 }
 
 #[test]
-fn parse_other_text_is_unknown_command() {
-    assert_eq!(
-        parse("copy a b"),
-        Err(r#"Unknown command "copy". Only "cd <path>" is supported."#.to_string())
-    );
-    // Leading whitespace: proves first-word extraction trims before picking
-    // the word, rather than e.g. reporting an empty first word.
-    assert_eq!(
-        parse("  dir  /w"),
-        Err(r#"Unknown command "dir". Only "cd <path>" is supported."#.to_string())
-    );
+fn parse_chdir_is_run() {
+    assert_eq!(parse("chdir"), run("chdir"));
+    assert_eq!(parse("chdir src"), run("chdir src"));
+}
+
+#[test]
+fn parse_cd_slash_d_without_a_space_is_run() {
+    // Q75: `cd/d x` is not one of the F12.5 forms, so it goes to the terminal.
+    assert_eq!(parse("cd/d x"), run("cd/d x"));
+}
+
+#[test]
+fn parse_notepad_with_an_argument_is_run() {
+    assert_eq!(parse("notepad a.txt"), run("notepad a.txt"));
+}
+
+#[test]
+fn parse_cd_forms_from_f21_9_are_cd_not_run() {
+    assert_eq!(parse("cd src"), cd("src"));
+    assert_eq!(parse("CD .."), cd(".."));
+    assert_eq!(parse(r"cd \"), cd(r"\"));
+    assert_eq!(parse("cd nosuch"), cd("nosuch"));
+    assert_eq!(parse(r"cd /d C:\Code\proj"), cd(r"C:\Code\proj"));
+}
+
+#[test]
+fn parse_other_words_are_run_with_the_first_word_intact() {
+    assert_eq!(parse("copy a b"), run("copy a b"));
+    // Leading whitespace is trimmed before the text is handed over.
+    assert_eq!(parse("  dir  /w"), run("dir  /w"));
 }
 
 // ---- resolve_cd_target (F12.6/F12.9) -----------------------------------

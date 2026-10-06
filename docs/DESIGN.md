@@ -1771,8 +1771,8 @@ Acceptance criteria:
     looks it up (including `PATH`). Environment variables in the setting are not expanded;
   - a console program gets its own new console window. A windowed program (such as `wt.exe`)
     shows its own window.
-- F21.5 Once the terminal has been started, the field is cleared (as F12.7 does for `cd`).
-  Nothing else changes:
+- F21.5 Once the terminal has been started, the field is cleared (as F12.7 does for `cd`), an
+  open quick search is closed, and a Shift sweep ends, as in F12.7. Nothing else changes:
   - the panels are not refreshed (Q16), so files the command creates appear after the next
     refresh or navigation;
   - the terminal is independent of the app. Closing the app does not close it, and F17 does not
@@ -3939,7 +3939,7 @@ pass, except the T42 unknown-command cases, which T63 replaces.
     - `app.rs` unit test: `AppState::new`'s launcher refuses (the `NoTrasher` test pattern).
   - Manual check: none yet. T63 and T64 exercise `SystemLauncher`.
   - Deps: T37.
-- [ ] T63 (F21): The command line runs commands in the terminal.
+- [x] T63 (F21): The command line runs commands in the terminal.
   - `cmdline::parse` returns `CommandLine` with the `Run` variant, and the unknown-command message
     is removed.
   - `run_command_line` gets the `Run` branch (5.8 "Dispatch").

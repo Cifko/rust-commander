@@ -3,6 +3,7 @@
 //! `egui`-free: `Command` values are constructed directly rather than going
 //! through `ui::keys::map_key`.
 
+use std::cell::RefCell;
 use std::fs::File;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::Command as ProcessCommand;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ use commander::app::{
 };
 use commander::command::Command;
 use commander::jobs::{JobEvent, JobOutcome};
+use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
 use commander::panel::PanelState;
@@ -6511,24 +6514,217 @@ fn run_command_line_cd_onto_a_file_shows_not_a_directory_error() {
     assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
 }
 
-/// F12.5/F12.9's `dir` example: an unrecognised command gives the F12.5
-/// message and leaves the field's text alone.
+// ---- T63 (F21): the command line runs commands in the terminal ----------
+
+/// A launcher that records every request and returns a scripted result. The
+/// same shape as `tests/launch.rs`'s `Recording`: these tests never reach
+/// `SystemLauncher`, so no program is started.
+struct RecordingLauncher {
+    requests: Rc<RefCell<Vec<LaunchRequest>>>,
+    result: Result<(), String>,
+}
+
+impl Launcher for RecordingLauncher {
+    fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+        self.requests.borrow_mut().push(request.clone());
+        self.result.clone()
+    }
+}
+
+/// `f12_state` with a `RecordingLauncher` installed. The returned handle is
+/// the list of requests the launcher has seen.
+fn terminal_state(
+    result: Result<(), String>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    AppState,
+    Rc<RefCell<Vec<LaunchRequest>>>,
+) {
+    let (root, right_dir, mut state) = f12_state();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result,
+    });
+    (root, right_dir, state, requests)
+}
+
+/// F21.2, F21.3 and F21.9's `dir /b` example: one request for the default
+/// terminal, `<ComSpec> /K dir /b`, in the active panel's folder. A successful
+/// start clears the field and leaves both panels alone (F21.5).
 #[test]
-fn run_command_line_unknown_command_shows_error_and_keeps_the_text() {
-    let (_root, _right_dir, mut state) = f12_state();
-    let path_before = state.left.path.clone();
-    state.command_line = "dir".to_string();
+fn run_command_line_run_starts_one_terminal_request_and_clears_the_field() {
+    let (root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+    let proj = root.path().join("proj");
+    let left_path = state.left.path.clone();
+    let right_path = state.right.path.clone();
+    state.left.focus_name("src");
+    state.left.toggle_mark();
+    let left_cursor = state.left.cursor;
+    let right_cursor = state.right.cursor;
+    state.command_line = "dir /b".to_string();
 
     state.run_command_line();
 
-    assert_eq!(state.left.path, path_before);
-    assert_eq!(state.command_line, "dir");
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir /b".to_string()),
+            cwd: proj,
+        }]
+    );
+    assert_eq!(state.command_line, "", "F21.5: the field is cleared");
+    assert!(state.dialog.is_none());
+    assert_eq!(state.left.path, left_path, "F21.5: panels not refreshed");
+    assert_eq!(state.right.path, right_path);
+    assert_eq!(state.left.cursor, left_cursor);
+    assert_eq!(state.right.cursor, right_cursor);
+    assert!(state.left.is_marked(left_cursor), "marks are left alone");
+    assert!(state.search.is_none());
+}
+
+/// F21.9's examples that start a command, each with its exact `Raw` argument
+/// text after `/K`: the field is trimmed (`  git status  `), metacharacters
+/// reach the terminal as typed (`dir & pause`), and `cdx` is not a `cd`.
+#[test]
+fn run_command_line_f21_9_examples_give_the_expected_terminal_arguments() {
+    let cases = [
+        ("dir /b", "/K dir /b"),
+        ("  git status  ", "/K git status"),
+        ("dir & pause", "/K dir & pause"),
+        ("cdx", "/K cdx"),
+        ("notepad a.txt", "/K notepad a.txt"),
+    ];
+    for (typed, expected_args) in cases {
+        let (root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+        let proj = root.path().join("proj");
+        state.command_line = typed.to_string();
+
+        state.run_command_line();
+
+        assert_eq!(
+            *requests.borrow(),
+            vec![LaunchRequest::Program {
+                program: comspec(),
+                args: LaunchArgs::Raw(expected_args.to_string()),
+                cwd: proj,
+            }],
+            "typed {typed:?}"
+        );
+        assert_eq!(state.command_line, "", "typed {typed:?}: field cleared");
+    }
+}
+
+/// F21.4: a custom terminal runs its own program with the `Arguments:`
+/// setting, `{command}` replaced verbatim (the `pwsh.exe` example), and the
+/// program text trimmed with one pair of quotes removed (the `term.exe` one).
+#[test]
+fn run_command_line_custom_terminal_setting_is_used() {
+    let (root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+    let proj = root.path().join("proj");
+    state.settings.programs.terminal = "pwsh.exe".to_string();
+    state.settings.programs.terminal_arguments = "-NoExit -Command {command}".to_string();
+    state.command_line = "Get-ChildItem".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: PathBuf::from("pwsh.exe"),
+            args: LaunchArgs::Raw("-NoExit -Command Get-ChildItem".to_string()),
+            cwd: proj.clone(),
+        }]
+    );
+
+    state.settings.programs.terminal = r#"  "C:\Tools\term.exe"  "#.to_string();
+    state.settings.programs.terminal_arguments = "-e".to_string();
+    state.command_line = "dir /b".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(
+        requests.borrow()[1],
+        LaunchRequest::Program {
+            program: PathBuf::from(r"C:\Tools\term.exe"),
+            args: LaunchArgs::Raw("-e dir /b".to_string()),
+            cwd: proj,
+        }
+    );
+}
+
+/// F21.1: `cd` forms are handled by F12 and never reach the launcher, even
+/// when the path does not exist (the `cd nosuch` error keeps the text).
+#[test]
+fn run_command_line_cd_forms_never_reach_the_launcher() {
+    // Each form on a fresh state: `cd` navigates, so the next form would
+    // otherwise start from a different folder.
+    for typed in ["cd src", "CD ..", "cd /d src", "cd"] {
+        let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+        state.command_line = typed.to_string();
+
+        state.run_command_line();
+
+        assert!(requests.borrow().is_empty(), "{typed:?} must not launch");
+    }
+
+    let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+    state.command_line = "cd nosuch".to_string();
+    state.run_command_line();
+    assert!(requests.borrow().is_empty(), "a failing cd starts nothing");
+    assert_eq!(state.command_line, "cd nosuch", "F12.8: the text stays");
+    assert!(matches!(state.dialog, Some(Dialog::Error { .. })));
+}
+
+/// F21.1: an empty or whitespace-only line starts nothing and does not clear
+/// the field (F12.4).
+#[test]
+fn run_command_line_empty_line_starts_nothing() {
+    let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
+    state.command_line = "   ".to_string();
+
+    state.run_command_line();
+
+    assert!(requests.borrow().is_empty());
+    assert_eq!(state.command_line, "   ");
+    assert!(state.dialog.is_none());
+}
+
+/// F21.6: a launcher error shows its message in an Error dialog, and the
+/// text stays in the field.
+#[test]
+fn run_command_line_launcher_error_shows_dialog_and_keeps_the_text() {
+    let (_root, _right_dir, mut state, requests) =
+        terminal_state(Err("Cannot start \"cmd.exe\": not found".to_string()));
+    state.command_line = "dir /b".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(requests.borrow().len(), 1, "the launch was attempted once");
+    assert_eq!(state.command_line, "dir /b");
     assert_eq!(
         state.dialog,
         Some(Dialog::Error {
-            message: "Unknown command \"dir\". Only \"cd <path>\" is supported.".to_string()
+            message: "Cannot start \"cmd.exe\": not found".to_string()
         })
     );
+}
+
+/// F21.5 with F12.7: a successful start closes an open quick search.
+#[test]
+fn run_command_line_run_success_closes_an_open_search() {
+    let (_root, _right_dir, mut state, _requests) = terminal_state(Ok(()));
+    state.search = Some(QuickSearch {
+        query: "s".to_string(),
+        status: SearchStatus::Found,
+    });
+    state.command_line = "dir /b".to_string();
+
+    state.run_command_line();
+
+    assert!(state.search.is_none(), "an open search must close");
 }
 
 /// F12.5's "`cd` alone: does nothing, and the field is cleared" - distinct
