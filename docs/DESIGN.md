@@ -3072,7 +3072,7 @@ stated assumptions. Every existing test must still pass, except where a task say
     - headless Settings content, `Theme` tab: the selected tab's `accent` fill has the control
       radius, and the T47 label-colour test still passes.
   - Deps: T49.
-- [ ] T51 (F19): Rounded panel table area, and the spacing check.
+- [x] T51 (F19): Rounded panel table area, and the spacing check.
   - `panel_view::show` paints the table area with the container radius and then, after
     `table.body` returns, the bottom-corner mask (5.6 "Panel table area").
   - Revised after UX review (Q68, decided in this document). The same change also makes these

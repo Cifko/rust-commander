@@ -259,6 +259,24 @@ swatch button that paints a CONTROL_RADIUS fill at the same size (so F19.7 still
 - [ ] T57 (F19): Decide and apply the colour-swatch radius per Finding 10 (either drop the swatch
   from F19.5's list, or replace the egui swatch with a CONTROL_RADIUS-rounded one of identical size).
 
+### 11. At narrow window sizes the Date column overflows the panel and pushes the scrollbar out of view (Medium)
+
+**What's wrong:** Found during T51's UX review, at 640x420 in Warm Paper. The Date column is wider
+than the panel's remaining width, so the scrollbar is pushed out of view and the date text runs
+past the panel. This is pre-existing (the same at the pre-T51 baseline). T51's table clip now cuts
+the overflowing text at the table edge instead of spilling it into the other panel, but the column
+still doesn't fit. The reference truncates the Date column with an ellipsis (`docs/DESIGN.md`, F1
+column notes), which the app does not do yet.
+
+**Why it matters:** At smaller window sizes the scrollbar becomes unreachable by mouse and the
+Date column is unreadable.
+
+**Proposed fix:** Truncate the Date column with an ellipsis when the panel is too narrow, and make
+sure the scrollbar keeps its reserved space, per the F1 column rules.
+
+- [ ] T58 (F1): Truncate the Date column with an ellipsis at narrow panel widths, keeping the
+  scrollbar's reserved space visible.
+
 ## Summary
 
 9 findings: 3 High, 1 Medium-High, 2 Medium, 1 Low-Medium (x2), 1 Low. All are concrete, reproduced
