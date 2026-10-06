@@ -4846,7 +4846,7 @@ so these tasks start at T66. Do them in the order listed.
 Each one goes ahead on the assumptions in section 15 (Q80-Q95). Every existing test must still
 pass, except the T42 UNC-error case, which T68 replaces.
 
-- [ ] T66 (F23): The `net` module's pure parts.
+- [x] T66 (F23): The `net` module's pure parts.
   - `net/mod.rs` with every 5.9 `net/mod.rs` item except `SystemNetBackend`: `NET_TIMEOUT`,
     `ShareName` (case-insensitive `PartialEq`), `UncPath`, `looks_like_unc`, `parse_unc`,
     `Credentials` (redacting `Debug`), `split_user`, `NetError`, `net_error_message`, `Mount`,

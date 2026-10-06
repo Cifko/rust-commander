@@ -1,0 +1,389 @@
+//! Network shares by UNC path (F23): the pure, egui-free parts.
+//!
+//! See `docs/DESIGN.md` section 5.9 ("Additions and rules for F23"). This
+//! module holds the UNC text parser (F23.1), the share and path types, the
+//! in-memory credentials (F23.5), the error texts (F23.8), the mount registry
+//! that maps a share to the local folder it is reached through (F23.4, F23.6)
+//! and the `NetBackend` seam. It touches no OS API and no window; the Windows
+//! backend comes in a later task.
+
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long a share read may take before the UI gives up on it (F23.9).
+pub const NET_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The text of the F23.1 "share name missing" error.
+const SHARE_MISSING: &str = "Type a share name after the server, for example \\\\srv\\share. \
+Browsing a server's shares is not supported.";
+
+/// A server and a share, as the user typed them (F23.1).
+///
+/// Equality is ASCII case-insensitive on both fields, because SMB names are
+/// case-insensitive. The letter case is still kept for display.
+#[derive(Debug, Clone)]
+pub struct ShareName {
+    pub server: String,
+    pub share: String,
+}
+
+impl PartialEq for ShareName {
+    fn eq(&self, other: &Self) -> bool {
+        self.server.eq_ignore_ascii_case(&other.server)
+            && self.share.eq_ignore_ascii_case(&other.share)
+    }
+}
+
+impl Eq for ShareName {}
+
+impl Hash for ShareName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.server.to_ascii_lowercase().hash(state);
+        self.share.to_ascii_lowercase().hash(state);
+    }
+}
+
+impl ShareName {
+    /// The share root as text: `\\server\share\` (F23.1, F23.6).
+    pub fn root_text(&self) -> String {
+        format!(r"\\{}\{}\", self.server, self.share)
+    }
+
+    /// The share without the trailing separator: `\\server\share`.
+    fn base_text(&self) -> String {
+        format!(r"\\{}\{}", self.server, self.share)
+    }
+}
+
+/// A path inside a share: the share plus the folders below its root.
+///
+/// `rest` holds the folder names after folding, so it never contains `.`,
+/// `..` or empty names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncPath {
+    pub share: ShareName,
+    pub rest: Vec<String>,
+}
+
+impl UncPath {
+    /// The path as shown to the user: `\\s\sh\` for the root, or
+    /// `\\s\sh\a\b` inside (F23.6).
+    pub fn display(&self) -> String {
+        let mut text = self.share.root_text();
+        text.push_str(&self.rest.join(r"\"));
+        text
+    }
+
+    /// The same text as a `PathBuf`.
+    pub fn windows_path(&self) -> PathBuf {
+        PathBuf::from(self.display())
+    }
+}
+
+fn is_sep(c: char) -> bool {
+    c == '\\' || c == '/'
+}
+
+/// Trims the text and removes one pair of surrounding double quotes (F23.1).
+fn unquoted(text: &str) -> &str {
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        &text[1..text.len() - 1]
+    } else {
+        text
+    }
+}
+
+/// The text after the two leading separators, if there are two. On Windows
+/// `/` counts as `\`, so `\/`, `/\` and `//` all start a UNC path. Elsewhere
+/// only `\\` does.
+fn strip_unc_prefix(body: &str) -> Option<&str> {
+    let sep = |c: char| c == '\\' || (cfg!(windows) && c == '/');
+    let mut chars = body.char_indices();
+    match (chars.next(), chars.next()) {
+        (Some((_, first)), Some((i, second))) if sep(first) && sep(second) => {
+            Some(&body[i + second.len_utf8()..])
+        }
+        _ => None,
+    }
+}
+
+/// True when the text is a UNC path (F23.1): after trimming and removing one
+/// pair of quotes, it starts with two backslashes. On Windows `/` counts as
+/// `\`, so `//` and mixed forms count too.
+pub fn looks_like_unc(text: &str) -> bool {
+    strip_unc_prefix(unquoted(text)).is_some()
+}
+
+/// Parses UNC text into a share and folders (F23.1).
+///
+/// Returns the full F23.1 error text when the text is rejected. Nothing is
+/// contacted here.
+pub fn parse_unc(text: &str) -> Result<UncPath, String> {
+    let body = unquoted(text);
+    let not_supported = || format!("\"{body}\" is not a supported network path.");
+
+    let rest = strip_unc_prefix(body).ok_or_else(not_supported)?;
+    // An empty server, as in `\\\x`.
+    if rest.starts_with(is_sep) {
+        return Err(not_supported());
+    }
+
+    let pieces: Vec<&str> = rest.split(is_sep).filter(|p| !p.is_empty()).collect();
+    let server = *pieces.first().ok_or_else(not_supported)?;
+    if matches!(server, "?" | "." | "..") {
+        return Err(not_supported());
+    }
+    let share = *pieces.get(1).ok_or_else(|| SHARE_MISSING.to_string())?;
+    if matches!(share, "." | "..") {
+        return Err(not_supported());
+    }
+
+    let mut folders: Vec<String> = Vec::new();
+    for piece in &pieces[2..] {
+        match *piece {
+            "." => {}
+            ".." => {
+                folders.pop();
+            }
+            name => folders.push(name.to_string()),
+        }
+    }
+
+    Ok(UncPath {
+        share: ShareName {
+            server: server.to_string(),
+            share: share.to_string(),
+        },
+        rest: folders,
+    })
+}
+
+/// A user name and password for one server, kept in memory only (F23.5).
+///
+/// It has no serde impls, and `Debug` never prints the password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub user: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user", &self.user)
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+/// Splits `DOMAIN\user` into the domain and the user (F23.5).
+///
+/// `user@domain` and a plain `user` are returned whole, with no domain.
+pub fn split_user(user: &str) -> (Option<&str>, &str) {
+    match user.split_once('\\') {
+        Some((domain, name)) if !domain.is_empty() && !name.is_empty() => (Some(domain), name),
+        _ => (None, user),
+    }
+}
+
+/// Why a share could not be opened, before the text is built (F23.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetError {
+    /// The share refused access. The string is the OS reason, or empty (F23.5).
+    AccessDenied(String),
+    /// The server cannot be found or reached. The string is the OS reason.
+    Unreachable(String),
+    /// The server has no such share.
+    NoShare,
+    /// Windows is already connected to the server under another user name
+    /// (OS error 1219).
+    CredentialConflict,
+    /// A tool the backend needs is missing. The string is the full F23.8 text.
+    /// Only the later macOS and Linux backends produce it (Q81).
+    ToolMissing(String),
+    /// Any other failure. The string is the OS reason.
+    Other(String),
+}
+
+/// `": <reason>"`, or nothing when the reason is empty.
+fn with_reason(reason: &str) -> String {
+    if reason.is_empty() {
+        String::new()
+    } else {
+        format!(": {reason}")
+    }
+}
+
+/// The F23.8 Error dialog text for a share-level failure.
+pub fn net_error_message(err: &NetError, share: &ShareName) -> String {
+    match err {
+        NetError::AccessDenied(reason) | NetError::Other(reason) => {
+            format!(
+                "Cannot open \"{}\"{}",
+                share.root_text(),
+                with_reason(reason)
+            )
+        }
+        NetError::Unreachable(reason) => format!(
+            "Cannot reach the server \"{}\"{}",
+            share.server,
+            with_reason(reason)
+        ),
+        NetError::NoShare => format!("The share \"{}\" does not exist.", share.base_text()),
+        NetError::CredentialConflict => format!(
+            "Windows is already connected to the server \"{}\" with a different user name. \
+Close that connection first, or use the same user name.",
+            share.server
+        ),
+        NetError::ToolMissing(text) => text.clone(),
+    }
+}
+
+/// The F23.8 text for a read that gets no result within `NET_TIMEOUT` (F23.9).
+pub fn timeout_message(server: &str) -> String {
+    format!(
+        "The server \"{}\" did not respond within {} seconds.",
+        server,
+        NET_TIMEOUT.as_secs()
+    )
+}
+
+/// A share that is open, and the local folder it is reached through.
+///
+/// `local_root` is either a UNC root (`\\srv\share\`, the Windows backend) or
+/// a local folder that stands for the share (a mount folder, or a tempdir in
+/// tests). `owned` marks mounts the app made and must close at exit (F23.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub share: ShareName,
+    pub local_root: PathBuf,
+    pub owned: bool,
+}
+
+/// True when the path starts with `\\`, the form of a UNC path.
+fn is_unc_path(path: &Path) -> bool {
+    path.to_string_lossy().starts_with(r"\\")
+}
+
+impl Mount {
+    /// The local path of a path inside this share.
+    pub fn local_path(&self, unc: &UncPath) -> PathBuf {
+        if is_unc_path(&self.local_root) {
+            return unc.windows_path();
+        }
+        let mut path = self.local_root.clone();
+        for part in &unc.rest {
+            path.push(part);
+        }
+        path
+    }
+}
+
+/// The seam between the app and the OS share support (5.9 "Test seam").
+///
+/// `connect` makes the share reachable and returns where it is. `disconnect`
+/// undoes an owned mount (best effort).
+pub trait NetBackend: Send + Sync + 'static {
+    fn connect(&self, share: &ShareName, creds: Option<&Credentials>) -> Result<Mount, NetError>;
+    fn disconnect(&self, mount: &Mount);
+}
+
+/// The default backend: refuses every share (F23.12 on platforms without a
+/// backend, and tests that do not use a fake).
+pub struct NoNetBackend;
+
+impl NetBackend for NoNetBackend {
+    fn connect(&self, _share: &ShareName, _creds: Option<&Credentials>) -> Result<Mount, NetError> {
+        Err(NetError::Other(
+            "Network shares are disabled in this build (no network backend configured)."
+                .to_string(),
+        ))
+    }
+
+    fn disconnect(&self, _mount: &Mount) {}
+}
+
+/// The open shares of this session (F23.4, F23.6).
+#[derive(Debug, Default, Clone)]
+pub struct Mounts {
+    list: Vec<Mount>,
+}
+
+impl Mounts {
+    /// Adds a mount, replacing the entry for the same share.
+    pub fn add(&mut self, mount: Mount) {
+        match self.list.iter_mut().find(|m| m.share == mount.share) {
+            Some(slot) => *slot = mount,
+            None => self.list.push(mount),
+        }
+    }
+
+    /// The mount for a share, ignoring case.
+    pub fn by_share(&self, share: &ShareName) -> Option<&Mount> {
+        self.list.iter().find(|m| &m.share == share)
+    }
+
+    /// The mount whose `local_root` contains `path`. The deepest one wins.
+    pub fn containing(&self, path: &Path) -> Option<&Mount> {
+        self.list
+            .iter()
+            .filter(|m| path.starts_with(&m.local_root))
+            .max_by_key(|m| m.local_root.components().count())
+    }
+
+    /// True when the path is inside an open share, or (on Windows) is a UNC path.
+    pub fn is_network(&self, path: &Path) -> bool {
+        self.containing(path).is_some() || (cfg!(windows) && is_unc_path(path))
+    }
+
+    /// The share root that a panel in `path` may not leave (F23.4).
+    pub fn share_root_of(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(mount) = self.containing(path) {
+            return Some(mount.local_root.clone());
+        }
+        if cfg!(windows) && is_unc_path(path) {
+            let text = path.to_string_lossy();
+            if let Ok(unc) = parse_unc(&text) {
+                return Some(PathBuf::from(unc.share.root_text()));
+            }
+        }
+        None
+    }
+
+    /// The path as the user sees it (F23.6): `\\srv\share\...` inside a
+    /// mount, and the path unchanged elsewhere.
+    pub fn display_path(&self, path: &Path) -> String {
+        let Some(mount) = self.containing(path) else {
+            return path.display().to_string();
+        };
+        if is_unc_path(&mount.local_root) {
+            return path.display().to_string();
+        }
+        let relative = path
+            .strip_prefix(&mount.local_root)
+            .unwrap_or(Path::new(""));
+        let parts: Vec<String> = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mut text = mount.share.root_text();
+        text.push_str(&parts.join(r"\"));
+        text
+    }
+
+    /// The local path of a UNC path whose share is open, or `None` if it is not.
+    pub fn to_local(&self, unc: &UncPath) -> Option<PathBuf> {
+        self.by_share(&unc.share).map(|m| m.local_path(unc))
+    }
+
+    /// Removes and returns the mounts the app made (F23.10). Others stay.
+    pub fn take_owned(&mut self) -> Vec<Mount> {
+        let (owned, kept): (Vec<Mount>, Vec<Mount>) = std::mem::take(&mut self.list)
+            .into_iter()
+            .partition(|m| m.owned);
+        self.list = kept;
+        owned
+    }
+}
