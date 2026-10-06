@@ -287,3 +287,19 @@ listed above in the same format as `docs/DESIGN.md`'s own task list, each citing
 extends; none of them are added to DESIGN.md by this review. (Finding/task numbering jumps from
 T48 to T52 because T49-T51's own implementation tasks were already added directly to DESIGN.md's
 task list for F19, outside this review file.)
+
+### 12. Long path prompts make the MkDir/Copy dialog wider than a narrow window, pushing OK/Cancel off-screen (Medium, pre-existing)
+
+**What's wrong:** Found during the dialog button-margin review at 440x420. The unbroken
+"New directory in <path>:" prompt makes the modal wider than the window, so the left-aligned OK
+and Cancel buttons are entirely off-screen and unreachable by mouse. Same at the pre-change
+baseline, so this predates the margin work.
+
+**Why it matters:** At small window sizes a user cannot confirm or cancel MkDir/Copy/Move with the
+mouse. Keyboard Enter/Esc still work, which limits the impact.
+
+**Proposed fix:** Cap every modal's width to the main window's width minus 32px and let long path
+prompts wrap at any character, so OK/Cancel stay on screen.
+
+- [ ] T59 (F2): Cap every modal's width to the main window's width minus 32 px and let long path
+  prompts wrap at any character, so OK/Cancel stay on screen at narrow window sizes (MkDir/Copy/Error).
