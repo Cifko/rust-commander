@@ -71,6 +71,11 @@ pub struct CommanderApp {
     /// mistaken for one happening on the very next frame after switching to
     /// buttons mode.
     viewport_was_focused: Option<bool>,
+    /// F20.2/T61: whether `state.drive_menu` was `Some` at the end of the
+    /// previous frame, so `frame` can spot the frame a drive menu opens
+    /// (`Popup::close_all` then closes any open drive combo list, the same
+    /// way `close_stray_popups_on_dialog_open` does for dialogs).
+    drive_menu_was_open: bool,
 }
 
 impl CommanderApp {
@@ -88,6 +93,7 @@ impl CommanderApp {
             theme_sync: palette::ThemeSync::new(),
             drive_buttons_was_active: false,
             viewport_was_focused: None,
+            drive_menu_was_open: false,
         }
     }
 
@@ -203,6 +209,20 @@ impl CommanderApp {
         let exit_approved_before = self.state.exit_approved;
 
         handle_keyboard(&ctx, &mut self.state);
+
+        // F20.5 (T61): a dialog closes the drive menu, with no change. This
+        // runs after the close-request handling above, so the F17 close
+        // confirmation closes it too, and before anything below draws the
+        // panels, so the menu is never drawn while a dialog is open.
+        if self.state.dialog.is_some() {
+            self.state.drive_menu = None;
+        }
+        // F20.2 (T61): the frame a drive menu opens, close any open popup
+        // (the drive combo list), as `close_stray_popups_on_dialog_open`
+        // does for dialogs.
+        if self.state.drive_menu.is_some() && !self.drive_menu_was_open {
+            egui::Popup::close_all(&ctx);
+        }
 
         // F6.1: a thin menu bar across the top of the window, above both
         // panels, with a single `Settings` entry (Q20). `egui::Panel::top`
@@ -355,6 +375,11 @@ impl CommanderApp {
                             palette: &palette,
                             drive_selector,
                             drives: &self.state.drives,
+                            drive_menu: self
+                                .state
+                                .drive_menu
+                                .as_ref()
+                                .filter(|menu| menu.side == Side::Left),
                         },
                     );
                     let right_out = panel_view::show(
@@ -369,6 +394,11 @@ impl CommanderApp {
                             palette: &palette,
                             drive_selector,
                             drives: &self.state.drives,
+                            drive_menu: self
+                                .state
+                                .drive_menu
+                                .as_ref()
+                                .filter(|menu| menu.side == Side::Right),
                         },
                     );
                     (left_out, right_out)
@@ -385,6 +415,19 @@ impl CommanderApp {
             right_out.page_rows
         };
 
+        // F20.4/F20.5 (T61): the drive menu's own clicks. Applied before the
+        // row clicks below, so a click on a row outside the menu closes the
+        // menu and then does what it normally does (F20.5).
+        apply_drive_menu_outcome(
+            &mut self.state,
+            left_out.drive_menu_choice,
+            left_out.drive_menu_dismissed,
+        );
+        apply_drive_menu_outcome(
+            &mut self.state,
+            right_out.drive_menu_choice,
+            right_out.drive_menu_dismissed,
+        );
         apply_click(&mut self.state, Side::Left, left_out.click);
         apply_click(&mut self.state, Side::Right, right_out.click);
         if let Some(drive) = left_out.drive_selected {
@@ -436,6 +479,7 @@ impl CommanderApp {
         // for `just_opened`'s purposes, so reopening the same dialog type on
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
+        self.drive_menu_was_open = self.state.drive_menu.is_some();
 
         // F10/T35: Settings gets a real (or, on a backend/headless test
         // without multi-window support, egui's own `ViewportClass::
@@ -580,7 +624,12 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // builds the field this frame (so its `Response` isn't available
         // yet; `ctx.memory`'s stable `has_focus` is what both this check and
         // the field itself agree on instead).
-        if ctx.memory(|m| m.has_focus(command_line::command_line_id())) {
+        // F20.3/5.8 "Keyboard (F20-F22)" step 3 (T61): an open drive menu
+        // takes every key and every typed character, whichever part of the
+        // window had focus, so it is checked before the command-line branch.
+        if state.drive_menu.is_some() {
+            handle_drive_menu_keyboard(ctx, state);
+        } else if ctx.memory(|m| m.has_focus(command_line::command_line_id())) {
             handle_command_line_keyboard(ctx, state);
         } else {
             handle_panel_keyboard(ctx, state);
@@ -685,6 +734,12 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
             if command_line_started {
                 return true;
             }
+            // T61 (5.8 "Keyboard (F20-F22)" step 5): a drive menu opened by
+            // an earlier event in this same batch takes the rest of it, as
+            // step 3 does for a whole frame.
+            if state.drive_menu.is_some() {
+                return drive_menu_event(event, state);
+            }
             match event {
                 egui::Event::Key {
                     key,
@@ -710,6 +765,15 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         } else {
                             true
                         }
+                    } else if let Some(cmd) =
+                        keys::map_key(key, modifiers).filter(|_| modifiers.alt)
+                    {
+                        // T61 (5.8 "Keyboard (F20-F22)" step 5, Q71): an
+                        // Alt-held key that `map_key` maps (only Alt+F1/
+                        // Alt+F2 do, F20.1) is dispatched before the arming
+                        // test below, which would otherwise swallow it.
+                        state.dispatch(cmd);
+                        false
                     } else if modifiers.alt && !modifiers.ctrl && key != egui::Key::Space {
                         // Alt+Space is deliberately excluded from arming a
                         // quick search: Windows treats it as the window's
@@ -771,13 +835,70 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
         });
     });
 
-    if let Some(key) = armed {
+    // T61 (5.8 "Keyboard (F20-F22)" step 5): a key armed earlier in this batch
+    // is dropped when a drive menu opened after it (F20.3 - the menu takes
+    // every key), instead of starting a quick search on the way out.
+    if let Some(key) = armed.filter(|_| state.drive_menu.is_none()) {
         if let Some(c) = keys::alt_fallback_char(key) {
             state.dispatch(Command::QuickSearchType(c));
         }
     }
     if command_line_started {
         command_line::focus_and_move_cursor_to_end(ctx, &state.command_line);
+    }
+}
+
+/// `handle_keyboard`'s drive-menu step (DESIGN.md 5.8 "Keyboard (F20-F22)"
+/// step 3, T61): no dialog is open and a drive menu is open. The Shift sweep
+/// ends, then every event of the frame goes through [`drive_menu_event`]:
+/// each key press may dispatch a menu command, and every `Key` and `Text`
+/// event is consumed whether or not it mapped, so nothing reaches the panels,
+/// the quick search or the command line (F20.3). Egui focus is not touched,
+/// so a focused command line keeps its focus and text (F20.1).
+fn handle_drive_menu_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    state.end_shift_sweep();
+    ctx.input_mut(|input| input.events.retain(|event| drive_menu_event(event, state)));
+}
+
+/// One event while a drive menu is open (F20.3, 5.8 "Keyboard (F20-F22)"
+/// step 3): returns whether the event stays in the queue. A key press that
+/// `keys::map_drive_menu_key` maps is dispatched; every other `Key` event
+/// (releases included), every `Text` event, and the clipboard and IME events
+/// egui-winit derives from Ctrl+V/Shift+Insert, Ctrl+X and Ctrl+C (`Paste`,
+/// `Cut`, `Copy`) and from IME input (`Ime`) are consumed, so none of them
+/// reaches the focused command-line field. Any other event (pointer movement
+/// and so on) is left alone.
+fn drive_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
+    match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            if let Some(cmd) = keys::map_drive_menu_key(*key, *modifiers) {
+                state.dispatch(cmd);
+            }
+            false
+        }
+        egui::Event::Key { .. }
+        | egui::Event::Text(_)
+        | egui::Event::Paste(_)
+        | egui::Event::Cut
+        | egui::Event::Copy
+        | egui::Event::Ime(_) => false,
+        _ => true,
+    }
+}
+
+/// Applies one panel's drive-menu outcome (T61, F20.4/F20.5): a clicked entry
+/// chooses that drive (which also closes the menu), otherwise a click outside
+/// the menu closes it. Both are no-ops when no menu is open.
+fn apply_drive_menu_outcome(state: &mut AppState, choice: Option<usize>, dismissed: bool) {
+    if let Some(index) = choice {
+        state.choose_drive(index);
+    } else if dismissed {
+        state.close_drive_menu();
     }
 }
 
@@ -804,36 +925,46 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
 
     let mut surrender_focus = false;
     ctx.input_mut(|input| {
-        input.events.retain(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } => {
-                let key = *key;
-                let modifiers = *modifiers;
-                if let Some(cmd) = keys::map_command_line_key(key, modifiers) {
-                    state.dispatch(cmd);
-                    false
-                } else if modifiers.matches_exact(egui::Modifiers::NONE) && key == egui::Key::Enter
-                {
-                    state.run_command_line();
-                    surrender_focus = true;
-                    false
-                } else if modifiers.matches_exact(egui::Modifiers::NONE) && key == egui::Key::Escape
-                {
-                    state.command_line.clear();
-                    surrender_focus = true;
-                    false
-                } else {
-                    // F12.3: every other key (typing, Backspace, Delete, the
-                    // arrows, Home/End, Space, Insert, the F-keys, and every
-                    // other Ctrl combination) is left for the `TextEdit`.
-                    true
-                }
+        input.events.retain(|event| {
+            // T61 (5.8 "Keyboard (F20-F22)" step 4): Alt+F1/Alt+F2 may have
+            // opened a drive menu earlier in this same batch, and then the
+            // rest of the batch is the menu's, as in `handle_panel_keyboard`.
+            if state.drive_menu.is_some() {
+                return drive_menu_event(event, state);
             }
-            _ => true,
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let key = *key;
+                    let modifiers = *modifiers;
+                    if let Some(cmd) = keys::map_command_line_key(key, modifiers) {
+                        state.dispatch(cmd);
+                        false
+                    } else if modifiers.matches_exact(egui::Modifiers::NONE)
+                        && key == egui::Key::Enter
+                    {
+                        state.run_command_line();
+                        surrender_focus = true;
+                        false
+                    } else if modifiers.matches_exact(egui::Modifiers::NONE)
+                        && key == egui::Key::Escape
+                    {
+                        state.command_line.clear();
+                        surrender_focus = true;
+                        false
+                    } else {
+                        // F12.3: every other key (typing, Backspace, Delete, the
+                        // arrows, Home/End, Space, Insert, the F-keys, and every
+                        // other Ctrl combination) is left for the `TextEdit`.
+                        true
+                    }
+                }
+                _ => true,
+            }
         });
     });
 
@@ -6441,5 +6572,1239 @@ mod spacing_invariant_tests {
     #[test]
     fn drive_combo_mode_with_a_running_job_spacing_is_unchanged_by_corner_radii() {
         assert_spacing_unchanged_by_corner_radii(DriveSelector::Combo, true);
+    }
+}
+
+/// T61 (F20.2-F20.5): the drive menu popup and its keyboard routing, driven
+/// through the real `CommanderApp::frame` with a fake `list_drives_fn` (a
+/// thread-local list, since `list_drives_fn` is a plain `fn` pointer).
+#[cfg(test)]
+mod drive_menu_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, Side};
+    use crate::panel::PanelState;
+    use crate::settings::DriveSelector;
+    use crate::ui::panel_view::drive_root;
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    thread_local! {
+        static FAKE_DRIVES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn fake_list_drives() -> Vec<PathBuf> {
+        FAKE_DRIVES.with(|drives| drives.borrow().clone())
+    }
+
+    fn set_fake_drives(list: Vec<PathBuf>) {
+        FAKE_DRIVES.with(|drives| *drives.borrow_mut() = list);
+    }
+
+    /// The fake list's wide entry: `W:` has a much wider label than the
+    /// narrow `I:` of [`missing_root`], so in buttons mode the popup is wider
+    /// than the narrow entries' labels (the justified layout is what fills
+    /// them out to the popup's width).
+    fn wide_root() -> PathBuf {
+        PathBuf::from(r"W:\")
+    }
+
+    /// A drive root from `I:` upward (skipping [`wide_root`]'s letter) that
+    /// does not exist on this machine, so choosing it fails with the F1.11
+    /// error. Starting at `I:` keeps its label narrow.
+    fn missing_root() -> PathBuf {
+        ('I'..='Y')
+            .filter(|&c| c != 'W')
+            .map(|c| PathBuf::from(format!(r"{c}:\")))
+            .find(|p| !p.exists())
+            .expect("a drive letter with no drive")
+    }
+
+    /// The menu label (`I:`) of [`missing_root`].
+    fn missing_label() -> String {
+        let root = missing_root();
+        root.to_string_lossy().trim_end_matches('\\').to_string()
+    }
+
+    /// A `CommanderApp` with both panels on `dir`, the fake list
+    /// `[dir's drive root, missing_root(), wide_root()]`, and the given drive
+    /// selector.
+    fn app_in(dir: &Path, mode: DriveSelector) -> CommanderApp {
+        let root = drive_root(dir).expect("the tempdir is on a drive");
+        set_fake_drives(vec![root, missing_root(), wide_root()]);
+        let left = PanelState::open(dir.to_path_buf()).unwrap();
+        let right = PanelState::open(dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.list_drives_fn = fake_list_drives;
+        state.settings.panels.drive_selector = mode;
+        CommanderApp::new(state)
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// One whole frame of `app` with `events`, at `size`.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output
+    /// (so layout, scroll offsets and `scroll_to_me` have settled).
+    fn settle(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+        passes: usize,
+    ) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(frame(ctx, app, Vec::new(), size));
+        }
+        last.expect("at least one pass")
+    }
+
+    /// Alt+F1 (`Side::Left`) or Alt+F2 (`Side::Right`) as one frame.
+    fn open_menu(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        side: Side,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let key = match side {
+            Side::Left => egui::Key::F1,
+            Side::Right => egui::Key::F2,
+        };
+        frame(ctx, app, vec![key_press(key, egui::Modifiers::ALT)], size)
+    }
+
+    /// Gives the command-line field focus: settles one frame so the field
+    /// exists, then requests focus and runs a frame that holds it.
+    fn focus_command_line(ctx: &egui::Context, app: &mut CommanderApp) {
+        settle(ctx, app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        settle(ctx, app, SIZE, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command-line field should have focus"
+        );
+    }
+
+    fn collect_text_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::Shape::Text(text_shape) => out.push(text_shape),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text_shapes(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Every painted text shape, in paint order.
+    fn text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::TextShape> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            collect_text_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The painted rect of a text shape.
+    fn painted_rect(text: &egui::epaint::TextShape) -> egui::Rect {
+        egui::Rect::from_min_size(text.pos, text.galley.size())
+    }
+
+    /// The painted text shapes whose text is exactly `name`, in paint order.
+    fn texts_named<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        name: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        text_shapes(shapes)
+            .into_iter()
+            .filter(|t| t.galley.job.text == name)
+            .collect()
+    }
+
+    /// The smallest painted `Shape::Rect` containing `inner`, with its fill.
+    fn tightest_rect_containing(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner)
+                        && best.is_none_or(|(b, _)| candidate.area() < b.area())
+                    {
+                        *best = Some((candidate, rect_shape.fill));
+                    }
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, inner, best)),
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// The painted frame rect around the first text named `name` (the drive
+    /// combo's or the buttons row's own label, painted before the popup).
+    fn selector_rect_of(shapes: &[egui::epaint::ClippedShape], name: &str) -> egui::Rect {
+        let text = texts_named(shapes, name)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{name} should be painted"));
+        tightest_rect_containing(shapes, painted_rect(text))
+            .unwrap_or_else(|| panic!("{name}'s frame should be painted"))
+            .0
+    }
+
+    /// Every painted rect: each `Shape::Rect`'s rect and each text's painted rect.
+    fn painted_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut rects: Vec<egui::Rect> =
+            text_shapes(shapes).into_iter().map(painted_rect).collect();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    fn assert_close(actual: egui::Pos2, expected: egui::Pos2, what: &str) {
+        assert!(
+            (actual.x - expected.x).abs() <= 1.0 && (actual.y - expected.y).abs() <= 1.0,
+            "{what}: expected about {expected:?} (within 1px), got {actual:?}"
+        );
+    }
+
+    /// A primary-button press and release at `pos`, as one frame's events.
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    fn menu_is_open(app: &CommanderApp, side: Side) -> bool {
+        app.state
+            .drive_menu
+            .as_ref()
+            .is_some_and(|menu| menu.side == side)
+    }
+
+    fn highlighted(app: &CommanderApp) -> usize {
+        app.state
+            .drive_menu
+            .as_ref()
+            .expect("the drive menu should be open")
+            .highlighted
+    }
+
+    // ---- keys and quick search ----
+
+    #[test]
+    fn alt_f1_opens_the_left_menu_on_the_current_drive_and_starts_no_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        assert!(
+            menu_is_open(&app, Side::Left),
+            "Alt+F1 should open the left menu"
+        );
+        assert_eq!(highlighted(&app), 0, "the panel's own drive is highlighted");
+        assert!(
+            app.state.search.is_none(),
+            "Alt+F1 must never start a quick search"
+        );
+    }
+
+    #[test]
+    fn alt_c_still_opens_a_quick_search_while_no_menu_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::C, egui::Modifiers::ALT)],
+            SIZE,
+        );
+
+        assert!(
+            app.state.search.is_some(),
+            "Alt+C should still start a quick search"
+        );
+        assert!(app.state.drive_menu.is_none());
+    }
+
+    #[test]
+    fn plain_f1_and_shift_alt_f1_open_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(
+                egui::Key::F1,
+                egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            )],
+            SIZE,
+        );
+
+        assert!(app.state.drive_menu.is_none());
+    }
+
+    #[test]
+    fn alt_f2_with_a_search_open_closes_the_search_and_opens_the_right_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.dispatch(Command::QuickSearchType('a'));
+        assert!(app.state.search.is_some(), "sanity: the search is open");
+
+        open_menu(&ctx, &mut app, Side::Right, SIZE);
+
+        assert!(
+            app.state.search.is_none(),
+            "the menu's command closes the search (F8.11)"
+        );
+        assert!(menu_is_open(&app, Side::Right));
+    }
+
+    // ---- the command line has focus ----
+
+    #[test]
+    fn command_line_focused_alt_f1_opens_the_menu_and_keeps_focus_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        assert!(menu_is_open(&app, Side::Left));
+        assert_eq!(app.state.command_line, "dir", "the field keeps its text");
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "the field keeps its focus (F20.1)"
+        );
+    }
+
+    #[test]
+    fn command_line_focused_arrow_down_moves_the_highlight_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("a.txt")).unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let cursor_before = app.state.left.cursor;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(highlighted(&app), 1, "ArrowDown moves the menu highlight");
+        assert_eq!(
+            app.state.command_line, "dir",
+            "the field's text is unchanged"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "the panel cursor is unchanged"
+        );
+    }
+
+    #[test]
+    fn command_line_focused_escape_closes_the_menu_and_keeps_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.drive_menu.is_none(), "Esc closes the menu");
+        assert!(ctx.memory(|m| m.has_focus(command_line::command_line_id())));
+        assert_eq!(app.state.command_line, "dir");
+    }
+
+    // ---- while the menu is open ----
+
+    #[test]
+    fn a_text_event_does_not_reach_the_command_line_or_a_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("x".to_string())],
+            SIZE,
+        );
+
+        assert!(
+            app.state.command_line.is_empty(),
+            "typed text must not start the field"
+        );
+        assert!(
+            app.state.search.is_none(),
+            "and must not start a quick search"
+        );
+        assert!(menu_is_open(&app, Side::Left));
+    }
+
+    #[test]
+    fn space_does_not_mark_while_the_menu_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("a.txt")).unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Space, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        let marked = (0..app.state.left.entries.len()).any(|i| app.state.left.is_marked(i));
+        assert!(
+            !marked,
+            "Space must not mark anything while the menu is open"
+        );
+    }
+
+    #[test]
+    fn f7_opens_no_dialog_while_the_menu_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F7, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(
+            app.state.dialog.is_none(),
+            "F7 must not open the mkdir dialog"
+        );
+    }
+
+    #[test]
+    fn down_then_enter_chooses_the_highlighted_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        let path_before = app.state.left.path.clone();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "choosing closes the menu (F20.4)"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "the missing drive shows the F1.11 error"
+        );
+        assert_eq!(
+            app.state.left.path, path_before,
+            "the panel stays where it was"
+        );
+    }
+
+    #[test]
+    fn enter_on_the_current_drive_root_moves_the_panel_to_it_and_activates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut app = app_in(&sub, DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.active = Side::Right;
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.drive_menu.is_none());
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "the chosen panel becomes active"
+        );
+        assert_eq!(app.state.left.path, drive_root(&sub).unwrap());
+    }
+
+    /// 5.8 "Keyboard (F20-F22)" step 5: a menu opened by an earlier event in
+    /// the same frame takes the rest of that frame's events.
+    #[test]
+    fn a_text_event_after_alt_f1_in_the_same_frame_stays_out_of_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::F1, egui::Modifiers::ALT),
+                egui::Event::Text("x".to_string()),
+            ],
+            SIZE,
+        );
+
+        assert!(menu_is_open(&app, Side::Left));
+        assert!(app.state.command_line.is_empty());
+    }
+
+    /// F20.3: the other panel's Alt key moves an open menu; the menu's own
+    /// panel's Alt key closes it.
+    #[test]
+    fn alt_f2_moves_an_open_left_menu_to_the_right_and_alt_f2_again_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        open_menu(&ctx, &mut app, Side::Right, SIZE);
+        assert!(
+            menu_is_open(&app, Side::Right),
+            "the menu moves to the right panel"
+        );
+
+        open_menu(&ctx, &mut app, Side::Right, SIZE);
+        assert!(
+            app.state.drive_menu.is_none(),
+            "the same panel's key closes it"
+        );
+    }
+
+    // ---- a dialog, and the close request ----
+
+    #[test]
+    fn a_dialog_closes_the_drive_menu_with_no_other_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let path_before = app.state.left.path.clone();
+        app.state.dialog = Some(Dialog::Error {
+            message: "something".to_string(),
+        });
+
+        frame(&ctx, &mut app, Vec::new(), SIZE);
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "a dialog closes the menu (F20.5)"
+        );
+        assert_eq!(app.state.left.path, path_before);
+    }
+
+    #[test]
+    fn a_close_request_with_the_menu_open_opens_the_confirmation_and_closes_the_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::ConfirmExit { .. })),
+            "the close request opens the F17 confirmation"
+        );
+        assert!(
+            app.state.drive_menu.is_none(),
+            "and the menu is closed (F20.5)"
+        );
+    }
+
+    // ---- rendering ----
+
+    #[test]
+    fn combo_mode_popup_top_left_is_at_the_combo_bottom_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        let combo = selector_rect_of(&closed.shapes, "C:");
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drive_menu_left")))
+            .expect("the popup should have been drawn");
+        assert_close(
+            area.left_top(),
+            combo.left_bottom(),
+            "combo mode popup corner",
+        );
+    }
+
+    #[test]
+    fn buttons_mode_popup_top_left_is_at_the_buttons_row_bottom_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Buttons);
+        let ctx = egui::Context::default();
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        // The first button is the panel's own drive, so its left edge is the
+        // row's left edge and its bottom edge is the row's bottom edge.
+        let button = selector_rect_of(&closed.shapes, "C:");
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+
+        let area = ctx
+            .memory(|m| m.area_rect(egui::Id::new("drive_menu_left")))
+            .expect("the popup should have been drawn");
+        assert_close(
+            area.left_top(),
+            button.left_bottom(),
+            "buttons mode popup corner",
+        );
+    }
+
+    #[test]
+    fn combo_mode_the_popup_is_on_the_foreground_layer() {
+        popup_is_on_the_foreground_layer(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_the_popup_is_on_the_foreground_layer() {
+        popup_is_on_the_foreground_layer(DriveSelector::Buttons);
+    }
+
+    /// The popup is an overlay (`Order::Foreground`, F20.2), so the topmost
+    /// layer under its centre is its own foreground layer, not the window's
+    /// middle layer. Both drive selector modes share the same `Area`.
+    fn popup_is_on_the_foreground_layer(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), mode);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+
+        let centre = popup_area(&ctx, Side::Left).center();
+        let layer = ctx
+            .layer_id_at(centre)
+            .expect("a layer should be under the popup's centre");
+        assert_eq!(
+            layer.id,
+            egui::Id::new("drive_menu_left"),
+            "the topmost layer under the popup is the popup's own"
+        );
+        assert_eq!(
+            layer.order,
+            egui::Order::Foreground,
+            "the popup should be on the foreground layer"
+        );
+    }
+
+    /// The popup's `Area` keeps its size while hidden, so a menu opened in
+    /// combo mode (wide, as wide as the combo box) must not stay that wide
+    /// when it is reopened in buttons mode: the reopening frame runs a sizing
+    /// pass, so the popup is as wide as a fresh buttons-mode popup.
+    #[test]
+    fn reopened_in_buttons_mode_after_combo_mode_the_popup_is_as_wide_as_a_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 3);
+        let combo_width = popup_area(&ctx, Side::Left).width();
+
+        // Alt+F1 again closes the menu; switch to buttons mode while closed.
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+        assert!(app.state.drive_menu.is_none(), "sanity: the menu is closed");
+        app.state.settings.panels.drive_selector = DriveSelector::Buttons;
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle(&ctx, &mut app, SIZE, 3);
+        let reopened_width = popup_area(&ctx, Side::Left).width();
+
+        let fresh_ctx = egui::Context::default();
+        let mut fresh = app_in(dir.path(), DriveSelector::Buttons);
+        open_menu(&fresh_ctx, &mut fresh, Side::Left, SIZE);
+        settle(&fresh_ctx, &mut fresh, SIZE, 3);
+        let fresh_width = popup_area(&fresh_ctx, Side::Left).width();
+
+        assert!(
+            combo_width > fresh_width + 10.0,
+            "sanity: the combo mode popup ({combo_width} px) is wider than a buttons one ({fresh_width} px)"
+        );
+        assert!(
+            (reopened_width - fresh_width).abs() <= 1.0,
+            "the reopened buttons mode popup is {reopened_width} px wide, a fresh one is {fresh_width} px"
+        );
+    }
+
+    /// The painted popup's `Area` rect for `side`.
+    fn popup_area(ctx: &egui::Context, side: Side) -> egui::Rect {
+        let id = egui::Id::new(match side {
+            Side::Left => "drive_menu_left",
+            Side::Right => "drive_menu_right",
+        });
+        ctx.memory(|m| m.area_rect(id))
+            .expect("the popup should have been drawn")
+    }
+
+    /// The painted text shapes named `name` that lie inside `side`'s popup.
+    /// In buttons mode the drive-buttons row paints the same labels, so the
+    /// popup's own entries are picked out by their rect.
+    fn popup_texts_named<'a>(
+        ctx: &egui::Context,
+        shapes: &'a [egui::epaint::ClippedShape],
+        side: Side,
+        name: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        let area = popup_area(ctx, side);
+        texts_named(shapes, name)
+            .into_iter()
+            .filter(|t| area.contains_rect(painted_rect(t)))
+            .collect()
+    }
+
+    #[test]
+    fn combo_mode_the_popup_lists_the_fake_drives() {
+        the_popup_lists_the_fake_drives(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_the_popup_lists_the_fake_drives() {
+        the_popup_lists_the_fake_drives(DriveSelector::Buttons);
+    }
+
+    fn the_popup_lists_the_fake_drives(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), mode);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        let out = settle(&ctx, &mut app, SIZE, 2);
+
+        assert_eq!(
+            popup_texts_named(&ctx, &out.shapes, Side::Left, &missing_label()).len(),
+            1,
+            "the missing drive is listed once, in the popup"
+        );
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, Side::Left, "C:").is_empty(),
+            "the panel's own drive is listed"
+        );
+    }
+
+    #[test]
+    fn combo_mode_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Buttons);
+    }
+
+    fn the_highlighted_entry_is_on_accent_over_accent(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), mode);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        // Down highlights the missing drive, whose label appears only once in
+        // the popup.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        // The popup fades in over several frames (egui `Area`), so read the
+        // colours once it has settled.
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let text = popup_texts_named(&ctx, &out.shapes, Side::Left, &missing_label())
+            .into_iter()
+            .next()
+            .expect("the highlighted entry should be painted");
+
+        let color = text.override_text_color.unwrap_or(text.fallback_color);
+        assert_eq!(
+            color, palette.on_accent,
+            "the highlighted label is on_accent"
+        );
+        let (_, fill) = tightest_rect_containing(&out.shapes, painted_rect(text))
+            .expect("the highlighted entry's fill should be painted");
+        assert_eq!(fill, palette.accent, "over accent");
+    }
+
+    #[test]
+    fn combo_mode_after_end_the_last_of_26_drives_is_inside_a_short_window() {
+        after_end_the_last_of_26_drives_is_inside_a_short_window(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_after_end_the_last_of_26_drives_is_inside_a_short_window() {
+        after_end_the_last_of_26_drives_is_inside_a_short_window(DriveSelector::Buttons);
+    }
+
+    fn after_end_the_last_of_26_drives_is_inside_a_short_window(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), mode);
+        set_fake_drives(
+            ('A'..='Z')
+                .map(|c| PathBuf::from(format!(r"{c}:\")))
+                .collect(),
+        );
+        let ctx = egui::Context::default();
+        let size = egui::vec2(900.0, 300.0);
+        open_menu(&ctx, &mut app, Side::Left, size);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+            size,
+        );
+        let out = settle(&ctx, &mut app, size, 120);
+
+        assert_eq!(highlighted(&app), 25, "End highlights the last drive");
+        let last = popup_texts_named(&ctx, &out.shapes, Side::Left, "Z:")
+            .into_iter()
+            .next()
+            .expect("the last drive should be listed");
+        let rect = painted_rect(last);
+        assert!(
+            rect.top() >= 0.0 && rect.bottom() <= size.y,
+            "the highlighted last entry must be scrolled into the window, got {rect:?}"
+        );
+    }
+
+    #[test]
+    fn combo_mode_the_highlighted_fill_spans_the_popup_inner_width() {
+        the_highlighted_fill_spans_the_popup_inner_width(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_the_highlighted_fill_spans_the_popup_inner_width() {
+        the_highlighted_fill_spans_the_popup_inner_width(DriveSelector::Buttons);
+    }
+
+    /// The highlighted entry's accent fill is as wide as the popup's inner
+    /// width (the popup less its frame margins), so the whole row is the
+    /// highlight, as in egui's combo list. In combo mode that inner width is
+    /// the combo box's own width (F20.2), the same as the combo list's row.
+    fn the_highlighted_fill_spans_the_popup_inner_width(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), mode);
+        let ctx = egui::Context::default();
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        // Down highlights the missing drive, whose label appears once in the
+        // popup.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        let area = popup_area(&ctx, Side::Left);
+        let margin = egui::Frame::popup(&ctx.global_style()).total_margin().sum();
+        let text = popup_texts_named(&ctx, &out.shapes, Side::Left, &missing_label())
+            .into_iter()
+            .next()
+            .expect("the highlighted entry should be painted");
+        let (fill, _) = tightest_rect_containing(&out.shapes, painted_rect(text))
+            .expect("the highlighted entry's fill should be painted");
+
+        let inner_width = area.width() - margin.x;
+        assert!(
+            (fill.width() - inner_width).abs() <= 1.0,
+            "the highlight is {} px wide, the popup's inner width is {inner_width} px",
+            fill.width()
+        );
+        if mode == DriveSelector::Combo {
+            let combo = selector_rect_of(&closed.shapes, "C:");
+            assert!(
+                (fill.width() - (combo.width() - margin.x)).abs() <= 1.0,
+                "the highlight is as wide as the combo box's list row, got {} px",
+                fill.width()
+            );
+        }
+    }
+
+    #[test]
+    fn combo_mode_a_click_right_of_the_label_chooses_the_entry() {
+        a_click_right_of_the_label_chooses_the_entry(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_a_click_right_of_the_label_chooses_the_entry() {
+        a_click_right_of_the_label_chooses_the_entry(DriveSelector::Buttons);
+    }
+
+    /// A click on the empty right-hand part of a row, away from its label,
+    /// still hits that entry: the menu closes (a click elsewhere in the popup
+    /// would leave it open). The missing drive is not the highlighted entry,
+    /// so its row is not the accent fill; the choice then fails as F1.11
+    /// says, and the panel stays where it was.
+    fn a_click_right_of_the_label_chooses_the_entry(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut app = app_in(&sub, mode);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let shapes = settle(&ctx, &mut app, SIZE, 30);
+        let area = popup_area(&ctx, Side::Left);
+        let frame_margin = egui::Frame::popup(&ctx.global_style()).total_margin();
+        let label = popup_texts_named(&ctx, &shapes.shapes, Side::Left, &missing_label())
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("the missing drive's entry should be painted");
+        // Two pixels in from the popup's inner right edge, on the label's row.
+        let right_of_label = egui::pos2(area.right() - frame_margin.right - 2.0, label.center().y);
+        // The point must lie well outside the label's own text (and so
+        // outside any hugging, non-justified row), in both modes.
+        assert!(
+            right_of_label.x - label.right() > 4.0,
+            "the point should be more than 4px right of the label, got {} px",
+            right_of_label.x - label.right()
+        );
+        if mode == DriveSelector::Combo {
+            // Only the combo's popup is at least as wide as the combo box.
+            assert!(
+                right_of_label.x > label.right() + 20.0,
+                "the point should be well right of the label"
+            );
+        }
+
+        frame(&ctx, &mut app, click_events(right_of_label), SIZE);
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "a click on the row's empty right-hand part chooses the entry (F20.4)"
+        );
+        assert_eq!(
+            app.state.left.path, sub,
+            "the missing drive cannot be opened, so the panel stays where it was"
+        );
+    }
+
+    #[test]
+    fn alt_c_then_alt_f1_in_one_frame_opens_the_menu_and_no_quick_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        // Alt+C arms a quick search (no text event follows); Alt+F1 then opens
+        // the menu in the same batch, which must drop the armed key.
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::C, egui::Modifiers::ALT),
+                key_press(egui::Key::F1, egui::Modifiers::ALT),
+            ],
+            SIZE,
+        );
+
+        assert!(menu_is_open(&app, Side::Left), "Alt+F1 opens the menu");
+        assert!(
+            app.state.search.is_none(),
+            "the armed Alt+C must not start a quick search (F20.3)"
+        );
+    }
+
+    #[test]
+    fn alt_f1_then_text_and_arrow_in_one_frame_with_the_command_line_focused_leave_the_field_alone()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::F1, egui::Modifiers::ALT),
+                egui::Event::Text("x".to_string()),
+                key_press(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            ],
+            SIZE,
+        );
+
+        assert!(menu_is_open(&app, Side::Left), "Alt+F1 opens the menu");
+        assert_eq!(
+            app.state.command_line, "dir",
+            "the events after Alt+F1 in the same frame must not reach the field"
+        );
+        assert_eq!(highlighted(&app), 1, "the ArrowDown went to the menu");
+    }
+
+    #[test]
+    fn command_line_focused_paste_ime_and_cut_with_the_menu_open_leave_the_field_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::Paste("x".to_string()),
+                egui::Event::Ime(egui::ImeEvent::Commit("y".to_string())),
+            ],
+            SIZE,
+        );
+
+        assert!(menu_is_open(&app, Side::Left), "the menu stays open");
+        assert_eq!(
+            app.state.command_line, "dir",
+            "Ctrl+V/Shift+Insert and IME input must not reach the field"
+        );
+
+        // Select the whole field first, so that a Cut that reached the
+        // `TextEdit` would take the text.
+        let id = command_line::command_line_id();
+        let mut edit = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        edit.cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(3),
+            )));
+        edit.store(&ctx, id);
+
+        frame(&ctx, &mut app, vec![egui::Event::Cut], SIZE);
+
+        assert!(menu_is_open(&app, Side::Left), "the menu stays open");
+        assert_eq!(
+            app.state.command_line, "dir",
+            "Ctrl+X must not cut the field's text"
+        );
+    }
+
+    // ---- mouse ----
+
+    #[test]
+    fn a_click_on_an_entry_chooses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut app = app_in(&sub, DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let shapes = settle(&ctx, &mut app, SIZE, 2);
+        // The popup is painted last, so its own "C:" entry is the last one
+        // (the combo box's label comes before it).
+        let entry = texts_named(&shapes.shapes, "C:")
+            .last()
+            .copied()
+            .map(painted_rect)
+            .expect("the popup's C: entry");
+
+        frame(&ctx, &mut app, click_events(entry.center()), SIZE);
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "a click on an entry closes the menu"
+        );
+        assert_eq!(
+            app.state.left.path,
+            drive_root(&sub).unwrap(),
+            "the clicked drive's root is opened"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_row_outside_the_menu_closes_it_and_moves_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("a.txt")).unwrap();
+        std::fs::File::create(dir.path().join("b.txt")).unwrap();
+        let mut app = app_in(dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let shapes = settle(&ctx, &mut app, SIZE, 2);
+        let row = texts_named(&shapes.shapes, "b")
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("b.txt should be painted");
+        let row_index = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt is in the listing");
+
+        // The popup covers the left part of the table, so click the same row
+        // further right, outside the popup.
+        frame(
+            &ctx,
+            &mut app,
+            click_events(row.center() + egui::vec2(200.0, 0.0)),
+            SIZE,
+        );
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "a click outside the menu closes it (F20.5)"
+        );
+        assert_eq!(
+            app.state.left.cursor, row_index,
+            "and the click still moves the cursor"
+        );
+    }
+
+    // ---- F19.7 ----
+
+    /// With the menu open, every rect painted with it closed is still painted
+    /// at the same place (the popup only adds rects), and the command-line
+    /// field is where it was.
+    fn assert_rects_unchanged_by_the_menu(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("a.txt")).unwrap();
+        let mut app = app_in(dir.path(), mode);
+        let ctx = egui::Context::default();
+
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        let field_closed = ctx
+            .read_response(command_line::command_line_id())
+            .expect("the command-line field should be laid out")
+            .rect;
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let open = settle(&ctx, &mut app, SIZE, 3);
+        let field_open = ctx
+            .read_response(command_line::command_line_id())
+            .expect("the command-line field should be laid out")
+            .rect;
+        assert_eq!(
+            field_closed, field_open,
+            "the command-line field does not move"
+        );
+
+        let mut open_rects = painted_rects(&open.shapes);
+        for rect in painted_rects(&closed.shapes) {
+            let at = open_rects
+                .iter()
+                .position(|r| *r == rect)
+                .unwrap_or_else(|| panic!("{rect:?} moved or vanished with the menu open"));
+            open_rects.swap_remove(at);
+        }
+    }
+
+    #[test]
+    fn combo_mode_no_rect_moves_when_the_menu_opens() {
+        assert_rects_unchanged_by_the_menu(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_no_rect_moves_when_the_menu_opens() {
+        assert_rects_unchanged_by_the_menu(DriveSelector::Buttons);
     }
 }

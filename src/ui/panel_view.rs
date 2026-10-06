@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
-use crate::app::{QuickSearch, SearchStatus, Side};
+use crate::app::{DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
@@ -69,6 +69,14 @@ pub struct PanelOutput {
     pub page_rows: usize,
     pub click: Option<PanelClick>,
     pub drive_selected: Option<PathBuf>,
+    /// F20.4: the index (into the menu's own list) of the entry the user
+    /// clicked in this panel's drive menu this frame, if any. `ui/mod.rs`
+    /// applies it with `AppState::choose_drive`.
+    pub drive_menu_choice: Option<usize>,
+    /// F20.5: the user clicked somewhere outside this panel's drive menu this
+    /// frame (not on the frame the menu opened). `ui/mod.rs` applies it with
+    /// `AppState::close_drive_menu`.
+    pub drive_menu_dismissed: bool,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -82,12 +90,17 @@ pub struct PanelOutput {
 /// 5.4 "Drive list"), and is expected to already be in drive-letter order,
 /// same as `crate::fs::list_drives`'s own result (which is what
 /// `ui/mod.rs` caches into `AppState::drives` for this).
+///
+/// `drive_menu` (T61, F20.2) is `Some` only on the side whose drive menu is
+/// open (`ui/mod.rs` filters it per side); `show` draws the popup over the
+/// panel's drive selector when it is.
 pub struct PanelChrome<'a> {
     pub search: Option<&'a QuickSearch>,
     pub mode: MatchMode,
     pub palette: &'a Palette,
     pub drive_selector: DriveSelector,
     pub drives: &'a [PathBuf],
+    pub drive_menu: Option<&'a DriveMenu>,
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -138,8 +151,35 @@ pub fn show(
         palette,
         drive_selector,
         drives,
+        drive_menu,
     } = chrome;
-    let drive_selected = path_header(ui, panel, side, active, drive_selector, drives, palette);
+    let header = path_header(ui, panel, side, active, drive_selector, drives, palette);
+    let drive_selected = header.drive_selected;
+
+    // F20.2/F20.5 (T61): the drive menu popup, if this side's menu is open.
+    // Whether it was already shown on the previous frame is tracked here,
+    // because only this function sees every frame of this side's popup (see
+    // `drive_menu_popup`'s `just_opened` parameter).
+    let was_open_key = egui::Id::new(match side {
+        Side::Left => "panel_left_drive_menu_was_open",
+        Side::Right => "panel_right_drive_menu_was_open",
+    });
+    let menu_was_open = ui
+        .data(|d| d.get_temp::<bool>(was_open_key))
+        .unwrap_or(false);
+    ui.data_mut(|d| d.insert_temp(was_open_key, drive_menu.is_some()));
+    let (drive_menu_choice, drive_menu_dismissed) = match drive_menu {
+        Some(menu) => drive_menu_popup(
+            ui.ctx(),
+            menu,
+            side,
+            header.selector_rect,
+            drive_selector,
+            !menu_was_open,
+            palette,
+        ),
+        None => (None, false),
+    };
 
     // Solid (not floating) scroll bars take real layout space, so the Name
     // column shrinks to make room for the scrollbar instead of content
@@ -473,7 +513,91 @@ pub fn show(
         page_rows,
         click,
         drive_selected,
+        drive_menu_choice,
+        drive_menu_dismissed,
     }
+}
+
+/// F20.2/F20.4/F20.5 (T61, 5.8 "Drive menu popup"): draws one panel's drive
+/// menu as an `egui::Area` over the panel, anchored at the bottom-left corner
+/// of its drive selector (`anchor`: the combo box, or the buttons row, as
+/// [`path_header`] reports it). Returns `(choice, dismissed)`: a click on an
+/// entry chooses it, and a click anywhere outside the popup dismisses it -
+/// except on `just_opened`, the frame the menu first appeared, when the
+/// popup's own `clicked_elsewhere` has no meaningful rect yet.
+///
+/// The entries are the same `selectable_label`s the combo's own list uses,
+/// with the highlighted one filled `accent` and its text `on_accent` (the
+/// first statement of the area's `Ui` is `set_list_selection`, 5.7). The list
+/// scrolls inside the room left between the anchor and the bottom of the main
+/// window's content rect, and the highlighted entry is kept in view. In combo
+/// mode the popup is at least as wide as the combo box.
+///
+/// The popup is an overlay (`Order::Foreground`), so it takes no layout space
+/// and no other rect in the window moves (F20.2, F19.7).
+fn drive_menu_popup(
+    ctx: &egui::Context,
+    menu: &DriveMenu,
+    side: Side,
+    anchor: egui::Rect,
+    drive_selector: DriveSelector,
+    just_opened: bool,
+    palette: &Palette,
+) -> (Option<usize>, bool) {
+    let id = egui::Id::new(match side {
+        Side::Left => "drive_menu_left",
+        Side::Right => "drive_menu_right",
+    });
+    let scroll_id = egui::Id::new(match side {
+        Side::Left => "drive_menu_left_scroll",
+        Side::Right => "drive_menu_right_scroll",
+    });
+    let content_bottom = ctx.content_rect().bottom();
+    let mut choice = None;
+    let response = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_bottom())
+        // An `Area` keeps its size while hidden, so a menu reopened in a
+        // different drive selector mode would stay as wide as it was last
+        // time (combo mode's width, say). Re-measure on the frame it opens,
+        // as egui's own `Popup` does (`!was_open_last_frame`).
+        .sizing_pass(just_opened)
+        .show(ctx, |ui| {
+            set_list_selection(ui.visuals_mut(), palette);
+            let frame = egui::Frame::popup(ui.style());
+            // The room below the anchor, less the popup frame's own vertical
+            // margins, so the whole popup stays inside the window.
+            let margin = frame.total_margin().sum();
+            let room = (content_bottom - anchor.bottom() - margin.y).max(0.0);
+            frame.show(ui, |ui| {
+                if drive_selector == DriveSelector::Combo {
+                    ui.set_min_width((anchor.width() - margin.x).max(0.0));
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        // Justified, as egui's own combo list is, so each
+                        // entry's highlight and click area fill the popup's
+                        // width rather than hugging its label.
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                            for (index, drive) in menu.drives.iter().enumerate() {
+                                let is_highlighted = index == menu.highlighted;
+                                let label = drive_combo_label(Some(drive));
+                                let entry = ui.selectable_label(is_highlighted, label);
+                                if is_highlighted {
+                                    entry.scroll_to_me(None);
+                                }
+                                if entry.clicked() {
+                                    choice = Some(index);
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+    let dismissed = !just_opened && response.response.clicked_elsewhere();
+    (choice, dismissed)
 }
 
 /// Runs `add_contents` in a `Ui` whose layout centers its children both
@@ -509,11 +633,12 @@ fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 /// selector combo box showing the current drive letter next to the full
 /// path text. In `DriveSelector::Buttons` mode (F18.2/T38) the combo box is
 /// not shown at all; instead [`drive_buttons_row`] draws one button per
-/// drive in `drives` in its own row directly above this one. Returns the
-/// drive root the user picked this frame, if any (from whichever of the two
-/// is active) - `ui/mod.rs` applies it by calling `AppState::select_drive`,
-/// the same "report, don't mutate" pattern `click_outcome` uses for row
-/// clicks. The combo's own drive list ([`list_drives`], which probes every
+/// drive in `drives` in its own row directly above this one. Returns (in
+/// [`HeaderOutput`]) the drive root the user picked this frame, if any (from
+/// whichever of the two is active) - `ui/mod.rs` applies it by calling
+/// `AppState::select_drive`, the same "report, don't mutate" pattern
+/// `click_outcome` uses for row clicks - and the rect of the drive selector,
+/// which the T61 drive menu anchors to. The combo's own drive list ([`list_drives`], which probes every
 /// letter `A:` to `Z:` with `Path::exists` and can stall for seconds on a
 /// disconnected network drive, Q7) is computed once when the popup opens and
 /// cached in `ui`'s per-frame data store for as long as it stays open,
@@ -529,7 +654,7 @@ fn path_header(
     drive_selector: DriveSelector,
     drives: &[PathBuf],
     palette: &Palette,
-) -> Option<PathBuf> {
+) -> HeaderOutput {
     let color = if active {
         palette.active_header
     } else {
@@ -539,10 +664,12 @@ fn path_header(
 
     // F18.2/F18.4: the buttons row is its own line, above the combo/path
     // line below - drawn first so it ends up visually on top.
-    let mut drive_selected = if drive_selector == DriveSelector::Buttons {
+    // `selector_rect` is the drive selector's own rect (the buttons row, or
+    // the combo box below), the anchor of the T61 drive menu popup.
+    let (mut drive_selected, mut selector_rect) = if drive_selector == DriveSelector::Buttons {
         drive_buttons_row(ui, panel, current_drive.as_deref(), drives, palette)
     } else {
-        None
+        (None, egui::Rect::NOTHING)
     };
 
     // Keys used to cache the drive list across frames while the combo popup
@@ -604,6 +731,7 @@ fn path_header(
             });
             let is_open_now = response.inner.is_some();
             ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
+            selector_rect = response.response.rect;
         }
         // T44/F1.9 (UX review finding 1): the header elides from the
         // *front* (keeping the trailing path component visible, so two
@@ -658,7 +786,18 @@ fn path_header(
         }
     });
     ui.separator();
-    drive_selected
+    HeaderOutput {
+        drive_selected,
+        selector_rect,
+    }
+}
+
+/// What [`path_header`] reports back to [`show`]: the drive root picked this
+/// frame (see `path_header`'s own doc comment) and the rect of the drive
+/// selector (combo box or buttons row) that the drive menu anchors to (T61).
+struct HeaderOutput {
+    drive_selected: Option<PathBuf>,
+    selector_rect: egui::Rect,
 }
 
 /// F18.2/F18.4's drive-buttons row (`DriveSelector::Buttons`), drawn by
@@ -698,9 +837,9 @@ fn drive_buttons_row(
     current_drive: Option<&Path>,
     drives: &[PathBuf],
     palette: &Palette,
-) -> Option<PathBuf> {
+) -> (Option<PathBuf>, egui::Rect) {
     let mut drive_selected = None;
-    ui.horizontal_wrapped(|ui| {
+    let row = ui.horizontal_wrapped(|ui| {
         // T47/F18.2/5.5 "Mechanism": scoped to this row's own child `Ui`
         // only (the closure `horizontal_wrapped` hands this `ui` is a copy
         // of the style, not the app-wide one) - set first, before any
@@ -717,7 +856,7 @@ fn drive_buttons_row(
             }
         }
     });
-    drive_selected
+    (drive_selected, row.response.rect)
 }
 
 /// The drive root a path is on (e.g. `C:\` for `C:\Code\new-project`, or
@@ -1763,6 +1902,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
+                        drive_menu: None,
                         palette: &test_palette(),
                     },
                 );
@@ -1828,6 +1968,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
+                        drive_menu: None,
                         palette: &palette,
                     },
                 );
@@ -1923,6 +2064,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
+                        drive_menu: None,
                         palette: &test_palette(),
                     },
                 );
@@ -1988,6 +2130,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
+                        drive_menu: None,
                         palette: &palette,
                     },
                 );
@@ -2065,6 +2208,7 @@ mod tests {
                             mode: MatchMode::Prefix,
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
+                            drive_menu: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2115,6 +2259,7 @@ mod tests {
                             mode: MatchMode::Prefix,
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
+                            drive_menu: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2175,6 +2320,7 @@ mod tests {
                             mode: MatchMode::Prefix,
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
+                            drive_menu: None,
                             palette: &palette,
                         },
                     );
@@ -2515,7 +2661,8 @@ mod tests {
                 DriveSelector::Buttons,
                 &drives,
                 &test_palette(),
-            );
+            )
+            .drive_selected;
         });
         output.textures_delta.clear();
 
@@ -2712,6 +2859,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
+                        drive_menu: None,
                         palette: &palette,
                     },
                 );
@@ -3036,6 +3184,7 @@ mod tests {
                         mode: MatchMode::Prefix,
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
+                        drive_menu: None,
                         palette: &test_palette(),
                     },
                 );
@@ -3171,6 +3320,7 @@ mod tests {
                             mode: MatchMode::Prefix,
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
+                            drive_menu: None,
                             palette,
                         },
                     );
@@ -3677,6 +3827,7 @@ mod tests {
                                 mode: MatchMode::Prefix,
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
+                                drive_menu: None,
                                 palette: &palette,
                             },
                         );
@@ -3779,6 +3930,7 @@ mod tests {
                             mode: MatchMode::Prefix,
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
+                            drive_menu: None,
                             palette: &palette,
                         },
                     );
@@ -3866,6 +4018,7 @@ mod tests {
                 mode: MatchMode::Prefix,
                 drive_selector: DriveSelector::Combo,
                 drives: &[],
+                drive_menu: None,
                 palette: &palette,
             };
 
@@ -3994,6 +4147,7 @@ mod tests {
                                 mode: MatchMode::Prefix,
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
+                                drive_menu: None,
                                 palette: &palette,
                             },
                         );
