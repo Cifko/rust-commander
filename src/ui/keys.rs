@@ -8,20 +8,35 @@
 
 use egui::{Key, Modifiers};
 
+use crate::app::Side;
 use crate::command::Command;
 
 /// Maps one key press to a [`Command`], or `None` if the key has no meaning
 /// in the app for the given `mods`. Per DESIGN.md section 5.1's updated
 /// signature comment: `Modifiers::NONE` keeps every mapping below unchanged
-/// (Q2); **Ctrl (only) + Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
+/// (Q2); **Alt (only) + F1/F2** opens the left/right drive menu (F20.1, the
+/// one Alt exception; every other Alt key maps to `None`); **Ctrl (only) +
+/// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
 /// goes to the drive root respectively (F11, Q53); **Shift (only)** together
 /// with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7, T24); every
-/// other modifier combination (Alt, Ctrl+Shift, Ctrl+anything-else,
-/// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
+/// other modifier combination (Shift+Alt, Ctrl+Alt, Ctrl+Shift,
+/// Ctrl+anything-else, Shift+anything-but-the-four-movement-keys, ...) maps
+/// to `None` here -
 /// quick search's own key handling (F8) lives in `map_search_key`/
 /// `handle_keyboard`, not here.
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
+    // Alt (only): F20.1's drive menus, Alt+F1 for the left panel and Alt+F2
+    // for the right. Every other Alt key stays unmapped here (Q71), and
+    // `matches_exact` keeps Shift+Alt, Ctrl+Alt (AltGr) and so on out.
+    if mods.matches_exact(Modifiers::ALT) {
+        return match key {
+            Key::F1 => Some(Command::DriveMenu(Side::Left)),
+            Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            _ => None,
+        };
+    }
+
     // Ctrl (only), regardless of what egui also mirrors into `command` on
     // this platform (`Modifiers::matches_exact` accounts for that) - F6.1's
     // Ctrl+, shortcut (Q20).
@@ -82,11 +97,11 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// field keeps every other key for itself (typing, Backspace, Delete, the
 /// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
-/// modifiers) and the F11 Ctrl-only navigation keys/Ctrl+, (F6.1) are mapped
-/// here - the exact same five commands `map_key` already maps those same
-/// keys to, kept as a separate function (rather than reusing `map_key`
-/// wholesale) because `map_key`'s own no-modifier scheme maps far more keys
-/// than these five, none of which the command line is supposed to dispatch
+/// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1) and Alt+F1/
+/// Alt+F2 (F20.1) are mapped here - the same commands `map_key` already maps
+/// those same keys to, kept as a separate function (rather than reusing
+/// `map_key` wholesale) because `map_key`'s own no-modifier scheme maps far
+/// more keys than these, none of which the command line is supposed to dispatch
 /// (e.g. `map_key(Key::Enter, Modifiers::NONE)` is `Some(Command::Enter)`,
 /// but Enter while the field has focus must instead run the command line
 /// (F12.5) - `ui/mod.rs::handle_command_line_keyboard` handles Enter and Esc
@@ -94,6 +109,16 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::NONE) && key == Key::Tab {
         return Some(Command::SwitchPanel);
+    }
+    // F20.1: Alt+F1/Alt+F2 open the drive menus even while the field has
+    // focus. The field keeps its text and its focus. F3/F4 are not mapped
+    // here (F22.1).
+    if mods.matches_exact(Modifiers::ALT) {
+        return match key {
+            Key::F1 => Some(Command::DriveMenu(Side::Left)),
+            Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            _ => None,
+        };
     }
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
@@ -105,6 +130,44 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
         };
     }
     None
+}
+
+/// Maps one key press to a [`Command`] while a drive menu (F20) is open, per
+/// DESIGN.md 5.8 "Keyboard (F20-F22)" step 3 and F20.3. The menu takes every
+/// key press and every typed character; this maps only the keys it uses:
+/// Up/Down/Home/End move the highlight, Enter chooses, Esc closes, a plain
+/// letter `A`-`Z` chooses its drive (returned uppercase), and Alt+F1/Alt+F2
+/// open the left/right menu (the menu's own panel's key closes it, the other
+/// panel's key moves it). Everything else gives `None`.
+pub fn map_drive_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
+    if mods.matches_exact(Modifiers::ALT) {
+        return match key {
+            Key::F1 => Some(Command::DriveMenu(Side::Left)),
+            Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            _ => None,
+        };
+    }
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::ArrowUp => Some(Command::DriveMenuUp),
+        Key::ArrowDown => Some(Command::DriveMenuDown),
+        Key::Home => Some(Command::DriveMenuHome),
+        Key::End => Some(Command::DriveMenuEnd),
+        Key::Enter => Some(Command::DriveMenuChoose),
+        Key::Escape => Some(Command::DriveMenuClose),
+        _ => drive_menu_letter(key).map(Command::DriveMenuLetter),
+    }
+}
+
+/// The uppercase letter `A`-`Z` a letter key produces, for
+/// [`map_drive_menu_key`]'s `DriveMenuLetter`. Digits and every other key
+/// give `None`.
+fn drive_menu_letter(key: Key) -> Option<char> {
+    alt_fallback_char(key)
+        .filter(char::is_ascii_lowercase)
+        .map(|c| c.to_ascii_uppercase())
 }
 
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
@@ -515,5 +578,119 @@ mod tests {
         assert_eq!(alt_fallback_char(Key::Enter), None);
         assert_eq!(alt_fallback_char(Key::Tab), None);
         assert_eq!(alt_fallback_char(Key::Space), None);
+    }
+
+    /// F20.1: Alt (only) + F1/F2 open the left/right drive menu, in
+    /// `map_key`.
+    #[test]
+    fn alt_f1_and_alt_f2_open_the_drive_menus() {
+        assert_eq!(
+            map_key(Key::F1, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Left))
+        );
+        assert_eq!(
+            map_key(Key::F2, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Right))
+        );
+    }
+
+    /// F20.1: plain F1/F2, Shift+Alt, Ctrl+Alt (AltGr, Q26) and other Alt
+    /// keys do nothing - `map_key`'s Alt branch is exact-Alt only, and Q71
+    /// keeps every other Alt key unmapped.
+    #[test]
+    fn f1_f2_without_exact_alt_and_other_alt_keys_give_none() {
+        assert_eq!(map_key(Key::F1, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::F2, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::F1, Modifiers::SHIFT | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F1, Modifiers::CTRL | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F3, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F4, Modifiers::ALT), None);
+    }
+
+    /// F20.1: `map_command_line_key` maps the same two Alt keys, and nothing
+    /// else new.
+    #[test]
+    fn map_command_line_key_maps_alt_f1_and_alt_f2() {
+        assert_eq!(
+            map_command_line_key(Key::F1, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Left))
+        );
+        assert_eq!(
+            map_command_line_key(Key::F2, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Right))
+        );
+        assert_eq!(map_command_line_key(Key::F1, Modifiers::NONE), None);
+        assert_eq!(map_command_line_key(Key::F2, Modifiers::NONE), None);
+        assert_eq!(
+            map_command_line_key(Key::F1, Modifiers::SHIFT | Modifiers::ALT),
+            None
+        );
+        assert_eq!(
+            map_command_line_key(Key::F1, Modifiers::CTRL | Modifiers::ALT),
+            None
+        );
+        assert_eq!(map_command_line_key(Key::F3, Modifiers::ALT), None);
+    }
+
+    /// F20.3: the full `map_drive_menu_key` table.
+    #[test]
+    fn map_drive_menu_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_drive_menu_key(Key::ArrowUp, none),
+            Some(Command::DriveMenuUp)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::ArrowDown, none),
+            Some(Command::DriveMenuDown)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::Home, none),
+            Some(Command::DriveMenuHome)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::End, none),
+            Some(Command::DriveMenuEnd)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::Enter, none),
+            Some(Command::DriveMenuChoose)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::Escape, none),
+            Some(Command::DriveMenuClose)
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::A, none),
+            Some(Command::DriveMenuLetter('A'))
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::Z, none),
+            Some(Command::DriveMenuLetter('Z'))
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::F1, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Left))
+        );
+        assert_eq!(
+            map_drive_menu_key(Key::F2, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Right))
+        );
+    }
+
+    /// F20.3: everything else gives `None` in the drive menu - Shift+letters,
+    /// digits, Tab, Space, the other Alt keys, and the Shift/Ctrl arrow
+    /// combinations that mean something to the panels.
+    #[test]
+    fn map_drive_menu_key_gives_none_for_everything_else() {
+        assert_eq!(map_drive_menu_key(Key::Num1, Modifiers::NONE), None);
+        assert_eq!(map_drive_menu_key(Key::ArrowDown, Modifiers::SHIFT), None);
+        assert_eq!(map_drive_menu_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_drive_menu_key(Key::Space, Modifiers::NONE), None);
+        assert_eq!(map_drive_menu_key(Key::A, Modifiers::SHIFT), None);
+        assert_eq!(map_drive_menu_key(Key::A, Modifiers::ALT), None);
+        assert_eq!(map_drive_menu_key(Key::F3, Modifiers::ALT), None);
+        assert_eq!(map_drive_menu_key(Key::F1, Modifiers::NONE), None);
+        assert_eq!(map_drive_menu_key(Key::ArrowDown, Modifiers::CTRL), None);
     }
 }

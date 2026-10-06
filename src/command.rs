@@ -3,6 +3,8 @@
 //! `egui` types so both the mapping and the dispatch logic are unit-testable
 //! without a window (DESIGN.md section 5, T6).
 
+use crate::app::Side;
+
 /// One user action, independent of how it was triggered (currently only the
 /// keyboard, per `ui/keys.rs::map_key`; mouse input is wired in T7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,4 +65,21 @@ pub enum Command {
     /// F8.9: Esc closes the search. The cursor stays wherever the search
     /// left it, and marks are untouched.
     QuickSearchClose,
+    /// F20.1: Alt+F1 = `Left`, Alt+F2 = `Right`. Opens that panel's drive
+    /// menu, closes it if it is already open on that panel, or moves it to
+    /// that panel. `ui/keys.rs::map_key` maps these from T60 onward.
+    DriveMenu(Side),
+    /// F20.3: Up/Down/Home/End move the highlight in the open drive menu.
+    /// Ignored while no menu is open.
+    DriveMenuUp,
+    DriveMenuDown,
+    DriveMenuHome,
+    DriveMenuEnd,
+    /// F20.3/F20.4: Enter chooses the highlighted entry of the open drive menu.
+    DriveMenuChoose,
+    /// F20.3: Esc closes the open drive menu and changes nothing else.
+    DriveMenuClose,
+    /// F20.3: a plain letter `A`-`Z` chooses the drive with that letter, if
+    /// the open menu lists it (case-insensitive). Ignored otherwise.
+    DriveMenuLetter(char),
 }

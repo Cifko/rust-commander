@@ -24,7 +24,7 @@ use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, Destination, OpKind};
 use crate::panel::PanelState;
 use crate::search::{find, Matcher, SearchDir, SearchError};
-use crate::settings::{self, Settings, SettingsError, SettingsLocation};
+use crate::settings::{self, same_folder, Settings, SettingsError, SettingsLocation};
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -298,6 +298,16 @@ impl OpsStripState {
     }
 }
 
+/// F20's drive menu (`AppState::drive_menu`): the popup list of local drives
+/// opened from Alt+F1/Alt+F2 for `side`'s panel. `drives` is the list read
+/// when the menu opened (F20.2), and `highlighted` indexes into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveMenu {
+    pub side: Side,
+    pub drives: Vec<PathBuf>,
+    pub highlighted: usize,
+}
+
 /// The whole application's state: both panels, which one is active, the
 /// current dialog (at most one at a time - all dialogs in this app are
 /// modal), and the job queue/operations strip state.
@@ -401,6 +411,13 @@ pub struct AppState {
     /// again whenever a navigation actually fails. Empty from `new`/
     /// `new_with_repaint` until the first refresh.
     pub drives: Vec<PathBuf>,
+    /// F18.5's and F20.2's probe of the local drive list, behind a plain
+    /// function pointer so tests can substitute a fake list (`refresh_drives`
+    /// calls it). Defaults to `crate::fs::list_drives`.
+    pub list_drives_fn: fn() -> Vec<PathBuf>,
+    /// F20: `Some` exactly while a drive menu is open (at most one at a
+    /// time). `AppState::new`/`new_with_repaint` leave this `None`.
+    pub drive_menu: Option<DriveMenu>,
     /// F16.1: `true` while the Queue window should be showing. Unlike
     /// `settings_window` there is no separate draft to hold - F16.2-F16.5's
     /// whole content is read straight from `self.ops`/`self.jobs`, so a
@@ -507,6 +524,8 @@ impl AppState {
             settings_focus_request: false,
             pending_errors: VecDeque::new(),
             drives: Vec::new(),
+            list_drives_fn: list_drives,
+            drive_menu: None,
             queue_window: false,
             queue_focus_request: false,
             exit_approved: false,
@@ -583,6 +602,14 @@ impl AppState {
         // Settings closes any open search").
         if self.search.is_some() && !is_quick_search_command(&cmd) {
             self.search = None;
+        }
+
+        // F20.3/5.8 "Dispatch": any command that isn't a `DriveMenu*` one
+        // closes an open drive menu first. The keyboard never reaches this
+        // case (keys go to the menu instead, 5.8 "Keyboard"), but direct
+        // callers can.
+        if self.drive_menu.is_some() && !is_drive_menu_command(&cmd) {
+            self.drive_menu = None;
         }
 
         match cmd {
@@ -774,6 +801,121 @@ impl AppState {
             // F8.9: the cursor and marks are left exactly as the search left
             // them - this arm touches nothing but `self.search` itself.
             Command::QuickSearchClose => self.search = None,
+            // F20.1: Alt+F1/Alt+F2 (5.8 "Dispatch").
+            Command::DriveMenu(side) => self.toggle_drive_menu(side),
+            // F20.3: the highlight moves stop at the first/last entry (no
+            // wrap-around). All of these are ignored while no menu is open.
+            Command::DriveMenuUp => {
+                if let Some(menu) = &mut self.drive_menu {
+                    menu.highlighted = menu.highlighted.saturating_sub(1);
+                }
+            }
+            Command::DriveMenuDown => {
+                if let Some(menu) = &mut self.drive_menu {
+                    let last = menu.drives.len().saturating_sub(1);
+                    menu.highlighted = (menu.highlighted + 1).min(last);
+                }
+            }
+            Command::DriveMenuHome => {
+                if let Some(menu) = &mut self.drive_menu {
+                    menu.highlighted = 0;
+                }
+            }
+            Command::DriveMenuEnd => {
+                if let Some(menu) = &mut self.drive_menu {
+                    menu.highlighted = menu.drives.len().saturating_sub(1);
+                }
+            }
+            Command::DriveMenuChoose => {
+                if let Some(index) = self.drive_menu.as_ref().map(|menu| menu.highlighted) {
+                    self.choose_drive(index);
+                }
+            }
+            Command::DriveMenuClose => self.close_drive_menu(),
+            // F20.3: a letter chooses the listed drive with that letter
+            // (case-insensitive); an unlisted letter does nothing and the
+            // menu stays open.
+            Command::DriveMenuLetter(letter) => {
+                let index = self.drive_menu.as_ref().and_then(|menu| {
+                    menu.drives
+                        .iter()
+                        .position(|drive| drive_letter(drive) == Some(letter.to_ascii_uppercase()))
+                });
+                if let Some(index) = index {
+                    self.choose_drive(index);
+                }
+            }
+        }
+    }
+
+    /// F20.1/F20.5: Alt+F1/Alt+F2's toggle. If a menu is open on `side`, it
+    /// closes; otherwise the menu opens on `side` (moving there if it was open
+    /// on the other panel).
+    fn toggle_drive_menu(&mut self, side: Side) {
+        if self
+            .drive_menu
+            .as_ref()
+            .is_some_and(|menu| menu.side == side)
+        {
+            self.drive_menu = None;
+        } else {
+            self.open_drive_menu(side);
+        }
+    }
+
+    /// Opens the drive menu on `side` (F20.2): re-reads the drive list, and
+    /// highlights the entry for `side`'s current drive, or the first entry if
+    /// that drive is not listed. If no drives are found, no menu is open
+    /// afterwards: any menu already open on the other side is closed too.
+    fn open_drive_menu(&mut self, side: Side) {
+        self.refresh_drives();
+        if self.drives.is_empty() {
+            self.drive_menu = None;
+            return;
+        }
+        let highlighted = drive_root_of(&self.side_panel(side).path)
+            .and_then(|root| {
+                self.drives
+                    .iter()
+                    .position(|drive| same_folder(drive, &root))
+            })
+            .unwrap_or(0);
+        self.drive_menu = Some(DriveMenu {
+            side,
+            drives: self.drives.clone(),
+            highlighted,
+        });
+    }
+
+    /// F20.4: chooses `drives[index]` of the open drive menu. The menu closes
+    /// first. If `side`'s panel is already at that root (`same_folder`), that
+    /// is all. Otherwise `select_drive` makes the panel active and navigates
+    /// there, reporting F1.11 and re-reading the list on failure (F18.5). Does
+    /// nothing else if no menu is open or `index` is out of range.
+    pub fn choose_drive(&mut self, index: usize) {
+        let Some(menu) = self.drive_menu.take() else {
+            return;
+        };
+        let Some(root) = menu.drives.get(index).cloned() else {
+            return;
+        };
+        if same_folder(&self.side_panel(menu.side).path, &root) {
+            return;
+        }
+        self.select_drive(menu.side, root);
+    }
+
+    /// F20.3/F20.5: closes the drive menu, if one is open, with no other
+    /// change.
+    pub fn close_drive_menu(&mut self) {
+        self.drive_menu = None;
+    }
+
+    /// `side`'s panel, read-only (the immutable twin of `panel_mut`).
+    fn side_panel(&self, side: Side) -> &PanelState {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
         }
     }
 
@@ -997,15 +1139,17 @@ impl AppState {
         }
     }
 
-    /// F18.5: re-probes the drive list (`crate::fs::list_drives`, the same
-    /// probe the F1.15 combo box already runs lazily) into `self.drives`,
-    /// used by buttons mode (F18.2). `ui/mod.rs` calls this at the points
-    /// F18.5 lists (startup/mode-switch and window-focus-regained, DESIGN.md
-    /// 5.4 "Drive list"); `select_drive` above also calls it whenever a
-    /// drive navigation fails, so a removed drive's button disappears by the
-    /// next frame instead of staying clickable and failing again.
+    /// F18.5: re-probes the drive list into `self.drives` via `list_drives_fn`
+    /// (default `crate::fs::list_drives`, the same probe the F1.15 combo box
+    /// already runs lazily), used by buttons mode (F18.2). Callers:
+    /// `ui/mod.rs` at the points F18.5 lists (startup/mode-switch and
+    /// window-focus-regained, DESIGN.md 5.4 "Drive list"); `select_drive`
+    /// above whenever a drive navigation fails, so a removed drive's button
+    /// disappears by the next frame instead of staying clickable and failing
+    /// again; and `open_drive_menu` (F20.2), which re-reads the list each time
+    /// the drive menu opens.
     pub fn refresh_drives(&mut self) {
-        self.drives = list_drives();
+        self.drives = (self.list_drives_fn)();
     }
 
     /// Runs the text currently in `command_line` (F12.4-F12.8), the same
@@ -1736,6 +1880,45 @@ fn is_quick_search_command(cmd: &Command) -> bool {
             | Command::QuickSearchPrev
             | Command::QuickSearchClose
     )
+}
+
+/// Whether `cmd` is one of the `Command::DriveMenu*` variants (F20), so
+/// `dispatch` knows which commands leave an open drive menu alone (5.8
+/// "Dispatch": every other command closes it first).
+fn is_drive_menu_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::DriveMenu(_)
+            | Command::DriveMenuUp
+            | Command::DriveMenuDown
+            | Command::DriveMenuHome
+            | Command::DriveMenuEnd
+            | Command::DriveMenuChoose
+            | Command::DriveMenuClose
+            | Command::DriveMenuLetter(_)
+    )
+}
+
+/// The drive root (`C:\`) of `path`, as `ui/panel_view.rs`'s `drive_root`
+/// computes it. Repeated here so this egui-free module does not depend on
+/// `ui`.
+fn drive_root_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .last()
+        .filter(|p| p.has_root())
+        .map(Path::to_path_buf)
+}
+
+/// The drive letter (uppercase) of a drive root such as `C:\`, or `None` for
+/// anything else (a UNC path, for example).
+fn drive_letter(path: &Path) -> Option<char> {
+    let mut chars = path.to_str()?.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `Dialog::MkDir`'s OK button/Enter should be active for the

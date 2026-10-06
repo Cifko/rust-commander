@@ -6809,3 +6809,377 @@ fn run_command_line_cd_dotdot_after_cd_with_different_case_focuses_child_case_in
         "cursor must land on the real, differently-cased child 'proj', not row 0/'..'"
     );
 }
+
+// ---- T60 (F20): drive menu model ---------------------------------------
+
+thread_local! {
+    /// The fake drive list `fake_list_drives` returns. `set_fake_drives`
+    /// resets both this and `FAKE_DRIVE_CALLS` in every test that uses them,
+    /// which is what keeps tests independent of each other.
+    static FAKE_DRIVES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times `fake_list_drives` has been called on this thread.
+    static FAKE_DRIVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `AppState::list_drives_fn`'s stand-in: counts the call and returns the
+/// list installed by `set_fake_drives`.
+fn fake_list_drives() -> Vec<PathBuf> {
+    FAKE_DRIVE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    FAKE_DRIVES.with(|drives| drives.borrow().clone())
+}
+
+fn set_fake_drives(list: Vec<PathBuf>) {
+    FAKE_DRIVES.with(|drives| *drives.borrow_mut() = list);
+    FAKE_DRIVE_CALLS.with(|calls| calls.set(0));
+}
+
+fn fake_drive_calls() -> usize {
+    FAKE_DRIVE_CALLS.with(std::cell::Cell::get)
+}
+
+/// The uppercase drive letter of a Windows path such as `C:\Temp\x`.
+fn letter_of(path: &Path) -> char {
+    path.to_str()
+        .and_then(|text| text.chars().next())
+        .expect("a Windows path with a drive letter")
+        .to_ascii_uppercase()
+}
+
+/// The drive root (`C:\`) of `path`, the way `PanelState` names a panel's drive.
+fn root_of(path: &Path) -> PathBuf {
+    path.ancestors()
+        .last()
+        .expect("a path has at least one ancestor")
+        .to_path_buf()
+}
+
+/// A drive root that does not exist, with a letter other than `avoid`, so
+/// choosing it always fails (F1.11) and never clashes with the tempdir's own
+/// letter.
+fn missing_drive_root(avoid: char) -> PathBuf {
+    (b'D'..=b'Z')
+        .rev()
+        .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
+        .find(|root| !root.exists() && letter_of(root) != avoid)
+        .expect("some drive letter must be free for this test")
+}
+
+/// `two_panel_state` with the fake drive list `[left tempdir root, a missing
+/// root]` installed, the right panel active, and the left panel at its
+/// tempdir root. Returns the missing root too.
+fn drive_menu_state() -> (tempfile::TempDir, tempfile::TempDir, AppState, PathBuf) {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    let missing = missing_drive_root(letter_of(left_dir.path()));
+    set_fake_drives(vec![root_of(left_dir.path()), missing.clone()]);
+    state.list_drives_fn = fake_list_drives;
+    state.active = Side::Right;
+    (left_dir, right_dir, state, missing)
+}
+
+/// Moves the left panel into a subfolder `sub` of its tempdir (which has two
+/// files), so that choosing the tempdir root is a real change.
+fn put_left_in_subfolder(state: &mut AppState, left_dir: &tempfile::TempDir) -> PathBuf {
+    let sub = left_dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("create subfolder");
+    File::create(sub.join("x.txt")).expect("create file");
+    File::create(sub.join("y.txt")).expect("create file");
+    state.left = PanelState::open(sub.clone()).expect("open subfolder");
+    sub
+}
+
+#[test]
+fn drive_menu_opens_highlighting_the_current_drive_without_moving_anything() {
+    let (left_dir, _right_dir, mut state, missing) = drive_menu_state();
+    let root = root_of(left_dir.path());
+    set_fake_drives(vec![missing.clone(), root.clone()]);
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert_eq!(
+        state.drive_menu,
+        Some(commander::app::DriveMenu {
+            side: Side::Left,
+            drives: vec![missing, root],
+            highlighted: 1,
+        }),
+        "the entry for the panel's current drive is highlighted"
+    );
+    assert_eq!(state.active, Side::Right, "opening changes nothing else");
+    assert_eq!(state.left.path, left_dir.path());
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.right.cursor, 0);
+    assert_eq!(fake_drive_calls(), 1, "opening reads the drive list once");
+}
+
+#[test]
+fn drive_menu_highlights_the_first_entry_when_the_current_drive_is_not_listed() {
+    let (_left_dir, _right_dir, mut state, missing) = drive_menu_state();
+    // The left panel is on its tempdir's drive, which this list does not
+    // contain, so the highlight falls back to the first (and only) entry.
+    set_fake_drives(vec![missing]);
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert_eq!(state.drive_menu.map(|menu| menu.highlighted), Some(0));
+}
+
+#[test]
+fn drive_menu_up_stops_at_the_first_entry_and_esc_changes_nothing() {
+    let (left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    state.dispatch(Command::DriveMenuDown);
+    assert_eq!(state.drive_menu.as_ref().map(|m| m.highlighted), Some(1));
+
+    state.dispatch(Command::DriveMenuUp);
+    state.dispatch(Command::DriveMenuUp);
+    state.dispatch(Command::DriveMenuUp);
+    assert_eq!(
+        state.drive_menu.as_ref().map(|m| m.highlighted),
+        Some(0),
+        "Up stops at the first entry instead of wrapping"
+    );
+
+    state.dispatch(Command::DriveMenuClose);
+    assert!(state.drive_menu.is_none());
+    assert_eq!(state.left.path, left_dir.path());
+    assert_eq!(state.active, Side::Right);
+}
+
+#[test]
+fn drive_menu_down_stops_at_the_last_entry_and_home_end_jump() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    state.dispatch(Command::DriveMenuEnd);
+    state.dispatch(Command::DriveMenuDown);
+    assert_eq!(state.drive_menu.as_ref().map(|m| m.highlighted), Some(1));
+
+    state.dispatch(Command::DriveMenuHome);
+    assert_eq!(state.drive_menu.as_ref().map(|m| m.highlighted), Some(0));
+}
+
+#[test]
+fn drive_menu_keys_are_ignored_while_no_menu_is_open() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+
+    state.dispatch(Command::DriveMenuDown);
+    state.dispatch(Command::DriveMenuChoose);
+    state.dispatch(Command::DriveMenuLetter('A'));
+    state.dispatch(Command::DriveMenuClose);
+
+    assert!(state.drive_menu.is_none());
+    assert_eq!(state.active, Side::Right);
+    assert_eq!(state.right.cursor, 0);
+    assert_eq!(fake_drive_calls(), 0, "none of them reads the drive list");
+}
+
+#[test]
+fn drive_menu_letter_chooses_its_drive_and_an_unlisted_letter_keeps_the_menu_open() {
+    let (left_dir, _right_dir, mut state, missing) = drive_menu_state();
+    let sub = put_left_in_subfolder(&mut state, &left_dir);
+    assert_eq!(state.left.path, sub);
+
+    // A letter that is not in the fake list at all (the missing root is
+    // listed, so its letter would choose it).
+    let unlisted = (b'D'..=b'Z')
+        .map(|letter| letter as char)
+        .find(|c| *c != letter_of(left_dir.path()) && *c != letter_of(&missing))
+        .expect("some letter is unlisted");
+    state.dispatch(Command::DriveMenu(Side::Left));
+    state.dispatch(Command::DriveMenuLetter(unlisted));
+    assert!(
+        state.drive_menu.is_some(),
+        "an unlisted letter does nothing, and the menu stays open"
+    );
+    assert_eq!(state.left.path, sub);
+
+    // The tempdir root's letter is listed (first entry), so it chooses it.
+    // Lowercase works too: matching is case-insensitive.
+    let letter = letter_of(left_dir.path()).to_ascii_lowercase();
+    state.dispatch(Command::DriveMenuLetter(letter));
+    assert!(state.drive_menu.is_none());
+    assert_eq!(state.left.path, root_of(left_dir.path()));
+    assert_eq!(state.left.cursor, 0);
+    assert_eq!(state.active, Side::Left);
+}
+
+#[test]
+fn drive_menu_same_side_key_toggles_and_other_side_key_moves_it() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert_eq!(state.drive_menu.as_ref().map(|m| m.side), Some(Side::Left));
+
+    state.dispatch(Command::DriveMenu(Side::Right));
+    assert_eq!(
+        state.drive_menu.as_ref().map(|m| m.side),
+        Some(Side::Right),
+        "the other side's key moves the menu"
+    );
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "moving the menu changes no panel"
+    );
+
+    state.dispatch(Command::DriveMenu(Side::Right));
+    assert!(
+        state.drive_menu.is_none(),
+        "the menu's own panel's key closes it"
+    );
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert_eq!(state.drive_menu.as_ref().map(|m| m.side), Some(Side::Left));
+}
+
+#[test]
+fn choosing_the_tempdir_root_activates_the_panel_and_resets_cursor_and_marks() {
+    let (left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    let sub = put_left_in_subfolder(&mut state, &left_dir);
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    assert!(state.left.is_marked(1));
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    // The tempdir root is the first entry, so it is highlighted (the sub
+    // folder's own drive root is not listed).
+    state.dispatch(Command::DriveMenuChoose);
+
+    assert!(state.drive_menu.is_none());
+    assert!(state.dialog.is_none());
+    assert_eq!(state.active, Side::Left, "the chosen panel becomes active");
+    assert_eq!(state.left.path, root_of(left_dir.path()));
+    assert_ne!(state.left.path, sub);
+    assert_eq!(state.left.cursor, 0);
+    assert!(
+        (0..state.left.entries.len()).all(|i| !state.left.is_marked(i)),
+        "the marks are cleared by the navigation"
+    );
+}
+
+#[test]
+fn choosing_the_root_the_panel_is_already_at_changes_nothing() {
+    let (left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.left = PanelState::open(root_of(left_dir.path())).expect("open root");
+    state.left.cursor = 2;
+    state.left.toggle_mark_at(1);
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    state.dispatch(Command::DriveMenuChoose);
+
+    assert!(state.drive_menu.is_none(), "only the menu closes");
+    assert_eq!(state.left.path, root_of(left_dir.path()));
+    assert_eq!(state.left.cursor, 2);
+    assert!(state.left.is_marked(1));
+    assert_eq!(state.active, Side::Right);
+}
+
+#[test]
+fn choosing_a_missing_drive_shows_an_error_leaves_the_panel_and_rereads_the_list() {
+    let (left_dir, _right_dir, mut state, missing) = drive_menu_state();
+    let sub = put_left_in_subfolder(&mut state, &left_dir);
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let calls_after_open = fake_drive_calls();
+    state.dispatch(Command::DriveMenuLetter(letter_of(&missing)));
+
+    assert!(state.drive_menu.is_none(), "choosing closes the menu");
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "the F1.11 error is shown"
+    );
+    assert_eq!(state.left.path, sub, "the panel stays where it was");
+    assert_eq!(
+        fake_drive_calls(),
+        calls_after_open + 1,
+        "the failed choice re-reads the drive list (F18.5)"
+    );
+}
+
+#[test]
+fn drive_menu_closes_an_open_quick_search() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some());
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert!(state.search.is_none(), "the open search is closed first");
+    assert!(state.drive_menu.is_some());
+}
+
+#[test]
+fn drive_menu_ends_a_shift_sweep() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    // A sweep with s = false: the start row (1) was marked, so SelectDown
+    // unmarks it and moves on to row 2.
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    state.dispatch(Command::SelectDown);
+    assert!(!state.left.is_marked(1));
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(2),
+        "the menu ended the sweep, so this SelectDown recomputes s (row 2 is \
+         unmarked, so s = true) instead of reusing s = false"
+    );
+}
+
+#[test]
+fn drive_menu_is_ignored_while_a_dialog_is_open() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert!(state.drive_menu.is_none());
+    assert_eq!(fake_drive_calls(), 0, "no drive list is read either");
+}
+
+#[test]
+fn drive_menu_does_not_open_when_no_drives_are_found() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    set_fake_drives(Vec::new());
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert!(state.drive_menu.is_none());
+    assert_eq!(fake_drive_calls(), 1, "the list was read, and it was empty");
+}
+
+#[test]
+fn an_empty_drive_list_closes_a_menu_open_on_the_other_side() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(state.drive_menu.is_some());
+    set_fake_drives(Vec::new());
+
+    state.dispatch(Command::DriveMenu(Side::Right));
+
+    assert!(
+        state.drive_menu.is_none(),
+        "the left menu must not stay open with its old list"
+    );
+}
+
+#[test]
+fn dispatching_another_command_while_the_menu_is_open_closes_it_first() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(state.drive_menu.is_some());
+
+    state.dispatch(Command::CursorDown);
+
+    assert!(state.drive_menu.is_none(), "the menu closes first");
+    assert_eq!(state.left.cursor, 1, "then CursorDown runs as usual");
+}
