@@ -3474,6 +3474,128 @@ fn confirm_settings_after_selecting_buttons_drive_selector_persists_it() {
     }
 }
 
+// ---- T65 (F21.7, F22.7): the Programs tab ------------------------------
+
+/// F21.8/F22.7: OK after typing into each of the four `Programs` tab fields
+/// writes that value to `[programs]` in the settings file, and it loads back.
+#[test]
+fn confirm_settings_after_editing_each_program_field_writes_programs() {
+    type Field = fn(&mut settings::ProgramSettings) -> &mut String;
+    let cases: [(&str, Field); 4] = [
+        ("terminal", |p| &mut p.terminal),
+        ("terminal_arguments", |p| &mut p.terminal_arguments),
+        ("viewer", |p| &mut p.viewer),
+        ("editor", |p| &mut p.editor),
+    ];
+    for (key, field) in cases {
+        let (_left, _right, mut state) = two_panel_state();
+        let settings_dir = tempfile::tempdir().expect("tempdir");
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+        state.settings_location = Some(loc.clone());
+
+        state.dispatch(Command::OpenSettings);
+        if let Some(draft) = state.settings_window.as_mut() {
+            draft.tab = SettingsTab::Programs;
+            *field(&mut draft.settings.programs) = "C:\\Tools\\x.exe".to_string();
+        }
+        state.confirm_settings();
+
+        assert!(
+            state.settings_window.is_none(),
+            "a successful OK closes the dialog with no error ({key})"
+        );
+        let text = std::fs::read_to_string(loc.file()).expect("settings file written");
+        assert!(
+            text.contains("[programs]"),
+            "missing [programs] for {key}: {text}"
+        );
+        assert!(
+            text.contains(&format!("{key} = ")),
+            "the {key} key should be written to [programs]: {text}"
+        );
+        match settings::load_from(&loc.file()) {
+            LoadOutcome::Loaded(mut saved) => {
+                assert_eq!(
+                    field(&mut saved.programs).as_str(),
+                    "C:\\Tools\\x.exe",
+                    "{key} should load back"
+                );
+            }
+            other => panic!("expected the settings file to load back, got {other:?}"),
+        }
+    }
+}
+
+/// F14.4 / Q76: the `Programs` tab adds no OK check, so an arbitrary program
+/// string (one that names no real file) is accepted and saved.
+#[test]
+fn confirm_settings_accepts_a_program_that_does_not_exist() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.settings.programs.terminal = "no-such-terminal.exe".to_string();
+    }
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "OK must close the window: nothing on the Programs tab is checked"
+    );
+    assert_eq!(
+        state.settings.programs.terminal, "no-such-terminal.exe",
+        "the program string is saved as typed"
+    );
+}
+
+/// F6.3: Cancel on the `Programs` tab discards its edits - the settings file
+/// is not written and `AppState::settings` keeps its defaults.
+#[test]
+fn cancel_on_programs_tab_writes_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Programs;
+        draft.settings.programs.viewer = "view.exe".to_string();
+    }
+    state.cancel_settings();
+
+    assert!(state.settings_window.is_none());
+    assert_eq!(
+        state.settings.programs,
+        settings::ProgramSettings::default()
+    );
+    assert!(
+        !loc.file().exists(),
+        "Cancel must not write the settings file"
+    );
+}
+
+/// F14.3: Settings still opens on `General` after the `Programs` tab was
+/// selected in a previous, cancelled session.
+#[test]
+fn settings_reopens_on_general_after_programs_was_selected() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Programs;
+    }
+    state.cancel_settings();
+
+    state.dispatch(Command::OpenSettings);
+    match &state.settings_window {
+        Some(draft) => assert_eq!(draft.tab, SettingsTab::General),
+        None => panic!("expected settings_window to be open"),
+    }
+}
+
 // ---- T28 (F9): theme.active written on OK (F9.13) ----------------------
 
 /// F9.13: on a fresh state (no settings file yet), opening Settings and

@@ -3984,7 +3984,7 @@ pass, except the T42 unknown-command cases, which T63 replaces.
       editor, which gets its own window;
     - `setup.exe` shows the F22.3 error.
   - Deps: T62.
-- [ ] T65 (F21, F22): The `Programs` tab in Settings.
+- [x] T65 (F21, F22): The `Programs` tab in Settings.
   - `SettingsTab::Programs`, its label appended to the tab row, and `show_programs_section`
     (5.8 "Programs tab"):
     - `set_text_field_selection` on the four enabled fields;

@@ -133,11 +133,12 @@ pub struct SettingsDraft {
     pub tab: SettingsTab,
 }
 
-/// The Settings window's three tabs (F14.1/F14.2, T36): `General` (the
+/// The Settings window's tabs (F14.1/F14.2, T36): `General` (the
 /// `Settings file` section, T31, plus the `On close` group added by T37),
 /// `Panels` (the `Quick search` radio buttons, T23, plus the `Drive
-/// selector` group added by T37) and `Theme` (the theme editor,
-/// T28-T30). `#[default] General` backs `SettingsDraft::tab`'s F14.3 reset -
+/// selector` group added by T37), `Theme` (the theme editor,
+/// T28-T30) and `Programs` (the F21.7/F22.7 groups, T65, appended after
+/// `Theme` per Q76). `#[default] General` backs `SettingsDraft::tab`'s F14.3 reset -
 /// every fresh `Command::OpenSettings` starts here, never on whichever tab a
 /// previous session happened to leave selected (there is no previous
 /// session: `settings_window` is dropped on Cancel/OK/close, F6.3). An
@@ -149,6 +150,7 @@ pub enum SettingsTab {
     General,
     Panels,
     Theme,
+    Programs,
 }
 
 /// The outcome of the most recent quick-search query change or

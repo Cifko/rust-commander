@@ -1,5 +1,5 @@
-//! Renders the Settings window (F6.2, F10): in order, a row of three tabs
-//! (`General`, `Panels`, `Theme`, F14.1), the selected tab's content, an
+//! Renders the Settings window (F6.2, F10): in order, a row of four tabs
+//! (`General`, `Panels`, `Theme`, `Programs`, F14.1), the selected tab's content, an
 //! error line (hidden when empty) and OK/Cancel. T46 (F14.1, UX review
 //! finding 3) pins the error line and OK/Cancel at the bottom of the window
 //! so the selected tab's own `egui::ScrollArea` fills exactly whatever
@@ -27,7 +27,9 @@
 //! three tabs: `General` gets the `On close` group (F17.6, T37) above the
 //! `Settings file` section (F6.12, T31); `Panels` gets the `Drive selector`
 //! group (F18.1, T37) above the `Quick search` radio buttons (F8.12, T23);
-//! `Theme` gets the F9.3-F9.7 theme editor (T28-T30). `draft.tab`
+//! `Theme` gets the F9.3-F9.7 theme editor (T28-T30). T65 appends `Programs` after `Theme`
+//! (F21.7, F22.7), holding the `Terminal`, `Viewer (F3)` and `Editor (F4)`
+//! program groups. `draft.tab`
 //! (`SettingsDraft::tab`, `app.rs`) is the only thing [`show_content`] reads
 //! to decide which one to draw - switching tabs is nothing more than
 //! changing that field, so edits made on any tab stay in the (still single)
@@ -369,6 +371,7 @@ fn show_content_with_ids(
                     show_quick_search_section(ui, draft)
                 }
                 SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
+                SettingsTab::Programs => show_programs_section(ui, draft, palette),
             });
     });
 
@@ -419,7 +422,7 @@ fn bar_contents(
     buttons
 }
 
-/// F14.1's tab row: `General`, `Panels`, `Theme`, with the selected one
+/// F14.1's tab row: `General`, `Panels`, `Theme`, `Programs` (T65, Q76), with the selected one
 /// highlighted (`selectable_label`'s own selected styling), its label
 /// painted in `palette.on_accent` (T47/F14.1, 5.5 "Text on an `accent`
 /// fill") rather than egui's low-contrast default - set on this row's own
@@ -438,6 +441,7 @@ fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette)
             (SettingsTab::General, "General"),
             (SettingsTab::Panels, "Panels"),
             (SettingsTab::Theme, "Theme"),
+            (SettingsTab::Programs, "Programs"),
         ] {
             if ui.selectable_label(draft.tab == tab, label).clicked() {
                 draft.tab = tab;
@@ -619,6 +623,94 @@ fn show_theme_section(
             theme_rows(ui, &mut colors, false);
         }
     }
+}
+
+/// The `Programs` tab's content (F21.7, F22.7, T65, Q76): a `Terminal` group
+/// (`Program:`, empty by default with the F21.7 hint; `Arguments:`, disabled
+/// while `Program:` is empty; and the `{command}` line), then a `Viewer (F3)`
+/// and an `Editor (F4)` group, each with one `Program:` field and the F22.7
+/// hint. Settings are bound live to `draft.settings.programs`, the same way
+/// the other tabs bind (F6.3); nothing is checked here or on OK (F21.8/F22.7).
+///
+/// Each enabled field is wrapped in its own `ui.scope` with
+/// `set_text_field_selection` (5.7, T54). The disabled `Arguments:` field is
+/// not wrapped, since a disabled field never takes focus or a selection.
+/// Every field has an explicit `egui::Id` so tests can read its `Response`.
+fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette) {
+    ui.strong("Terminal");
+    program_field(
+        ui,
+        &mut draft.settings.programs.terminal,
+        "settings_programs_terminal",
+        "System default (cmd.exe in the Windows default terminal)",
+        palette,
+    );
+    ui.horizontal(|ui| {
+        ui.label("Arguments:");
+        let id = egui::Id::new("settings_programs_terminal_arguments");
+        if draft.settings.programs.terminal.is_empty() {
+            // Disabled while the default terminal is in use (F21.7): shows the
+            // stored arguments greyed out, and cannot be edited.
+            let mut text = draft.settings.programs.terminal_arguments.clone();
+            ui.add_enabled(false, egui::TextEdit::singleline(&mut text).id(id));
+        } else {
+            ui.scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.settings.programs.terminal_arguments)
+                        .id(id),
+                );
+            });
+        }
+    });
+    ui.colored_label(
+        palette.muted_text,
+        "{command} is replaced by the text typed in the command line.",
+    );
+
+    ui.add_space(8.0);
+    ui.strong("Viewer (F3)");
+    program_field(
+        ui,
+        &mut draft.settings.programs.viewer,
+        "settings_programs_viewer",
+        "Default application for the file type",
+        palette,
+    );
+
+    ui.add_space(8.0);
+    ui.strong("Editor (F4)");
+    program_field(
+        ui,
+        &mut draft.settings.programs.editor,
+        "settings_programs_editor",
+        "Default application for the file type",
+        palette,
+    );
+}
+
+/// One `Program:` row of the `Programs` tab (F21.7, F22.7): a label, then an
+/// enabled text field with the given `egui::Id` and grey `hint` shown while
+/// it is empty (`TextEdit::hint_text`). The field is wrapped in its own
+/// `ui.scope` with `set_text_field_selection` (5.7).
+fn program_field(
+    ui: &mut egui::Ui,
+    program: &mut String,
+    id_salt: &str,
+    hint: &str,
+    palette: &Palette,
+) {
+    ui.horizontal(|ui| {
+        ui.label("Program:");
+        ui.scope(|ui| {
+            set_text_field_selection(ui.visuals_mut(), palette);
+            ui.add(
+                egui::TextEdit::singleline(program)
+                    .id(egui::Id::new(id_salt))
+                    .hint_text(hint),
+            );
+        });
+    });
 }
 
 /// The `General` tab's `On close` group (F17.6, F14.2): a single checkbox,
@@ -1492,7 +1584,7 @@ mod theme_wiring_tests {
 mod layout_tests {
     use super::*;
     use crate::settings::Settings;
-    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT};
+    use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT, WARM_PAPER};
     use crate::ui::palette::Palette;
 
     /// The most OK/Cancel can sit above the content's bottom: 8px CentralPanel
@@ -1678,7 +1770,7 @@ mod layout_tests {
     }
 
     /// F14.1 ("the same on every tab"): at 560x640, OK's rect is identical
-    /// on `General`, `Panels` and `Theme` - the bottom bar's height depends
+    /// on `General`, `Panels`, `Theme` and `Programs` - the bottom bar's height depends
     /// only on its own content (the error line, when shown, and the button
     /// row), never on the selected tab's.
     #[test]
@@ -1688,6 +1780,7 @@ mod layout_tests {
             SettingsTab::General,
             SettingsTab::Panels,
             SettingsTab::Theme,
+            SettingsTab::Programs,
         ] {
             let ctx = egui::Context::default();
             let mut draft = draft_with_tab(tab);
@@ -1704,6 +1797,54 @@ mod layout_tests {
                  {:?} vs {:?}",
                 rects[0],
                 rect
+            );
+        }
+    }
+
+    /// T65 (F21.7, F22.7, F10.1): at 560x640, the `Programs` tab with a
+    /// terminal `Program:` set (so `Arguments:` is enabled) shows the three
+    /// `Program:` fields, `Arguments:`, the `{command}` line and the
+    /// `Terminal`, `Viewer (F3)` and `Editor (F4)` groups without scrolling -
+    /// every one of them sits above OK's top edge.
+    #[test]
+    fn programs_tab_at_default_size_shows_all_fields_above_ok_cancel() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        draft.settings.programs.terminal = "pwsh.exe".to_string();
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        let ok_rect = painted_rect(&output.shapes, "OK").expect("OK should be painted");
+
+        for id_salt in [
+            "settings_programs_terminal",
+            "settings_programs_terminal_arguments",
+            "settings_programs_viewer",
+            "settings_programs_editor",
+        ] {
+            let response = ctx
+                .read_response(egui::Id::new(id_salt))
+                .unwrap_or_else(|| panic!("{id_salt} should be laid out"));
+            assert!(response.enabled(), "{id_salt} should be enabled");
+            assert!(
+                response.rect.bottom() <= ok_rect.top(),
+                "{id_salt} should sit above OK without scrolling: field {:?}, OK {ok_rect:?}",
+                response.rect
+            );
+        }
+
+        for text in [
+            "Terminal",
+            "Viewer (F3)",
+            "Editor (F4)",
+            "{command} is replaced by the text typed in the command line.",
+        ] {
+            let rect = painted_rect(&output.shapes, text)
+                .unwrap_or_else(|| panic!("{text:?} should be painted"));
+            assert!(
+                rect.bottom() <= ok_rect.top(),
+                "{text:?} should sit above OK without scrolling: text {rect:?}, OK {ok_rect:?}"
             );
         }
     }
@@ -1761,13 +1902,15 @@ mod layout_tests {
     }
 
     /// With `draft.error` set, the error line is visible directly above
-    /// OK/Cancel on all three tabs, at the default window size.
+    /// OK/Cancel on every tab (`General`, `Panels`, `Theme` and `Programs`),
+    /// at the default window size.
     #[test]
     fn error_line_is_visible_directly_above_ok_cancel_on_every_tab() {
         for tab in [
             SettingsTab::General,
             SettingsTab::Panels,
             SettingsTab::Theme,
+            SettingsTab::Programs,
         ] {
             let ctx = egui::Context::default();
             let mut draft = SettingsDraft {
@@ -2373,6 +2516,250 @@ mod layout_tests {
                      changed by show_content's scoped overrides, for {theme:?}"
                 );
             }
+        }
+    }
+
+    /// T65 (F14.1, F19.7, Q76): `Programs` is the fourth label, appended after
+    /// `Theme`. The first three labels keep their rects whichever tab is
+    /// selected (only the highlight changes), and `Programs` sits to the right
+    /// of `Theme` on the same row.
+    #[test]
+    fn tab_row_shows_programs_after_theme_and_keeps_the_first_three_rects() {
+        let rects_on = |tab: SettingsTab| {
+            let ctx = egui::Context::default();
+            let mut draft = draft_with_tab(tab);
+            let _ = render(&ctx, &mut draft, default_sized_input());
+            let output = render(&ctx, &mut draft, default_sized_input());
+            ["General", "Panels", "Theme", "Programs"]
+                .map(|label| painted_rect(&output.shapes, label).expect("tab label painted"))
+        };
+        let on_general = rects_on(SettingsTab::General);
+        let on_programs = rects_on(SettingsTab::Programs);
+
+        for i in 0..3 {
+            assert!(
+                (on_general[i].min - on_programs[i].min).length() < 0.5
+                    && (on_general[i].max - on_programs[i].max).length() < 0.5,
+                "the tab label #{i} should keep its rect whichever tab is selected: \
+                 {:?} vs {:?}",
+                on_general[i],
+                on_programs[i]
+            );
+        }
+        let theme = on_programs[2];
+        let programs = on_programs[3];
+        assert!(
+            programs.min.x > theme.max.x,
+            "Programs should be appended after Theme: Theme {theme:?}, Programs {programs:?}"
+        );
+        assert!(
+            (programs.center().y - theme.center().y).abs() < 0.5,
+            "Programs should sit on the same tab row as Theme"
+        );
+    }
+
+    /// T65 (F21.7, F22.7): with empty program settings the `Programs` tab
+    /// shows its three groups in order, each `Program:` field's grey hint
+    /// (`hint_text`, painted while the field is empty), the `Arguments:`
+    /// default `/K {command}` and the `{command}` line.
+    #[test]
+    fn programs_tab_shows_its_groups_and_hints_when_empty() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        let terminal = painted_rect(&output.shapes, "Terminal").expect("Terminal group");
+        let viewer = painted_rect(&output.shapes, "Viewer (F3)").expect("Viewer (F3) group");
+        let editor = painted_rect(&output.shapes, "Editor (F4)").expect("Editor (F4) group");
+        assert!(
+            terminal.min.y < viewer.min.y && viewer.min.y < editor.min.y,
+            "the groups should be in the order Terminal, Viewer (F3), Editor (F4)"
+        );
+        assert!(painted(&output.shapes, "Arguments:"));
+        assert!(painted(
+            &output.shapes,
+            "{command} is replaced by the text typed in the command line."
+        ));
+        assert!(
+            painted(&output.shapes, "/K {command}"),
+            "the Arguments field should show the default /K {{command}}"
+        );
+        assert!(
+            painted(
+                &output.shapes,
+                "System default (cmd.exe in the Windows default terminal)"
+            ),
+            "the terminal Program: field should show its grey hint while empty"
+        );
+        let viewer_editor_hints = output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == "Default application for the file type")
+            })
+            .count();
+        assert_eq!(
+            viewer_editor_hints, 2,
+            "the Viewer and Editor Program: fields should each show the file-type hint"
+        );
+    }
+
+    /// T65 (F21.7): `Arguments:` is disabled while the terminal `Program:` is
+    /// empty and enabled once a program is set. Read through the field's own
+    /// `Response`, looked up by the id `show_programs_section` gives it.
+    #[test]
+    fn arguments_is_disabled_while_terminal_program_is_empty_and_enabled_when_set() {
+        let args_id = egui::Id::new("settings_programs_terminal_arguments");
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let empty = ctx
+            .read_response(args_id)
+            .expect("the Arguments field should be laid out");
+        assert!(
+            !empty.enabled(),
+            "Arguments should be disabled while Program is empty"
+        );
+
+        draft.settings.programs.terminal = "pwsh.exe".to_string();
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let set = ctx
+            .read_response(args_id)
+            .expect("the Arguments field should be laid out");
+        assert!(
+            set.enabled(),
+            "Arguments should be enabled once Program is set to pwsh.exe"
+        );
+    }
+
+    /// T65 (5.7, T54): the enabled `Program:` fields are wrapped in
+    /// `set_text_field_selection`, so a focused one draws its border in
+    /// `palette.cursor_text`, not in the base `selection.stroke` colour.
+    #[test]
+    fn focused_program_field_border_uses_cursor_text() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let field_id = egui::Id::new("settings_programs_viewer");
+            ctx.memory_mut(|m| m.request_focus(field_id));
+
+            let mut draft = draft_with_tab(SettingsTab::Programs);
+            let mut warm_up = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            warm_up.textures_delta.clear();
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            output.textures_delta.clear();
+
+            let field_rect = ctx
+                .read_response(field_id)
+                .expect("the viewer Program: field should be laid out")
+                .rect;
+            let border = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) => Some((r.rect, r.stroke)),
+                    _ => None,
+                })
+                .find(|(rect, stroke)| {
+                    stroke.width > 0.0 && rect.expand(1.0).contains_rect(field_rect)
+                })
+                .unwrap_or_else(|| panic!("expected a stroked border around {field_rect:?}"));
+
+            assert_eq!(
+                border.1.color, palette.cursor_text,
+                "the focused Program: field's border should be cursor_text for {theme:?}"
+            );
+            assert_ne!(
+                border.1.color,
+                crate::ui::palette::visuals_for(theme)
+                    .selection
+                    .stroke
+                    .color,
+                "the focused Program: field must not keep the base selection.stroke colour \
+                 for {theme:?}"
+            );
+        }
+    }
+
+    /// T65 (5.7 "Blast radius"): the `Programs` tab's text-field override does
+    /// not leak out of its own scopes - the calling `Ui` and both `ctx`
+    /// style slots keep the base visuals.
+    #[test]
+    fn programs_tab_does_not_leak_the_text_field_selection_override() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let expected = crate::ui::palette::visuals_for(theme);
+
+            let mut draft = draft_with_tab(SettingsTab::Programs);
+            let mut calling_ui_selection = None;
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+                calling_ui_selection = Some(ui.visuals().selection);
+            });
+            output.textures_delta.clear();
+
+            assert_eq!(
+                calling_ui_selection,
+                Some(expected.selection),
+                "the calling Ui's selection should not be changed by the Programs tab, \
+                 for {theme:?}"
+            );
+            for ui_theme in [egui::Theme::Light, egui::Theme::Dark] {
+                assert_eq!(
+                    ctx.style_of(ui_theme).visuals.selection,
+                    expected.selection,
+                    "ctx.style_of({ui_theme:?})'s selection should not be changed by the \
+                     Programs tab, for {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// T65 (T47, F14.1): the selected `Programs` label is painted in
+    /// `on_accent`, the same as the other selected tab labels.
+    #[test]
+    fn selected_programs_label_is_painted_in_on_accent() {
+        for theme in [&LIGHT, &DARK] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+
+            let mut draft = draft_with_tab(SettingsTab::Programs);
+            let mut output = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            output.textures_delta.clear();
+
+            let programs_color = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Programs" => {
+                        Some(t.override_text_color.unwrap_or(t.fallback_color))
+                    }
+                    _ => None,
+                });
+            assert_eq!(
+                programs_color,
+                Some(egui::Color32::from_rgb(
+                    theme.on_accent().r,
+                    theme.on_accent().g,
+                    theme.on_accent().b,
+                )),
+                "the selected Programs tab label should be painted in on_accent for {theme:?}"
+            );
         }
     }
 }
