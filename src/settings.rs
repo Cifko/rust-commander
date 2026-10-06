@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::launch::DEFAULT_TERMINAL_ARGUMENTS;
 use crate::theme::ThemeSettings;
 
 /// F8's quick-search match mode (F8.12). The default is `Prefix` (F6.10).
@@ -84,6 +85,31 @@ pub struct PanelSettings {
     pub drive_selector: DriveSelector,
 }
 
+/// The `[programs]` section of the settings file (F21.7, F21.8, F22.7): the
+/// program for F21's terminal (`terminal`, with `terminal_arguments` for a
+/// custom one), and the viewer and editor for F3 and F4. An empty string means
+/// the default: the default terminal, or the Windows file association. Any
+/// string is valid, and a missing key takes its default (F6.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProgramSettings {
+    pub terminal: String,
+    pub terminal_arguments: String,
+    pub viewer: String,
+    pub editor: String,
+}
+
+impl Default for ProgramSettings {
+    fn default() -> Self {
+        Self {
+            terminal: String::new(),
+            terminal_arguments: DEFAULT_TERMINAL_ARGUMENTS.to_string(),
+            viewer: String::new(),
+            editor: String::new(),
+        }
+    }
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -93,7 +119,8 @@ pub struct PanelSettings {
 ///
 /// `theme` (F9, `ThemeSettings`) holds the `[theme]` section: the active
 /// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
-/// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds.
+/// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds, and
+/// `programs` (F21.8, F22.7) holds `[programs]`.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -101,6 +128,7 @@ pub struct Settings {
     pub theme: ThemeSettings,
     pub general: GeneralSettings,
     pub panels: PanelSettings,
+    pub programs: ProgramSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).

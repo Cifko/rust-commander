@@ -115,6 +115,10 @@ fn main() -> anyhow::Result<()> {
             // must set it, per DESIGN.md's "Delete" rule ("`SystemTrash` is
             // only used by `main.rs`").
             state.trasher_factory = Box::new(|| Box::new(commander::ops::delete::SystemTrash));
+            // F21/F22 (5.8 "Launching"): the only place that installs the real
+            // launcher. `AppState`'s default is a refusing `NoLauncher`, so
+            // tests never start a program.
+            state.launcher = Box::new(commander::launch::SystemLauncher);
             Ok(Box::new(CommanderApp::new(state)))
         }),
     )

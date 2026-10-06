@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use commander::settings::{
     default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
     read_location_file, same_folder, save_to, sync_location_file, to_toml_string, DriveSelector,
-    GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings, QuickSearchSettings,
-    Settings, SettingsLocation, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
+    GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings, ProgramSettings,
+    QuickSearchSettings, Settings, SettingsLocation, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -994,4 +994,71 @@ fn default_settings_write_both_general_and_panels_tables() {
     );
     assert!(text.contains("confirm_exit = true"), "in:\n{text}");
     assert!(text.contains("drive_selector = \"combo\""), "in:\n{text}");
+}
+
+// ---- T62 (F21.7, F21.8, F22.7): the `[programs]` table -------------------
+
+/// F21.8/F22.7: the defaults are an empty terminal, `/K {command}` as its
+/// arguments, and empty viewer and editor.
+#[test]
+fn program_settings_defaults() {
+    let expected = ProgramSettings {
+        terminal: String::new(),
+        terminal_arguments: "/K {command}".to_string(),
+        viewer: String::new(),
+        editor: String::new(),
+    };
+    assert_eq!(ProgramSettings::default(), expected);
+    assert_eq!(Settings::default().programs, expected);
+}
+
+/// Saving and loading `[programs]` gives back the same values.
+#[test]
+fn programs_round_trip_through_toml() {
+    let settings = Settings {
+        programs: ProgramSettings {
+            terminal: r#""C:\Tools\term.exe""#.to_string(),
+            terminal_arguments: "-e {command}".to_string(),
+            viewer: "notepad.exe".to_string(),
+            editor: r"C:\Program Files\Editor\ed.exe".to_string(),
+        },
+        ..Default::default()
+    };
+    let text = to_toml_string(&settings);
+    assert_eq!(from_toml_str(&text).expect("round trip"), settings);
+}
+
+/// F6.6: a file without `[programs]` (an older file) loads the defaults.
+#[test]
+fn file_without_programs_table_loads_program_defaults() {
+    let loaded = from_toml_str("[general]\nconfirm_exit = false\n").expect("valid file");
+    assert!(!loaded.general.confirm_exit);
+    assert_eq!(loaded.programs, ProgramSettings::default());
+}
+
+/// F21.8/F6.6: a `[programs]` value that is not a string makes the file
+/// invalid.
+#[test]
+fn non_string_program_value_makes_the_file_invalid() {
+    assert!(from_toml_str("[programs]\nviewer = 3\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[programs]\nviewer = 3\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// F6.10 / F21.8: the default settings write the `[programs]` table, with its
+/// keys.
+#[test]
+fn default_settings_write_the_programs_table() {
+    let text = to_toml_string(&Settings::default());
+    assert!(text.contains("[programs]"), "{text}");
+    assert!(text.contains("terminal = \"\""), "{text}");
+    assert!(
+        text.contains("terminal_arguments = \"/K {command}\""),
+        "{text}"
+    );
+    assert!(text.contains("viewer = \"\""), "{text}");
+    assert!(text.contains("editor = \"\""), "{text}");
 }

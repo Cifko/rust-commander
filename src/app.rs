@@ -17,6 +17,7 @@ use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::fs::{list_drives, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
+use crate::launch::{LaunchRequest, Launcher};
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
 use crate::ops::mkdir::create_directory;
@@ -452,6 +453,21 @@ pub struct AppState {
     /// `cd` alone (F12.5) and leaves it as-is on any error (F12.8).
     /// `AppState::new`/`new_with_repaint` leave this empty.
     pub command_line: String,
+    /// F21/F22: starts external programs (5.8 "Launching"). `new`/
+    /// `new_with_repaint` install a private `NoLauncher` that refuses every
+    /// request, the same safe-default pattern as `trasher_factory`, so a test
+    /// can never start a program. `main.rs` sets `launch::SystemLauncher`.
+    pub launcher: Box<dyn Launcher>,
+}
+
+/// The safe default `Launcher` behind `AppState::launcher` (see that field's
+/// doc comment): it refuses every request and starts nothing.
+struct NoLauncher;
+
+impl Launcher for NoLauncher {
+    fn launch(&self, _request: &LaunchRequest) -> Result<(), String> {
+        Err("Launching programs is disabled in this build (no launcher configured).".to_string())
+    }
 }
 
 /// The safe default `Trasher` behind `AppState::trasher_factory` (see that
@@ -530,6 +546,7 @@ impl AppState {
             queue_focus_request: false,
             exit_approved: false,
             command_line: String::new(),
+            launcher: Box::new(NoLauncher),
         }
     }
 
@@ -2193,6 +2210,25 @@ mod tests {
             result.is_err(),
             "AppState::new's default trasher_factory must refuse rather than \
              silently succeed (only main.rs may install the real SystemTrash)"
+        );
+    }
+
+    // ---- T62: `AppState::launcher` defaults to a refusing `NoLauncher` (F21,
+    // F22; the same pattern as the trasher test above) -------------------
+
+    #[test]
+    fn default_launcher_refuses_instead_of_starting_a_program() {
+        let (_left_dir, _right_dir, state) = two_panel_state();
+        let request = crate::launch::LaunchRequest::Associated {
+            file: PathBuf::from("does-not-matter.txt"),
+            cwd: PathBuf::from("."),
+        };
+        assert_eq!(
+            state.launcher.launch(&request),
+            Err(
+                "Launching programs is disabled in this build (no launcher configured)."
+                    .to_string()
+            )
         );
     }
 
