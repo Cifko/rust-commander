@@ -3900,7 +3900,7 @@ pass, except the T42 unknown-command cases, which T63 replaces.
     - Alt+F4 with the menu open;
     - a Slovak or Czech layout.
   - Deps: T60, T54.
-- [ ] T62 (F21, F22): Launch module, program settings and launcher plumbing.
+- [x] T62 (F21, F22): Launch module, program settings and launcher plumbing.
   - `settings.rs` gets `ProgramSettings` and `Settings::programs` (5.8 schema).
   - `launch.rs` gets every item in the 5.8 interface list, including `SystemLauncher` per 5.8
     "Launching".
