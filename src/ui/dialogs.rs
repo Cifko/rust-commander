@@ -38,6 +38,46 @@ use crate::app::{
 use crate::ops::OpKind;
 use crate::ui::palette::{set_text_field_selection, Palette};
 
+/// The space, in points, kept above every dialog's button row, so the row sits
+/// clear of the text above it. The space below comes from the modal frame's
+/// inner margin (the "cramped buttons" fix). Shared by every dialog's button
+/// row (see [`dialog_button_row`]), and used above the Settings window's own
+/// OK/Cancel bar.
+pub(crate) const DIALOG_BUTTON_ROW_MARGIN: f32 = 12.0;
+
+/// The gap, in points, between adjacent buttons in a dialog's button row
+/// (egui's default `item_spacing.x` is 8.0, which read as cramped next to the
+/// row margin above). Applied by [`dialog_button_row`].
+pub(crate) const DIALOG_BUTTON_GAP: f32 = 10.0;
+
+/// Lays out a dialog's button row: [`DIALOG_BUTTON_ROW_MARGIN`] of space, then
+/// `add_buttons` in a single left-to-right row spaced [`DIALOG_BUTTON_GAP`]
+/// apart, left-aligned in the dialog (the same rule as the Settings window's
+/// bottom bar). The row is a plain `ui.horizontal`, so it takes only the width
+/// its buttons need and the modal does not widen to fill the screen. The
+/// bottom margin comes from the modal's own frame inner margin
+/// ([`DIALOG_BUTTON_ROW_MARGIN`], see each `egui::Modal` in this file), so it
+/// is not added here. Every modal's button row goes through here so the
+/// alignment and margins stay identical across dialogs.
+pub(crate) fn dialog_button_row<R>(
+    ui: &mut egui::Ui,
+    add_buttons: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.add_space(DIALOG_BUTTON_ROW_MARGIN);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = DIALOG_BUTTON_GAP;
+        add_buttons(ui)
+    })
+    .inner
+}
+
+/// The frame every modal dialog paints: egui's popup frame with the
+/// [`DIALOG_BUTTON_ROW_MARGIN`] inner margin on all four sides, so the space
+/// left and right of the button row matches the space below it.
+fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).inner_margin(DIALOG_BUTTON_ROW_MARGIN)
+}
+
 /// What the user did with the dialog this frame, or `None` if nothing
 /// happened yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,18 +149,19 @@ pub fn show(
 /// (in `palette.error_text`, F9.1) and a single OK button that closes it.
 fn show_error(ctx: &egui::Context, message: &str, palette: &Palette) -> Option<DialogOutcome> {
     let mut outcome = None;
-    egui::Modal::new(egui::Id::new("error_dialog")).show(ctx, |ui| {
-        ui.set_min_width(280.0);
-        ui.heading("Error");
-        ui.separator();
-        ui.colored_label(palette.error_text, message);
-        ui.add_space(8.0);
-        ui.vertical_centered(|ui| {
-            if ui.button("OK").clicked() {
-                outcome = Some(DialogOutcome::Confirm);
-            }
+    egui::Modal::new(egui::Id::new("error_dialog"))
+        .frame(modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            ui.heading("Error");
+            ui.separator();
+            ui.colored_label(palette.error_text, message);
+            dialog_button_row(ui, |ui| {
+                if ui.button("OK").clicked() {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+            });
         });
-    });
     outcome
 }
 
@@ -326,52 +367,53 @@ fn text_input_modal_with_focus_snapshot(
         ctx.memory_mut(|m| m.request_focus(field_id));
         store_select_all(ctx, field_id, text);
     }
-    egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_min_width(320.0);
-        ui.heading(title);
-        ui.separator();
-        if !prompt.is_empty() {
-            ui.label(prompt);
-        }
-
-        // T54 (5.7, Q59 revised): scoped to this field alone, so its
-        // pre-selected text (F2.1/F3.1's "fully selected") reads like the
-        // panel's own cursor row instead of egui's low-contrast base pair -
-        // not app-wide (`set_text_field_selection`'s own doc comment). The
-        // scope's return value becomes `response` below, unchanged.
-        let response = ui
-            .scope(|ui| {
-                set_text_field_selection(ui.visuals_mut(), palette);
-                egui::TextEdit::singleline(text).id(field_id).show(ui)
-            })
-            .inner;
-        focused_at_build = response.response.has_focus();
-        if just_opened {
-            // See this function's doc comment for why this (also) happens
-            // *after* `TextEdit::show` - this is the first-ever-open half
-            // of that fix.
-            response.response.request_focus();
-            store_select_all(ctx, field_id, text);
-        }
-
-        if let Some(message) = error {
-            ui.add_space(4.0);
-            ui.colored_label(palette.error_text, message);
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(ok_enabled, egui::Button::new("OK"))
-                .clicked()
-            {
-                outcome = Some(DialogOutcome::Confirm);
+    egui::Modal::new(id)
+        .frame(modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.heading(title);
+            ui.separator();
+            if !prompt.is_empty() {
+                ui.label(prompt);
             }
-            if ui.button("Cancel").clicked() {
-                outcome = Some(DialogOutcome::Cancel);
+
+            // T54 (5.7, Q59 revised): scoped to this field alone, so its
+            // pre-selected text (F2.1/F3.1's "fully selected") reads like the
+            // panel's own cursor row instead of egui's low-contrast base pair -
+            // not app-wide (`set_text_field_selection`'s own doc comment). The
+            // scope's return value becomes `response` below, unchanged.
+            let response = ui
+                .scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    egui::TextEdit::singleline(text).id(field_id).show(ui)
+                })
+                .inner;
+            focused_at_build = response.response.has_focus();
+            if just_opened {
+                // See this function's doc comment for why this (also) happens
+                // *after* `TextEdit::show` - this is the first-ever-open half
+                // of that fix.
+                response.response.request_focus();
+                store_select_all(ctx, field_id, text);
             }
+
+            if let Some(message) = error {
+                ui.add_space(4.0);
+                ui.colored_label(palette.error_text, message);
+            }
+
+            dialog_button_row(ui, |ui| {
+                if ui
+                    .add_enabled(ok_enabled, egui::Button::new("OK"))
+                    .clicked()
+                {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
+            });
         });
-    });
     (outcome, focused_at_build)
 }
 
@@ -494,44 +536,45 @@ pub(crate) fn confirm_modal_with_yes_id(
     let mut outcome = None;
     let mut yes_id = id;
     let mut focused_at_build = false;
-    egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_min_width(320.0);
-        ui.heading(title);
-        ui.separator();
-        ui.label(message);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if just_opened {
-                // See this function's doc comment for why this (also)
-                // happens *before* the button is built - this is the
-                // repeat-open half of that fix. `ui.next_auto_id()` only
-                // peeks the id the *next* widget built in this `Ui` will get
-                // (`egui::widgets::Button`'s own `id = ui.next_auto_id()`),
-                // without consuming it, so this is exactly the id "Yes"
-                // gets a few lines down.
-                let peeked_yes_id = ui.next_auto_id();
-                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
-            }
-            let yes_response = ui.button("Yes");
-            yes_id = yes_response.id;
-            focused_at_build = yes_response.has_focus();
-            if just_opened {
-                // See this function's doc comment for why this (also)
-                // happens *after* the button is built - this is the
-                // first-ever-open half of that fix.
-                yes_response.request_focus();
-            }
-            if yes_response.clicked() {
-                outcome = Some(DialogOutcome::Confirm);
-            }
-            if ui.button("No").clicked() {
-                outcome = Some(DialogOutcome::Cancel);
-            }
-            if ui.button("Cancel").clicked() {
-                outcome = Some(DialogOutcome::Cancel);
-            }
+    egui::Modal::new(id)
+        .frame(modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.heading(title);
+            ui.separator();
+            ui.label(message);
+            dialog_button_row(ui, |ui| {
+                if just_opened {
+                    // See this function's doc comment for why this (also)
+                    // happens *before* the button is built - this is the
+                    // repeat-open half of that fix. `ui.next_auto_id()` only
+                    // peeks the id the *next* widget built in this `Ui` will get
+                    // (`egui::widgets::Button`'s own `id = ui.next_auto_id()`),
+                    // without consuming it, so this is exactly the id "Yes"
+                    // gets a few lines down.
+                    let peeked_yes_id = ui.next_auto_id();
+                    ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
+                }
+                let yes_response = ui.button("Yes");
+                yes_id = yes_response.id;
+                focused_at_build = yes_response.has_focus();
+                if just_opened {
+                    // See this function's doc comment for why this (also)
+                    // happens *after* the button is built - this is the
+                    // first-ever-open half of that fix.
+                    yes_response.request_focus();
+                }
+                if yes_response.clicked() {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+                if ui.button("No").clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
+            });
         });
-    });
     (outcome, yes_id, focused_at_build)
 }
 
@@ -584,57 +627,58 @@ pub(crate) fn show_confirm_exit_with_ids(
     let mut outcome = None;
     let mut yes_id = egui::Id::new("confirm_exit_dialog").with("yes");
     let mut no_id = egui::Id::new("confirm_exit_dialog").with("no");
-    egui::Modal::new(egui::Id::new("confirm_exit_dialog")).show(ctx, |ui| {
-        ui.set_min_width(320.0);
-        ui.heading("Close");
-        ui.separator();
-        ui.label(message);
-        // F17.2: "It has no 'don't ask again' option" - only F17.3's dialog
-        // (nothing in progress) offers it.
-        if !in_progress {
-            ui.add_space(4.0);
-            ui.checkbox(dont_ask, "Don't ask again");
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            // F17.5: the default/focused button is No while an operation is
-            // in progress, Yes otherwise. `ui.next_auto_id()` only peeks the
-            // id the *next* widget built in this `Ui` will get (see
-            // `confirm_modal_with_yes_id`'s doc comment), so each pre-build
-            // peek below has to happen immediately before the button it's
-            // actually for is built, not both up front - Yes is built first,
-            // so its own peek comes first; No's peek then comes right before
-            // No, after Yes already exists.
-            if just_opened && !in_progress {
-                let peeked_yes_id = ui.next_auto_id();
-                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
+    egui::Modal::new(egui::Id::new("confirm_exit_dialog"))
+        .frame(modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Close");
+            ui.separator();
+            ui.label(message);
+            // F17.2: "It has no 'don't ask again' option" - only F17.3's dialog
+            // (nothing in progress) offers it.
+            if !in_progress {
+                ui.add_space(4.0);
+                ui.checkbox(dont_ask, "Don't ask again");
             }
-            let yes_response = ui.button("Yes");
-            yes_id = yes_response.id;
-            if just_opened && !in_progress {
-                // See this function's doc comment for why this (also)
-                // happens *after* the button is built - the first-ever-open
-                // half of the fix `confirm_modal_with_yes_id` documents in
-                // full.
-                yes_response.request_focus();
-            }
-            if yes_response.clicked() {
-                outcome = Some(DialogOutcome::Confirm);
-            }
-            if just_opened && in_progress {
-                let peeked_no_id = ui.next_auto_id();
-                ctx.memory_mut(|m| m.request_focus(peeked_no_id));
-            }
-            let no_response = ui.button("No");
-            no_id = no_response.id;
-            if just_opened && in_progress {
-                no_response.request_focus();
-            }
-            if no_response.clicked() {
-                outcome = Some(DialogOutcome::Cancel);
-            }
+            dialog_button_row(ui, |ui| {
+                // F17.5: the default/focused button is No while an operation is
+                // in progress, Yes otherwise. `ui.next_auto_id()` only peeks the
+                // id the *next* widget built in this `Ui` will get (see
+                // `confirm_modal_with_yes_id`'s doc comment), so each pre-build
+                // peek below has to happen immediately before the button it's
+                // actually for is built, not both up front - Yes is built first,
+                // so its own peek comes first; No's peek then comes right before
+                // No, after Yes already exists.
+                if just_opened && !in_progress {
+                    let peeked_yes_id = ui.next_auto_id();
+                    ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
+                }
+                let yes_response = ui.button("Yes");
+                yes_id = yes_response.id;
+                if just_opened && !in_progress {
+                    // See this function's doc comment for why this (also)
+                    // happens *after* the button is built - the first-ever-open
+                    // half of the fix `confirm_modal_with_yes_id` documents in
+                    // full.
+                    yes_response.request_focus();
+                }
+                if yes_response.clicked() {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+                if just_opened && in_progress {
+                    let peeked_no_id = ui.next_auto_id();
+                    ctx.memory_mut(|m| m.request_focus(peeked_no_id));
+                }
+                let no_response = ui.button("No");
+                no_id = no_response.id;
+                if just_opened && in_progress {
+                    no_response.request_focus();
+                }
+                if no_response.clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
+            });
         });
-    });
     (outcome, yes_id, no_id)
 }
 
@@ -1130,6 +1174,227 @@ mod theme_wiring_tests {
                 egui::CornerRadius::same(CONTROL_RADIUS),
                 "the text field should have the control radius for {theme:?}"
             );
+        }
+    }
+
+    /// Renders `dialog` on a fresh context themed with `theme` (so the
+    /// modal's own fill is `palette.dialog_background`, see
+    /// [`mkdir_dialog_has_the_container_and_control_radii`]), three passes
+    /// with `RawInput::time` advanced on the last one so the modal's fade-in
+    /// has settled, and returns the last pass's painted output.
+    fn render_themed_dialog_settled(
+        dialog: &mut Dialog,
+        theme: &crate::theme::ThemeColors,
+    ) -> egui::FullOutput {
+        let palette = Palette::from(theme);
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, theme);
+        let mut input = windowed_input();
+        input.time = Some(0.0);
+        let mut warm_up = ctx.run_ui(input.clone(), |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut first_visible = ctx.run_ui(input, |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, &palette);
+        });
+        first_visible.textures_delta.clear();
+        let mut later_input = windowed_input();
+        later_input.time = Some(1.0);
+        let mut output = ctx.run_ui(later_input, |_ui| {
+            let _ = show(&ctx, dialog, std::path::Path::new(r"C:\"), true, &palette);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    /// The "cramped buttons" fix: every dialog's button
+    /// row keeps at least [`DIALOG_BUTTON_ROW_MARGIN`] between its buttons and
+    /// the modal frame's bottom inner edge, and at least
+    /// [`DIALOG_BUTTON_GAP`] between adjacent buttons - for the Error, MkDir,
+    /// Delete and Close dialogs, in every built-in theme, so they cannot drift
+    /// apart. The Delete dialog also keeps [`DIALOG_BUTTON_ROW_MARGIN`] between
+    /// its message and its button row. Measured on the painted output: each
+    /// button's frame is the smallest rect around its label, the modal's frame
+    /// is the `dialog_background`-filled rect. With the old spacing (a
+    /// `add_space(8.0)` above the row, nothing below it, and egui's default
+    /// `item_spacing.x` of 8.0 between buttons) the bottom gap measured 7.0
+    /// (the frame's own 6.0 `menu_margin` plus 1px of stroke), the adjacent
+    /// gap 8.0, and the message-to-row gap 11.0 - so the bottom and adjacent
+    /// assertions fail on the old values.
+    #[test]
+    fn dialog_button_rows_keep_the_shared_margins() {
+        let cases: Vec<(&str, Dialog, &str, Vec<&str>)> = vec![
+            (
+                "Error",
+                Dialog::Error {
+                    message: "boom".to_string(),
+                },
+                "Error",
+                vec!["OK"],
+            ),
+            (
+                "MkDir",
+                Dialog::MkDir {
+                    text: "new".to_string(),
+                    error: None,
+                },
+                "Create directory",
+                vec!["OK", "Cancel"],
+            ),
+            (
+                "ConfirmDelete",
+                Dialog::ConfirmDelete {
+                    sources: vec![PathBuf::from("a.txt")],
+                    message: "Delete a.txt?".to_string(),
+                },
+                "Delete",
+                vec!["Yes", "No", "Cancel"],
+            ),
+            (
+                "ConfirmExit",
+                Dialog::ConfirmExit {
+                    in_progress: false,
+                    dont_ask: false,
+                },
+                "Close",
+                vec!["Yes", "No"],
+            ),
+        ];
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            for (name, dialog, heading, buttons) in &cases {
+                let mut dialog = dialog.clone();
+                let output = render_themed_dialog_settled(&mut dialog, theme);
+                let modal = rect_with_fill(&output.shapes, palette.dialog_background)
+                    .unwrap_or_else(|| panic!("{name}'s frame should be painted for {theme:?}"))
+                    .0;
+                // The left inset: from the frame's left edge to the heading,
+                // which sits at the frame's left inner margin.
+                let heading_rect = text_rect(&output.shapes, heading)
+                    .unwrap_or_else(|| panic!("{name}'s heading should be painted"));
+                let left_inset = heading_rect.min.x - modal.min.x;
+                assert!(
+                    left_inset >= DIALOG_BUTTON_ROW_MARGIN,
+                    "{name}: the left inset should be at least {DIALOG_BUTTON_ROW_MARGIN}, \
+                     got {left_inset} for {theme:?}"
+                );
+                let rects: Vec<egui::Rect> = buttons
+                    .iter()
+                    .map(|label| {
+                        let text = text_rect(&output.shapes, label)
+                            .unwrap_or_else(|| panic!("{name}'s {label} should be painted"));
+                        tightest_containing_rect(&output.shapes, text)
+                            .unwrap_or_else(|| panic!("{name}'s {label} frame should be painted"))
+                            .0
+                    })
+                    .collect();
+
+                let bottom_gap = modal.max.y - rects[0].max.y;
+                assert!(
+                    bottom_gap >= DIALOG_BUTTON_ROW_MARGIN,
+                    "{name}: the button row should keep at least \
+                     {DIALOG_BUTTON_ROW_MARGIN} above the frame's bottom edge, \
+                     got {bottom_gap} for {theme:?}"
+                );
+                assert!(
+                    bottom_gap - left_inset <= 4.0,
+                    "{name}: the bottom gap ({bottom_gap}) should be at most 4px more \
+                     than the left inset ({left_inset}) for {theme:?}"
+                );
+                for pair in rects.windows(2) {
+                    let gap = pair[1].min.x - pair[0].max.x;
+                    assert!(
+                        gap >= DIALOG_BUTTON_GAP,
+                        "{name}: adjacent buttons should be at least \
+                         {DIALOG_BUTTON_GAP} apart, got {gap} for {theme:?}"
+                    );
+                }
+            }
+
+            // The Delete dialog's message sits above its button row; the row
+            // must keep the shared margin from it too.
+            let mut delete = Dialog::ConfirmDelete {
+                sources: vec![PathBuf::from("a.txt")],
+                message: "Delete a.txt?".to_string(),
+            };
+            let output = render_themed_dialog_settled(&mut delete, theme);
+            let message = text_rect(&output.shapes, "Delete a.txt?")
+                .expect("the delete message should be painted");
+            let yes = tightest_containing_rect(
+                &output.shapes,
+                text_rect(&output.shapes, "Yes").expect("Yes should be painted"),
+            )
+            .expect("Yes's frame should be painted")
+            .0;
+            let message_gap = yes.min.y - message.max.y;
+            assert!(
+                message_gap >= DIALOG_BUTTON_ROW_MARGIN,
+                "the delete message should keep at least {DIALOG_BUTTON_ROW_MARGIN} \
+                 above its button row, got {message_gap} for {theme:?}"
+            );
+        }
+    }
+
+    /// The button row is a plain left-aligned row, so a dialog with short
+    /// content stays at its own `set_min_width` plus the frame's inner margin
+    /// on both sides, and its first button starts at the left inner edge. A
+    /// full-width (right-to-left) row would instead stretch the modal across
+    /// the whole 1200px test window and push the buttons to the right edge.
+    /// Error (`set_min_width(280.0)`) and Delete (`set_min_width(320.0)`) have
+    /// different min widths, so each is checked against its own.
+    #[test]
+    fn dialog_button_rows_are_left_aligned_and_do_not_widen_the_modal() {
+        const WIDTH_TOLERANCE: f32 = 4.0;
+        let cases: Vec<(&str, Dialog, f32, &str)> = vec![
+            (
+                "Error",
+                Dialog::Error {
+                    message: "boom".to_string(),
+                },
+                280.0,
+                "OK",
+            ),
+            (
+                "ConfirmDelete",
+                Dialog::ConfirmDelete {
+                    sources: vec![PathBuf::from("a.txt")],
+                    message: "Delete a.txt?".to_string(),
+                },
+                320.0,
+                "Yes",
+            ),
+        ];
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            for (name, dialog, min_width, first_button) in &cases {
+                let mut dialog = dialog.clone();
+                let output = render_themed_dialog_settled(&mut dialog, theme);
+                let modal = rect_with_fill(&output.shapes, palette.dialog_background)
+                    .unwrap_or_else(|| panic!("{name}'s frame should be painted for {theme:?}"))
+                    .0;
+
+                let expected_width = min_width + 2.0 * DIALOG_BUTTON_ROW_MARGIN;
+                let width = modal.width();
+                assert!(
+                    (width - expected_width).abs() <= WIDTH_TOLERANCE,
+                    "{name}: the modal should stay at its min width plus the frame \
+                     margins ({expected_width}) for short content, got {width} for {theme:?}"
+                );
+
+                let button_text = text_rect(&output.shapes, first_button)
+                    .unwrap_or_else(|| panic!("{name}'s {first_button} should be painted"));
+                let button = tightest_containing_rect(&output.shapes, button_text)
+                    .unwrap_or_else(|| panic!("{name}'s {first_button} frame should be painted"))
+                    .0;
+                let left_edge_offset = button.min.x - modal.min.x;
+                assert!(
+                    (left_edge_offset - DIALOG_BUTTON_ROW_MARGIN).abs() <= WIDTH_TOLERANCE,
+                    "{name}: the first button should start at the modal's left inner edge \
+                     ({DIALOG_BUTTON_ROW_MARGIN} from the frame edge), got {left_edge_offset} \
+                     for {theme:?}"
+                );
+            }
         }
     }
 }

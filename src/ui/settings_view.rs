@@ -70,7 +70,7 @@ use eframe::egui;
 use crate::app::{AppState, SettingsDraft, SettingsTab};
 use crate::settings::{self, DriveSelector, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
-use crate::ui::dialogs::DialogOutcome;
+use crate::ui::dialogs::{dialog_button_row, DialogOutcome};
 use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette, ThemeSync};
 
 /// DESIGN.md section 5.4 "Windows": shows the Settings window as an egui
@@ -412,9 +412,11 @@ fn bar_contents(
         ui.colored_label(palette.error_text, message);
     }
 
-    ui.add_space(8.0);
-    ui.horizontal(|ui| (ui.button("OK"), ui.button("Cancel")))
-        .inner
+    // Same row as every dialog (`dialog_button_row`); a 4px trailing space plus
+    // the window's 8px margin keeps about 15px between the buttons and the bottom edge.
+    let buttons = dialog_button_row(ui, |ui| (ui.button("OK"), ui.button("Cancel")));
+    ui.add_space(4.0);
+    buttons
 }
 
 /// F14.1's tab row: `General`, `Panels`, `Theme`, with the selected one
@@ -1493,6 +1495,11 @@ mod layout_tests {
     use crate::theme::{CustomTheme, ThemeColors, ThemeSel, DARK, LIGHT};
     use crate::ui::palette::Palette;
 
+    /// The most OK/Cancel can sit above the content's bottom: 8px CentralPanel
+    /// margin, 4px trailing space, 3px item spacing and about 3px of label inset
+    /// inside the button.
+    const BOTTOM_TOLERANCE: f32 = 18.0;
+
     /// F10.1's default Settings window size (560x640).
     fn default_sized_input() -> egui::RawInput {
         egui::RawInput {
@@ -1607,7 +1614,7 @@ mod layout_tests {
     /// 560x640 (F10.1's default), `Theme` tab, with a custom theme selected:
     /// all 14 role rows are visible without scrolling, including the last
     /// two (`Border` and `Error text`), and OK/Cancel's bottom edges sit
-    /// within 16px of the content's own bottom edge.
+    /// within `BOTTOM_TOLERANCE` of the content's own bottom edge.
     #[test]
     fn theme_tab_at_default_size_shows_all_rows_and_pins_buttons_near_the_bottom() {
         let ctx = egui::Context::default();
@@ -1630,14 +1637,14 @@ mod layout_tests {
         let cancel_rect = painted_rect(&output.shapes, "Cancel").expect("Cancel should be painted");
 
         assert!(
-            (640.0 - ok_rect.bottom()).abs() <= 16.0,
-            "OK's bottom edge ({}) should be within 16px of the content's \
+            (640.0 - ok_rect.bottom()).abs() <= BOTTOM_TOLERANCE,
+            "OK's bottom edge ({}) should be within {BOTTOM_TOLERANCE}px of the content's \
              bottom edge (640)",
             ok_rect.bottom()
         );
         assert!(
-            (640.0 - cancel_rect.bottom()).abs() <= 16.0,
-            "Cancel's bottom edge ({}) should be within 16px of the \
+            (640.0 - cancel_rect.bottom()).abs() <= BOTTOM_TOLERANCE,
+            "Cancel's bottom edge ({}) should be within {BOTTOM_TOLERANCE}px of the \
              content's bottom edge (640)",
             cancel_rect.bottom()
         );
