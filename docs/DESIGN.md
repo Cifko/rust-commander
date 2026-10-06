@@ -3856,7 +3856,7 @@ pass, except the T42 unknown-command cases, which T63 replaces.
       - an empty fake list opens no menu;
       - dispatching `CursorDown` while the menu is open closes the menu first.
   - Deps: T38, T43.
-- [ ] T61 (F20): Drive menu popup and keyboard routing.
+- [x] T61 (F20): Drive menu popup and keyboard routing.
   - `panel_view` draws the popup per 5.8 "Drive menu popup", with the `PanelChrome` and
     `PanelOutput` additions.
   - `ui/mod.rs`:
