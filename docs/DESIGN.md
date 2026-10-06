@@ -5,9 +5,9 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 ## 1. Summary
 
 We are building a small Windows desktop app in Rust. It is a dual-panel ("orthodox") file
-manager modelled on the observed behavior of Total Commander, limited to nineteen things (items
-6-9 were added in the second pass, see F6-F9, items 10-18 in the third pass, see F10-F18, and
-item 19 in the fourth pass, see F19):
+manager modelled on the observed behavior of Total Commander, limited to twenty-two things
+(items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third pass, see
+F10-F18, item 19 in the fourth pass, see F19, and items 20-22 in the fifth pass, see F20-F22):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -45,6 +45,12 @@ item 19 in the fourth pass, see F19):
 19. Refreshed built-in colours: new palettes for `Light` and `Dark`, and a third built-in theme,
     `Warm Paper`. Panels, dialogs, buttons and other controls get moderately rounded corners
     across the whole app. Every existing spacing, padding and gap stays exactly as it is.
+20. Alt+F1 and Alt+F2 open a drive menu for the left and the right panel, in both drive-selector
+    modes (combo box or buttons).
+21. Any command line text other than a `cd` command runs in a terminal window. By default that
+    is `cmd.exe` in the Windows default terminal. The terminal program is a setting.
+22. F3 (view) and F4 (edit) open the file under the cursor in another program. By default that is
+    the program Windows associates with the file type. The viewer and the editor are settings.
 
 It works on local drives only.
 
@@ -53,8 +59,11 @@ It works on local drives only.
 - Menu bar (**changed by F6:** except the single `Settings` entry that F6 adds; there are
   no other menus and no Alt-letter menu mnemonics, see Q20), button bar, drive button bar
   (**changed by F18:** available as a setting), free-space display, command line (**changed by
-  F12:** except a minimal command line that only understands `cd`), tabs, quick view, file
-  viewer/editor, opening files with their associated application, rename-in-place, search
+  F12:** except a minimal command line that only understands `cd`; **changed by F21:** any other
+  text is run in a terminal window), tabs, quick view, file viewer/editor (**changed by F22:** F3
+  and F4 pass the file to another program; there is still no built-in viewer or editor),
+  opening files with their associated application (**changed by F22:** through F3/F4 only; Enter
+  on a file still does nothing), rename-in-place, search
   (meaning the find-files dialog; the in-panel quick search is F8), file-type filter ("Only files
   of this type"), NTFS-permission copy, verify-after-copy, "F2 Queue", "Tree" and "Options >>"
   buttons from the copy/move dialog.
@@ -83,7 +92,9 @@ It works on local drives only.
 
 **Non-goals added with F10-F18:**
 - Command-line commands other than `cd`: no running programs, no command history, no tab
-  completion, no environment variables (`%USERPROFILE%`) and no `~` (Q47, Q48).
+  completion, no environment variables (`%USERPROFILE%`) and no `~` (Q47, Q48). *(Changed by
+  F21: a command other than `cd` is now run in a terminal, and that terminal's shell does its own
+  expansion. The app itself still has no history, no completion and no expansion.)*
 - Remembering the position or size of the Settings and Queue windows, or the last Settings tab,
   between runs (Q42, Q46).
 - Keeping the Settings and Queue windows always on top (Q42).
@@ -112,6 +123,19 @@ It works on local drives only.
   bars are drawn by Windows (Q45).
 - Other style changes from the mockups: shadows, fonts, an outline around the panels, and the
   lighter decorative violet (`#8B5CF6`) of the Warm Paper mockup.
+
+**Non-goals added with F20-F22:**
+- A built-in viewer or editor. F3/F4 only pass the file to another program (F22).
+- Capturing or showing a command's output inside the app, command history, completion,
+  Shift+Enter-style variants, and running a command without a terminal window (Q72).
+- Opening a terminal with no command (an "open a terminal here" key).
+- Tracking, waiting for or closing programs the app started. F17 does not count them (F21.5,
+  F22.5).
+- Viewing or editing several marked files at once, and F3/F4 on directories (Q77).
+- A viewer or editor per file type, the Windows "edit" verb (Q78), environment-variable expansion
+  in the program settings, and a Browse button for them (Q76).
+- Volume labels, free space or icons in the drive menu (Q52 still stands), and the drive menu
+  from the Settings or Queue window.
 
 ## 2. Reference analysis
 
@@ -434,6 +458,71 @@ Not observed: the wording for several items or for directories, a permanent-dele
     the canvas colour and touching the window edges. They have no visible edge of their own, so
     their controls (field, buttons, progress bar) are rounded instead (Q65).
 
+### 2.19 Alt+F1 / Alt+F2 drive menu (F20). Source: SPEC item 20, and the drive bar in f1-screenshot.png
+
+- SPEC item 20: "Alt+F1 and Alt+F2 open the drive selector for the left and right panel
+  respectively, same as the original app (works whether drives are shown as a combobox or as
+  buttons, F18)."
+- **No artifact shows the reference's Alt+F1/Alt+F2 menu**, and there is still no `notes.md`.
+  f1-screenshot.png only shows the drive bar (2.17). "Same as the original app" is the user's
+  stated wish. What is conventional for this type of software, and what F20 builds:
+  - Alt+F1 and Alt+F2 drop down a list of drives at the left or right panel's drive selector,
+    whichever panel is active;
+  - the arrows move in the list, Enter chooses a drive, the drive letter chooses it directly,
+    and Esc closes the list.
+  These details (when the panel becomes active, what choosing the current drive does, and what
+  a second Alt+F1 does) are assumptions (Q70).
+- Not copied from the reference: drive icons, volume labels and free space in the list (Q52
+  still stands).
+- Q2 left out "Alt+F1/F2 drive menu". F20 reverses that.
+- **Found in the code (commit f26c72a):** `handle_panel_keyboard` arms a quick search on **every**
+  Alt+key press except Alt+Space while no search is open, and consumes that key event (5.2
+  "Keyboard (F6-F8)"). F1 and F2 produce no character, so `alt_fallback_char` returns `None`. So
+  today Alt+F1 and Alt+F2 are swallowed and do nothing. Their meaning does not collide with F8:
+  F8.1 already says that Alt with a key that produces no character starts nothing. F20 only has
+  to stop arming them, which is done by checking `map_key` first (5.8 "Keyboard (F20-F22)",
+  Q71).
+
+### 2.20 Running commands in a terminal (F21). Source: SPEC item 21 only
+
+- SPEC item 21: "typing any command in the command line and pressing Enter runs it in the default
+  terminal (the system's default terminal by default; the terminal program can be changed in
+  settings). The `cd <path>` command (F12) keeps working as it does now and is not sent to the
+  terminal."
+- No artifact. The reference's command line is not in any screenshot (2.13). How the reference
+  runs a command is not documented, so the mechanism is our own design:
+  - "runs it in the default terminal" is read as: open a terminal window that runs the command
+    and shows its output. The app does not capture the output (Q72);
+  - "the system's default terminal" is given a concrete meaning in Q73.
+- This changes F12.5: the `Unknown command` error goes away, because every non-`cd` text now has
+  a meaning. What counts as a `cd` command is F12.5's existing parse rule (Q75).
+- **Found in the code:** `cmdline::parse` returns the `Unknown command` error for any non-`cd`
+  text, and `AppState::run_command_line` shows it. Nothing in `src/` starts other programs. The
+  binary has no `windows_subsystem` attribute, so it is a console-subsystem program with a
+  console of its own. That matters for how a terminal can be started (Q74).
+
+### 2.21 View (F3) and edit (F4) (F22). Source: SPEC item 22 only
+
+- SPEC item 22: "F3 views and F4 edits the file under the cursor (or the selected file) by
+  opening it in the default application for its file type (the Windows file association by
+  default). The viewer and editor programs can be changed in settings."
+- **F3 and F4 are new.** No feature, task or code handles them today:
+  - `ui/keys.rs::map_key` maps F5-F8 only;
+  - `Command` has no view/edit variant;
+  - Q2's key list does not include them;
+  - section 1 listed "file viewer/editor, opening files with their associated application" as
+    non-goals, and Q15 kept Enter on a file a no-op for the same reason.
+- **Reference behaviour:** in the original app, F3 is View and F4 is Edit, both for the file
+  under the cursor. View uses the app's built-in viewer, and Edit uses an external editor
+  (Notepad unless configured). The key assignment and the view-versus-edit meaning are the
+  reference behaviour that F22 keeps. SPEC changes which program is used: the file association
+  by default, or a program set in Settings. No built-in viewer is built.
+- Not documented, so assumed:
+  - which file "(or the selected file)" means when items are marked (Q77);
+  - whether F4's default differs from F3's (Q78);
+  - what happens with files whose association would run them, such as `.exe` (Q79).
+- No artifact for the settings either. Where they go and their shape are our own design (Q76).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -521,6 +610,26 @@ its source):
 - egui's own defaults are 2-3 px for widgets and 6 px for windows and menus.
 - `Painter::rect_stroke` takes an `epaint::StrokeKind`, which the panel corner mask uses (5.6).
 
+**F20-F22 add no crates.**
+- **Drive menu (F20):** an `egui::Area` popup with `Order::Foreground`, a `Frame::popup` and
+  `selectable_label` entries, the same widgets the drive combo's list uses (5.8 "Drive menu
+  popup"). It is our own popup in both modes, for two reasons. `handle_keyboard` consumes the
+  arrows and Enter before widgets are built, so an egui combo popup could not be driven from the
+  keyboard. And buttons mode has no combo box at all (Q70).
+- **Launching programs (F21, F22):** `std::process::Command`, plus
+  `std::os::windows::process::CommandExt::{raw_arg, creation_flags}` (both stable; `raw_arg`
+  since Rust 1.62).
+  - Every launch is a hidden `"<ComSpec>" /C start "" ...`, started with `CREATE_NO_WINDOW`
+    (`0x0800_0000`, a local constant, so no `windows-sys` crate) and null stdio. The details are
+    in 5.8 "Launching".
+  - `start` opens files through their association (ShellExecute), as Explorer does. It also
+    starts console programs in a new console with that console's own input and output, which
+    Windows shows in the user's default terminal.
+  - This needs no `unsafe` code. The reasons for not spawning the terminal directly are in Q74.
+  - The `open` crate is not added. It would only cover F22's association case, and F21 needs the
+    `start` path anyway.
+  - The `CommandExt` calls are behind `#[cfg(windows)]`.
+
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
 
@@ -565,7 +674,7 @@ Acceptance criteria:
 - F1.10 Enter on a directory row opens that directory (the cursor goes to row 0 and the marks are
   cleared). Enter on `[..]`, or Backspace anywhere, goes to the parent, and the cursor lands on the
   directory you just left (e.g. going up from `D:\x\sub` puts the cursor on `[sub]` in `D:\x`).
-  Enter on a file does nothing. Mouse double-click acts like Enter. A single click moves the cursor
+  Enter on a file does nothing (F22: F3/F4 open it). Mouse double-click acts like Enter. A single click moves the cursor
   and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
@@ -583,7 +692,7 @@ Acceptance criteria:
   with the 140,568 one marked and no dirs -> `137 k / 366 k in 1 / 3 file(s)`.
 - F1.15 A drive selector (a combo box in the path header) lists the existing local drive roots
   (`C:\`, `D:\`, …). Choosing one moves that panel to the drive root. *(F18: a setting can show
-  one button per drive instead.)*
+  one button per drive instead. F20: Alt+F1/Alt+F2 open a drive menu from the keyboard.)*
 - F1.16 After any file operation finishes, both panels re-read their directories. The cursor stays
   on the same name if it still exists, otherwise on the same index clamped to the list length.
   Marks on items that were processed successfully are cleared, and marks on names that no longer
@@ -782,7 +891,8 @@ Acceptance criteria:
 - F6.10 Defaults: quick-search mode `Prefix` (F8.12); `theme.active = "System"`, so the built-in
   theme that matches the OS is shown and follows it live (F9.2); no custom themes; the settings
   folder is the app folder. *(F17.6 and F18.1 add `general.confirm_exit = true` and
-  `panels.drive_selector = "combo"`.)*
+  `panels.drive_selector = "combo"`. F21.8 and F22.7 add the `[programs]` table, with
+  `terminal = ""`, `terminal_arguments = "/K {command}"`, `viewer = ""` and `editor = ""`.)*
 - F6.11 While the dialog is open, jobs keep running and the operations strip keeps updating
   (F3.5). ~~The panels get no keyboard input (the existing dialog rule).~~ *(Changed by F10.2:
   while the Settings window is open, the main window gets keyboard and mouse input as usual.)*
@@ -907,7 +1017,8 @@ Acceptance criteria:
   deliberate exception (Q26): even though Space produces a character, it also starts nothing, so
   it still opens the window's system menu instead of the quick search. Pressing and releasing Alt
   alone does nothing visible. *(F17: Alt+F4 now closes the window only after the F17
-  confirmation. F12.3: no quick search starts while the command line has focus.)*
+  confirmation. F12.3: no quick search starts while the command line has focus. F20.1:
+  Alt+F1 and Alt+F2 open the drive menu and never start a search.)*
 - F8.2 While the search is open, every typed character is added to the end of the query and the
   search runs again. This applies with or without Alt held, and includes space and characters
   typed with AltGr (Q25, Q26). Typed characters are never handled as commands while the search is
@@ -951,7 +1062,8 @@ Acceptance criteria:
 - F8.10 Enter closes the search and then does the normal Enter action on the cursor row (F1.10):
   it opens a directory and does nothing for a file.
 - F8.11 Any other command closes the search first and then runs as normal. This covers Tab,
-  Insert, Home/End, PageUp/PageDown, F5-F8, Delete, Shift+arrows (F7) and Ctrl+, (F6). A mouse
+  Insert, Home/End, PageUp/PageDown, F3-F8 (F3/F4: F22), Delete, Shift+arrows (F7), Ctrl+, (F6)
+  and Alt+F1/Alt+F2 (F20). A mouse
   click, double-click, Ctrl+click or drive selection on either panel also closes it first.
 - F8.12 The match mode is the setting `quick_search.mode` (F6), chosen in the Settings dialog's
   `Quick search` section with the radio buttons `Prefix`, `Substring` and `Regular expression`.
@@ -1184,6 +1296,8 @@ Acceptance criteria:
   Ctrl+\ (F11; they act on the active panel's cursor and path, not on the field), and Ctrl+,
   (F6.1). Enter and Esc work as in F12.4 and F12.5. No quick search starts while the field has
   focus. Clicking a panel row gives focus back to the panels and keeps the text.
+  *(F20.1: Alt+F1 and Alt+F2 are also exceptions. They open the drive menu, and the field keeps
+  its text and focus. F22.1: F3 and F4 stay with the field and open nothing.)*
 - F12.4 Esc clears the field and gives focus back to the panels. Enter on an empty or
   whitespace-only field gives focus back to the panels and does nothing else.
 - F12.5 Enter runs the command and gives focus back to the panels. After trimming, the text must
@@ -1195,6 +1309,8 @@ Acceptance criteria:
   - `cd` alone: does nothing, and the field is cleared.
   Any other text gives an Error dialog
   `Unknown command "<first word>". Only "cd <path>" is supported.` and the text stays.
+  *(Changed by F21: any other text is now run in the terminal (F21.1), and the `Unknown command`
+  error no longer exists. The `cd` forms above are unchanged.)*
 - F12.6 The path is trimmed, one pair of surrounding double quotes is removed, and `/` counts as
   `\`. It is resolved against the active panel's path, like cmd.exe but with no per-drive
   current directory:
@@ -1230,6 +1346,8 @@ Acceptance criteria:
   - `cd \\srv\share` -> `Network paths are not supported.`;
   - `dir` -> `Unknown command "dir". Only "cd <path>" is supported.`; `cdx` -> the same message
     with `"cdx"`.
+  *(Changed by F21: `dir` and `cdx` now run in the terminal, F21.9. Every `cd` example above is
+  unchanged.)*
 - F12.10 The command line exists only in the main window and uses the theme's colours (F9.1). It
   cannot be used while a modal dialog is open.
 
@@ -1261,7 +1379,8 @@ Acceptance criteria:
 ### F14 - Settings tabs
 Acceptance criteria:
 - F14.1 The Settings window has, top to bottom:
-  - a row of three tabs, `General`, `Panels` and `Theme`, with the selected tab highlighted;
+  - a row of tabs, `General`, `Panels`, `Theme` and (from F21/F22) `Programs`, with the selected
+    tab highlighted;
   - the selected tab's content, which scrolls when it is taller than the window;
   - the error line (hidden when empty);
   - OK and Cancel.
@@ -1273,6 +1392,9 @@ Acceptance criteria:
   - `Panels`: a `Drive selector` group with the radio buttons `Drop-down list` and `Buttons`
     (F18.1), then the `Quick search` radio buttons (F8.12).
   - `Theme`: the theme editor (F9.3-F9.7).
+  - `Programs` (F21, F22): a `Terminal` group (F21.7), then a `Viewer (F3)` and an `Editor (F4)`
+    group (F22.7). The tab comes after `Theme`, so the first three tabs keep their places (Q76).
+    No OK error belongs to it, so F14.4 does not change.
 - F14.3 The window opens on `General` every time it opens (an already open window keeps its tab,
   F10.3). Clicking a tab only changes what is shown. Edits made on any tab are kept while
   switching tabs. One OK applies the edits of all tabs, and Cancel drops them all (F6.3). There is
@@ -1538,6 +1660,225 @@ Acceptance criteria:
 - F19.8 The radii are in place from the first painted frame. They are the same before and after
   any theme change, so F13's one-step switching is not affected. A custom theme gets the same
   radii as the built-ins.
+
+### F20 - Alt+F1 / Alt+F2 drive menu
+Opens a panel's drive selector from the keyboard, in both drive-selector modes (F18). Source:
+2.19. The details are assumptions (Q70, Q71).
+
+Acceptance criteria:
+- F20.1 Alt+F1 opens the **drive menu** of the left panel, and Alt+F2 the drive menu of the
+  right panel. This works whichever panel is active, and in both drive-selector modes (F18.1).
+  - Only Alt alone counts. Plain F1/F2, Shift+Alt+F1/F2 and Ctrl+Alt+F1/F2 (AltGr) do nothing.
+  - Opening the menu changes nothing else. The active panel, both cursors, the marks and the
+    paths stay as they are.
+  - Like any other command, it ends a Shift sweep (F7.4) and closes an open quick search first
+    (F8.11). It never starts a quick search (F8.1).
+  - It also works while the command line has focus. The field keeps its text and its focus
+    (F12.3), and while the menu is open it gets the keys (F20.3).
+  - It is ignored while a modal dialog is open. Pressed in the Settings or Queue window, it does
+    nothing (F10.2).
+- F20.2 Look and place: a popup list drawn over the panel.
+  - Its top-left corner is at the bottom-left corner of that panel's drive selector: directly
+    below the drive combo box in combo mode, or below the drive-buttons row in buttons mode.
+  - It lists the local drives, read when the menu opens. This is the F1.15 list; in buttons mode
+    `drives` is refreshed at the same time (F18.5). The drives are in drive-letter order and are
+    labelled `C:`, `D:`, as in the combo box.
+  - One entry is highlighted, the same way as the current item of an open drive combo: an
+    `accent` fill with `on_accent` text (5.7). When the menu opens, that is the panel's current
+    drive, or the first entry if the current drive is not listed.
+  - It is drawn on top like the combo list, so nothing else moves or changes size (F19.7). It
+    has the container radius (F19.5).
+  - If it is taller than the room below its top edge, it scrolls, and the highlighted entry is
+    always in view.
+  - If no drives are found, the menu does not open.
+- F20.3 Keys while the menu is open (main window):
+  - Up/Down highlight the previous/next entry and stop at the first/last one (no wrap-around);
+  - Home/End highlight the first/last entry;
+  - Enter chooses the highlighted entry (F20.4);
+  - a letter key `A`-`Z` with no modifier chooses that drive at once if it is listed, and
+    otherwise does nothing;
+  - Esc closes the menu and changes nothing else;
+  - Alt+F1/Alt+F2: the menu's own panel's key closes it (as Esc). The other panel's key moves
+    the menu to the other panel, with the highlight worked out again (F20.2);
+  - every other key, and all typed text, does nothing while the menu is open: no panel command,
+    no quick search, no command-line typing and no dialog.
+  Alt+F4 still asks to close the window (F17), and that closes the menu (F20.5).
+- F20.4 Choosing an entry (Enter, its letter, or a click on it) closes the menu. Then it does
+  what choosing that drive in the combo box does (F1.15, F18.3): the panel becomes the active
+  panel and goes to the drive root, with the cursor on row 0 and the marks cleared.
+  - If the panel is already exactly at that root (compared as `same_folder` does, F6.14), only
+    the menu closes.
+  - If the drive cannot be read, the F1.11 error is shown, the panel stays where it is, and the
+    drive list is read again (F18.5).
+- F20.5 The menu also closes, with no change, in two more cases:
+  - a mouse click anywhere outside it (that click then also does what it normally does);
+  - a modal dialog opening in the main window, for example the F17 close confirmation or a
+    waiting F10.6 error.
+  At most one drive menu is open at a time.
+- F20.6 Examples, with the drive list `C:\ D:\ E:\`, the left panel in `D:\x`, the right panel in
+  `C:\`, and the right panel active. The results are the same in combo mode and in buttons mode.
+  - Alt+F1 opens the left panel's menu with `D:` highlighted. The right panel stays active.
+  - Then Down, Enter: the left panel shows `E:\` with the cursor on row 0, and the left panel is
+    active.
+  - Alt+F1, Up, Up, Up: `C:` is highlighted (it stops at the top). Esc: nothing has changed.
+  - Alt+F1, `c`: the left panel shows `C:\`. Alt+F1, `z`: nothing happens and the menu stays
+    open.
+  - Alt+F2, Enter (the right panel is already at `C:\`): the menu closes and nothing else
+    changes.
+  - Alt+F1, then Alt+F2: the menu moves to the right panel with `C:` highlighted. Alt+F2 again
+    closes it.
+  - Alt+F1 with a quick search open: the search closes and the menu opens.
+  - Alt+F1 with the command line focused and `dir` typed: the menu opens. Down moves the
+    highlight, not the field's text cursor. Esc closes the menu, and the field still has focus
+    and the text `dir`.
+  - With the F7 dialog open, Alt+F1 does nothing.
+
+### F21 - Run command-line commands in a terminal
+The command line (F12) runs any text that is not a `cd` command in a terminal window. Source:
+2.20. The mechanism is in 5.8 "Launching" (Q72-Q75).
+
+Acceptance criteria:
+- F21.1 Enter in the command line (F12.5) puts the trimmed text into one of three cases:
+  - empty or whitespace only: as F12.4 (focus goes back to the panels and nothing else
+    happens);
+  - a `cd` command, meaning one of the F12.5 forms (`cd`, `cd <path>`, `cd..`, `cd\…`,
+    `cd /d <path>`, with the word `cd` in any case): handled exactly as in F12.5-F12.9,
+    including the error dialogs. It is never sent to the terminal, even when its path does not
+    exist;
+  - anything else: run in the terminal (F21.2-F21.6). This replaces F12.5's `Unknown command`
+    error, which no longer exists.
+  In every case the field gives focus back to the panels (F12.5).
+- F21.2 The terminal opens a new window of its own and runs the command there.
+  - Its working directory is the active panel's path.
+  - The command is the trimmed field text exactly as typed. The app does not quote, split or
+    expand it; the terminal's shell interprets it.
+  - The app does not capture, show or wait for the output.
+- F21.3 Default terminal (the `Terminal` `Program:` setting is empty, F21.7):
+  - the program is the command interpreter named by the `ComSpec` environment variable, or
+    `cmd.exe` when `ComSpec` is not set;
+  - it is started as `<ComSpec> /K <command>` in a new console. `/K` runs the command and then
+    keeps the window open at a prompt in that folder, so the output stays readable;
+  - Windows shows the new console in the user's default terminal application. On Windows 11 that
+    is the one chosen under Settings > System > For developers > Terminal (Windows Terminal,
+    Windows Console Host, or "Let Windows decide"). On Windows 10 it is Windows Console Host
+    (Q73).
+- F21.4 Custom terminal (the setting is not empty):
+  - the program is started with the `Arguments:` setting as its arguments, where every
+    `{command}` is replaced by the command text, verbatim. If the arguments contain no
+    `{command}`, a space and the command are appended;
+  - the program text is trimmed, and one pair of surrounding double quotes is removed;
+  - a name without a folder (`pwsh.exe`, `wt.exe`) is looked up the way Windows' `start` command
+    looks it up (including `PATH`). Environment variables in the setting are not expanded;
+  - a console program gets its own new console window. A windowed program (such as `wt.exe`)
+    shows its own window.
+- F21.5 Once the terminal has been started, the field is cleared (as F12.7 does for `cd`).
+  Nothing else changes:
+  - the panels are not refreshed (Q16), so files the command creates appear after the next
+    refresh or navigation;
+  - the terminal is independent of the app. Closing the app does not close it, and F17 does not
+    count it as an operation in progress.
+- F21.6 Failures:
+  - If the app cannot start the hidden command interpreter it launches through (5.8
+    "Launching"), for example because `ComSpec` names a missing file, an Error dialog says
+    `Cannot start "<ComSpec path>": <reason>`. The text stays in the field (as in F12.8).
+  - If a custom terminal program cannot be found or started, Windows reports it with its own
+    message (Q74). The app shows nothing more, and the field has already been cleared.
+  - A command that starts and then fails (an unknown command, a non-zero exit code) is reported
+    by the terminal in its own window, not by the app.
+- F21.7 Settings: the `Programs` tab (F14.2) has a `Terminal` group with:
+  - `Program:`, a text field, empty by default, which means the default terminal (F21.3). While
+    it is empty it shows the grey hint `System default (cmd.exe in the Windows default terminal)`;
+  - `Arguments:`, a text field with the default `/K {command}`. It is used only with a custom
+    program, and it is disabled while `Program:` is empty;
+  - the line `{command} is replaced by the text typed in the command line.`
+  Changes take effect on OK (F6.3), from the next command on. Nothing is checked on OK, so a
+  program that does not exist only shows up when a command is run (F21.6).
+- F21.8 Storage: the `[programs]` table, with `terminal` (default `""`) and `terminal_arguments`
+  (default `"/K {command}"`). Any string is valid. A value that is not a string makes the file
+  invalid (F6.6). Missing keys take their defaults.
+- F21.9 Examples, with `ComSpec = C:\Windows\system32\cmd.exe` and the active panel at
+  `D:\Code\proj`, which contains the directory `src`. Tests use a recording launcher (5.8).
+  - `dir /b`: the terminal is started as `C:\Windows\system32\cmd.exe /K dir /b` in
+    `D:\Code\proj`, and the field is cleared.
+  - `  git status  `: `/K git status`.
+  - `dir & pause`: `/K dir & pause`. The `&` reaches the terminal's shell, which runs both
+    commands.
+  - `cdx`: `/K cdx`.
+  - `notepad a.txt`: `/K notepad a.txt`. Notepad opens, and the terminal window stays at its
+    prompt.
+  - `cd src`, `CD ..` and `cd \`: as in F12.9. Nothing is started.
+  - `cd nosuch`: the F12.8 error. Nothing is started.
+  - Custom program `pwsh.exe` with arguments `-NoExit -Command {command}`, and the command
+    `Get-ChildItem`: `pwsh.exe -NoExit -Command Get-ChildItem`.
+  - Custom program `"C:\Tools\term.exe"` (typed with the quotes) with arguments `-e`, and the
+    command `dir /b`: `C:\Tools\term.exe -e dir /b`.
+  - The launcher returns an error: the Error dialog shows its message, and `dir /b` stays in
+    the field.
+
+### F22 - View (F3) and edit (F4)
+F3 and F4 open the file under the cursor in another program. Source: 2.21. F3 and F4 are new
+keys in this app (Q69).
+
+Acceptance criteria:
+- F22.1 F3 (view) and F4 (edit), with no modifier, act on the active panel's cursor row when it
+  is a file.
+  - Marks are ignored: with items marked, F3/F4 still use the cursor's file (Q77).
+  - On a directory, on `[..]` or in an empty panel, nothing happens and no error is shown.
+  - Like other commands, they end a Shift sweep and close an open quick search first (F8.11).
+    They are ignored while a modal dialog is open.
+  - While the command line has focus, they go to the field and do nothing (F12.3).
+  - Shift, Ctrl or Alt with F3/F4 does nothing new. Alt+F4 still closes the window through F17.
+  - Pressed in the Settings or Queue window, they do nothing (F10.2).
+  - Enter and double-click on a file still do nothing (F1.10, Q15).
+- F22.2 Default (for F3 the `Viewer` setting, for F4 the `Editor` setting, is empty): the file
+  is opened with its Windows file association, exactly as a double-click in Explorer opens it.
+  So by default F3 and F4 do the same thing (Q78). For a file type with no association, Windows
+  does whatever it normally does (usually its "How do you want to open this file?" prompt).
+- F22.3 Program files (Q79): with the default setting, some files are not opened, because their
+  association would run them instead. These are files whose extension, compared
+  case-insensitively, is one of:
+  - an entry in `PATHEXT` (when it is not set: `.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC`);
+  - `.msi`, `.scr` or `.lnk`.
+  Instead an Error dialog says:
+  - F3: `"<name>" is a program and F3 does not run programs. To view it, set a viewer program in Settings > Programs.`
+  - F4: `"<name>" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs.`
+  A custom viewer or editor gets every file, programs included.
+- F22.4 Custom program: the program is started with the file's full path as its only argument,
+  in quotes, and with the panel's folder as its working directory. The program text is trimmed,
+  and one pair of surrounding quotes is removed. It is looked up as in F21.4, with no
+  environment-variable expansion. A console program (such as `vim.exe`) gets its own console
+  window.
+- F22.5 The app does not wait for the program and does not track it:
+  - pressing F3 again starts another instance, or does whatever that program does with a second
+    file;
+  - closing the app does not close the program, and F17 does not count it;
+  - the panels are not refreshed afterwards (Q16), so a changed size or date shows after the next
+    refresh or navigation.
+- F22.6 Errors are shown in an Error dialog in the main window, and the panel does not change:
+  - the cursor's file no longer exists (it was deleted outside the app since the last refresh):
+    `The file "<path>" does not exist.`;
+  - the hidden command interpreter cannot be started: the F21.6 message;
+  - a custom program that cannot be found, or a file Windows cannot open: Windows reports it
+    with its own message (Q74).
+- F22.7 Settings: the `Programs` tab has a `Viewer (F3)` group and an `Editor (F4)` group. Each
+  has one `Program:` text field, empty by default, with the grey hint
+  `Default application for the file type`. Changes take effect on OK, and nothing is checked on
+  OK. Storage: `viewer` and `editor` in the `[programs]` table, default `""`, and any string is
+  valid (as F21.8).
+- F22.8 Examples, in `D:\x` with `[sub]`, `a.txt`, `b.txt` and `setup.exe`, using a recording
+  launcher (5.8):
+  - cursor on `a.txt`, F3: `D:\x\a.txt` is opened with its association;
+  - F4 with the editor `notepad.exe`: `notepad.exe "D:\x\a.txt"` is started, with the working
+    directory `D:\x`;
+  - F3 with the viewer `"C:\Program Files\View\v.exe"` (typed with the quotes): the program is
+    `C:\Program Files\View\v.exe`;
+  - `b.txt` marked and the cursor on `a.txt`: F3 opens `a.txt`;
+  - cursor on `[sub]` or `[..]`: nothing happens;
+  - cursor on `setup.exe` with default settings: the F22.3 error, and nothing is started. With
+    the viewer `notepad.exe`: `notepad.exe "D:\x\setup.exe"`;
+  - a quick search `a` open on `a.txt`, then F3: the search closes and `a.txt` is opened;
+  - `a.txt` deleted outside the app, then F3: `The file "D:\x\a.txt" does not exist.`;
+  - with the command line focused, F3: nothing is opened.
 
 ## 5. Architecture
 
@@ -2207,7 +2548,8 @@ pub fn show(ui: &mut egui::Ui, text: &mut String, prompt: &str, palette: &Palett
   is about not re-running event-driven state changes, not about Shift misreading as released).
   Clicks, strip actions and `jobs.poll()` need no guard: a repeat pass has no pointer events, and
   polling only drains what is there.
-- **Keyboard (F10-F12):** `handle_keyboard` only ever sees the main window's input.
+- **Keyboard (F10-F12):** `handle_keyboard` only ever sees the main window's input. *(Extended for
+  F20-F22 in 5.8 "Keyboard (F20-F22)".)*
   1. Repeat pass: return (above).
   2. While a modal dialog is open: Enter/Esc as before. The Settings exception is gone, because
      Settings has its own window. One new exception: in `Dialog::ConfirmExit { in_progress: true,
@@ -2624,7 +2966,7 @@ change.
 
   Because the helpers take `&mut egui::Visuals`, unit tests can check them without a `Ui`. A call
   site passes `ui.visuals_mut()`.
-- **Text fields: where (exactly these four).** Wrap each enabled field, and nothing else, in
+- **Text fields: where (exactly these four; F21/F22 add four more, 5.8 "Programs tab").** Wrap each enabled field, and nothing else, in
   `ui.scope(|ui| { set_text_field_selection(ui.visuals_mut(), palette); <field> })`:
   1. `command_line::show` (`src/ui/command_line.rs`): the
      `ui.add(egui::TextEdit::singleline(text).id(command_line_id())..)` call, after the prompt's
@@ -2686,6 +3028,242 @@ change.
   - focus border and caret on `widget_background`: 8.3 / 11.5 / 8.3:1;
   - highlighted combo-list item: 4.35 / 8.7 / 7.0:1. Light is the accepted Q61 exception.
   Custom themes get the same pairs from their own roles.
+
+### 5.8 Additions and rules for F20-F22
+
+New and changed files (everything above stays in place):
+
+```
+src/
+  launch.rs                # (F21, F22) egui-free: LaunchRequest, Launcher, SystemLauncher,
+                           #   start_line() and the pure helpers below
+  settings.rs              # + ProgramSettings ([programs])
+  cmdline.rs               # parse(): CommandLine::Run replaces the unknown-command error
+  command.rs               # + DriveMenu(Side), DriveMenuUp/Down/Home/End/Choose/Close,
+                           #   DriveMenuLetter(char), View, Edit
+  app.rs                   # + DriveMenu, drive_menu, list_drives_fn, launcher (NoLauncher by default),
+                           #   SettingsTab::Programs, View/Edit dispatch, run_command_line's Run branch
+  main.rs                  # + state.launcher = Box::new(SystemLauncher)
+  ui/
+    keys.rs                # + F3/F4; Alt-only F1/F2 in map_key and map_command_line_key;
+                           #   + map_drive_menu_key()
+    mod.rs                 # + drive-menu keyboard step, Alt-mapped keys before arming,
+                           #   drive-menu outcomes, menu cleared while a dialog is open
+    panel_view.rs          # + the drive menu popup
+    settings_view.rs       # + the Programs tab
+tests/
+  launch.rs                # new; cmdline.rs, settings.rs and app.rs get F20-F22 cases
+```
+
+Settings file schema additions (every key optional, F6.6; older files load with the defaults):
+
+```toml
+[programs]
+terminal = ""                       # F21.3: "" = the default terminal
+terminal_arguments = "/K {command}" # F21.4: used only when terminal is not ""
+viewer = ""                         # F22.2: "" = the Windows file association
+editor = ""                         # F22.2
+```
+
+Key interfaces added or changed (signatures; programmers may add private helpers):
+
+```rust
+// settings.rs
+#[serde(default)] pub struct ProgramSettings { pub terminal: String, pub terminal_arguments: String,
+                                               pub viewer: String, pub editor: String }
+// Default: terminal "", terminal_arguments launch::DEFAULT_TERMINAL_ARGUMENTS, viewer "", editor ""
+#[serde(default)] pub struct Settings { /* ...existing... */ pub programs: ProgramSettings }
+
+// cmdline.rs
+pub enum CommandLine { Empty, Cd(Option<String>), Run(String) /* F21.1: the trimmed text */ }
+pub fn parse(text: &str) -> CommandLine;          // no Err any more: every non-cd text is Run
+
+// launch.rs (egui-free)
+pub const DEFAULT_TERMINAL_ARGUMENTS: &str = "/K {command}";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchRequest {
+    Associated { file: PathBuf, cwd: PathBuf },                    // F22.2
+    Program { program: PathBuf, args: LaunchArgs, cwd: PathBuf },  // F21.3, F21.4, F22.4
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchArgs { File(PathBuf) /* F22.4: one quoted argument */,
+                      Raw(String)   /* F21: the verbatim argument text */ }
+pub trait Launcher { fn launch(&self, request: &LaunchRequest) -> Result<(), String>; } // Err = full message
+pub struct SystemLauncher;                                         // used by main.rs only
+pub fn comspec() -> PathBuf;                                       // %ComSpec%, else "cmd.exe"
+pub fn program_text(setting: &str) -> Option<PathBuf>;             // trim, drop one pair of quotes; None if empty
+pub fn expand_terminal_arguments(template: &str, command: &str) -> String;           // F21.4
+pub fn terminal_request(p: &ProgramSettings, command: &str, cwd: &Path, comspec: &Path) -> LaunchRequest;
+pub fn file_request(program_setting: &str, file: &Path, cwd: &Path) -> LaunchRequest; // F22.2/F22.4
+pub fn is_program_file(file_name: &str, pathext: Option<&str>) -> bool;              // F22.3
+pub fn escape_cmd_metachars(text: &str) -> String;                 // "Launching" below
+pub fn start_line(request: &LaunchRequest) -> String;              // the text after "/C "
+pub fn launch_error_message(program: &Path, reason: &str) -> String; // `Cannot start "<path>": <reason>`
+
+// command.rs additions
+pub enum Command { /* ...existing... */
+    DriveMenu(Side),                                               // F20.1: Alt+F1 = Left, Alt+F2 = Right
+    DriveMenuUp, DriveMenuDown, DriveMenuHome, DriveMenuEnd,       // F20.3
+    DriveMenuChoose, DriveMenuClose, DriveMenuLetter(char),        // Enter, Esc, 'A'..='Z'
+    View, Edit }                                                   // F22: F3, F4
+
+// app.rs additions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveMenu { pub side: Side, pub drives: Vec<PathBuf>, pub highlighted: usize }
+pub enum SettingsTab { General, Panels, Theme, Programs }          // Programs appended (Q76)
+pub struct AppState { /* ...existing... */
+    pub drive_menu: Option<DriveMenu>,                             // F20: Some while a menu is open
+    pub list_drives_fn: fn() -> Vec<PathBuf>,                      // crate::fs::list_drives; tests use a fake
+    pub launcher: Box<dyn Launcher>,                               // NoLauncher from new()/new_with_repaint()
+}
+impl AppState {
+    pub fn choose_drive(&mut self, index: usize);                  // F20.4 (Enter, letter, click)
+    pub fn close_drive_menu(&mut self);                            // F20.3 Esc, F20.5
+}
+
+// ui/keys.rs
+// map_key: ALT (exactly) + F1 -> DriveMenu(Left), F2 -> DriveMenu(Right); every other Alt key None.
+//          NONE + F3 -> View, F4 -> Edit.
+// map_command_line_key: + the same two Alt keys (F20.1). F3/F4 are not mapped there (F22.1).
+pub fn map_drive_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Command>;
+//   NONE: ArrowUp/ArrowDown/Home/End -> DriveMenuUp/Down/Home/End, Enter -> DriveMenuChoose,
+//   Escape -> DriveMenuClose, A-Z -> DriveMenuLetter('A'..='Z'). ALT exactly: F1/F2 -> DriveMenu(..).
+//   Everything else -> None.
+
+// ui/panel_view.rs: PanelChrome gains `drive_menu: Option<&'a DriveMenu>` (passed only to the
+// menu's own side). PanelOutput gains `drive_menu_choice: Option<usize>` and
+// `drive_menu_dismissed: bool`.
+```
+
+- **Dispatch (F20, F22).**
+  - `DriveMenu(side)`:
+    - no menu open: call `refresh_drives()`, which now uses `list_drives_fn`. If `drives` is
+      empty, do nothing. Otherwise open `DriveMenu { side, drives: self.drives.clone(),
+      highlighted }`. `highlighted` is the index of the entry that is `same_folder` with the
+      panel's drive root, or 0;
+    - the menu is open on `side`: close it;
+    - the menu is open on the other side: open it again on `side`, as above.
+  - The other `DriveMenu*` commands are ignored while no menu is open. `DriveMenuLetter(c)` finds
+    the entry whose drive letter equals `c`, ignoring case, and calls `choose_drive`.
+  - `choose_drive(i)`: take the menu (it closes). If the panel's path is `same_folder` with
+    `drives[i]`, stop. Otherwise call `select_drive(side, drives[i])`, which already makes the
+    panel active, changes directory, reports F1.11 and re-reads the list (F18.5).
+  - Dispatch order (5.2) gains one rule: if a drive menu is open and `cmd` is not a `DriveMenu*`
+    command, close the menu first. The keyboard never does this (keys go to the menu, see
+    "Keyboard (F20-F22)" below), but direct callers and tests can.
+  - `View`/`Edit`:
+    1. Take the active panel's cursor entry. If it is not a `File`, stop.
+    2. `path = panel.path.join(name)`. If `!path.is_file()`, `show_error` with the F22.6
+       message.
+    3. Take `programs.viewer` (View) or `programs.editor` (Edit). If `program_text` of it is
+       `None` and `is_program_file(name, std::env::var("PATHEXT").ok().as_deref())`,
+       `show_error` with the F22.3 message for that key.
+    4. Otherwise call `self.launcher.launch(&file_request(setting, &path, &panel.path))`. On
+       `Err(m)`, `show_error(m)`.
+  - `run_command_line` (F21): `CommandLine::Run(text)` builds
+    `terminal_request(&self.settings.programs, &text, &active.path, &launch::comspec())` and
+    launches it. `Ok`: clear `command_line`, end the Shift sweep and close the search (as for a
+    successful `cd`, F12.7). `Err(m)`: `show_error(m)`, and the text stays. The `Empty` and `Cd`
+    branches do not change.
+- **A dialog closes the drive menu (F20.5).** `CommanderApp::frame` sets
+  `state.drive_menu = None` on every frame where `state.dialog` is `Some`, before the panels are
+  drawn. This covers the F17 confirmation, a waiting F10.6 error, and any other dialog. The menu
+  is never drawn while a dialog is open.
+- **Keyboard (F20-F22),** changing 5.4 "Keyboard (F10-F12)":
+  1. Repeat pass: return (unchanged).
+  2. A modal dialog is open: Enter/Esc as before (unchanged).
+  3. **New:** no dialog is open and `state.drive_menu` is `Some`. End the Shift sweep. Then walk
+     every event:
+     - each key press goes through `map_drive_menu_key`, and is dispatched if it gives a command;
+     - every `Event::Key` and `Event::Text` is consumed, whether or not it mapped. So nothing
+       reaches the panels, the quick search or the command line (F20.3).
+     Egui focus is not touched, so a focused command line keeps its focus and text (F20.1).
+     Alt+F4 still closes through the window's close request (F17), as before.
+  4. The command line has focus: `map_command_line_key` also maps Alt+F1/Alt+F2 (dispatch,
+     consume; the field keeps its text and focus). F3/F4 are left for the field (F22.1).
+  5. The panels have focus (`handle_panel_keyboard`):
+     - in the key-press branch with no search open, **before** the Alt-arming test, call
+       `map_key(key, modifiers)` when `modifiers.alt` is held. If it gives a command (only
+       Alt+F1/Alt+F2 can), dispatch it, consume the event, and do not arm. Arming of every other
+       Alt key does not change (F8.1, Q71);
+     - with a search open, the existing order already works: `map_search_key` returns `None` for
+       F1/F2, Space does not apply, and `map_key` then gives `DriveMenu(..)`. The dispatch order
+       closes the search (F20.1);
+     - plain F3/F4 reach `map_key` through the existing "all other cases" step;
+     - if a dispatched command opens the drive menu partway through the event list, the rest of
+       that frame's events are handled as in step 3.
+  6. `move_focus(FocusDirection::None)` stays.
+- **Drive menu popup (F20.2, T61).** `panel_view::show` draws it when `chrome.drive_menu` is
+  `Some`:
+  - Anchor: the bottom-left corner of the drive combo's response rect (combo mode), or of the
+    `horizontal_wrapped` drive-buttons row's rect (buttons mode).
+  - `egui::Area::new(egui::Id::new(("drive_menu", side))).order(egui::Order::Foreground)
+    .fixed_pos(anchor)`, with the content in `egui::Frame::popup(ui.style())`.
+  - The first statement inside it is `set_list_selection(ui.visuals_mut(), palette)` (5.7: this
+    is a combo-style list, so it gets the same scoped colours; no other `Ui` is touched).
+  - Entries are `selectable_label(i == highlighted, drive_combo_label(..))`, in a
+    `ScrollArea::vertical()` whose `max_height` is the room from the anchor to the bottom of the
+    main window's content rect. In combo mode its minimum width is the combo button's width. The
+    highlighted label calls `scroll_to_me(None)` whenever it is not fully visible.
+  - A click on an entry sets `drive_menu_choice = Some(i)`. `clicked_elsewhere()` on the area's
+    response sets `drive_menu_dismissed = true`, except on the frame the menu opened.
+    `ui/mod.rs` applies these with `choose_drive(i)` and `close_drive_menu()`.
+  - On the frame a menu opens, call `egui::Popup::close_all(ctx)`, so an open drive combo list
+    closes (the same accepted global effect as `close_stray_popups_on_dialog_open`, 5.4).
+- **Launching (F21, F22, Q74).** `SystemLauncher::launch(request)`:
+  1. `line = start_line(request)`:
+     - `Associated { file, .. }` -> `start "" "<file>"`
+     - `Program { program, args: File(f), .. }` -> `start "" "<program>" "<f>"`
+     - `Program { program, args: Raw(tail), .. }` -> `start "" "<program>" ` +
+       `escape_cmd_metachars(tail)`
+  2. `std::process::Command::new(comspec())`, then:
+     - `.raw_arg(format!("/C {line}"))`;
+     - `.current_dir(cwd)`;
+     - `.creation_flags(CREATE_NO_WINDOW)` (`0x0800_0000`);
+     - `.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())`;
+     - `.spawn()`. The `Child` is dropped without waiting. On Windows, dropping it neither waits
+       for nor kills the process.
+  3. A spawn error gives `Err(launch_error_message(&comspec(), &e.to_string()))`, the F21.6
+     message.
+  - `escape_cmd_metachars` walks the text, and each `"` toggles an in-quotes flag. Outside
+    quotes, it puts `^` before each of `^ & | < > ( )`. Inside quotes, it changes nothing. `%`
+    is not escaped (Q74). Examples:
+    - `dir & pause` -> `dir ^& pause`;
+    - `echo "a & b"` is unchanged;
+    - `a^b` -> `a^^b`;
+    - `x > out.txt` -> `x ^> out.txt`;
+    - `(a)` -> `^(a^)`.
+  - Why this works:
+    - the hidden `cmd` parses the line once and removes the escapes. `start` then passes the
+      rest to the program unchanged, so the terminal's shell sees exactly the typed command;
+    - the line starts with `start`, not a quote, so `cmd /C`'s quote-stripping rule never
+      applies;
+    - paths cannot contain `"`, so quoting the program and the file is always safe.
+  - All of this is behind `#[cfg(windows)]`. It runs on the UI thread, and `spawn` returns at
+    once.
+  - **Tests never use `SystemLauncher`** (the `Trasher` pattern, section 5 "Delete"):
+    - `AppState::new` and `new_with_repaint` use a private `NoLauncher`. Its `launch` returns
+      `Err("Launching programs is disabled in this build (no launcher configured).")`;
+    - only `main.rs` sets `SystemLauncher`;
+    - tests use a recording launcher: a test helper that pushes each request into an
+      `Rc<RefCell<Vec<LaunchRequest>>>` and returns a scripted result. `Launcher` is used on the
+      UI thread only, so it needs no `Send`.
+- **Programs tab (F21.7, F22.7, T65).** `settings_view` gets `show_programs_section`, and
+  `show_tab_row` lists `Programs` after `Theme`.
+  - The enabled fields are the terminal `Program:`, the terminal `Arguments:` (when enabled),
+    the viewer `Program:` and the editor `Program:`. Each one is wrapped in its own `ui.scope`
+    with `set_text_field_selection` (5.7). The disabled `Arguments:` field is not wrapped,
+    following 5.7's rule for disabled fields.
+  - The hints use `TextEdit::hint_text`.
+  - `confirm_settings` gets no new check, so F14.4 does not change.
+- **Spacing invariant (F19.7).** F20-F22 change no `Style::spacing` field, margin, frame margin,
+  panel, column or row size, or window size:
+  - the drive menu is an overlay `Area`, so no rect in the main window moves;
+  - the `Programs` label is appended after `Theme`, so the three existing tabs keep their rects;
+  - the new tab's content uses the default spacing inside the existing scroll-area layout (5.5
+    "Settings window layout");
+  - the F19 radii apply by themselves: `Frame::popup` uses `menu_corner_radius`, and labels and
+    fields use the widget radius.
 
 ## 6. Tasks
 
@@ -3229,6 +3807,207 @@ replaces.
       task report.
   - Deps: T49.
 
+### Tasks for F20-F22 (T60-T65)
+
+T52, T53 and T55-T59 are reserved by candidate tasks in `docs/UX_REVIEW.md`, so these tasks
+start at T60. Do them in the order listed:
+- T60-T61 (F20) do not depend on the others;
+- T62 adds the launch module and the settings that T63-T65 use;
+- T63 and T64 set the program settings directly in their tests, so they do not wait for the
+  Settings UI (T65).
+Each one goes ahead on the assumptions in section 14 (Q69-Q79). Every existing test must still
+pass, except the T42 unknown-command cases, which T63 replaces.
+
+- [ ] T60 (F20): Drive menu model and key mapping (the egui-free part).
+  - `command.rs` gets `DriveMenu(Side)`, `DriveMenuUp`, `DriveMenuDown`, `DriveMenuHome`,
+    `DriveMenuEnd`, `DriveMenuChoose`, `DriveMenuClose` and `DriveMenuLetter(char)`.
+  - `app.rs` gets:
+    - `DriveMenu` and `drive_menu`;
+    - `list_drives_fn`, which defaults to `crate::fs::list_drives`. `refresh_drives` now uses it;
+    - `choose_drive` and `close_drive_menu`;
+    - the dispatch rules and the dispatch-order rule from 5.8 "Dispatch".
+  - `ui/keys.rs`:
+    - `map_key` gets the Alt-exact F1/F2 branch;
+    - `map_command_line_key` maps the same two keys;
+    - new `map_drive_menu_key`.
+  - Tests:
+    - `keys.rs` unit tests:
+      - Alt+F1 gives `DriveMenu(Left)` and Alt+F2 gives `DriveMenu(Right)`, in `map_key` and in
+        `map_command_line_key`;
+      - plain F1/F2, Shift+Alt+F1, Ctrl+Alt+F1 and Alt+F3 give `None`;
+      - the full `map_drive_menu_key` table (`A` gives `DriveMenuLetter('A')`), and
+        Shift+ArrowDown, Tab and Space give `None`;
+      - the existing `alt_fallback_char` and Alt+F4 tests still pass.
+    - `tests/app.rs`, with `list_drives_fn` set to a fake list made of the tempdir's drive root
+      plus a letter that does not exist (pick one whose root is missing). Every F20.6 example
+      that needs no UI, adapted to that list:
+      - opening highlights the current drive;
+      - Up stops at the first entry, and Esc changes nothing;
+      - a letter chooses its drive, and an unlisted letter keeps the menu open;
+      - the same side's key toggles the menu, and the other side's key moves it;
+      - choosing the tempdir's root makes that panel active, with the cursor on row 0 and the
+        marks cleared;
+      - choosing the root the panel is already at changes nothing;
+      - choosing the missing letter shows the F1.11 error, leaves the panel unchanged, and
+        re-reads the list (count the calls to `list_drives_fn`);
+      - with a quick search open, `DriveMenu` closes the search;
+      - a Shift sweep ends;
+      - `DriveMenu` is ignored with `Dialog::MkDir` open;
+      - an empty fake list opens no menu;
+      - dispatching `CursorDown` while the menu is open closes the menu first.
+  - Deps: T38, T43.
+- [ ] T61 (F20): Drive menu popup and keyboard routing.
+  - `panel_view` draws the popup per 5.8 "Drive menu popup", with the `PanelChrome` and
+    `PanelOutput` additions.
+  - `ui/mod.rs`:
+    - the "Keyboard (F20-F22)" steps 3-5;
+    - applies `drive_menu_choice` and `drive_menu_dismissed`;
+    - clears the menu while a dialog is open;
+    - calls `Popup::close_all` on the frame the menu opens.
+  - Headless tests, with a fake `list_drives_fn`:
+    - Keys and quick search:
+      - an Alt+F1 key event (`Modifiers::ALT`, no text event) opens the left menu, and
+        `state.search` stays `None`. The T27 Alt+C test still opens a search;
+      - with a search open, Alt+F2 closes the search and opens the right menu.
+    - Command line:
+      - focused with `dir`, Alt+F1 opens the menu;
+      - ArrowDown moves the highlight and changes neither the field nor the panel cursor;
+      - Esc closes the menu, and the field still has focus and the text `dir`.
+    - While the menu is open:
+      - a `Text("x")` event does not reach the command line;
+      - Space does not mark;
+      - F7 opens no dialog;
+      - Down, Enter chooses an entry.
+    - Rendering, in combo mode and in buttons mode:
+      - the popup's top-left corner is at the bottom-left corner of the combo rect, or of the
+        buttons row (±1 px);
+      - it lists the fake drives;
+      - the highlighted entry is painted in `on_accent` on `accent`;
+      - with 26 fake drives in a window about 300 px tall, after End the last entry lies
+        inside the window.
+    - Mouse:
+      - a click on an entry chooses it;
+      - a click on a panel row outside the menu closes it and moves the cursor.
+    - Closing: a close request in `RawInput` with the menu open opens the F17.3 dialog and leaves
+      `drive_menu` as `None`.
+    - F19.7: with the menu open and with it closed, these rects are identical (the T51 layout
+      helper): both table areas, both path headers, the combo or the buttons, and the
+      command-line field.
+  - Manual checks, recorded in the task report:
+    - Alt+F1 and Alt+F2 in both modes, with either panel active;
+    - tapping Alt or pressing Alt+F1/F2 does not leave the window in menu mode and does not beep
+      (the Q26 pattern);
+    - Alt+F4 with the menu open;
+    - a Slovak or Czech layout.
+  - Deps: T60, T54.
+- [ ] T62 (F21, F22): Launch module, program settings and launcher plumbing.
+  - `settings.rs` gets `ProgramSettings` and `Settings::programs` (5.8 schema).
+  - `launch.rs` gets every item in the 5.8 interface list, including `SystemLauncher` per 5.8
+    "Launching".
+  - `app.rs` gets `launcher`, defaulting to `NoLauncher`. `main.rs` sets `SystemLauncher`.
+  - Tests:
+    - `tests/settings.rs`:
+      - the defaults;
+      - a round trip;
+      - a file without `[programs]` loads the defaults;
+      - `viewer = 3` makes the file invalid;
+      - the default settings write the `[programs]` table.
+    - `tests/launch.rs`, `program_text`:
+      - `  "C:\Program Files\x.exe"  ` gives `C:\Program Files\x.exe`;
+      - `""` and `"   "` give `None`;
+      - `notepad.exe` is unchanged.
+    - `tests/launch.rs`, `expand_terminal_arguments`:
+      - `/K {command}`;
+      - two occurrences of `{command}`;
+      - no placeholder appends a space and the command;
+      - an empty template gives the command alone.
+    - `tests/launch.rs`, requests:
+      - `terminal_request` default gives `Program { comspec, Raw("/K dir /b"), cwd }`, and with a
+        custom program gives the F21.9 custom examples;
+      - `file_request` default gives `Associated`, and with a custom program gives
+        `Program { .., File(path), .. }`.
+    - `tests/launch.rs`, `is_program_file`:
+      - `setup.EXE`, `a.msi` and `x.lnk` are programs, both with `PATHEXT` `.COM;.EXE` and with
+        `None`;
+      - `a.txt`, `README` and `archive.tar.gz` are not;
+      - `run.bat` is a program with `None` but not with `.COM;.EXE`.
+    - `tests/launch.rs`, strings:
+      - every `escape_cmd_metachars` example in 5.8;
+      - `start_line` for each request kind. For example `start "" "D:\x\a b.txt"`, and
+        `start "" "C:\Windows\system32\cmd.exe" /K dir ^& pause`;
+      - `launch_error_message`.
+    - `app.rs` unit test: `AppState::new`'s launcher refuses (the `NoTrasher` test pattern).
+  - Manual check: none yet. T63 and T64 exercise `SystemLauncher`.
+  - Deps: T37.
+- [ ] T63 (F21): The command line runs commands in the terminal.
+  - `cmdline::parse` returns `CommandLine` with the `Run` variant, and the unknown-command message
+    is removed.
+  - `run_command_line` gets the `Run` branch (5.8 "Dispatch").
+  - Tests:
+    - `tests/cmdline.rs`:
+      - the T42 unknown-command cases become `Run`: `dir` gives `Run("dir")`, `cdx` gives
+        `Run("cdx")`, and `  git status ` gives `Run("git status")`;
+      - every `cd` form is unchanged.
+    - `tests/app.rs`, with a recording launcher:
+      - every F21.9 example;
+      - F21.1: a failing `cd` starts nothing, and an empty line starts nothing;
+      - a launcher error shows its message and keeps the text;
+      - success clears the field and leaves both panels' paths, cursors and marks unchanged.
+    - Headless: Enter with `dir` in the focused field gives exactly one launch, an empty field,
+      and the field's focus surrendered.
+  - Manual checks, recorded in the task report:
+    - Windows 11 with Windows Terminal as the default terminal, and again with Windows Console
+      Host;
+    - the commands `dir`, `dir & pause`, `echo "a & b"`, `notepad a.txt`, and `git status` in a
+      repository;
+    - the output appears in the new window, not in the app's own console. Check this when
+      started with `cargo run` from a terminal and when started from Explorer;
+    - custom `pwsh.exe` with `-NoExit -Command {command}`, and custom `wt.exe` with
+      `-d . cmd /K {command}`;
+    - a non-existent custom program shows Windows' own message;
+    - closing the app leaves the terminal open.
+  - Deps: T62, T43.
+- [ ] T64 (F22): F3 view and F4 edit.
+  - `Command::View` and `Command::Edit`, `map_key` F3/F4, and dispatch per 5.8 "Dispatch".
+  - Tests:
+    - `keys.rs`: F3 gives `View` and F4 gives `Edit`. Shift, Ctrl and Alt with F3 or F4 give
+      `None`; Alt+F4 is not mapped, so the existing Alt+F4 test still passes.
+    - `tests/app.rs`, with a recording launcher, in a tempdir with `[sub]`, `a.txt`, `b.txt` and
+      `setup.exe`:
+      - every F22.8 example (`.EXE` is in the default and in every real `PATHEXT`);
+      - F22.1: ignored while a dialog is open; the search is closed; a Shift sweep ends.
+    - Headless: F3 with the command line focused starts nothing.
+  - Manual checks, recorded in the task report:
+    - F3 and F4 on `.txt`, `.png` and `.pdf` files, on a file with no association, and on names
+      with spaces, `&`, `^` and non-ASCII letters;
+    - custom `notepad.exe`, a windowed editor with its folder in the setting, and a console
+      editor, which gets its own window;
+    - `setup.exe` shows the F22.3 error.
+  - Deps: T62.
+- [ ] T65 (F21, F22): The `Programs` tab in Settings.
+  - `SettingsTab::Programs`, its label appended to the tab row, and `show_programs_section`
+    (5.8 "Programs tab"):
+    - `set_text_field_selection` on the four enabled fields;
+    - `Arguments:` disabled while the terminal `Program:` is empty;
+    - the hint texts.
+  - Tests:
+    - `tests/app.rs`:
+      - OK after editing each of the four fields writes `[programs]` with the new value;
+      - Cancel writes nothing;
+      - Settings still opens on `General` (F14.3).
+    - Headless render with the T36/T46 helper:
+      - the `Programs` tab shows `Terminal`, `Viewer (F3)` and `Editor (F4)`;
+      - `Arguments:` is disabled with an empty `Program:` and enabled with `pwsh.exe`;
+      - the hints are visible;
+      - at 560×640 everything is visible without scrolling;
+      - OK's rect is the same on all four tabs (T46);
+      - the four tab labels are in the order `General`, `Panels`, `Theme`, `Programs`;
+      - the selected `Programs` label is painted in `on_accent` (T47);
+      - a focused `Program:` field has the `cursor_text` border (T54).
+  - Manual check: change each program, press OK, and run a command and F3/F4 without
+    restarting.
+  - Deps: T62, T46, T54.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -3247,6 +4026,7 @@ source material, not a decision.
   mark+down, Space mark, Enter open dir, Backspace parent, PgUp/PgDn/Home/End. Not included:
   Shift+F6 rename in place, Ctrl+A/Num+/Num- mark groups, Alt+F1/F2 drive menu, Shift+F5 copy in
   the same panel.
+  *(Changed by F20: Alt+F1/Alt+F2 now open a drive menu, Q70. F22 adds F3 view and F4 edit.)*
 - **Q3 - Mouse behavior not documented.** *Assumption:* click = cursor + activate panel,
   double-click = Enter, Ctrl+click = toggle mark. No drag-and-drop and no right-click context menu.
 - **Q4 - Sort order.** The reference shows per-panel, user-selectable sorting (left by Ext
@@ -3299,7 +4079,8 @@ source material, not a decision.
 - **Q14 - Name/Ext split for directories.** Only dot-leading directory names are observed
   (`.claude`, `.git`). *Assumption:* directories are never split into name/ext.
 - **Q15 - Enter on a file.** Not documented. *Assumption:* no-op (opening files with the
-  associated application is not in the feature list).
+  associated application is not in the feature list). *(Still true for Enter. F22 opens files
+  with F3/F4 instead.)*
 - **Q16 - Auto-refresh.** The reference probably reflects external changes, but this is not
   documented. *Assumption:* panels refresh only on navigation and after our own operations. There
   is no file-system watcher. Ctrl+R is not added unless requested.
@@ -3576,7 +4357,8 @@ All of Q41-Q53 have been reviewed with the user. Each entry below states the dec
     - no environment variables, no `~` and no UNC paths (`Network paths are not supported.`);
     - the path keeps the letter case the user typed (`cd c:\users` shows `c:\users`), instead of
       being looked up in the on-disk case;
-    - any other command gives the `Unknown command` error (F12.5).
+    - any other command gives the `Unknown command` error (F12.5). *(Changed by F21: any other
+      command now runs in the terminal, Q75.)*
 - **Q49 - The one-line strip (F15).**
   - **Decision:** `N` counts only jobs waiting to start; the running job is not counted.
     `Queue: 0` is shown whenever the strip is visible, so the Queue window can always be opened
@@ -3864,3 +4646,135 @@ keeps its colour and stays above T48's 3:1.
   The same change also clips everything the table paints to the table area (5.6 "Clip the table
   to its area"), so a row fill no longer shows past the rounded bottom-left corner. That is a bug
   fix, not a decision, so it needs no question of its own.
+
+## 14. Open questions - F20-F22
+
+These came up while turning SPEC items 20-22 into F20-F22. None has been raised with the user
+yet. T60-T65 go ahead on the assumptions below. Q69 is a fact found while analysing `reference/`
+and the code, not a choice (like Q41).
+
+- **Q69 - No artifacts for F20-F22, and the state of F3/F4.**
+  - `reference/` has nothing new and still no `notes.md`. No screenshot shows the reference's
+    Alt+F1 menu, its command line running a program, or its viewer and editor.
+  - At commit f26c72a, F3 and F4 have no key mapping, no `Command`, no feature and no task. Q2's
+    key list did not include them. Section 1 listed "file viewer/editor, opening files with their
+    associated application" as non-goals, and Q15 kept Enter on a file a no-op. So F22 is new.
+  - In the original app, F3 is View (its built-in viewer) and F4 is Edit (an external editor) for
+    the file under the cursor. That key assignment and that meaning are the reference behaviour
+    F22 keeps. SPEC replaces the programs used.
+  - Also found: Alt+F1 and Alt+F2 are swallowed by the quick-search arming and do nothing (2.19).
+    A non-`cd` command gives `Unknown command`. Nothing in `src/` starts other programs. Nothing
+    of F20-F22 is implemented.
+- **Q70 - The drive menu (F20).** *Assumption:*
+  - our own popup list in both modes, placed below the panel's drive combo or drive-buttons row;
+  - its entries are the drive letters only;
+  - Up/Down/Home/End move the highlight, Enter or the drive letter chooses, and Esc closes;
+  - the menu's own Alt key closes it, and the other panel's Alt key moves it to the other panel;
+  - opening changes nothing. Choosing makes that panel active and goes to the drive root, as the
+    combo does. Choosing the root the panel is already at does nothing.
+  *Alternatives:*
+  - (a) in combo mode, open the egui combo list itself. Its popup cannot be driven by our
+    keyboard routing, and buttons mode has no combo box;
+  - (b) in buttons mode, move a keyboard focus ring across the drive buttons;
+  - (c) make the panel active as soon as its menu opens.
+  Which does the reference do?
+- **Q71 - Alt+F1/Alt+F2 and the quick search (F8).** *Decision recorded:* their meanings do not
+  collide. F1 and F2 produce no character, and F8.1 already says that such Alt keys start no
+  search. But `handle_panel_keyboard` arms, and so swallows, every Alt key except Space. So
+  `map_key` is tried first for Alt keys, and only Alt+F1/Alt+F2 map to anything (5.8
+  "Keyboard (F20-F22)" step 5). With a search open they close it, through the normal dispatch
+  order. AltGr arrives as Ctrl+Alt, so it never matches the Alt-exact branch. Alt+F4 and
+  Alt+Space keep their current handling. *Risk:* Windows can treat a released Alt as entering
+  menu mode (Q26). T61 checks this by hand and records any limitation.
+- **Q72 - What "runs it in the default terminal" means (F21).** *Assumption:*
+  - open a new terminal window that runs the command in the active panel's folder;
+  - `/K` keeps the window open at a prompt, so the output stays readable;
+  - the app does not capture the output, does not wait, and does not track the window (F17
+    ignores it);
+  - the field is cleared once the terminal has started.
+  *Alternatives:*
+  - `/C`, where the window closes when the command ends, so `dir` would only flash;
+  - running the command hidden and showing its output in the app, which would be a new output
+    view that SPEC does not ask for;
+  - starting `.exe` commands directly without a shell;
+  - the reference's Shift+Enter-style variants.
+- **Q73 - What "the system's default terminal" is on Windows (F21.3).** *Assumption:*
+  - the command interpreter in `%ComSpec%` (normally `C:\Windows\system32\cmd.exe`), or
+    `cmd.exe` if `ComSpec` is not set, started in a new console;
+  - Windows itself then picks the window for that console. On Windows 11 it uses the "Default
+    terminal application" setting: Windows Terminal, Windows Console Host, or "Let Windows
+    decide". On Windows 10 it is Windows Console Host;
+  - the app does not read that setting, does not start `wt.exe` itself, and does not use
+    PowerShell by default.
+  *Alternative:* start Windows Terminal (`wt.exe`) when it is installed, or default to
+  PowerShell.
+- **Q74 - How programs are started, and the limits that brings (F21, F22).**
+  - This binary has no `windows_subsystem` attribute, so it is a console program with its own
+    console. When a parent has standard handles, Rust's `std` passes them to the child. So a
+    terminal spawned directly with `CREATE_NEW_CONSOLE` could read and write the app's console
+    instead of its own new window.
+  - *Assumption:* every launch goes through a hidden `<ComSpec> /C start "" ...` (5.8
+    "Launching"). `start` starts a program or opens a file the way Explorer does: a new console
+    with its own handles, file associations, and the default terminal.
+  - *Costs:*
+    - (a) if a custom program or a file cannot be started, Windows reports it with its own
+      message, not the app (F21.6, F22.6);
+    - (b) the hidden `cmd` parses the text once more. So `^ & | < > ( )` outside quotes are
+      escaped for it. And `%NAME%`, where NAME is a defined environment variable, is expanded
+      once by it. With `cmd` as the terminal, the result is the same. With another shell, or in
+      a file path containing such a `%NAME%`, it may differ;
+    - (c) it needs `cmd.exe`.
+  - *Alternatives:*
+    - a direct spawn with `CREATE_NEW_CONSOLE`, which needs a check that the output goes to the
+      new window, and may only work in a GUI-subsystem build;
+    - adding `#![windows_subsystem = "windows"]`, which also removes the console window that
+      opens today when the app is started from Explorer. That is a visible change nobody asked
+      for;
+    - one `unsafe` `ShellExecuteExW` call through `windows-sys` (CLAUDE.md avoids `unsafe`);
+    - the `open` crate, for F22 only.
+- **Q75 - Which text is a `cd` command (F21.1).** *Assumption:* exactly the forms F12.5 already
+  parses as `cd`.
+  - They are never sent to the terminal, failures included. `cd nosuch` stays our error, and
+    `cd x & dir` is a `cd` to a folder named `x & dir`.
+  - Everything else goes to the terminal, where it only changes the terminal's own directory.
+    That includes `cdx`, `chdir`, `pushd`, and `cd/d x` with no space (cmd.exe would read that as
+    `cd /d x`).
+  - An empty line does what F12.4 says.
+  *Alternative:* also take `chdir` and `cd/d` as our `cd`.
+- **Q76 - Shape and place of the new settings (F21.7, F22.7).** *Assumption:*
+  - a fourth Settings tab, `Programs`, after `Theme`. These three settings form one group,
+    external programs. `General` is about the app itself and `Panels` about panel behaviour.
+    Appending the tab keeps the existing tabs and the T46 layout as they are;
+  - stored in a `[programs]` table;
+  - the terminal has `Program:` and `Arguments:`, with a `{command}` placeholder and the default
+    `/K {command}`, because there is no common way to pass a command to an arbitrary terminal
+    program;
+  - the viewer and the editor have `Program:` only, because passing the file path as one
+    argument works for practically every program;
+  - an empty program means the system default;
+  - nothing is checked on OK, environment variables are not expanded, and there is no Browse
+    button (the Q38 pattern).
+  *Alternatives:*
+  - put the settings on `General`;
+  - a `{file}` template for the viewer and editor;
+  - one combined command-template field for the terminal.
+- **Q77 - Which file F3/F4 use (F22.1).** SPEC says "the file under the cursor (or the selected
+  file)". *Assumption:* the cursor's file, with marks ignored. "(or the selected file)" is read
+  as another name for the cursor row; SPEC item 8 also says "cursor/selection box". Directories
+  and `[..]` do nothing.
+  *Alternatives:*
+  - when exactly one file is marked, use it;
+  - with several marked files, open each one (the reference's viewer can step through marked
+    files).
+- **Q78 - F4's default (F22.2).** *Assumption:* the same "open" action as F3, as SPEC words it
+  ("opening it in the default application for its file type"). So by default F3 and F4 behave
+  the same, until a viewer or an editor is set. *Alternative:* use Windows' "edit" action where
+  a file type has one (for example, `.bat` opens in Notepad and images open in Paint), and fall
+  back to "open".
+- **Q79 - Files whose association runs them (F22.3).** Taken literally, the default would run
+  `setup.exe`, `script.bat` or `x.vbs` on F3 ("view"). *Assumption:* refuse with an error that
+  points to the viewer and editor settings. "Program" means `PATHEXT` (with Windows' default list
+  when it is not set) plus `.msi`, `.scr` and `.lnk`. A custom viewer or editor still gets these
+  files. *Alternatives:*
+  - run them as Explorer would;
+  - open them in Notepad instead.
