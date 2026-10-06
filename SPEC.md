@@ -43,16 +43,17 @@ Rust re-implementation of Total Commander, but only with basic functionality.
 20. Alt+F1 and Alt+F2 open the drive selector for the left and right panel respectively, same as the original app (works whether drives are shown as a combobox or as buttons, F18).
 21. typing any command in the command line and pressing Enter runs it in the default terminal (the system's default terminal by default; the terminal program can be changed in settings). The `cd <path>` command (F12) keeps working as it does now and is not sent to the terminal.
 22. F3 views and F4 edits the file under the cursor (or the selected file) by opening it in the default application for its file type (the Windows file association by default). The viewer and editor programs can be changed in settings.
+23. Samba (SMB) network shares can be opened by typing a UNC path such as `\\server\share\folder` in a panel's path (or with `cd` in the command line), on Windows, macOS and Linux. Once open, a share is handled like a local folder (listing, copy, move, delete, view and edit). If the share refuses access, the app asks for a username and password for that server; the credentials are used for the session only and are not saved. Browsing the network to find servers is not part of this item.
 
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
 The copy should use always show progress in the app itself but in a non blocking way.
 
 ## Out of scope
-No plugins support, no ftp, sftp, samba etc... Only local drives.
+No plugins support, no ftp, sftp, ftps. Local drives and Samba (SMB) shares only (item 23).
 
 ## Later (not this pass)
-Samba (network) access. FTP, SFTP, FTPS.
+FTP, SFTP, FTPS.
 
 ## Fidelity
 The UI can be more up-to-date, but still have the same functionality as described and expected in this type of software.
