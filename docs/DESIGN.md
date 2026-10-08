@@ -7,9 +7,9 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-twenty-three things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+twenty-four things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
-F20-F22, and item 23 in the sixth pass, see F23):
+F20-F22, item 23 in the sixth pass, see F23, and item 24 in the seventh pass, see F24):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -61,6 +61,11 @@ F20-F22, and item 23 in the sixth pass, see F23):
     memory for the rest of the session and never saves them.
     *(Q81: in this pass shares work on Windows only. On macOS and Linux a UNC path gives an
     error, see F23.12. macOS and Linux support is a later pass, T73-T75.)*
+24. Ctrl+D opens a bookmark popup over the active panel. It lists saved folder paths, local or
+    UNC, and Enter or a click goes to one. Inside the popup, Insert adds the panel's current
+    folder, Delete removes an entry, and Ctrl+Up/Ctrl+Down move an entry. The list is saved in the
+    settings file after every change, so it persists across restarts. There is no Settings tab for
+    it.
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -170,6 +175,18 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   The F23.12 platform layer and the macOS and Linux backends are a later pass (T73-T75). Until
   then a UNC path there gives the F23.12 error. The other bullets in this list that name macOS
   or Linux describe that later pass.
+
+**Non-goals added with F24:**
+- Bookmark labels or custom names, separators, submenus, and per-entry hotkeys or number
+  accelerators. An entry is shown as its path (Q102, Q98).
+- A Settings tab, a separate dialog or a menu-bar entry for bookmarks. Everything happens inside
+  the popup, which only Ctrl+D opens (the user's decision).
+- Mouse controls for adding, removing and reordering: no buttons in the popup, no right-click
+  menu and no drag-and-drop. The mouse can only go to an entry and close the popup (Q99).
+- Opening a bookmark in the other panel, bookmarking files, and remembering the highlighted entry
+  between openings.
+- Removing or marking bookmarks whose folder no longer exists (Q100).
+- Reading or writing the reference app's own hotlist (its configuration files stay a non-goal).
 
 ## 2. Reference analysis
 
@@ -628,6 +645,71 @@ Not observed: the wording for several items or for directories, a permanent-dele
   has: `mount_smbfs` on macOS, GVfs's `gio` on Linux) are in section 3 and Q82.
 - Not copied from the reference: nothing. The credentials dialog's wording and layout are our own.
 
+### 2.23 Ctrl+D bookmark popup (F24). Source: SPEC item 24 and the user's answers only
+
+- SPEC item 24: "Ctrl+D opens a bookmark popup for the active panel, similar to the Alt+F1/F2
+  drive menu. It lists saved paths (local or network/UNC) and lets the user jump to one (Enter or
+  a click), add the active panel's current path, remove an entry, and reorder the list - all from
+  inside the popup itself, with no separate settings tab needed. Bookmarks are saved and persist
+  across restarts."
+- Settled by the user: Ctrl+D opens a popup (it does not add silently); the popup itself adds,
+  removes and reorders, with no Settings tab; bookmarks are saved and persist across restarts.
+- **No artifact.** `reference/` is unchanged (the five F1-F5 screenshots) and there is still no
+  `notes.md`. Nothing shows the reference app's Ctrl+D list. What is conventional for this type of
+  software: Ctrl+D drops down a "directory hotlist" menu at the active panel. Its entries have
+  user-given names, and it is managed in a separate configuration dialog. SPEC deliberately
+  differs: entries are managed inside the popup, and no separate dialog exists. Not copied: the
+  names, separators, submenus, accelerators, the configuration dialog and the reference's hotlist
+  storage (Q102, Q103).
+- Everything below is our own design, marked with the open question that records it (Q96-Q107).
+- **Found in the code (commit 646e43d):**
+  - **Ctrl+D has no meaning today.** `ui/keys.rs::map_key`'s Ctrl-only branch maps Comma,
+    PageUp, PageDown and Backslash. `map_command_line_key` maps the same four. `map_drive_menu_key`
+    maps no Ctrl key. No test asserts anything about Ctrl+D. So F24 takes a free key (Q96).
+  - Neighbouring keys keep their meaning: Alt+D still arms a quick search for `d` (F8.1), and a
+    plain `d` still starts the command line (F12.2). Ctrl+Alt+D (AltGr on Slovak and Czech
+    layouts) is not Ctrl-only, so it stays unmapped (F11.4 pattern).
+  - Everything a jump needs already exists: `AppState::open_typed_path` (T68, done) handles local
+    paths with F12.8's checks and UNC paths with F23's connect, credentials and session reuse.
+    `AppState::display_path` (T67, done) gives a share folder's UNC text.
+  - **A Settings OK would undo popup changes.** `confirm_settings` replaces `self.settings` with
+    the draft, which was cloned when the Settings window opened. A bookmark added in the popup
+    while the window is open would be lost on OK. 5.10 "Settings OK" keeps the live list.
+  - F17.6's "Don't ask again" already saves `self.settings` from outside the Settings window. So
+    saving from somewhere other than Settings OK has a precedent (5.4 "Close handling" step 3).
+- **Reused from F20 (the drive menu), unchanged in meaning:**
+  - an `egui::Area` with `Order::Foreground` and `Frame::popup`, so it is an overlay and nothing
+    moves (F19.7), with the container radius;
+  - the highlighted entry drawn as a combo-style list item, `set_list_selection` (5.7);
+  - a list in a `ScrollArea` whose height is capped by the room below the anchor, with the
+    highlighted entry kept in view;
+  - Up/Down/Home/End with no wrap-around, Enter chooses, Esc closes, and the opening key closes
+    it again;
+  - while open, it takes every key and every typed character, so nothing reaches the panels, the
+    quick search or the command line. Egui focus is not touched, so a focused command line keeps
+    its focus and text;
+  - opening ends a Shift sweep and closes a quick search; any other command closes it first (the
+    dispatch-order rule); it is ignored while a modal dialog is open; a dialog opening, or a click
+    outside it, closes it; `Popup::close_all` on the frame it opens.
+- **Different from F20:**
+  - **Anchor.** There is no bookmarks button to hang it from. It opens over the active panel's
+    file table: its top-left corner is the table area's top-left corner, directly below the path
+    header, and it is as wide as the table area (Q97).
+  - **One key, active panel only.** Ctrl+D always opens it for the active panel. There is no
+    left/right key pair, so there is no "move to the other panel" case.
+  - **It opens even when the list is empty.** The drive menu does not open with no drives, but an
+    empty bookmark list must open, because adding happens inside it.
+  - **It edits a stored list.** Insert, Delete and Ctrl+Up/Ctrl+Down change the list, and every
+    change is saved to the settings file at once. A save failure is shown inside the popup, not
+    as an Error dialog, because a dialog would close the popup in the middle of editing (Q104).
+  - **Entries are paths, not drive letters.** There is no letter-to-choose key. Long paths are
+    elided at the front (the T44 helper), with the full path as a tooltip.
+  - **A hint line** lists the keys, because the editing keys are otherwise invisible.
+  - **Choosing is `cd`.** The jump goes through `open_typed_path`, so a bookmarked share connects
+    in the background and may ask for credentials (F23), and a missing folder gives F12.8's error.
+  - **Interplay of the two popups.** At most one of them is open. Each popup's own key closes it,
+    and the other popup's key does nothing while one is open (Q106).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1039,7 +1121,8 @@ Acceptance criteria:
   theme that matches the OS is shown and follows it live (F9.2); no custom themes; the settings
   folder is the app folder. *(F17.6 and F18.1 add `general.confirm_exit = true` and
   `panels.drive_selector = "combo"`. F21.8 and F22.7 add the `[programs]` table, with
-  `terminal = ""`, `terminal_arguments = "/K {command}"`, `viewer = ""` and `editor = ""`.)*
+  `terminal = ""`, `terminal_arguments = "/K {command}"`, `viewer = ""` and `editor = ""`. F24.7
+  adds the `[bookmarks]` table, with `paths = []`.)*
 - F6.11 While the dialog is open, jobs keep running and the operations strip keeps updating
   (F3.5). ~~The panels get no keyboard input (the existing dialog rule).~~ *(Changed by F10.2:
   while the Settings window is open, the main window gets keyboard and mouse input as usual.)*
@@ -2073,7 +2156,8 @@ Acceptance criteria:
   - While the field has focus, keys go to the field, as F12.3 says for the command line: no panel
     command, no quick search, no command-line typing, and Alt+F1/Alt+F2, F3 and F4 do nothing.
   - It cannot open while a modal dialog is open, and a dialog that opens closes it. Only one
-    path field is open at a time. Opening it closes an open quick search and the drive menu, and
+    path field is open at a time. Opening it closes an open quick search, the drive menu and the
+    bookmark popup (F24.8), and
     ends a Shift sweep.
   - It also works for local paths: `D:\x`, `..`, `sub`.
 - F23.3 **Opening a share.** When a typed UNC path names a share that is not open yet, the panel
@@ -2272,6 +2356,158 @@ Acceptance criteria:
   - F3 on `a.txt` in the share: the recording launcher gets the file's real path.
   - Approving the close: the fake's `disconnect` is called once for each share the fake reported
     as owned, and never for the others.
+
+### F24 - Ctrl+D bookmark popup
+Ctrl+D opens a popup over the active panel that lists bookmarked folders. It goes to one, and it
+adds, removes and reorders them itself. Source: 2.23. It follows the F20 drive menu's pattern
+where 2.23 says so. The details are assumptions (Q96-Q107). In the examples, a "bookmark" is one
+saved path.
+
+Acceptance criteria:
+- F24.1 **Opening.** Ctrl+D opens the **bookmark popup** for the active panel.
+  - Only Ctrl alone counts. Plain `d` still starts the command line (F12.2), Alt+D still starts a
+    quick search (F8.1), and Shift+Ctrl+D and Ctrl+Alt+D (AltGr) do nothing.
+  - Opening changes nothing else. The active panel, both cursors, the marks, the paths and the
+    command line's text stay as they are.
+  - Like any other command, it ends a Shift sweep (F7.4) and closes an open quick search first
+    (F8.11). It never starts a quick search.
+  - It also works while the command line has focus. The field keeps its text and its focus
+    (F12.3), and while the popup is open it gets the keys (F24.3).
+  - While the path field has focus (F23.2), Ctrl+D goes to the field and does nothing.
+  - It is ignored while a modal dialog is open. Pressed in the Settings or Queue window, it does
+    nothing (F10.2).
+  - It opens even when there are no bookmarks (F24.2).
+  - Ctrl+D while the popup is open closes it, as Esc does. While the drive menu (F20) is open,
+    Ctrl+D does nothing (F20.3). At most one of the two is open at a time.
+- F24.2 **Look and place:** a popup drawn over the active panel's file table.
+  - Its top-left corner is at the top-left corner of the panel's table area, directly below the
+    path header, in both drive-selector modes (F18.1). It is exactly as wide as the table area, so
+    it never covers the other panel.
+  - It lists the bookmarks in their saved order, one per row. Each row shows the bookmark's path
+    text as stored (F24.7), with no label. A path that does not fit is elided at the front, as
+    the path header is (5.5 "Front elision"). Hovering over an elided row shows the full path as a
+    tooltip.
+  - One entry is highlighted in the same way as the highlighted entry of the drive menu: an
+    `accent` fill with `on_accent` text (5.7). When the popup opens, that is the bookmark that
+    names the panel's current folder, compared as `same_folder` does (F6.14) with the folder's
+    shown path (F23.6). Otherwise it is the first entry.
+  - With no bookmarks, the list area shows the line `No bookmarks yet.` in `muted_text`, and
+    nothing is highlighted.
+  - Below the list, a hint line in `muted_text`, wrapped to the popup's width:
+    `Enter: go to folder · Insert: add current folder · Delete: remove · Ctrl+Up/Down: move · Esc: close`
+  - Below the hint, only after a failed save, the F24.7 error line.
+  - It is drawn on top like the drive menu, so nothing else moves or changes size (F19.7). It has
+    the container radius (F19.5).
+  - If it is taller than the room from its top edge to the bottom of the window, the list
+    scrolls, and the highlighted entry is always in view. The hint and the error line stay
+    visible.
+- F24.3 **Keys while the popup is open** (main window):
+  - Up/Down highlight the previous/next entry and stop at the first/last one (no wrap-around);
+  - Home/End highlight the first/last entry;
+  - Enter goes to the highlighted bookmark (F24.4). With no bookmarks, it does nothing and the
+    popup stays open;
+  - Insert adds the panel's current folder (F24.5);
+  - Delete removes the highlighted bookmark (F24.6);
+  - Ctrl+Up/Ctrl+Down move the highlighted bookmark up/down by one place (F24.6);
+  - Esc and Ctrl+D close the popup and change nothing else;
+  - every other key, and all typed text, does nothing while the popup is open: no panel command,
+    no quick search, no command-line typing, no dialog, and no drive menu (Alt+F1/Alt+F2 do
+    nothing).
+  Alt+F4 still asks to close the window (F17), and that closes the popup (F24.8).
+- F24.4 **Going to a bookmark** (Enter, or a click on its row) closes the popup. Then the panel
+  goes to the bookmark exactly as `cd <bookmark>` typed in the command line would (F12.5-F12.8,
+  F23.1-F23.8), in the popup's panel, which is the active panel:
+  - If the panel is already in that folder (compared as in F24.2), only the popup closes.
+  - A local folder: the cursor lands as in F12.7 (on the folder just left when the bookmark is the
+    parent, otherwise on row 0), and the marks are cleared.
+  - A folder that no longer exists, a file, or a folder that cannot be read: the F12.8 Error
+    dialog (`The directory "<path>" does not exist.`, `"<path>" is not a directory.`,
+    `Cannot open "<path>": <reason>`). The panel stays where it was, and the bookmark stays in
+    the list (Q100).
+  - A UNC path (F23.1): in an open share, the folder is read in the background (F23.9). In a share
+    that is not open, the app connects in the background with the F23.3 status. If the share
+    refuses access, the `Connect to server` dialog opens (F23.5), and session credentials for the
+    server are reused without asking. F23.8's errors apply.
+  - The command line's text is not touched.
+- F24.5 **Adding** (Insert) adds the panel's current folder, as its shown path (F23.6): `D:\x`
+  locally, `D:\` at a drive root, and `\\srv\share\docs` in a share.
+  - It is appended at the end of the list and highlighted, and the list is saved (F24.7).
+  - If a bookmark for the same folder already exists (compared as in F24.2, so case and one
+    trailing `\` are ignored), no second one is added. The existing one is highlighted, and
+    nothing is saved.
+  - While a navigation of that panel is still pending (F23.9), the folder the panel shows now is
+    added.
+  - There is no limit on the number of bookmarks (Q105).
+- F24.6 **Removing and reordering.**
+  - Delete removes the highlighted bookmark at once, with no confirmation (Q107). The highlight
+    moves to the bookmark that took its place, or to the new last one. The list is saved. With
+    no bookmarks, Delete does nothing.
+  - Ctrl+Up swaps the highlighted bookmark with the one above it, and the highlight moves with
+    it. On the first bookmark it does nothing. Ctrl+Down does the same downwards, and does
+    nothing on the last one. Each move is saved.
+  - Adding, removing and reordering are keyboard-only. A click on a row goes to that bookmark.
+    There is no drag-and-drop (Q99).
+- F24.7 **Storage.** The bookmarks are the `paths` array of the `[bookmarks]` table in the
+  settings file (5.10 schema), in list order. The default is an empty list.
+  - Every add, remove and move saves the settings file at once (F6.5: `.tmp`, then rename). It
+    does not wait for the popup to close or for Settings OK.
+  - They are loaded at startup with the other settings (F6.6), so they persist across restarts.
+  - Save failure, including no settings location (F6.9): the change still applies for this
+    session. The popup stays open and shows, below the hint, in `error_text`:
+    `Bookmarks could not be saved: <reason>` (with no location, the reason is
+    `no settings file location is configured`). The line goes away after the next successful
+    save, and when the popup closes. No Error dialog is shown (Q104).
+  - The Settings window has no bookmark controls. Its OK keeps the current bookmarks, including
+    changes made in the popup while the window was open. Its Cancel changes nothing. Moving the
+    settings folder (F6.15) moves the bookmarks with the rest of the file.
+  - Any array of strings is valid. A `paths` value that is not an array of strings makes the file
+    invalid (F6.6). Entries are used as stored: hand-edited duplicates are kept, and an entry is
+    resolved like the argument of `cd` (so a relative entry is relative to the panel's folder, and
+    an empty one does nothing).
+- F24.8 **Closing.** Besides Esc, Ctrl+D and going to a bookmark, the popup closes, with no other
+  change, in these cases:
+  - a mouse click anywhere outside it (that click then also does what it normally does);
+  - a modal dialog opening in the main window, for example the F17 close confirmation or a
+    waiting F10.6 error;
+  - the path field opening (F23.2);
+  - any other command reaching the app (the dispatch-order rule, 5.10).
+  An add, remove or move never closes it.
+- F24.9 **Examples.** The settings location is a tempdir. `L` is a local folder with the
+  subfolders `[a]` and `[b]`, and `R` is another local folder. The left panel is in `L`, the right
+  panel is in `R`, and the left panel is active. The bookmarks are `L\a` and `R`. The steps below
+  follow on from each other until the first separate example.
+  - Ctrl+D: the popup opens over the left panel's table with `L\a` and `R`, and `L\a` is
+    highlighted (`L` is not bookmarked).
+  - Insert: `L` is appended and highlighted, and `settings.toml` holds `L\a`, `R`, `L` in that
+    order. Insert again: nothing is added, `L` stays highlighted, and the file is unchanged.
+  - Ctrl+Up, Ctrl+Up: the list is `L`, `L\a`, `R`, with `L` highlighted. Ctrl+Up again: nothing
+    changes. Esc: the popup closes, and the file holds `L`, `L\a`, `R`.
+  - Ctrl+D (`L` is highlighted), Down, Enter: the left panel shows `L\a` with the cursor on row 0.
+  - Ctrl+D (`L\a` is highlighted), Delete: the list is `L`, `R`, and `R` is highlighted. Enter:
+    the left panel shows `R`. The right panel is still in `R` and is not active.
+  Separate examples, each starting from the setup above:
+  - The left panel is moved to `L\a` with `cd` typed in another letter case (for example all
+    upper case). Ctrl+D highlights `L\a`.
+  - `L\b` is bookmarked and then deleted outside the app. Going to it shows
+    `The directory "<L>\b" does not exist.`, the panel stays where it was, and `L\b` is still in
+    the list.
+  - With the fake network backend of F23.13, the bookmark `\\srv\share\docs` (share not open):
+    Enter shows `Connecting to \\srv\share...`, and after the result the panel shows
+    `\\srv\share\docs`. A bookmark `\\srv\private` opens `Connect to server`, and the popup is
+    closed.
+  - In `\\srv\share\docs`, Ctrl+D, Insert: the stored text is `\\srv\share\docs`, not the fake's
+    tempdir path.
+  - The command line is focused with `dir`. Ctrl+D opens the popup. Down moves the highlight and
+    not the field's text cursor. Esc closes the popup, and the field still has focus and `dir`.
+  - Ctrl+D with a quick search open: the search closes and the popup opens.
+  - With the F7 dialog open, Ctrl+D does nothing. With the drive menu open, Ctrl+D does nothing.
+    With the popup open, Alt+F1 does nothing.
+  - With no bookmarks, Ctrl+D shows `No bookmarks yet.`, and Enter, Delete and Ctrl+Up do nothing.
+  - A fresh startup load of the settings file gives the same list in the same order.
+  - Settings is opened, a bookmark is added in the popup, and Settings OK is pressed: the
+    bookmark is still in the list and in the file.
+  - With no settings location, Insert adds `L` for this session, and the popup shows
+    `Bookmarks could not be saved: no settings file location is configured`.
 
 ## 5. Architecture
 
@@ -2656,7 +2892,8 @@ pub fn os_theme_from(t: Option<egui::Theme>) -> OsTheme;        // Some(Dark) ->
   settings or location file. Tests that need real files set `settings_location` with both
   `app_dir` and `folder` inside a `tempfile` directory. *(Changed by F10/F17: the Settings OK
   path is now `AppState::confirm_settings`, and F17.6's "Don't ask again" also saves the settings
-  file, from `confirm_dialog` for `Dialog::ConfirmExit`. See 5.4.)*
+  file, from `confirm_dialog` for `Dialog::ConfirmExit`. See 5.4. F24 adds a third writer: each
+  bookmark change in the bookmark popup saves the file, see 5.10 "Saving".)*
 - **Settings dialog OK sequence:**
   1. `validate_names()` on the draft. On error, set `draft.error` and keep the dialog open
      (F9.6).
@@ -4089,6 +4326,183 @@ impl AppState {
   - the Credentials dialog uses the existing dialog frame and spacing;
   - in local folders every rect is the same as before F23.
 
+### 5.10 Additions and rules for F24
+
+No new crates and no new files. Changed files (everything above stays in place):
+
+```
+src/
+  settings.rs              # + BookmarkSettings ([bookmarks]) and its list operations
+  command.rs               # + BookmarkMenu and the Bookmark* popup commands
+  app.rs                   # + BookmarkMenu, bookmark_menu, jump_to_bookmark(), close_bookmark_menu(),
+                           #   saving, the dispatch-order rule; confirm_settings keeps the live list;
+                           #   begin_path_edit closes the popup
+  ui/
+    keys.rs                # + Ctrl+D in map_key and map_command_line_key; + map_bookmark_menu_key()
+    mod.rs                 # + bookmark keyboard step, popup outcomes, popup cleared while a dialog is open
+    panel_view.rs          # + the bookmark popup
+tests/
+  settings.rs  app.rs      # F24 cases
+```
+
+Settings file schema addition (every key optional, F6.6; older files load with an empty list):
+
+```toml
+[bookmarks]
+paths = ['D:\Projects', '\\srv\share\docs', 'C:\']   # F24.7: in list order; default []
+```
+
+(The `toml` crate chooses the quoting itself. Literal or basic strings are both fine, as long as
+the round trip is exact.)
+
+Key interfaces added or changed (signatures; programmers may add private helpers):
+
+```rust
+// settings.rs
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookmarkSettings { pub paths: Vec<String> }
+impl BookmarkSettings {
+    /// The first entry that is `same_folder` with `path` (F24.2, F24.5).
+    pub fn position(&self, path: &str) -> Option<usize>;
+    /// F24.5: appends `path` unless `position(path)` finds it. Returns (index, added).
+    pub fn add(&mut self, path: &str) -> (usize, bool);
+    /// F24.6: removes `index`. Returns false (and changes nothing) when out of range.
+    pub fn remove(&mut self, index: usize) -> bool;
+    /// F24.6: swaps `index` with its neighbour above (`up`) or below. Returns the new index,
+    /// or None (and changes nothing) at the edge or when out of range.
+    pub fn move_entry(&mut self, index: usize, up: bool) -> Option<usize>;
+}
+#[serde(default)] pub struct Settings { /* ...existing... */ pub bookmarks: BookmarkSettings }
+
+// command.rs additions
+pub enum Command { /* ...existing... */
+    BookmarkMenu,                                              // F24.1: Ctrl+D, toggles on the active panel
+    BookmarkUp, BookmarkDown, BookmarkHome, BookmarkEnd,       // F24.3
+    BookmarkJump, BookmarkClose,                               // Enter, Esc
+    BookmarkAdd, BookmarkRemove,                               // Insert, Delete
+    BookmarkMoveUp, BookmarkMoveDown }                         // Ctrl+Up, Ctrl+Down
+
+// app.rs additions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkMenu {
+    pub side: Side,                 // the active panel when it opened
+    pub highlighted: usize,         // meaningless while the list is empty
+    pub error: Option<String>,      // F24.7 save error line
+}
+pub struct AppState { /* ...existing... */
+    pub bookmark_menu: Option<BookmarkMenu>,                   // F24: Some while the popup is open
+}
+impl AppState {
+    pub fn jump_to_bookmark(&mut self, index: usize);          // F24.4 (Enter, click)
+    pub fn close_bookmark_menu(&mut self);                     // F24.3 Esc, F24.8
+}
+// The list itself lives only in `self.settings.bookmarks.paths`; the popup holds no copy.
+
+// ui/keys.rs
+// map_key: CTRL (exactly) + D -> BookmarkMenu, next to Comma/PageUp/PageDown/Backslash.
+// map_command_line_key: the same Ctrl+D (F24.1).
+pub fn map_bookmark_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Command>;
+//   NONE: ArrowUp/ArrowDown/Home/End -> BookmarkUp/Down/Home/End, Enter -> BookmarkJump,
+//   Escape -> BookmarkClose, Insert -> BookmarkAdd, Delete -> BookmarkRemove.
+//   CTRL exactly: ArrowUp -> BookmarkMoveUp, ArrowDown -> BookmarkMoveDown, D -> BookmarkMenu.
+//   Everything else -> None (Alt+F1/Alt+F2 included).
+
+// ui/panel_view.rs: PanelChrome gains `bookmark_menu: Option<&'a BookmarkMenu>` and
+// `bookmarks: &'a [String]` (both passed only to the popup's own side; elsewhere None and &[]).
+// PanelOutput gains `bookmark_choice: Option<usize>` and `bookmark_dismissed: bool`.
+```
+
+- **Dispatch (F24).**
+  - `BookmarkMenu`: if the popup is open, close it. Otherwise open
+    `BookmarkMenu { side: self.active, highlighted, error: None }`, where `highlighted` is
+    `settings.bookmarks.position(&self.display_path(&panel.path))`, or 0.
+  - The other `Bookmark*` commands are ignored while no popup is open.
+  - `BookmarkUp/Down/Home/End` clamp to the list. With an empty list they do nothing.
+  - `BookmarkJump`: with a non-empty list, `jump_to_bookmark(highlighted)`.
+  - `BookmarkAdd`: `text = self.display_path(&panel(side).path)`;
+    `(i, added) = settings.bookmarks.add(&text)`; `highlighted = i`; if `added`, save.
+  - `BookmarkRemove`: if `remove(highlighted)` is true, `highlighted = min(highlighted, len - 1)`
+    (0 for an empty list), then save.
+  - `BookmarkMoveUp/Down`: if `move_entry(highlighted, up)` is `Some(j)`, `highlighted = j`, then
+    save.
+  - `jump_to_bookmark(i)`: ignored while a dialog is open. Take the popup (it closes). If `i` is
+    out of range, stop. `text = paths[i].clone()`. If `same_folder(display_path(panel.path), text)`,
+    stop. Otherwise end the Shift sweep, close the search, set `self.active = side`, and call
+    `open_typed_path(side, &text)`. On `Err(m)`, `show_error(m)`. `command_line` is not touched.
+  - Dispatch order (5.2, 5.8) gains one rule: if the bookmark popup is open and `cmd` is not a
+    `Bookmark*` command, close the popup first. The existing drive-menu rule closes the drive menu
+    for `BookmarkMenu`, and the new rule closes the popup for `DriveMenu(..)`, so at most one of
+    the two is ever open. The keyboard never sends either across (each popup takes every key),
+    but direct callers and tests can.
+  - `begin_path_edit` (T71) also sets `bookmark_menu = None` (F23.2, F24.8).
+- **Saving (F24.7).** A private `save_bookmarks(&mut self)`, called after every change above:
+  - `settings_location` is `Some(loc)`: `settings::save_to(&loc.file(), &self.settings)`;
+  - `None`: the error is `SettingsError::NoLocation`;
+  - `Ok`: `bookmark_menu.error = None`. `Err(e)`:
+    `bookmark_menu.error = Some(format!("Bookmarks could not be saved: {e}"))`.
+  It saves the whole `self.settings`, synchronously on the UI thread, like the other settings
+  saves (a few KB). It never opens a dialog.
+- **Settings OK (F24.7).** In `confirm_settings`, step 2 of the 5.2 OK sequence builds `new` from
+  the draft and then sets `new.bookmarks = self.settings.bookmarks.clone()`, before step 3 (move)
+  or step 4 (save). So the live list is never replaced by the draft's stale copy. Nothing else in
+  the sequence changes, and the Settings window never shows bookmarks.
+- **A dialog closes the popup (F24.8).** `CommanderApp::frame` sets `state.bookmark_menu = None`
+  next to the existing `drive_menu = None`, on every frame where `state.dialog` is `Some`, before
+  the panels are drawn. On the frame the popup opens (tracked like `drive_menu_was_open`), call
+  `egui::Popup::close_all(ctx)`, so an open drive combo list closes.
+- **Keyboard (F24),** changing 5.8 "Keyboard (F20-F22)" and 5.9 "Path field":
+  1. Repeat pass: return (unchanged).
+  2. A modal dialog is open: Enter/Esc as before (unchanged).
+  3. No dialog is open and `state.drive_menu` is `Some`: the drive-menu step (unchanged). Ctrl+D
+     is not in `map_drive_menu_key`, so it does nothing there.
+  4. **New:** no dialog is open and `state.bookmark_menu` is `Some`. End the Shift sweep. Then walk
+     every event exactly as the drive-menu step does, with `map_bookmark_menu_key` in place of
+     `map_drive_menu_key`: mapped key presses are dispatched, and every `Key`, `Text`, `Paste`,
+     `Cut`, `Copy` and `Ime` event is consumed. Egui focus is not touched (F24.1). The programmer
+     may share one helper between the two popups.
+  5. The path field has focus (5.9 "Path field"): unchanged. Ctrl+D stays with the field and does
+     nothing (F24.1).
+  6. The command line has focus: `map_command_line_key` also maps Ctrl+D (dispatch, consume; the
+     field keeps its text and focus).
+  7. The panels have focus (`handle_panel_keyboard`): Ctrl+D reaches `map_key` through the
+     existing "all other cases" step (Ctrl is held, so it is never armed). With a search open,
+     `map_search_key` returns `None` (Ctrl held), `map_key` gives `BookmarkMenu`, and the dispatch
+     order closes the search.
+  8. In steps 6 and 7, if a dispatched command opens the bookmark popup partway through the event
+     list, the rest of that frame's events are handled as in step 4, as is already done for the
+     drive menu. An Alt key armed earlier in the batch is dropped when either popup is open.
+  9. `move_focus(FocusDirection::None)` stays.
+- **Bookmark popup (F24.2, T78).** `panel_view::show` draws it, after the table, when
+  `chrome.bookmark_menu` is `Some`:
+  - Anchor: `list_rect.min`, the top-left corner of the table area (5.6 "Panel table area"). That
+    is directly below the path header in combo mode and in buttons mode.
+  - `egui::Area::new(egui::Id::new("bookmark_menu_left"))` (or `"bookmark_menu_right"`, the same
+    naming as the drive menu's areas) `.order(egui::Order::Foreground).fixed_pos(anchor)`, with
+    the content in `egui::Frame::popup(ui.style())`. The frame's outer width is
+    `list_rect.width()`.
+  - Inside, top to bottom:
+    - the list: `set_list_selection(ui.visuals_mut(), palette)` as the first statement of the
+      list's own `Ui` (5.7), then one `selectable_label(i == highlighted, text)` per bookmark in a
+      `ScrollArea::vertical()`. `text` is `format::elide_path_front(path, fits)` with `fits`
+      measured against the label width (5.5). An elided row gets `on_hover_text(path)`. The
+      highlighted label calls `scroll_to_me(None)` whenever it is not fully visible. With an
+      empty list, the `No bookmarks yet.` label in `muted_text` instead;
+    - the hint line (F24.2), a wrapped label in `muted_text`;
+    - the error line, a wrapped label in `error_text`, only when `error` is `Some`.
+    The scroll area's `max_height` is the room from the anchor to the bottom of the main window's
+    content rect, minus the height of the hint and error lines, so those always stay visible.
+  - Nothing outside the list's `Ui` gets `set_list_selection`, and nothing in the popup is a
+    `TextEdit`.
+  - A click on a row sets `bookmark_choice = Some(i)`. `clicked_elsewhere()` on the area's
+    response sets `bookmark_dismissed = true`, except on the frame the popup opened. A click on
+    the hint, the empty-list text or the error line does nothing. `ui/mod.rs` applies these with
+    `jump_to_bookmark(i)` and `close_bookmark_menu()`.
+- **Spacing invariant (F19.7).** F24 changes no `Style::spacing` field, margin, frame margin,
+  panel, column or row size, or window size. The popup is an overlay `Area`, so no rect in the
+  main window moves. Its own content uses the default spacing. `Frame::popup` gives it the
+  container radius, and its labels use the widget radius.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -5091,6 +5505,127 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - copy, move, delete, F3 and F4 in the share.
   - Deps: T72, T73.
 
+### Tasks for F24 (T76-T78)
+
+T75 is the highest existing task, and T52, T53 and T55-T59 stay reserved by `docs/UX_REVIEW.md`,
+so these tasks start at T76. Do them in the order listed, after T72. T73-T75 are the later pass
+(Q81) and do not block them.
+- T76 is the storage, T77 the egui-free model and the keys, and T78 the screen.
+- T77 (`ui/keys.rs` only) and T78 touch `src/ui/**`, so both also need the ux-reviewer's
+  approval.
+Each one goes ahead on the assumptions in section 16 (Q96-Q107). Every existing test must still
+pass.
+
+- [ ] T76 (F24): Bookmarks in the settings file.
+  - `settings.rs`: `BookmarkSettings` with `position`, `add`, `remove` and `move_entry`, and
+    `Settings::bookmarks` (5.10 schema and interfaces).
+  - `app.rs`: `confirm_settings` keeps the live list (5.10 "Settings OK").
+  - Tests:
+    - `tests/settings.rs`:
+      - the default is an empty list;
+      - a round trip with `D:\Projects`, `C:\` and `\\srv\share\docs` keeps every backslash and
+        the order;
+      - a file without `[bookmarks]` loads an empty list;
+      - `paths = "x"` and `paths = [1]` make the file invalid;
+      - the default settings write the `[bookmarks]` table;
+    - `settings.rs` unit tests for the list operations:
+      - `position` ignores case and one trailing `\` (`d:\x\` finds `D:\X`), and
+        `\\SRV\share\` finds `\\srv\share`;
+      - `add` appends and returns `(len - 1, true)`, and for an existing folder returns its index
+        and `false` with the list unchanged;
+      - `remove` in range and out of range;
+      - `move_entry` up and down, at both edges, and out of range;
+    - `tests/app.rs`, with `settings_location` in a tempdir:
+      - open Settings, push a bookmark into `state.settings.bookmarks` directly (as the popup
+        would), then `confirm_settings`: the bookmark is in `state.settings` and in the file;
+      - the same with a changed settings folder (F6.16 style): the moved file holds the bookmark;
+      - Cancel leaves the list unchanged.
+  - Deps: T62.
+- [ ] T77 (F24): Bookmark popup model, commands and keys (the egui-free part).
+  - `command.rs` gets the `Bookmark*` commands.
+  - `app.rs` gets `BookmarkMenu` and `bookmark_menu`, `jump_to_bookmark`, `close_bookmark_menu`,
+    the private `save_bookmarks`, the 5.10 "Dispatch" rules, the dispatch-order rule, and
+    `begin_path_edit` closing the popup.
+  - `ui/keys.rs`:
+    - `map_key` and `map_command_line_key` get Ctrl+D;
+    - new `map_bookmark_menu_key`.
+  - Tests:
+    - `keys.rs` unit tests:
+      - Ctrl+D gives `BookmarkMenu` in `map_key` and `map_command_line_key`, also with the
+        mirrored `CTRL | COMMAND`;
+      - plain D, Alt+D, Shift+Ctrl+D and Ctrl+Alt+D give `None` in `map_key`;
+      - the full `map_bookmark_menu_key` table, and `None` for Tab, Space, a letter, Shift+Up,
+        Alt+F1 and Alt+F2;
+      - `map_drive_menu_key(D, CTRL)` is `None`;
+      - every existing `keys.rs` test still passes.
+    - `tests/app.rs`, with `settings_location` in a tempdir (each case also checks the file):
+      - every F24.9 example that needs no UI;
+      - the `Bookmark*` commands are ignored while no popup is open;
+      - `BookmarkMenu` is ignored with `Dialog::MkDir` open;
+      - it closes a quick search and ends a Shift sweep;
+      - `CursorDown` while the popup is open closes it first;
+      - `DriveMenu(Left)` closes the popup, and `BookmarkMenu` closes the drive menu;
+      - `begin_path_edit` closes the popup;
+      - `jump_to_bookmark` while a dialog is open does nothing;
+      - jumping to the parent of the current folder lands on the folder just left;
+      - with `settings_location = None`, an add keeps the entry and sets the error line, and the
+        next successful save (after setting a location) clears it;
+      - with a fake network backend (F23.13): the UNC examples of F24.9, including the
+        credentials dialog and the reuse of session credentials.
+  - Deps: T76, T60, T68, T71.
+- [ ] T78 (F24): Bookmark popup and keyboard routing.
+  - `panel_view` draws the popup per 5.10 "Bookmark popup", with the `PanelChrome` and
+    `PanelOutput` additions.
+  - `ui/mod.rs`:
+    - the 5.10 "Keyboard (F24)" steps;
+    - applies `bookmark_choice` and `bookmark_dismissed`;
+    - clears the popup while a dialog is open;
+    - calls `Popup::close_all` on the frame the popup opens.
+  - Headless tests, with `settings_location` in a tempdir:
+    - Keys:
+      - a Ctrl+D key event (`Modifiers::CTRL`, no text event) opens the popup on the active panel,
+        and `state.search` stays `None`;
+      - with a search open, Ctrl+D closes the search and opens the popup;
+      - with the drive menu open, Ctrl+D changes nothing; with the popup open, Alt+F1 changes
+        nothing;
+      - with the path field focused, Ctrl+D does not open the popup.
+    - Command line:
+      - focused with `dir`, Ctrl+D opens the popup;
+      - ArrowDown moves the highlight and changes neither the field nor the panel cursor;
+      - Esc closes the popup, and the field still has focus and the text `dir`.
+    - While the popup is open:
+      - a `Text("x")` event does not reach the command line;
+      - Space does not mark, and F7 opens no dialog;
+      - Insert adds the current folder, and Ctrl+Up moves it;
+      - Down, Enter goes to the bookmark.
+    - Rendering, in combo mode and in buttons mode, for each panel:
+      - the popup's top-left corner is the table area's top-left corner, and its width is the
+        table area's width (±1 px);
+      - it lists the bookmarks in order;
+      - the highlighted entry is painted in `on_accent` on `accent`;
+      - the hint line is visible; with no bookmarks, `No bookmarks yet.` is visible;
+      - after a failed save, the error line is visible in `error_text`;
+      - a path longer than the popup starts with `…` and ends with its last folder name;
+      - with 40 bookmarks in a window about 300 px tall, after End the last entry and the hint
+        line both lie inside the window.
+    - Mouse:
+      - a click on a row goes to that bookmark;
+      - a click on a panel row outside the popup closes it and moves the cursor;
+      - a click on the hint line keeps the popup open.
+    - Closing: a close request in `RawInput` with the popup open opens the F17.3 dialog and leaves
+      `bookmark_menu` as `None`.
+    - F19.7: with the popup open and with it closed, these rects are identical (the T51 layout
+      helper): both table areas, both path headers, the combo or the buttons, and the
+      command-line field.
+  - Manual checks, recorded in the task report:
+    - Ctrl+D in both drive-selector modes, with either panel active, in all three built-in
+      themes;
+    - add, remove and reorder, then restart the app: the list is the same;
+    - a Slovak or Czech layout: AltGr+D does not open the popup;
+    - Alt+F4 with the popup open;
+    - a bookmark on a real share (needs T72): it connects, and asks for credentials when needed.
+  - Deps: T77, T61, T70, T71.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -5109,7 +5644,8 @@ source material, not a decision.
   mark+down, Space mark, Enter open dir, Backspace parent, PgUp/PgDn/Home/End. Not included:
   Shift+F6 rename in place, Ctrl+A/Num+/Num- mark groups, Alt+F1/F2 drive menu, Shift+F5 copy in
   the same panel.
-  *(Changed by F20: Alt+F1/Alt+F2 now open a drive menu, Q70. F22 adds F3 view and F4 edit.)*
+  *(Changed by F20: Alt+F1/Alt+F2 now open a drive menu, Q70. F22 adds F3 view and F4 edit.
+  F24 adds Ctrl+D, the bookmark popup, Q96.)*
 - **Q3 - Mouse behavior not documented.** *Assumption:* click = cursor + activate panel,
   double-click = Enter, Ctrl+click = toggle mark. No drag-and-drop and no right-click context menu.
 - **Q4 - Sort order.** The reference shows per-panel, user-selectable sorting (left by Ext
@@ -6032,3 +6568,112 @@ that later pass.
   - the fake's local folders are not UNC paths, so the mapping code is tested on Windows too;
   - every parser and classifier is a pure function tested on every OS;
   - the process and FFI parts are checked by hand on each OS (T72, T74, T75).
+
+## 16. Open questions - F24 (bookmarks)
+
+These came up while turning SPEC item 24 into F24. The user settled three things: Ctrl+D opens a
+popup (it does not add silently), the popup itself adds, removes and reorders with no Settings
+tab, and bookmarks are saved and persist across restarts. Nothing below has been raised with the
+user yet. T76-T78 go ahead on these assumptions. Q96 is a fact found while analysing `reference/`
+and the code, not a choice (like Q69 and Q80).
+
+- **Q96 - No artifacts for F24, and Ctrl+D today.**
+  - `reference/` has nothing new and still no `notes.md`. Nothing shows the reference's Ctrl+D
+    list.
+  - At commit 646e43d, Ctrl+D has no meaning anywhere: not in `map_key`, `map_command_line_key`
+    or `map_drive_menu_key`, and no test mentions it. There is no conflict to resolve.
+  - Alt+D (quick search, F8.1) and a plain `d` (command line, F12.2) keep their meaning.
+    Ctrl+Alt+D (AltGr) stays unmapped.
+  - Nothing of F24 is implemented.
+- **Q97 - Where the popup appears.** There is no bookmarks button to anchor it to.
+  *Assumption:* over the active panel's file table. Its top-left corner is the table area's
+  top-left corner (directly below the path header, in both drive-selector modes), and it is as
+  wide as the table area. This keeps it "for the active panel", near the path it is about, and
+  off the other panel, and long paths get the most room.
+  *Alternatives:*
+  - centred in the main window;
+  - below the drive selector, exactly like the drive menu (narrow, so most paths would be
+    elided);
+  - just above the command line.
+- **Q98 - The keys inside the popup.** *Assumption:*
+  - Up/Down/Home/End move the highlight with no wrap-around, as in the drive menu;
+  - Enter goes to the highlighted bookmark;
+  - Insert adds the current folder, and Delete removes the highlighted bookmark. Both keys
+    already mean "add/mark" and "remove" in the panels;
+  - Ctrl+Up/Ctrl+Down move the highlighted bookmark;
+  - Esc or Ctrl+D close it;
+  - no letter, digit or type-to-filter keys.
+  *Alternatives:* `+`/`-` for add and remove; Shift+Up/Down or Alt+Up/Down to move; digits 1-9 to
+  go to the N-th bookmark; typing to filter the list.
+- **Q99 - The mouse.** SPEC asks for "Enter or a click" to go to a bookmark. A click therefore
+  cannot also mean "select this row", so the mouse has no way to pick a row for Delete or a move.
+  *Assumption:* a click on a row goes to it, and a click outside closes the popup. Adding,
+  removing and reordering are keyboard-only, and the hint line lists the keys.
+  *Alternatives:*
+  - an `Add current folder` button, which needs no row selection;
+  - small remove and up/down buttons on every row;
+  - a right-click menu on a row;
+  - drag-and-drop reordering.
+  These are non-goals unless the user asks for them.
+- **Q100 - What going to a bookmark means.** *Assumption:* exactly `cd <bookmark>` in the popup's
+  panel, through `open_typed_path` (T68, done):
+  - F12.7's landing for local folders, and F12.8's errors;
+  - for UNC paths, all of F23: the background connect with its status, the credentials dialog,
+    session credentials reused without asking, and F23.8's errors;
+  - already in that folder: only the popup closes (the F20.4 pattern);
+  - a bookmark whose folder is gone gives the error and stays in the list.
+  *Alternatives:* remove dead bookmarks automatically, or offer to remove them in the error;
+  Shift+Enter to open the bookmark in the other panel.
+- **Q101 - Duplicates and comparing paths.** *Assumption:*
+  - Insert never adds a second bookmark for a folder that is already in the list. It highlights
+    the existing one instead;
+  - two paths are the same folder when `same_folder` (F6.14) says so: trimmed, one trailing `\`
+    dropped, and compared case-insensitively. So `\\srv\share\` and `\\SRV\share` are the same,
+    and so are `d:\x\` and `D:\X`;
+  - duplicates written into the file by hand are kept;
+  - `same_folder` is Windows-style. The later macOS and Linux pass (Q81, T73) has to decide
+    whether bookmarks compare case-sensitively there.
+  *Alternatives:* allow duplicates; compare case-sensitively; normalise the list on load.
+- **Q102 - Display text and labels.** SPEC does not mention labels. *Assumption:* the path only.
+  A long path is elided at the front, with the full path as a tooltip. A label is not cheap: it
+  needs a text field inside the popup (with its own focus and key routing, which the popup's
+  "take every key" rule excludes today) or a separate dialog, plus a schema with two fields per
+  entry.
+  *Alternative:* an optional label per bookmark, renamed with F2 in the popup, shown instead of the
+  path (the reference's hotlist shows names).
+- **Q103 - Storage.** *Assumption:*
+  - a `[bookmarks]` table with one `paths` array of strings in `settings.toml`, the same
+    section-struct pattern as `[programs]` and `[panels]`. It moves with the settings folder
+    (F6.15) and is loaded with the rest (F6.6);
+  - the strings are stored exactly as shown in the panel (the UNC text for shares, F23.6), not as
+    `PathBuf`, so the file stays readable and portable;
+  - every change is saved at once, not when the popup closes. A crash or a close straight after an
+    edit loses nothing;
+  - Settings OK keeps the live list, so the Settings draft cannot undo popup changes.
+  *Alternatives:*
+  - `[[bookmarks]]` with one `path = "..."` per entry, an array of tables, which makes a later
+    `label` key easy to add;
+  - a separate `bookmarks.toml` next to `settings.toml`, which would need its own F6.15 move rule;
+  - save only when the popup closes.
+- **Q104 - How a failed save is shown.** *Assumption:* the change applies for this session, and
+  an error line in `error_text` appears inside the popup, until the next successful save or until
+  the popup closes. No Error dialog, because a dialog closes the popup (F24.8) in the middle of
+  editing. This also covers F6.9 (no settings location).
+  *Alternatives:* the F6.7 Error dialog; F17.7's silent ignore.
+- **Q105 - Maximum number of bookmarks.** *Assumption:* no limit. The list scrolls (F24.2).
+  *Alternative:* a cap such as 50 or 100, with a message when it is reached.
+- **Q106 - The other popups and the focused fields.** *Assumption:* the F20 conventions, stated
+  explicitly:
+  - opening ends a Shift sweep and closes a quick search, and the popup never starts one;
+  - it works while the command line has focus, which keeps its text and focus;
+  - it is ignored while a modal dialog is open, and while the path field (F23.2) has focus;
+  - any other command, a click outside, a dialog or the path field opening closes it;
+  - at most one of the drive menu and the bookmark popup is open. Inside either one, the other
+    one's key does nothing, and its own key closes it.
+  *Alternatives:* Alt+F1/Alt+F2 inside the bookmark popup switch to that drive menu (the way the
+  drive menu moves between panels), and Ctrl+D inside the drive menu switches to the bookmarks;
+  Ctrl+D also opens the popup while the path field has focus.
+- **Q107 - Removing without confirmation.** *Assumption:* Delete removes at once. A bookmark is
+  easy to add again (go to the folder, Ctrl+D, Insert), and a confirmation dialog would close the
+  popup (F24.8).
+  *Alternatives:* a Yes/No confirmation; an undo key inside the popup.
