@@ -628,7 +628,9 @@ fn cleanup_and_wrap_error(dst: &Path, source: io::Error) -> CopyError {
 /// be obtained for either side (`dst` doesn't exist, or the API call fails
 /// for some other reason) - this is only a backstop on top of `validate`'s
 /// own checks, not the only line of defense, so a failure here must not
-/// block an otherwise-legitimate copy.
+/// block an otherwise-legitimate copy. The actual comparison is
+/// [`same_identity`], a pure helper kept separate so it can be unit-tested
+/// without opening any real file (Q94, 5.9 "Copy engine").
 #[cfg(windows)]
 fn same_file(src_file: &File, dst: &Path) -> bool {
     let Ok(dst_file) = File::open(dst) else {
@@ -640,14 +642,32 @@ fn same_file(src_file: &File, dst: &Path) -> bool {
     ) else {
         return false;
     };
-    src_info.dwVolumeSerialNumber == dst_info.dwVolumeSerialNumber
-        && src_info.nFileIndexHigh == dst_info.nFileIndexHigh
-        && src_info.nFileIndexLow == dst_info.nFileIndexLow
+    same_identity(&src_info, &dst_info)
 }
 
 #[cfg(not(windows))]
 fn same_file(_src_file: &File, _dst: &Path) -> bool {
     false
+}
+
+/// The pure comparison behind [`same_file`] (Q94, 5.9 "Copy engine"): two
+/// `BY_HANDLE_FILE_INFORMATION` records are the same file when they share a
+/// volume serial number and a file index - except that a file index of
+/// `0`/`0` (`nFileIndexHigh`/`nFileIndexLow` both zero) on *either* side is
+/// treated as unknown, never as a match. Some SMB servers report file index
+/// 0 for every file; without this, two different files on one such share
+/// would look like the same file, and a copy between them would be wrongly
+/// refused.
+#[cfg(windows)]
+fn same_identity(a: &win::ByHandleFileInformation, b: &win::ByHandleFileInformation) -> bool {
+    let index_unknown =
+        |info: &win::ByHandleFileInformation| info.nFileIndexHigh == 0 && info.nFileIndexLow == 0;
+    if index_unknown(a) || index_unknown(b) {
+        return false;
+    }
+    a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+        && a.nFileIndexHigh == b.nFileIndexHigh
+        && a.nFileIndexLow == b.nFileIndexLow
 }
 
 /// Minimal raw bindings for `GetFileInformationByHandle`, just enough to
@@ -665,7 +685,7 @@ mod win {
 
     #[repr(C)]
     #[derive(Default)]
-    struct Filetime {
+    pub(super) struct Filetime {
         dw_low_date_time: u32,
         dw_high_date_time: u32,
     }
@@ -674,14 +694,20 @@ mod win {
     #[derive(Default)]
     #[allow(non_snake_case)] // mirrors the Win32 BY_HANDLE_FILE_INFORMATION field names.
     pub struct ByHandleFileInformation {
-        dwFileAttributes: u32,
-        ftCreationTime: Filetime,
-        ftLastAccessTime: Filetime,
-        ftLastWriteTime: Filetime,
+        // Every field is `pub` (not just the three `same_identity` reads)
+        // so the outer module's tests can build one with struct-update
+        // syntax (`..Default::default()`) - functional record update does
+        // not bypass a field's privacy just because the rest come from
+        // `Default::default()`, even for a type this module already
+        // exposes as `pub`.
+        pub dwFileAttributes: u32,
+        pub ftCreationTime: Filetime,
+        pub ftLastAccessTime: Filetime,
+        pub ftLastWriteTime: Filetime,
         pub dwVolumeSerialNumber: u32,
-        nFileSizeHigh: u32,
-        nFileSizeLow: u32,
-        nNumberOfLinks: u32,
+        pub nFileSizeHigh: u32,
+        pub nFileSizeLow: u32,
+        pub nNumberOfLinks: u32,
         pub nFileIndexHigh: u32,
         pub nFileIndexLow: u32,
     }
@@ -718,6 +744,37 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    // ---- Q94/5.9 "Copy engine": `same_identity`'s zero-file-index rule ----
+
+    #[cfg(windows)]
+    fn file_info(volume: u32, index_high: u32, index_low: u32) -> win::ByHandleFileInformation {
+        win::ByHandleFileInformation {
+            dwVolumeSerialNumber: volume,
+            nFileIndexHigh: index_high,
+            nFileIndexLow: index_low,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_identity_treats_a_zero_file_index_as_unknown_even_on_the_same_volume() {
+        let a = file_info(1, 0, 0);
+        let b = file_info(1, 0, 0);
+        assert!(
+            !same_identity(&a, &b),
+            "a zero file index on either side must never count as a match"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_identity_is_true_for_two_equal_nonzero_indexes_on_the_same_volume() {
+        let a = file_info(1, 5, 9);
+        let b = file_info(1, 5, 9);
+        assert!(same_identity(&a, &b));
+    }
 
     /// A `JobContext` can only be constructed by `jobs::run_job` (its fields
     /// are private to that module), so these unit tests - which want to call

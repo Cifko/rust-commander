@@ -64,11 +64,73 @@ pub fn move_job_with_fallback_forced(sources: Vec<PathBuf>, dest: Destination) -
 /// "Move" rule ("a cross-device error (Windows `ERROR_NOT_SAME_DEVICE`, raw
 /// OS error 17)"). [`win::move_file`] deliberately never passes
 /// `MOVEFILE_COPY_ALLOWED`, so a cross-device rename attempt still fails
-/// with this exact code, same as `std::fs::rename` did.
+/// with this exact code, same as `std::fs::rename` did. Gated behind
+/// `cfg(windows)` because `17` is a different, unrelated error on other
+/// platforms (e.g. `EEXIST` on Unix) and must not be mistaken for a
+/// cross-device failure there.
+#[cfg(windows)]
 const ERROR_NOT_SAME_DEVICE: i32 = 17;
 
+/// The Unix raw OS error for `EXDEV` (Q94, 5.9 "Copy engine"): a rename
+/// across a mount boundary - a local folder and a mounted share, or two
+/// different mounted shares - fails with this code on macOS and Linux
+/// (`std::fs::rename`'s own Unix `EXDEV` for a cross-device rename), the
+/// same role `ERROR_NOT_SAME_DEVICE` plays on Windows above. This check is
+/// compiled only under `cfg(unix)`: on Windows, raw error 18 is
+/// `ERROR_NO_MORE_FILES`, a real possible value unrelated to a cross-device
+/// move, so it must not be checked there.
+#[cfg(unix)]
+const EXDEV: i32 = 18;
+
 fn is_cross_device_error(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(EXDEV) {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod cross_device_tests {
+    // Q94/5.9 "Copy engine": `is_cross_device_error` must recognize both
+    // Windows' `ERROR_NOT_SAME_DEVICE` (17) and, on Unix, `EXDEV` (18) - the
+    // raw OS error a rename across a mount boundary fails with on each
+    // platform.
+    use super::*;
+
+    fn with_raw_os_error(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_error_17_is_cross_device_on_windows() {
+        assert!(is_cross_device_error(&with_raw_os_error(17)));
+    }
+
+    #[test]
+    fn an_unrelated_raw_error_is_not_cross_device() {
+        assert!(!is_cross_device_error(&with_raw_os_error(3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_error_18_is_cross_device_under_cfg_unix() {
+        assert!(is_cross_device_error(&with_raw_os_error(18)));
+    }
+
+    /// On Windows, raw error 18 is `ERROR_NO_MORE_FILES`, unrelated to a
+    /// cross-device move - the `EXDEV` check above is compiled only under
+    /// `cfg(unix)`, so it must never fire here.
+    #[cfg(windows)]
+    #[test]
+    fn raw_error_18_is_not_cross_device_on_windows() {
+        assert!(!is_cross_device_error(&with_raw_os_error(18)));
+    }
 }
 
 /// Runs the whole move job: one [`move_one_item`] call per top-level source,

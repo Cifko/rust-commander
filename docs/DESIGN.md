@@ -5341,7 +5341,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
       - `AccessDenied` from a `List` inside an open share gives the `Cannot open` error and no
         dialog.
   - Deps: T67.
-- [ ] T69 (F23): Copy, move, delete and view in shares.
+- [x] T69 (F23): Copy, move, delete and view in shares.
   - `transfer_prefill` uses the display path and the entry kind, and the separator rule in 5.9
     "Display".
   - `Transfer` targets with UNC text are mapped with `to_local`, or give the not-open error.

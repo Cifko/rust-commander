@@ -52,8 +52,11 @@ impl ShareName {
         format!(r"\\{}\{}\", self.server, self.share)
     }
 
-    /// The share without the trailing separator: `\\server\share`.
-    fn base_text(&self) -> String {
+    /// The share without the trailing separator: `\\server\share`. `pub(crate)`
+    /// (not just module-private) so `app.rs` can build F23.6's "share is not
+    /// open" message (`map_transfer_target`), which needs this exact,
+    /// no-trailing-separator form.
+    pub(crate) fn base_text(&self) -> String {
         format!(r"\\{}\{}", self.server, self.share)
     }
 }
@@ -109,6 +112,18 @@ fn strip_unc_prefix(body: &str) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// True when the text, after trimming and removing one pair of quotes, ends
+/// with a path separator (`\` or `/` - both fold a trailing folder
+/// separator everywhere once past the UNC prefix, F23.1's "`\\srv\share/docs`
+/// gives `[docs]` on every OS"). `pub(crate)` so `app.rs`'s
+/// `map_transfer_target` (5.9 "Display") can tell whether a trailing
+/// separator must be re-appended after mapping UNC text to a share's local
+/// path - `UncPath::rest` itself drops any trailing empty piece, so that
+/// information doesn't survive `parse_unc`.
+pub(crate) fn ends_with_separator(text: &str) -> bool {
+    unquoted(text).chars().next_back().is_some_and(is_sep)
 }
 
 /// True when the text is a UNC path (F23.1): after trimming and removing one

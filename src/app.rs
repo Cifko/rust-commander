@@ -26,7 +26,7 @@ use crate::net::{
     NetError, NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
 };
 use crate::ops::copy::copy_job;
-use crate::ops::delete::{delete_job, Trasher};
+use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, Destination, OpKind};
@@ -93,10 +93,18 @@ pub enum Dialog {
     /// no error state - a delete's only failure mode (a per-item Recycle Bin
     /// error, F5.4) happens after the dialog has already closed, inside the
     /// job itself, and is reported through the operations strip like any
-    /// other job error, not by keeping this dialog open.
+    /// other job error, not by keeping this dialog open. `permanent` (F23.7,
+    /// Q89) is also decided once, by the same `Command::Delete` arm, from
+    /// `mounts.is_network(&panel.path)`: `true` for a network folder (no
+    /// Recycle Bin there), picking [`confirm_permanent_delete_message`] for
+    /// `message` and `ops::delete::PermanentDelete` as `confirm_dialog`'s
+    /// trasher instead of `trasher_factory()`'s. Local folders keep F5
+    /// unchanged (`permanent: false`, [`confirm_delete_message`],
+    /// `trasher_factory()`).
     ConfirmDelete {
         sources: Vec<PathBuf>,
         message: String,
+        permanent: bool,
     },
     Error {
         message: String,
@@ -156,10 +164,15 @@ impl std::fmt::Debug for Dialog {
                 .field("text", text)
                 .field("error", error)
                 .finish(),
-            Dialog::ConfirmDelete { sources, message } => f
+            Dialog::ConfirmDelete {
+                sources,
+                message,
+                permanent,
+            } => f
                 .debug_struct("ConfirmDelete")
                 .field("sources", sources)
                 .field("message", message)
+                .field("permanent", permanent)
                 .finish(),
             Dialog::Error { message } => f.debug_struct("Error").field("message", message).finish(),
             Dialog::ConfirmExit {
@@ -933,16 +946,18 @@ impl AppState {
             // F3.1: opens the Copy confirm dialog for the active panel's
             // targets (F1.13 - "F5 with no target does nothing" is exactly
             // `targets()` returning empty here). The prefill rule
-            // (`transfer_prefill`) uses the *other* (inactive) panel's path,
+            // (`transfer_prefill`) uses the *other* (inactive) panel's shown
+            // path (F23.6's `display_path`, not the raw local/mount path),
             // per F3.1/F4.1: "otherwise: `<other panel path>` followed by a
-            // trailing `\`". `sources`/`text` are fixed at dialog-open time;
-            // `confirm_dialog`'s `Dialog::Transfer` arm re-resolves `text`
-            // against them once the user confirms.
+            // trailing separator". `sources`/`text` are fixed at dialog-open
+            // time; `confirm_dialog`'s `Dialog::Transfer` arm re-resolves
+            // `text` against them once the user confirms.
             Command::Copy => {
                 let sources = self.active_panel().targets();
                 if !sources.is_empty() {
-                    let other_path = self.inactive_panel().path.clone();
-                    let text = transfer_prefill(&other_path, &sources);
+                    let single_kind = single_source_kind(self.active_panel(), &sources);
+                    let other_display = self.display_path(&self.inactive_panel().path);
+                    let text = transfer_prefill(&other_display, &sources, single_kind);
                     self.dialog = Some(Dialog::Transfer {
                         kind: OpKind::Copy,
                         sources,
@@ -960,8 +975,9 @@ impl AppState {
             Command::Move => {
                 let sources = self.active_panel().targets();
                 if !sources.is_empty() {
-                    let other_path = self.inactive_panel().path.clone();
-                    let text = transfer_prefill(&other_path, &sources);
+                    let single_kind = single_source_kind(self.active_panel(), &sources);
+                    let other_display = self.display_path(&self.inactive_panel().path);
+                    let text = transfer_prefill(&other_display, &sources, single_kind);
                     self.dialog = Some(Dialog::Transfer {
                         kind: OpKind::Move,
                         sources,
@@ -979,19 +995,26 @@ impl AppState {
             // computed once, here, from the panel's already-known `EntryKind`
             // for a single target (never by asking the filesystem, and never
             // recomputed later by `ui/dialogs.rs`) - see
-            // [`confirm_delete_message`]'s doc comment.
+            // [`confirm_delete_message`]'s doc comment. `permanent` (F23.7,
+            // Q89) is `true` whenever the active panel is in a network
+            // folder, which also picks [`confirm_permanent_delete_message`]'s
+            // wording instead.
             Command::Delete => {
                 let panel = self.active_panel();
                 let sources = panel.targets();
                 if !sources.is_empty() {
-                    let is_directory = sources.len() == 1
-                        && panel
-                            .entries
-                            .iter()
-                            .find(|entry| panel.path.join(&entry.name) == sources[0])
-                            .is_some_and(|entry| entry.kind == EntryKind::Dir);
-                    let message = confirm_delete_message(&sources, is_directory);
-                    self.dialog = Some(Dialog::ConfirmDelete { sources, message });
+                    let is_directory = single_source_kind(panel, &sources) == Some(EntryKind::Dir);
+                    let permanent = self.mounts.is_network(&panel.path);
+                    let message = if permanent {
+                        confirm_permanent_delete_message(&sources, is_directory)
+                    } else {
+                        confirm_delete_message(&sources, is_directory)
+                    };
+                    self.dialog = Some(Dialog::ConfirmDelete {
+                        sources,
+                        message,
+                        permanent,
+                    });
                 }
             }
             // F10.1/F10.3: opens the (non-modal) Settings window with a
@@ -2030,8 +2053,24 @@ impl AppState {
                 let kind = *kind;
                 let sources = sources.clone();
                 let base = self.active_panel().path.clone();
-                let outcome = resolve_destination(&base, text, &sources)
-                    .and_then(|dest| validate(kind, &sources, &dest).map(|()| dest));
+                // 5.9 "Display": UNC text in the target field is mapped to
+                // its share's local path (keeping one trailing separator,
+                // so `resolve_destination`'s "must already exist" rule for
+                // a target ending in a separator still applies) before
+                // `resolve_destination` ever sees it - a share that is not
+                // open gives the F23.6 "is not open" message instead, and
+                // malformed UNC text gives its own F23.1 message, both
+                // leaving the dialog open the same way a `resolve_destination`
+                // failure does below.
+                let outcome = map_transfer_target(&self.mounts, text).and_then(|mapped| {
+                    resolve_destination(&base, &mapped, &sources)
+                        .map_err(|e| e.to_string())
+                        .and_then(|dest| {
+                            validate(kind, &sources, &dest)
+                                .map(|()| dest)
+                                .map_err(|e| e.to_string())
+                        })
+                });
                 match outcome {
                     Ok(dest) => {
                         self.dialog = None;
@@ -2058,9 +2097,9 @@ impl AppState {
                         };
                         self.submit_job(meta, run);
                     }
-                    Err(e) => {
+                    Err(message) => {
                         if let Some(Dialog::Transfer { error, .. }) = &mut self.dialog {
-                            *error = Some(e.to_string());
+                            *error = Some(message);
                         }
                     }
                 }
@@ -2069,14 +2108,20 @@ impl AppState {
             // once, the same "close + submit synchronously" pattern as
             // `Dialog::Transfer` above - there is nothing to resolve/validate
             // first (unlike copy/move, a delete's destination is always the
-            // Recycle Bin), so this always succeeds; a `trash()` failure for
+            // Recycle Bin, or F23.7's permanent delete for a network
+            // folder), so this always succeeds; a `trash()` failure for
             // one item is a per-item job error (F5.4), reported through the
-            // operations strip once the job runs, not here. A fresh
-            // `Box<dyn Trasher>` is built via `self.trasher_factory` for this
-            // one job, per `delete_job`'s own signature (it takes ownership
-            // of one).
-            Some(Dialog::ConfirmDelete { sources, .. }) => {
+            // operations strip once the job runs, not here. `permanent`
+            // (set once, at dialog-open time, by `Command::Delete`) picks
+            // the `Box<dyn Trasher>` for this one job: a fresh
+            // `ops::delete::PermanentDelete` for a network folder, or
+            // `self.trasher_factory()`'s otherwise (F5, unchanged for local
+            // folders, Q89).
+            Some(Dialog::ConfirmDelete {
+                sources, permanent, ..
+            }) => {
                 let sources = sources.clone();
+                let permanent = *permanent;
                 self.dialog = None;
                 // F16.2/5.4 "Job metadata": a delete has no destination (its
                 // target is always the Recycle Bin).
@@ -2085,7 +2130,11 @@ impl AppState {
                     sources: sources.clone(),
                     destination: None,
                 };
-                let trasher = (self.trasher_factory)();
+                let trasher: Box<dyn Trasher> = if permanent {
+                    Box::new(PermanentDelete)
+                } else {
+                    (self.trasher_factory)()
+                };
                 let run = delete_job(sources, trasher);
                 self.submit_job(meta, run);
             }
@@ -2665,25 +2714,104 @@ pub fn credentials_message(unc: &UncPath) -> String {
     )
 }
 
+/// The `EntryKind` of `sources`' one item, read from `panel`'s already-known
+/// listing - never by asking the filesystem (5.9 "Display": `transfer_prefill`
+/// "uses the cursor entry's `EntryKind` instead of `is_file()`, so it
+/// touches no disk"). `None` whenever `sources` has more than one item, or
+/// the single one can no longer be found in the listing (a stale cursor).
+/// Shared by `Command::Copy`/`Command::Move` (for [`transfer_prefill`]) and
+/// `Command::Delete` (for [`confirm_delete_message`]/
+/// [`confirm_permanent_delete_message`]'s `is_directory`).
+fn single_source_kind(panel: &PanelState, sources: &[PathBuf]) -> Option<EntryKind> {
+    let [only] = sources else { return None };
+    panel
+        .entries
+        .iter()
+        .find(|entry| panel.path.join(&entry.name) == *only)
+        .map(|entry| entry.kind)
+}
+
 /// F3.1's prefill rule for `Dialog::Transfer`'s editable target field
-/// (shared with F4.1): one **file** as the (only) source -> `<other panel
-/// path>\<file name>`; otherwise (several sources, or a single directory) ->
-/// `<other panel path>` with exactly one trailing `\` (not appended a second
-/// time if `other_path` is already a drive root such as `C:\`, which already
-/// ends in one).
-fn transfer_prefill(other_path: &Path, sources: &[PathBuf]) -> String {
+/// (shared with F4.1): one **file** as the (only) source -> `<other panel's
+/// shown path><sep><file name>`; otherwise (several sources, or a single
+/// directory) -> `<other panel's shown path>` with exactly one trailing
+/// separator (not appended a second time if `other_display` already ends in
+/// one, such as a drive root `C:\` or a share root `\\srv\share\`).
+/// `other_display` is the other panel's *shown* path (F23.6's
+/// `AppState::display_path`, a UNC path for a share), not its raw local/
+/// mount path. `single_kind` is the single source's `EntryKind`
+/// ([`single_source_kind`]), or `None` for several sources.
+///
+/// The separator appended is `\` when `other_display` is itself a UNC
+/// display path, and `std::path::MAIN_SEPARATOR` otherwise (F23.12: on this
+/// Windows-only pass the two are the same character, but the later macOS/
+/// Linux pass's local separator is `/` while a share still displays with
+/// `\`).
+fn transfer_prefill(
+    other_display: &str,
+    sources: &[PathBuf],
+    single_kind: Option<EntryKind>,
+) -> String {
+    let sep = if looks_like_unc(other_display) {
+        '\\'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
     if let [only] = sources {
-        if only.is_file() {
+        if single_kind == Some(EntryKind::File) {
             if let Some(name) = only.file_name() {
-                return other_path.join(name).to_string_lossy().into_owned();
+                let mut text = other_display.to_string();
+                if !text.ends_with(sep) {
+                    text.push(sep);
+                }
+                text.push_str(&name.to_string_lossy());
+                return text;
             }
         }
     }
-    let mut text = other_path.to_string_lossy().into_owned();
-    if !text.ends_with('\\') {
-        text.push('\\');
+    let mut text = other_display.to_string();
+    if !text.ends_with(sep) {
+        text.push(sep);
     }
     text
+}
+
+/// `AppState::confirm_dialog`'s `Dialog::Transfer` step (5.9 "Display"):
+/// maps the target field's text before it ever reaches
+/// `ops::resolve_destination`.
+///
+/// - Text that is not UNC (the common case, a local path) is returned
+///   unchanged.
+/// - UNC text for a share that `mounts` has open is mapped to that share's
+///   local path with [`Mounts::to_local`], keeping one trailing separator
+///   when the typed text had one - `resolve_destination`'s own "a target
+///   ending in a separator must already exist as a directory" rule depends
+///   on that separator still being there after the mapping, since
+///   `UncPath::rest` itself drops any trailing empty piece.
+/// - UNC text for a share that is not open gives the F23.6 message
+///   (`The share "\\srv\share" is not open. Open it in a panel first.`).
+/// - Malformed UNC text gives [`parse_unc`]'s own F23.1 message.
+///
+/// Either error is meant to be shown exactly like a `resolve_destination`
+/// failure (`Dialog::Transfer`'s `error` field, dialog stays open).
+fn map_transfer_target(mounts: &Mounts, text: &str) -> Result<String, String> {
+    if !looks_like_unc(text) {
+        return Ok(text.to_string());
+    }
+    let unc = parse_unc(text)?;
+    match mounts.to_local(&unc) {
+        Some(local) => {
+            let mut mapped = local.to_string_lossy().into_owned();
+            if crate::net::ends_with_separator(text) && !mapped.ends_with(['\\', '/']) {
+                mapped.push(std::path::MAIN_SEPARATOR);
+            }
+            Ok(mapped)
+        }
+        None => Err(format!(
+            "The share \"{}\" is not open. Open it in a panel first.",
+            unc.share.base_text()
+        )),
+    }
 }
 
 /// Whether `Dialog::Transfer`'s OK button/Enter should be active for the
@@ -2766,6 +2894,40 @@ pub fn confirm_delete_message(sources: &[PathBuf], is_directory: bool) -> String
         }
         many => format!(
             "Do you really want to move the {} selected items to the recycle bin?",
+            many.len()
+        ),
+    }
+}
+
+/// `Dialog::ConfirmDelete`'s message text for a network folder (F23.7,
+/// Q89): the same file/directory/several shape as [`confirm_delete_message`],
+/// but worded as a permanent delete (no Recycle Bin on a network folder):
+/// one **file** -> `Do you really want to permanently delete the selected
+/// file <name>? Files in a network folder cannot be moved to the recycle
+/// bin.`; one **directory** -> the same wording with "directory"; several
+/// sources -> `Do you really want to permanently delete the <N> selected
+/// items? ...`. `is_directory` is decided the same way
+/// [`confirm_delete_message`]'s is (never by asking the filesystem).
+pub fn confirm_permanent_delete_message(sources: &[PathBuf], is_directory: bool) -> String {
+    const SUFFIX: &str = "Files in a network folder cannot be moved to the recycle bin.";
+    match sources {
+        [only] => {
+            let name = only
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_directory {
+                format!(
+                    "Do you really want to permanently delete the selected directory {name}? {SUFFIX}"
+                )
+            } else {
+                format!(
+                    "Do you really want to permanently delete the selected file {name}? {SUFFIX}"
+                )
+            }
+        }
+        many => format!(
+            "Do you really want to permanently delete the {} selected items? {SUFFIX}",
             many.len()
         ),
     }
@@ -3894,6 +4056,72 @@ mod tests {
             Some(Dialog::Error { message: expected }),
             "a `List`'s AccessDenied (pending.unc is None) must never open \
              Dialog::Credentials"
+        );
+    }
+
+    /// A `Mounts` with one fake, already-open mount for `\\srv\share`,
+    /// reached through `root` (a local folder standing in for the share -
+    /// `Mount::local_path`'s non-UNC branch, the same shape `tests/net.rs`'s
+    /// fake backend produces). Shared by `map_transfer_target`'s tests
+    /// below.
+    fn mounts_with_fake_share(root: &Path) -> Mounts {
+        let mut mounts = Mounts::default();
+        mounts.add(Mount {
+            share: ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            local_root: root.to_path_buf(),
+            owned: false,
+        });
+        mounts
+    }
+
+    /// `map_transfer_target`: UNC text with a trailing separator, for an
+    /// open share, maps to the mount's local root with the trailing
+    /// separator kept - `resolve_destination`'s "ends in a separator ->
+    /// must already exist as a directory" rule depends on it still being
+    /// there.
+    #[test]
+    fn map_transfer_target_keeps_trailing_separator_for_an_open_share() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mounts = mounts_with_fake_share(dir.path());
+
+        let mapped = map_transfer_target(&mounts, r"\\srv\share\docs\").expect("should map");
+
+        let mut expected = dir.path().join("docs").to_string_lossy().into_owned();
+        expected.push(std::path::MAIN_SEPARATOR);
+        assert_eq!(mapped, expected);
+    }
+
+    /// Same as above, but the typed UNC text has no trailing separator: the
+    /// mapped local path gets none added either.
+    #[test]
+    fn map_transfer_target_adds_no_trailing_separator_when_the_input_has_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mounts = mounts_with_fake_share(dir.path());
+
+        let mapped = map_transfer_target(&mounts, r"\\srv\share").expect("should map");
+
+        assert_eq!(mapped, dir.path().to_string_lossy().into_owned());
+        assert!(!mapped.ends_with(['\\', '/']));
+    }
+
+    /// Malformed UNC text (no share name after the server) gives
+    /// `parse_unc`'s own F23.1 "share name is missing" message, not
+    /// `map_transfer_target`'s own "is not open" text - the parse failure
+    /// happens before any mount lookup.
+    #[test]
+    fn map_transfer_target_malformed_unc_gives_parse_unc_error_not_not_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mounts = mounts_with_fake_share(dir.path());
+
+        let err = map_transfer_target(&mounts, r"\\srv").expect_err("should fail to parse");
+
+        assert_eq!(err, parse_unc(r"\\srv").unwrap_err());
+        assert!(
+            !err.contains("is not open"),
+            "a parse failure must not be reported as the \"is not open\" error: {err}"
         );
     }
 }

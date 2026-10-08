@@ -51,6 +51,8 @@
 //! extends this" follow-up that doc predicted, explaining why it turned out
 //! not to be necessary.
 
+use std::fs;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
@@ -112,6 +114,76 @@ impl Trasher for SystemTrash {
             )),
         }
     }
+}
+
+/// F23.7's permanent delete for a network folder (Q89): a [`Trasher`] that
+/// removes each top-level source for good instead of moving it to the
+/// Recycle Bin - a network folder has no Recycle Bin on Windows (5.9
+/// "Delete"). By `symlink_metadata` (so the check is about the path itself,
+/// never a symlink's target): a real directory is removed with
+/// `fs::remove_dir_all`; a directory symlink/junction is removed as the link
+/// itself, never followed, via `fs::remove_dir` (5.9 "Delete": "A directory
+/// symlink is removed as a link, never followed.") - `is_dir()` on
+/// `symlink_metadata`'s result is `false` for a directory symlink/junction
+/// (`is_symlink()` is `true` instead), so `fs::remove_dir_all` would
+/// otherwise never even be reached for one, and `fs::remove_file` fails on
+/// it with "Access denied"; anything else (a plain file, or a file symlink)
+/// is removed with `fs::remove_file`. A `PermissionDenied` on a read-only
+/// path clears the read-only attribute first and retries once, the same way
+/// Explorer does before a permanent delete.
+///
+/// A zero-sized unit struct, the same shape as [`SystemTrash`]: nothing
+/// about it needs any state of its own.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PermanentDelete;
+
+impl Trasher for PermanentDelete {
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        match remove_for_good(path, &meta) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() =>
+            {
+                let mut perms = meta.permissions();
+                // See the identical `#[allow]` in `ops::copy`: this crate is
+                // Windows-only, where clearing read-only has no
+                // world-writable side effect.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+                remove_for_good(path, &meta).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The actual removal [`PermanentDelete::trash`] retries once after clearing
+/// a read-only attribute: a real directory via `fs::remove_dir_all`, a
+/// directory symlink/junction via `fs::remove_dir` (removes the link itself,
+/// never the target, and needs no "is the link target empty" check since
+/// the link path itself isn't actually a directory), anything else via
+/// `fs::remove_file`.
+fn remove_for_good(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    if is_dir_symlink(meta) {
+        return fs::remove_dir(path);
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Tells a directory symlink/junction (`is_dir()` is `false`, `is_symlink()`
+/// is `true`) from every other `symlink_metadata` result, per
+/// [`std::os::windows::fs::FileTypeExt::is_symlink_dir`].
+#[cfg(windows)]
+fn is_dir_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    meta.file_type().is_symlink_dir()
 }
 
 /// Builds the [`JobRun`] T20 submits to [`crate::jobs::JobQueue`] for F8/
@@ -185,6 +257,64 @@ fn execute_delete(ctx: &JobContext, sources: &[PathBuf], trasher: &dyn Trasher) 
 // continuing past a per-item error, stopping at the cancellation point) is
 // exercised end-to-end in `tests/delete.rs` via `delete_job` and a real
 // `JobQueue`, mirroring `tests/copy.rs`/`tests/move.rs`. There is
-// deliberately no `#[cfg(test)] mod tests` in this file: a unit-test-only
-// fake `Trasher` here would exercise nothing beyond the fake itself, since
-// `execute_delete` can't be called without a real `JobContext`.
+// deliberately no unit test of `execute_delete` itself in this file: a
+// unit-test-only fake `Trasher` would exercise nothing beyond the fake
+// itself, since `execute_delete` can't be called without a real
+// `JobContext`. `PermanentDelete::trash`, below, needs no `JobContext` and
+// is unit-tested directly.
+
+#[cfg(test)]
+mod permanent_delete_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn mkdir_all(path: &Path) {
+        fs::create_dir_all(path).expect("create_dir_all");
+    }
+
+    fn write(path: &Path, contents: &[u8]) {
+        if let Some(parent) = path.parent() {
+            mkdir_all(parent);
+        }
+        fs::write(path, contents).expect("write file");
+    }
+
+    /// 5.9 "Delete": "A directory symlink is removed as a link, never
+    /// followed." A junction needs no admin rights, unlike a symlink, so
+    /// `mklink /J` is used here - the same pattern as `tests/listing.rs`'s
+    /// and `ops::scan`'s T2/T13 junction tests.
+    #[test]
+    fn permanently_deleting_a_directory_junction_removes_only_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+
+        let target = base.join("junction_target");
+        let target_file = target.join("inside.txt");
+        write(&target_file, b"keep me");
+
+        let link = base.join("link_to_target");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink should run");
+        assert!(status.success(), "mklink /J failed for {link:?}");
+
+        let result = PermanentDelete.trash(&link);
+
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert!(
+            fs::symlink_metadata(&link).is_err(),
+            "the junction itself must no longer exist"
+        );
+        assert!(
+            target_file.is_file(),
+            "the junction's target contents must survive the delete"
+        );
+        assert_eq!(
+            fs::read(&target_file).expect("read target file"),
+            b"keep me"
+        );
+    }
+}

@@ -2582,12 +2582,17 @@ fn delete_command_opens_confirm_dialog_with_the_right_sources_and_wording_for_a_
     state.dispatch(Command::Delete);
 
     match &state.dialog {
-        Some(Dialog::ConfirmDelete { sources, message }) => {
+        Some(Dialog::ConfirmDelete {
+            sources,
+            message,
+            permanent,
+        }) => {
             assert_eq!(sources, &vec![left_dir.path().join("a.txt")]);
             assert_eq!(
                 message,
                 "Do you really want to move the selected file a.txt to the recycle bin?"
             );
+            assert!(!permanent, "a local folder's delete must not be permanent");
         }
         other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
     }
@@ -2609,12 +2614,17 @@ fn delete_command_opens_confirm_dialog_with_directory_wording_for_a_single_direc
     state.dispatch(Command::Delete);
 
     match &state.dialog {
-        Some(Dialog::ConfirmDelete { sources, message }) => {
+        Some(Dialog::ConfirmDelete {
+            sources,
+            message,
+            permanent,
+        }) => {
             assert_eq!(sources, &vec![left_dir.path().join("subdir")]);
             assert_eq!(
                 message,
                 "Do you really want to move the selected directory subdir to the recycle bin?"
             );
+            assert!(!permanent, "a local folder's delete must not be permanent");
         }
         other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
     }
@@ -2641,7 +2651,11 @@ fn delete_command_opens_confirm_dialog_with_several_items_wording_for_marked_ite
     state.dispatch(Command::Delete);
 
     match &state.dialog {
-        Some(Dialog::ConfirmDelete { sources, message }) => {
+        Some(Dialog::ConfirmDelete {
+            sources,
+            message,
+            permanent,
+        }) => {
             let mut expected = vec![left_dir.path().join("a.txt"), left_dir.path().join("b.txt")];
             let mut actual = sources.clone();
             expected.sort();
@@ -2651,6 +2665,7 @@ fn delete_command_opens_confirm_dialog_with_several_items_wording_for_marked_ite
                 message,
                 "Do you really want to move the 2 selected items to the recycle bin?"
             );
+            assert!(!permanent, "a local folder's delete must not be permanent");
         }
         other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
     }
@@ -9151,4 +9166,431 @@ fn a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_err
         other => panic!("expected Dialog::Error, got {other:?}"),
     }
     assert_eq!(net.state.left.path, net.local.path());
+}
+
+// ---- T69 (F23): copy, move, delete and view in shares --------------------
+//
+// The engines themselves (ops::copy, ops::mv, ops::delete) are not rebuilt
+// here: a share is just a mount's local folder (`net_rig`'s fake maps
+// `\\srv\share` to a real tempdir, per 5.9 "Test seam"), so plain `std::fs`
+// already works on it. These tests confirm the plumbing around those
+// engines - `transfer_prefill`'s UNC prefill, the Transfer dialog's UNC
+// target mapping, F23.7's permanent delete, and F3/F4's real local path -
+// genuinely reaches a share correctly, and that purely local flows are
+// unaffected (Q94, 5.9 "Copy engine"/"Display"/"Delete").
+
+/// Waits (with a deadline, never a fixed sleep) until `condition` is true,
+/// calling `poll_net` on every attempt - the pattern
+/// `a_job_finishing_refreshes_a_network_panel_in_the_background_and_keeps_marks`
+/// above already uses for a job's F1.16/F2.7 silent network re-read landing.
+fn wait_for_net_condition(
+    net: &mut Net,
+    timeout: Duration,
+    mut condition: impl FnMut(&AppState) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        net.state.poll_net(Instant::now());
+        if condition(&net.state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the network refresh never landed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// F23.13's copy example: with the right panel at the open share's root and
+/// the left panel's `b.txt` as the single source, F5's prefill is the UNC
+/// path `\\srv\share\b.txt` (5.9 "Display": `transfer_prefill` on the
+/// *shown* path, via the cursor entry's `EntryKind`, not `is_file()`).
+#[test]
+fn copy_prefill_for_a_single_file_into_an_open_share_is_its_unc_path() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Right, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let idx = row_named(&net.state, Side::Left, "b.txt");
+    net.state.left.cursor = idx;
+
+    net.state.dispatch(Command::Copy);
+
+    match &net.state.dialog {
+        Some(Dialog::Transfer { text, .. }) => assert_eq!(text, r"\\srv\share\b.txt"),
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+/// The same prefill rule for several sources (or a single directory): just
+/// the share root, with its one trailing separator (not doubled).
+#[test]
+fn copy_prefill_for_several_sources_into_an_open_share_is_just_the_share_root() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Right, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    std::fs::write(net.local.path().join("c.txt"), b"c").expect("write c.txt");
+    net.state.left = PanelState::open(net.local.path().to_path_buf()).expect("reopen left");
+    let a = row_named(&net.state, Side::Left, "b.txt");
+    let b = row_named(&net.state, Side::Left, "c.txt");
+    net.state.left.toggle_mark_at(a);
+    net.state.left.toggle_mark_at(b);
+
+    net.state.dispatch(Command::Copy);
+
+    match &net.state.dialog {
+        Some(Dialog::Transfer { text, .. }) => assert_eq!(text, r"\\srv\share\"),
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+/// F23.13's copy example, run to completion: F5 on `b.txt` in the local
+/// panel, targeting the open share (confirmed with the UNC prefill
+/// unchanged). After the real job runs on the worker thread, the share's
+/// tempdir holds `b.txt` with the same bytes and modification time, and the
+/// share panel's own background re-read lists it (F1.16).
+#[test]
+fn copy_confirm_into_an_open_share_copies_the_real_file_and_the_share_panel_lists_it() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Right, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let idx = row_named(&net.state, Side::Left, "b.txt");
+    net.state.left.cursor = idx;
+    let src_bytes = std::fs::read(net.local.path().join("b.txt")).expect("read b.txt");
+    let src_mtime = std::fs::metadata(net.local.path().join("b.txt"))
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+
+    net.state.dispatch(Command::Copy);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![net.local.path().join("b.txt")],
+            text: r"\\srv\share\b.txt".to_string(),
+            error: None,
+        })
+    );
+
+    net.state.confirm_dialog();
+    assert!(net.state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut net.state, Duration::from_secs(10));
+
+    let dst = root.join("b.txt");
+    assert!(dst.exists(), "the file must now exist in the share");
+    assert_eq!(std::fs::read(&dst).expect("read dst"), src_bytes);
+    assert_eq!(
+        std::fs::metadata(&dst)
+            .expect("dst metadata")
+            .modified()
+            .expect("mtime"),
+        src_mtime
+    );
+
+    wait_for_net_condition(&mut net, Duration::from_secs(10), |state| {
+        names_of(state, Side::Right).contains(&"b.txt".to_string())
+    });
+}
+
+/// A move from the local panel into an open share: the real move job (which
+/// may take the fast rename path or the copy+remove fallback, depending on
+/// whether the two tempdirs happen to share a volume - either way the
+/// result must be identical) leaves nothing behind in the source folder.
+#[test]
+fn move_from_local_into_an_open_share_leaves_nothing_in_the_source() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Right, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let idx = row_named(&net.state, Side::Left, "b.txt");
+    net.state.left.cursor = idx;
+    let src_bytes = std::fs::read(net.local.path().join("b.txt")).expect("read b.txt");
+    let src_path = net.local.path().join("b.txt");
+
+    net.state.dispatch(Command::Move);
+    match &net.state.dialog {
+        Some(Dialog::Transfer {
+            kind: OpKind::Move,
+            text,
+            ..
+        }) => assert_eq!(text, r"\\srv\share\b.txt"),
+        other => panic!("expected Dialog::Transfer{{Move}}, got {other:?}"),
+    }
+
+    net.state.confirm_dialog();
+    assert!(net.state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut net.state, Duration::from_secs(10));
+
+    let dst = root.join("b.txt");
+    assert!(dst.exists(), "the file must now exist in the share");
+    assert_eq!(std::fs::read(&dst).expect("read dst"), src_bytes);
+    assert!(
+        !src_path.exists(),
+        "a move from L into the share must leave nothing in L"
+    );
+}
+
+/// 5.9 "Display": UNC text in the Transfer target field naming a share that
+/// is not open gives the F23.6 "is not open" message and leaves the dialog
+/// open, the same "stay open" pattern as a `resolve_destination` failure.
+#[test]
+fn transfer_target_naming_a_share_that_is_not_open_keeps_the_dialog_open_with_its_own_error() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    state.dispatch(Command::Copy);
+    match &mut state.dialog {
+        Some(Dialog::Transfer { text, .. }) => *text = r"\\srv\share\".to_string(),
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer {
+            error: Some(message),
+            ..
+        }) => {
+            assert_eq!(
+                message,
+                r#"The share "\\srv\share" is not open. Open it in a panel first."#
+            );
+        }
+        other => panic!("expected Dialog::Transfer with an error, got {other:?}"),
+    }
+}
+
+/// F23.13's delete example: F8/Delete in the share gives the F23.7
+/// permanent-delete wording (never F5.1's recycle-bin wording) for a single
+/// file, a single directory and several items alike, and Yes genuinely
+/// removes the file for good without ever calling the trasher (there is no
+/// Recycle Bin on a network folder, Q89).
+#[test]
+fn delete_in_an_open_share_uses_permanent_wording_for_every_shape_and_never_calls_the_trasher() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let (calls, factory) = fake_trasher_factory();
+    net.state.trasher_factory = factory;
+
+    let docs_idx = row_named(&net.state, Side::Left, "docs");
+    let file_idx = row_named(&net.state, Side::Left, "a.txt");
+
+    // Several items.
+    net.state.left.toggle_mark_at(docs_idx);
+    net.state.left.toggle_mark_at(file_idx);
+    net.state.dispatch(Command::Delete);
+    match &net.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(*permanent);
+            assert_eq!(
+                message,
+                "Do you really want to permanently delete the 2 selected items? \
+Files in a network folder cannot be moved to the recycle bin."
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+    net.state.cancel_dialog();
+    net.state.left.toggle_mark_at(docs_idx);
+    net.state.left.toggle_mark_at(file_idx);
+
+    // A single directory.
+    net.state.left.cursor = docs_idx;
+    net.state.dispatch(Command::Delete);
+    match &net.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(*permanent);
+            assert_eq!(
+                message,
+                "Do you really want to permanently delete the selected directory docs? \
+Files in a network folder cannot be moved to the recycle bin."
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+    net.state.cancel_dialog();
+
+    // F23.13's own example: F8 on `a.txt`, with its permanent-delete
+    // wording, actually removed for good and the trasher never called.
+    net.state.left.cursor = file_idx;
+    net.state.dispatch(Command::Delete);
+    match &net.state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(*permanent);
+            assert_eq!(
+                message,
+                "Do you really want to permanently delete the selected file a.txt? \
+Files in a network folder cannot be moved to the recycle bin."
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+
+    net.state.confirm_dialog();
+    assert!(net.state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut net.state, Duration::from_secs(10));
+
+    assert!(!root.join("a.txt").exists(), "a.txt must be gone for good");
+    assert!(
+        calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+        "a permanent delete must never call the trasher"
+    );
+}
+
+/// F23.7/Q89: a read-only file in a share is still removed for good (the
+/// read-only attribute is cleared first, as Explorer does), not skipped
+/// with a permission error.
+#[test]
+fn a_read_only_file_in_a_share_is_still_permanently_deleted() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    let file = root.join("readonly.txt");
+    std::fs::write(&file, b"ro").expect("write readonly.txt");
+    let mut perms = std::fs::metadata(&file).expect("metadata").permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&file, perms).expect("set readonly");
+
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let idx = row_named(&net.state, Side::Left, "readonly.txt");
+    net.state.left.cursor = idx;
+    net.state.dispatch(Command::Delete);
+    net.state.confirm_dialog();
+    assert!(net.state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut net.state, Duration::from_secs(10));
+
+    assert!(
+        !file.exists(),
+        "a read-only file in a share must still be deleted for good"
+    );
+}
+
+/// F23.13's F3 example: F3 on `a.txt` in the share gets the recording
+/// launcher the file's real local path (the mount's tempdir, standing in
+/// for the UNC root in this pass's test seam) - never a UNC path and never
+/// the share's displayed path.
+#[test]
+fn f3_on_a_file_in_a_share_launches_with_the_real_mount_local_path() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    net.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    let idx = row_named(&net.state, Side::Left, "a.txt");
+    net.state.left.cursor = idx;
+    net.state.dispatch(Command::View);
+
+    let requests = requests.borrow();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the launcher must see exactly one request"
+    );
+    match &requests[0] {
+        LaunchRequest::Associated { file, cwd } => {
+            assert_eq!(file, &root.join("a.txt"));
+            assert_eq!(cwd, &root);
+        }
+        other => panic!("expected LaunchRequest::Associated, got {other:?}"),
+    }
+}
+
+/// Regression check (no change to F5 for local folders, Q89): a local
+/// delete still goes through `trasher_factory`'s fake, never
+/// `PermanentDelete`, and keeps F5.1's recycle-bin wording.
+#[test]
+fn local_delete_still_uses_the_trasher_with_the_f5_1_text() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let (calls, factory) = fake_trasher_factory();
+    state.trasher_factory = factory;
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+
+    state.dispatch(Command::Delete);
+    match &state.dialog {
+        Some(Dialog::ConfirmDelete {
+            message, permanent, ..
+        }) => {
+            assert!(!permanent, "a local folder's delete must not be permanent");
+            assert_eq!(
+                message,
+                "Do you really want to move the selected file a.txt to the recycle bin?"
+            );
+        }
+        other => panic!("expected Dialog::ConfirmDelete, got {other:?}"),
+    }
+
+    state.confirm_dialog();
+    assert!(state.dialog.is_none());
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        !left_dir.path().join("a.txt").exists(),
+        "the file must be gone"
+    );
+    assert_eq!(
+        *calls.lock().unwrap_or_else(|p| p.into_inner()),
+        vec![left_dir.path().join("a.txt")],
+        "a local delete must still go through the trasher"
+    );
 }

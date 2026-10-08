@@ -1331,6 +1331,7 @@ mod theme_wiring_tests {
                 Dialog::ConfirmDelete {
                     sources: vec![PathBuf::from("a.txt")],
                     message: "Delete a.txt?".to_string(),
+                    permanent: false,
                 },
                 "Delete",
                 vec!["Yes", "No", "Cancel"],
@@ -1401,6 +1402,7 @@ mod theme_wiring_tests {
             let mut delete = Dialog::ConfirmDelete {
                 sources: vec![PathBuf::from("a.txt")],
                 message: "Delete a.txt?".to_string(),
+                permanent: false,
             };
             let output = render_themed_dialog_settled(&mut delete, theme);
             let message = text_rect(&output.shapes, "Delete a.txt?")
@@ -1444,6 +1446,7 @@ mod theme_wiring_tests {
                 Dialog::ConfirmDelete {
                     sources: vec![PathBuf::from("a.txt")],
                     message: "Delete a.txt?".to_string(),
+                    permanent: false,
                 },
                 320.0,
                 "Yes",
