@@ -1290,9 +1290,14 @@ fn mkdir_confirm_shows_error_dialog_when_active_panel_refresh_fails_after_a_succ
     );
     match &state.dialog {
         Some(Dialog::Error { message }) => {
+            // Review fix-up (finding 4): `refresh_side`'s local branch must
+            // map `ListError` the same way `navigate`'s local branch does
+            // (F1.11's `Cannot open "<path>": <reason>`), not `ListError`'s
+            // own `Display` (`cannot read "<path>": <reason>`).
+            let expected_prefix = format!("Cannot open \"{}\": ", left_dir.path().display());
             assert!(
-                !message.is_empty(),
-                "the surfaced error should carry the OS's real message"
+                message.starts_with(&expected_prefix),
+                "expected the message to start with {expected_prefix:?}, got {message:?}"
             );
         }
         other => panic!(
@@ -7864,7 +7869,11 @@ fn enter_and_double_click_on_a_file_still_start_nothing() {
 //
 // The fake backend (Q95) maps `\\srv\share` to a tempdir that holds `docs\2026\`
 // and `a.txt`. It never touches a real server. A gate, when given, holds every
-// connect until the test drops the sender.
+// connect until the test drops the sender. It also maps `\\srv\private` and
+// `\\srv\other` to the same tempdir, but only once given the user name `bob`
+// and the password `pw` (F23.13's credentials example, T68) - any other
+// attempt (including the first, with no credentials at all) is refused with
+// `NetError::AccessDenied`.
 
 /// The share `\\srv\share`.
 fn srv_share() -> ShareName {
@@ -7874,48 +7883,99 @@ fn srv_share() -> ShareName {
     }
 }
 
+/// The share `\\srv\private` (F23.13: needs `bob`/`pw`).
+fn private_share() -> ShareName {
+    ShareName {
+        server: "srv".to_string(),
+        share: "private".to_string(),
+    }
+}
+
+/// The share `\\srv\other` (F23.13: needs `bob`/`pw`, same server as
+/// [`private_share`], so a session credential accepted for one is reused for
+/// the other without asking again).
+fn other_share() -> ShareName {
+    ShareName {
+        server: "srv".to_string(),
+        share: "other".to_string(),
+    }
+}
+
+/// `bob`/`pw`, the one credential [`FakeNet`] accepts for [`private_share`]/
+/// [`other_share`].
+fn bob_pw() -> Credentials {
+    Credentials {
+        user: "bob".to_string(),
+        password: "pw".to_string(),
+    }
+}
+
 /// Parses UNC text the test writes out, failing the test if it is rejected.
 fn unc(text: &str) -> commander::net::UncPath {
     parse_unc(text).unwrap_or_else(|e| panic!("{text} should parse: {e}"))
 }
 
-/// The fake backend (Q95): `\\srv\share` maps to `root`, any other share is
-/// missing. `owned` is what the mounts it hands out say (F23.10).
+/// The fake backend (Q95): `\\srv\share` maps to `root` unconditionally;
+/// `\\srv\private` and `\\srv\other` map to it too, but only for `bob`/`pw`
+/// (F23.13, T68) - any other share (and any other attempt at those two) is
+/// refused. `owned` is what the mounts it hands out say (F23.10). `calls`
+/// records every `connect`, in order, as `(share name, credentials tried)`,
+/// so a test can check exactly which credentials the fake saw and when
+/// (T68: "the fake records `None` credentials for the first attempt, and
+/// the typed ones after OK").
 struct FakeNet {
     root: PathBuf,
     owned: bool,
     gate: Option<Mutex<Receiver<()>>>,
-    calls: Arc<Mutex<Vec<String>>>,
+    calls: ConnectCalls,
 }
 
+/// One `connect` call the fake backend recorded: the share name, and the
+/// credentials it was given (if any).
+type ConnectCalls = Arc<Mutex<Vec<(String, Option<Credentials>)>>>;
+
 impl NetBackend for FakeNet {
-    fn connect(&self, share: &ShareName, _creds: Option<&Credentials>) -> Result<Mount, NetError> {
-        self.calls.lock().expect("calls").push(share.share.clone());
+    fn connect(&self, share: &ShareName, creds: Option<&Credentials>) -> Result<Mount, NetError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push((share.share.clone(), creds.cloned()));
         if let Some(gate) = &self.gate {
             // Waits until the test drops the sender (a disconnect ends the wait too).
             let _ = gate.lock().expect("gate").recv();
         }
         if *share == srv_share() {
-            Ok(Mount {
+            return Ok(Mount {
                 share: share.clone(),
                 local_root: self.root.clone(),
                 owned: self.owned,
-            })
-        } else {
-            Err(NetError::NoShare)
+            });
         }
+        if *share == private_share() || *share == other_share() {
+            return match creds {
+                Some(creds) if *creds == bob_pw() => Ok(Mount {
+                    share: share.clone(),
+                    local_root: self.root.clone(),
+                    owned: self.owned,
+                }),
+                _ => Err(NetError::AccessDenied(String::new())),
+            };
+        }
+        Err(NetError::NoShare)
     }
 
     fn disconnect(&self, _mount: &Mount) {}
 }
 
 /// An `AppState` with the fake backend, a share tree in `share`, the left
-/// panel in `local` (holding `b.txt`), and a count of every repaint request.
+/// panel in `local` (holding `b.txt`), a count of every repaint request, and
+/// every `connect` the fake has seen so far (T68).
 struct Net {
     share: tempfile::TempDir,
     local: tempfile::TempDir,
     state: AppState,
     repaints: Arc<AtomicUsize>,
+    calls: ConnectCalls,
 }
 
 fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
@@ -7941,13 +8001,14 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
         root: share.path().to_path_buf(),
         owned,
         gate: gate.map(Mutex::new),
-        calls,
+        calls: calls.clone(),
     });
     Net {
         share,
         local,
         state,
         repaints,
+        calls,
     }
 }
 
@@ -8626,4 +8687,468 @@ fn a_second_silent_refresh_supersedes_the_first_with_its_own_focus() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+// ---- F23.1-F23.5 (T68): typed UNC paths and the credentials dialog -------
+
+/// F23.13's first example, and the T42/T67 "Network paths are not
+/// supported" error's replacement: `cd \\srv\share` reaches
+/// `AppState::navigate` through `open_typed_path`, not an immediate `cmdline`
+/// rejection. The field clears and the panel stays put as the connect
+/// starts; once it lands, the share's root is shown with no `[..]` row.
+#[test]
+fn cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\share".to_string();
+    net.state.run_command_line();
+    assert_eq!(
+        net.state.command_line, "",
+        "F23.3: cleared as the request starts"
+    );
+    assert_eq!(
+        net.state.left.path, local,
+        "the panel stays put while connecting"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+    assert_eq!(net.state.dialog, None);
+
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+    assert_eq!(net.state.left.cursor, 0);
+    assert_eq!(net.state.dialog, None);
+}
+
+/// F23.13's second example: `cd docs` descends with a `[..]` row; Backspace
+/// (`Command::GoUp`) returns to the share root, landing the cursor on
+/// `docs` (F12.7); a second Backspace at the root is a synchronous no-op
+/// (F23.4's `floor`); and `cd ..` there also leaves the panel at the root
+/// (F23.4's "`cd ..` stays there") - via `open_typed_path`'s
+/// `cmdline::is_relative_cd_arg` floor-clamp, since the fake's mount-folder
+/// `local_root` (standing in for a later macOS/Linux mount, 5.9 "Test seam")
+/// gives `resolve_cd_target` no anchor of its own that would otherwise stop
+/// there.
+#[test]
+fn cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    net.state.command_line = r"cd \\srv\share".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    net.state.command_line = "cd docs".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root.join("docs"));
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "2026"]);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
+
+    // Already at the root/floor: `plan_up` gives `None`, so this never even
+    // starts a background read.
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.pending_status(Side::Left), None);
+
+    net.state.command_line = "cd ..".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 4);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
+    assert_eq!(net.state.dialog, None);
+}
+
+/// F23.13: `cd \\srv` (no share) gives the F23.1 share-missing error, and
+/// `cd \\?\C:\x` gives the not-supported error - neither ever calls the
+/// fake backend (`net::parse_unc` rejects both before any `navigate`/
+/// `start_open` call).
+#[test]
+fn cd_rejected_unc_forms_never_call_the_fake() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: "Type a share name after the server, for example \\\\srv\\share. \
+Browsing a server's shares is not supported."
+                .to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+    assert_eq!(net.state.command_line, r"cd \\srv", "F12.8: the text stays");
+
+    net.state.dialog = None;
+    net.state.command_line = r"cd \\?\C:\x".to_string();
+    net.state.run_command_line();
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#""\\?\C:\x" is not a supported network path."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+
+    assert!(
+        net.calls.lock().expect("calls").is_empty(),
+        "the fake must never be contacted for a rejected UNC form"
+    );
+}
+
+/// F23.13: the fake has no `\\srv\nosuch` share - `cd` to it gives the F23.8
+/// "does not exist" error for the share itself.
+#[test]
+fn cd_to_a_share_the_fake_does_not_know_gives_the_share_does_not_exist_error() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\nosuch".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"The share "\\srv\nosuch" does not exist."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+}
+
+/// F23.13: `cd \\srv\share\nosuch` (a missing folder in an already-open
+/// share) gives the F23.8 "directory does not exist" error, and
+/// `cd \\srv\share\a.txt` (a file) gives the "is not a directory" error -
+/// both reached through `open_typed_path`'s already-open-share branch
+/// (`mounts.by_share`), not a fresh `Open` job.
+#[test]
+fn cd_to_a_missing_folder_or_a_file_in_an_open_share_gives_the_f23_8_errors() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\share\nosuch".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"The directory "\\srv\share\nosuch" does not exist."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+
+    net.state.dialog = None;
+    net.state.command_line = r"cd \\srv\share\a.txt".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#""\\srv\share\a.txt" is not a directory."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+}
+
+/// Review fix-up (finding 3): `open_typed_path` must remove only *one* pair
+/// of surrounding quotes overall (F12.6/F23.1), not two - it used to strip a
+/// pair itself and then hand the already-stripped text to
+/// `net::looks_like_unc`/`net::parse_unc`, which each strip another pair of
+/// their own. With two pairs typed (`cd ""\\srv\share""`), the old double
+/// strip fully unquoted the text to a clean `\\srv\share`, so it was wrongly
+/// recognized as the already-open share and navigated there. With only one
+/// pair actually removed (this fix), one quote is left on each side, which
+/// is no longer a UNC path at all (`looks_like_unc` sees a leading `"`, not
+/// a backslash) - so this must fall through to the ordinary local-path
+/// branch instead, never call the fake backend, and leave the panel where
+/// it was.
+#[test]
+fn cd_with_doubled_quotes_around_a_unc_path_strips_only_one_pair() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = "cd \"\"\\\\srv\\share\"\"".to_string();
+    net.state.run_command_line();
+
+    assert!(
+        net.calls.lock().expect("lock").is_empty(),
+        "a leftover quote must stop this from being recognized as the open \
+         share at all, so the fake backend is never even consulted"
+    );
+    assert_eq!(
+        net.state.left.path, local,
+        "the panel must not have navigated into \\\\srv\\share"
+    );
+    assert!(
+        matches!(net.state.dialog, Some(Dialog::Error { .. })),
+        "expected a local-path Error dialog (the leftover-quote text does \
+         not resolve to a real directory), got {:?}",
+        net.state.dialog
+    );
+}
+
+/// Review fix-up (finding 3), the non-UNC case: `cd ""x""` must resolve
+/// exactly like a single `cmdline::resolve_cd_target` call on the raw,
+/// doubly-quoted text would (one pair of quotes removed, leaving a literal
+/// `"x"` component) - not like two stripping passes, which would wrongly
+/// collapse it all the way down to a clean `x`.
+#[test]
+fn cd_with_doubled_quotes_around_a_plain_name_strips_only_one_pair() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    // A literal `"` is not a legal Windows filename character, so this
+    // resolved target - a single strip leaves a literal `"x"` component -
+    // fails at the OS level (`ERROR_INVALID_NAME`) rather than with a
+    // "does not exist" error; either way it is the quoted path that must be
+    // named in the error, never a double-stripped, unquoted `x`.
+    let expected_target = proj.join("\"x\"");
+    let expected_prefix = format!("Cannot open \"{}\": ", expected_target.display());
+
+    state.command_line = "cd \"\"x\"\"".to_string();
+    state.run_command_line();
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with(&expected_prefix),
+                "a single strip must leave a literal \"x\" component (not a \
+                 double-stripped, unquoted `x`): expected the message to \
+                 start with {expected_prefix:?}, got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert_eq!(state.left.path, proj, "the panel must not have navigated");
+}
+
+/// T68's own test list: "a cd with a blocked fake clears the field at
+/// once" - the field and the panel both behave exactly as a `navigate`-
+/// driven `Open` already does (T67), now reached through `cd`/
+/// `open_typed_path`.
+#[test]
+fn cd_into_a_share_with_a_blocked_fake_clears_the_field_at_once() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\share".to_string();
+    net.state.run_command_line();
+
+    assert_eq!(net.state.command_line, "");
+    assert_eq!(
+        net.state.left.path, local,
+        "the old folder stays while blocked"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    drop(gate_tx);
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, share_root(&net));
+}
+
+/// F23.13's credentials example in full: `cd \\srv\private` opens
+/// `Dialog::Credentials` with an empty user name; OK with `bob`/`bad`
+/// reopens it with `bob` kept, an empty password and the F23.5 error line;
+/// OK with `bob`/`pw` opens the share; and `cd \\srv\other` (same server)
+/// then opens with no dialog at all, reusing the session's credentials
+/// (Q86/Q87). The fake's recorded `connect` calls confirm exactly which
+/// credentials it saw, and when (`None` for the very first attempt).
+#[test]
+fn credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_the_same_server() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    let Some(Dialog::Credentials {
+        side,
+        unc,
+        user,
+        password,
+        error,
+    }) = &net.state.dialog
+    else {
+        panic!("expected Dialog::Credentials, got {:?}", net.state.dialog);
+    };
+    assert_eq!(*side, Side::Left);
+    assert_eq!(unc.display(), r"\\srv\private\");
+    assert_eq!(user.as_str(), "");
+    assert_eq!(password.as_str(), "");
+    assert!(error.is_none());
+    assert_eq!(net.state.left.path, local, "the panel stays put");
+
+    // Wrong password: OK retries, the fake refuses again, and the dialog
+    // reopens with the user name kept, an empty password, and the error line.
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "bad".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    let Some(Dialog::Credentials {
+        user,
+        password,
+        error,
+        ..
+    }) = &net.state.dialog
+    else {
+        panic!(
+            "expected Dialog::Credentials again, got {:?}",
+            net.state.dialog
+        );
+    };
+    assert_eq!(user.as_str(), "bob");
+    assert_eq!(password.as_str(), "");
+    assert_eq!(
+        error.as_deref(),
+        Some("The user name or password was not accepted")
+    );
+
+    // The right password: OK retries again and the share opens.
+    if let Some(Dialog::Credentials { password, .. }) = &mut net.state.dialog {
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 3);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, root);
+
+    // `\\srv\other` is on the same server: it opens with the session
+    // credentials, without asking again (Q86).
+    net.state.command_line = r"cd \\srv\other".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 4);
+    assert_eq!(
+        net.state.dialog, None,
+        "no dialog: the session credentials are reused"
+    );
+    assert_eq!(net.state.left.path, root);
+
+    let calls = net.calls.lock().expect("calls").clone();
+    assert_eq!(
+        calls,
+        vec![
+            ("private".to_string(), None),
+            (
+                "private".to_string(),
+                Some(Credentials {
+                    user: "bob".to_string(),
+                    password: "bad".to_string(),
+                })
+            ),
+            ("private".to_string(), Some(bob_pw())),
+            ("other".to_string(), Some(bob_pw())),
+        ],
+        "None for the first attempt, the typed credentials after each OK (T68)"
+    );
+
+    // Q87: never logged/formatted with the password visible.
+    assert!(!format!("{:?}", bob_pw()).contains("pw"));
+}
+
+/// F23.5: Cancel in the Credentials dialog closes it with no error at all,
+/// and the panel is exactly where it was before the `cd`.
+#[test]
+fn cancel_in_the_credentials_dialog_leaves_the_panel_unchanged_with_no_error() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert!(matches!(net.state.dialog, Some(Dialog::Credentials { .. })));
+
+    net.state.cancel_dialog();
+
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, local);
+}
+
+/// T68's own test list: "`Debug` of an open `Dialog::Credentials` does not
+/// contain the password" (F23.5/Q87) - `Dialog`'s hand-written `Debug`
+/// (`app.rs`) redacts it exactly like [`Credentials`]'s own.
+#[test]
+fn debug_of_an_open_credentials_dialog_does_not_contain_the_password() {
+    let dialog = Dialog::Credentials {
+        side: Side::Left,
+        unc: unc(r"\\srv\private"),
+        user: "bob".to_string(),
+        password: "super-secret".to_string(),
+        error: None,
+    };
+    let text = format!("{dialog:?}");
+    assert!(!text.contains("super-secret"), "got {text:?}");
+    assert!(
+        text.contains("bob"),
+        "the user name is not sensitive and should still show, got {text:?}"
+    );
+}
+
+/// F23.5's last rule (Q86): a refusal *inside* an already-open share (as
+/// opposed to one being opened) is a plain F1.11/F12.8 error, never the
+/// Credentials dialog. Tested with a real permission-denied subfolder
+/// (`DenyReadGuard`, the same real-filesystem technique
+/// `run_command_line_cd_into_a_real_access_denied_directory_shows_cannot_open_error`
+/// already uses for a local folder) rather than a scripted `NetError`,
+/// since the worker's `List` job has no classifier yet that would turn a
+/// real OS error into `NetError::AccessDenied` in this pass (only the real
+/// Windows backend does, T72).
+///
+/// Review fix-up: despite what an earlier version of this comment claimed,
+/// this does *not* prove `poll_net`'s Credentials branch is keyed on
+/// `pending.unc`/`connected` rather than on which `NetFailure` came back -
+/// `DenyReadGuard`'s real OS denial surfaces here as `NetFailure::Read`
+/// (nothing classifies it into `NetFailure::Net(AccessDenied(_))` in this
+/// pass), which never matches that branch's pattern regardless of
+/// `pending.unc`. What this test actually shows is the real-filesystem,
+/// integration-level case: a real permission-denied folder inside an
+/// already-open share gives the ordinary error, not a dialog. The keying
+/// on `pending.unc`/`connected` itself is proven at the unit level instead,
+/// by `app.rs`'s own `poll_net_access_denied_on_a_list_never_opens_credentials_dialog`
+/// and `poll_net_credentials_dialog_requires_both_an_open_and_a_failed_connect`,
+/// which can build a `NetFailure::Net(AccessDenied(_))` `NetResult` by hand
+/// (private access `tests/app.rs` doesn't have) to actually reach that
+/// match arm.
+#[cfg(windows)]
+#[test]
+fn a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_error_not_a_dialog() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    let locked = root.join("docs");
+    let _guard = DenyReadGuard::new(&locked);
+
+    net.state.command_line = r"cd \\srv\share\docs".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    match &net.state.dialog {
+        Some(Dialog::Error { message }) => {
+            let expected_prefix = r#"Cannot open "\\srv\share\docs": "#;
+            assert!(
+                message.starts_with(expected_prefix),
+                "expected the message to start with {expected_prefix:?}, got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert_eq!(net.state.left.path, net.local.path());
 }

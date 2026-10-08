@@ -204,6 +204,17 @@ fn resolve_single_stray_quote_is_left_alone() {
 }
 
 #[test]
+fn resolve_doubled_quotes_leaves_only_one_pair_removed() {
+    // Review fix-up (finding 3): resolving the *raw*, doubly-quoted text
+    // strips only this function's own single pair, leaving one quote on
+    // each side of the remaining `x`. `AppState::open_typed_path` must hand
+    // this function that raw text, never a text some caller already
+    // stripped once itself (which would wrongly remove a second pair here).
+    let resolved = resolve_cd_target(&proj(), "\"\"x\"\"").expect("resolves");
+    assert_eq!(resolved, proj().join("\"x\""));
+}
+
+#[test]
 fn resolve_forward_slash_counts_as_backslash() {
     assert_eq!(res(&proj(), "C:/Program Files"), r"C:\Program Files");
 }
@@ -291,22 +302,6 @@ fn resolve_dot_component_is_a_no_op() {
 }
 
 #[test]
-fn resolve_unc_path_is_an_error() {
-    assert_eq!(
-        resolve_cd_target(&proj(), r"\\srv\share"),
-        Err("Network paths are not supported.".to_string())
-    );
-}
-
-#[test]
-fn resolve_unc_path_via_forward_slashes_is_also_an_error() {
-    assert_eq!(
-        resolve_cd_target(&proj(), "//srv/share"),
-        Err("Network paths are not supported.".to_string())
-    );
-}
-
-#[test]
 fn resolve_trailing_backslash_is_dropped() {
     assert_eq!(res(&proj(), r"src\"), r"D:\Code\proj\src");
 }
@@ -368,10 +363,6 @@ fn resolve_full_f12_9_walkthrough() {
     assert_eq!(
         resolve_cd_target(&current, "a.txt"),
         Ok(PathBuf::from(r"D:\Code\proj\a.txt"))
-    );
-    assert_eq!(
-        resolve_cd_target(&current, r"\\srv\share"),
-        Err("Network paths are not supported.".to_string())
     );
 }
 

@@ -4905,7 +4905,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
         marks on names that still exist;
       - a refresh is not started while a navigation is pending in that panel.
   - Deps: T66.
-- [ ] T68 (F23): Typed UNC paths and the credentials model.
+- [x] T68 (F23): Typed UNC paths and the credentials model.
   - `app.rs`:
     - `open_typed_path` per 5.9 "Typed paths". `run_command_line`'s `cd` branch uses it;
     - the `Open` job and the Credentials branch of `poll_net`;

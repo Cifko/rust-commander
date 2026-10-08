@@ -9,7 +9,7 @@
 //! both wired to `Dialog::Transfer` (T16, F3.1-F3.4; T18, F4.1-F4.2), and
 //! `Command::Delete` is wired to `Dialog::ConfirmDelete` (T20, F5.1-F5.5).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -22,8 +22,8 @@ use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun,
 use crate::launch::{self, LaunchRequest, Launcher};
 use crate::net::worker::{self, NetFailure, NetJob, NetResult};
 use crate::net::{
-    net_error_message, parse_unc, timeout_message, Credentials, Mounts, NetBackend, NetError,
-    NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
+    looks_like_unc, net_error_message, parse_unc, timeout_message, Credentials, Mounts, NetBackend,
+    NetError, NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
 };
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
@@ -55,7 +55,13 @@ pub enum CloseDecision {
 }
 
 /// A modal, in-app dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented by hand below, rather than derived: the
+/// `Credentials` variant holds a `password` field that must never show up in
+/// a log or a test failure message (F23.5's "the credentials are never
+/// saved... not in any other file"), so its arm prints `"***"` instead,
+/// exactly like [`Credentials`]'s own `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Dialog {
     MkDir {
         text: String,
@@ -110,6 +116,76 @@ pub enum Dialog {
         in_progress: bool,
         dont_ask: bool,
     },
+    /// F23.5's "Connect to server" dialog, opened by `poll_net` when a share
+    /// *being opened* (an `Open` job, not a `List` inside one already open,
+    /// Q86) refuses access: `side`/`unc` are the panel and the share the
+    /// retry (`confirm_dialog`) reopens via `AppState::start_open`. `user` is
+    /// live-bound to the `User name:` field the same way `Dialog::MkDir`'s
+    /// `text` is - prefilled with the user name just tried, or this
+    /// session's user for that server, or empty (5.9 "Credentials"). `password`
+    /// is likewise live-bound to `Password:`, never prefilled. `error` is
+    /// `Some` only after a retry that used credentials was refused again
+    /// (F23.5's "The user name or password was not accepted..." line) -
+    /// `None` the first time the dialog opens for a share.
+    Credentials {
+        side: Side,
+        unc: UncPath,
+        user: String,
+        password: String,
+        error: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for Dialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Dialog::MkDir { text, error } => f
+                .debug_struct("MkDir")
+                .field("text", text)
+                .field("error", error)
+                .finish(),
+            Dialog::Transfer {
+                kind,
+                sources,
+                text,
+                error,
+            } => f
+                .debug_struct("Transfer")
+                .field("kind", kind)
+                .field("sources", sources)
+                .field("text", text)
+                .field("error", error)
+                .finish(),
+            Dialog::ConfirmDelete { sources, message } => f
+                .debug_struct("ConfirmDelete")
+                .field("sources", sources)
+                .field("message", message)
+                .finish(),
+            Dialog::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+            Dialog::ConfirmExit {
+                in_progress,
+                dont_ask,
+            } => f
+                .debug_struct("ConfirmExit")
+                .field("in_progress", in_progress)
+                .field("dont_ask", dont_ask)
+                .finish(),
+            Dialog::Credentials {
+                side,
+                unc,
+                user,
+                password: _,
+                error,
+            } => f
+                .debug_struct("Credentials")
+                .field("side", side)
+                .field("unc", unc)
+                .field("user", user)
+                .field("password", &"***")
+                .field("error", error)
+                .finish(),
+        }
+    }
 }
 
 /// A working copy of [`Settings`] edited inside the Settings window
@@ -485,6 +561,14 @@ pub struct AppState {
     /// Where the worker threads send their results (`poll_net` receives them).
     net_tx: Sender<NetResult>,
     net_rx: Receiver<NetResult>,
+    /// F23.5/F23.10: the credentials accepted for a server this session,
+    /// keyed by the server name lowercased (`ShareName`'s own case-
+    /// insensitive comparison, done explicitly here since a `HashMap` key
+    /// needs it up front). Other shares on the same server reuse these
+    /// without asking (`open_typed_path`). Never saved to disk, never
+    /// logged (F23.5) - only `poll_net`'s success arm writes to this, and
+    /// only when the read that just landed actually used credentials.
+    session_credentials: HashMap<String, Credentials>,
     /// Wakes the UI when a worker has sent a result. Shared with `JobQueue`.
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -507,12 +591,31 @@ struct PendingNav {
     focus: Option<String>,
     /// The F23.3 status line text while the read is pending.
     status: String,
+    /// `Some` exactly for an `Open` job (connecting to a share that was not
+    /// open yet) - `poll_net` uses this, together with whether that result's
+    /// `mount` actually connected, to tell an `Open`'s `AccessDenied` that
+    /// never reached the share (F23.5: show `Dialog::Credentials`) apart
+    /// from the same error from a `List` inside an already-open share, or
+    /// from an `Open` whose connect *did* succeed but a later step still
+    /// failed (F23.5's last rule: the ordinary F1.11/F12.8 error, no
+    /// dialog, Q86). Also what the Credentials dialog's OK retries the
+    /// connection with (`AppState::confirm_dialog`).
+    unc: Option<UncPath>,
+    /// The credentials this specific attempt connected with, if any - `None`
+    /// for a `List` job, and for an `Open` job's very first try. `poll_net`
+    /// reads this to decide the Credentials dialog's prefilled user name and
+    /// error line (5.9 "Credentials": "`error` is set only when credentials
+    /// were tried"), and to remember accepted credentials in
+    /// `session_credentials` on success.
+    creds: Option<Credentials>,
 }
 
 impl PendingNav {
-    /// A request that starts now, with a placeholder id and start time.
-    /// `start_read` sets the real `id` and `started` once it knows which
-    /// slot (and so which background read) this request becomes.
+    /// A request that starts now, with a placeholder id and start time, no
+    /// `unc` and no `creds` (a `List` job, F23.9's ordinary read/refresh).
+    /// `start_open` sets `unc`/`creds` afterwards for an `Open` job, and
+    /// `start_read` sets the real `id` and `started` once it knows which slot
+    /// (and so which background read) this request becomes.
     fn new(
         share: ShareName,
         shown: String,
@@ -528,6 +631,8 @@ impl PendingNav {
             landing,
             focus,
             status,
+            unc: None,
+            creds: None,
         }
     }
 
@@ -564,6 +669,24 @@ fn cannot_open_message(shown: &str, reason: &str) -> String {
         format!("Cannot open \"{shown}\"")
     } else {
         format!("Cannot open \"{shown}\": {reason}")
+    }
+}
+
+/// F12.7's landing rule for a `cd`/typed-path navigation (`AppState::
+/// open_typed_path`): the row the panel left behind
+/// (`Landing::Focus(<name>)`) when `target` is `current`'s parent
+/// (`settings::same_folder`, case-insensitive like every other "are these
+/// two Windows folders the same" comparison in this codebase), row 0
+/// (`Landing::Top`) otherwise. The same rule `run_command_line` used to work
+/// out inline for its three branches (network, local-parent, local-other)
+/// before this task unified them all behind `open_typed_path` + `navigate`.
+fn cd_landing(current: &Path, target: &Path) -> Landing {
+    let is_parent = current
+        .parent()
+        .is_some_and(|parent| settings::same_folder(parent, target));
+    match current.file_name() {
+        Some(name) if is_parent => Landing::Focus(name.to_string_lossy().into_owned()),
+        _ => Landing::Top,
     }
 }
 
@@ -663,6 +786,7 @@ impl AppState {
             net_next_id: 1,
             net_tx,
             net_rx,
+            session_credentials: HashMap::new(),
             repaint,
         }
     }
@@ -1317,9 +1441,11 @@ impl AppState {
     /// navigation goes through here, so a pending background read of that panel
     /// is dropped first and its late result is ignored.
     ///
-    /// A local folder is read now, as before, and `Err` is the F1.11 text. A
-    /// network folder starts a background read and returns `Ok` at once: the
-    /// panel keeps its old listing until `poll_net` applies the result.
+    /// A local folder is read now, as before, and `Err` is the F1.11 text
+    /// (`Cannot open "<path>": <reason>`, not `ListError`'s own `Display` -
+    /// see the `map_err` below). A network folder starts a background read
+    /// and returns `Ok` at once: the panel keeps its old listing until
+    /// `poll_net` applies the result.
     pub fn navigate(
         &mut self,
         side: Side,
@@ -1328,7 +1454,11 @@ impl AppState {
     ) -> Result<(), String> {
         self.net_pending[net_slot(side)] = None;
         if !self.mounts.is_network(&target) {
-            let entries = read_dir(&target).map_err(|e| e.to_string())?;
+            let entries = read_dir(&target).map_err(|e| match e {
+                ListError::Io { source, .. } => {
+                    format!("Cannot open \"{}\": {source}", target.display())
+                }
+            })?;
             let panel = self.panel_mut(side);
             panel.floor = None;
             panel.apply_listing(target, entries, landing);
@@ -1364,7 +1494,9 @@ impl AppState {
     /// Starts connecting to a share that is not open yet, and then reading
     /// `unc`'s folder (F23.3). `side`'s panel keeps its folder and shows
     /// `Connecting to \\server\share...` until the result is applied by
-    /// `poll_net`. `creds` are the credentials for this attempt, if any.
+    /// `poll_net`. `creds` are the credentials for this attempt, if any -
+    /// `open_typed_path`'s first try, or the Credentials dialog's retry
+    /// (`confirm_dialog`).
     pub fn start_open(
         &mut self,
         side: Side,
@@ -1376,7 +1508,9 @@ impl AppState {
         let share = unc.share.clone();
         let status = format!("Connecting to \\\\{}\\{}...", share.server, share.share);
         let shown = unc.display();
-        let pending = PendingNav::new(share.clone(), shown, landing, None, status);
+        let mut pending = PendingNav::new(share.clone(), shown, landing, None, status);
+        pending.unc = Some(unc.clone());
+        pending.creds = creds.clone();
         let job = NetJob::Open { share, unc, creds };
         self.start_read(side, job, pending);
     }
@@ -1431,7 +1565,15 @@ impl AppState {
         let path = self.side_panel(side).path.clone();
         if !self.mounts.is_network(&path) {
             let panel = self.panel_mut(side);
-            let result = panel.refresh().map_err(|e| e.to_string());
+            // Same F1.11 text as `navigate`'s local branch
+            // (`Cannot open "<path>": <reason>`), not `ListError`'s own
+            // `Display` (`cannot read "<path>": <reason>`) - see this
+            // review fix-up's finding 4.
+            let result = panel.refresh().map_err(|e| match e {
+                ListError::Io { source, .. } => {
+                    format!("Cannot open \"{}\": {source}", path.display())
+                }
+            });
             if let Some(name) = focus {
                 panel.focus_name(&name);
             }
@@ -1469,6 +1611,13 @@ impl AppState {
             let Ok(result) = self.net_rx.try_recv() else {
                 break;
             };
+            // Captured before `result.mount` is moved into `mounts.add`
+            // below (review fix-up, finding 1): whether *this* result's
+            // `Open` actually connected, independently of whether the
+            // request was an `Open` at all (`pending.unc.is_some()`, taken
+            // below). The two differ once a share connects but a later
+            // step still fails (see the `connected` check further down).
+            let connected = result.mount.is_some();
             if let Some(mount) = result.mount {
                 self.mounts.add(mount);
             }
@@ -1484,6 +1633,13 @@ impl AppState {
             };
             match result.outcome {
                 Ok((path, entries)) => {
+                    // F23.5/Q86: an `Open` that connected with credentials
+                    // keeps them for the rest of the session, for this
+                    // server's other shares too.
+                    if let Some(creds) = &pending.creds {
+                        self.session_credentials
+                            .insert(pending.share.server.to_ascii_lowercase(), creds.clone());
+                    }
                     let floor = self.mounts.share_root_of(&path);
                     let panel = self.panel_mut(result.side);
                     panel.floor = floor;
@@ -1493,7 +1649,61 @@ impl AppState {
                     }
                 }
                 Err(failure) => {
-                    if !pending.silent() {
+                    if pending.silent() {
+                        continue;
+                    }
+                    // F23.5/Q86: a refusal on an `Open` (`pending.unc` is
+                    // `Some`) prompts for credentials instead of the plain
+                    // error, but only when the share itself never actually
+                    // connected (`!connected`) - F23.5's dialog "is only for
+                    // a share being opened"; once it *has* connected
+                    // (`connected`, from `result.mount.is_some()` above),
+                    // any further failure is a folder-level one inside an
+                    // already-open share, same as a `List`'s (`pending.unc`
+                    // is `None`), and falls through to the ordinary
+                    // F1.11/F12.8 error below, with no dialog. Today
+                    // `net::worker::run`'s `list()` only ever produces
+                    // `NetFailure::NotFound`/`NotDir`/`Read`, never
+                    // `NetFailure::Net`, so an `Open` whose `connect`
+                    // succeeded can't yet reach this match arm at all - the
+                    // `!connected` guard is dead code for now, kept as
+                    // correct defensive coding for when a future worker
+                    // (T72's Windows backend, which adds
+                    // `classify_windows_error` to `list()`) can turn a
+                    // folder-level OS error into `NetFailure::Net` too, even
+                    // after a successful connect.
+                    if let (Some(unc), NetFailure::Net(NetError::AccessDenied(reason)), false) =
+                        (&pending.unc, &failure, connected)
+                    {
+                        let server_key = pending.share.server.to_ascii_lowercase();
+                        let user = pending
+                            .creds
+                            .as_ref()
+                            .map(|creds| creds.user.clone())
+                            .or_else(|| {
+                                self.session_credentials
+                                    .get(&server_key)
+                                    .map(|creds| creds.user.clone())
+                            })
+                            .unwrap_or_default();
+                        // "error is set only when credentials were tried"
+                        // (5.9 "Credentials"): the first time the dialog
+                        // opens for a share, nothing was tried yet.
+                        let error = pending.creds.as_ref().map(|_| {
+                            if reason.is_empty() {
+                                "The user name or password was not accepted".to_string()
+                            } else {
+                                format!("The user name or password was not accepted: {reason}")
+                            }
+                        });
+                        self.dialog = Some(Dialog::Credentials {
+                            side: result.side,
+                            unc: unc.clone(),
+                            user,
+                            password: String::new(),
+                            error,
+                        });
+                    } else {
                         let message =
                             folder_error_message(&failure, &pending.shown, &pending.share);
                         self.show_error(message);
@@ -1562,29 +1772,122 @@ impl AppState {
         self.drives = (self.list_drives_fn)();
     }
 
+    /// Opens a typed path in `side`'s panel: `run_command_line`'s `cd`
+    /// argument (F12.5-F12.8), per 5.9 "Typed paths" (F23.1, F23.2). F23.2's
+    /// editable path header is a separate task's caller
+    /// (`confirm_path_edit`); this method is the shared logic either one
+    /// would call.
+    ///
+    /// Trims `text` and removes one pair of surrounding quotes first, only
+    /// to check whether that leaves anything at all: empty text does
+    /// nothing and returns `Ok(())` (F23.2's "Empty text only closes the
+    /// field" - `run_command_line`'s own `CommandLine::Cd(None)`/`Empty`
+    /// cases already short-circuit before ever reaching here, so this only
+    /// matters for a text that is *itself* blank, e.g. `cd ""`). The
+    /// original, still-quoted `text` is what actually gets resolved below -
+    /// `net::looks_like_unc`/`net::parse_unc`/`cmdline::resolve_cd_target`
+    /// each remove their own one pair of quotes, so passing them the
+    /// already-stripped text would remove a second pair on top of that.
+    ///
+    /// - a UNC path (`net::looks_like_unc`/`net::parse_unc`, F23.1) whose
+    ///   share is already open (`mounts.by_share`) navigates straight there
+    ///   via [`AppState::navigate`], landing on the folder just left
+    ///   ([`cd_landing`]) or row 0;
+    /// - a UNC path whose share is not open yet starts a background `Open`
+    ///   job via [`AppState::start_open`] (F23.3), reusing this session's
+    ///   credentials for that server if there are any (`session_credentials`,
+    ///   F23.5/F23.10), and `None` otherwise - a fresh connect always lands
+    ///   on row 0 (its `current` and its eventual folder are never in the
+    ///   same tree, so [`cd_landing`] would pick `Top` anyway);
+    /// - otherwise the text is resolved like `cd`'s argument
+    ///   (`cmdline::resolve_cd_target`). When `side`'s panel has a `floor`
+    ///   (F23.4, i.e. it is inside a share) and `text` is relative
+    ///   (`cmdline::is_relative_cd_arg`), a result that lands outside `floor`
+    ///   is clamped back to it - needed for the test seam's (and a later
+    ///   macOS/Linux pass's, Q81) mount-folder shares, whose `floor` is an
+    ///   ordinary local folder with no special anchor of its own, so `cd ..`/
+    ///   etc. could otherwise walk out of the share into the real local
+    ///   filesystem above it (a real Windows UNC mount's own path already
+    ///   stops `resolve_cd_target`'s anchor there on its own, so this is a
+    ///   no-op for it);
+    /// - a network result (`mounts.is_network`) navigates there directly -
+    ///   the worker does the existence/directory checks, with the F23.8
+    ///   texts;
+    /// - a local result is checked to exist and be a directory first
+    ///   (F12.8), then navigated to - `navigate`'s own error for a directory
+    ///   that exists but can't be read is the F1.11 text (F12.8's third
+    ///   case).
+    ///
+    /// `Ok(())` (including an async start) is F12.7's success: the caller
+    /// (`run_command_line`) clears the field and ends the shift sweep/an
+    /// open search. `Err(message)` is the F12.8/F23.8 text for an `Error`
+    /// dialog; the panel itself never changes.
+    pub fn open_typed_path(&mut self, side: Side, text: &str) -> Result<(), String> {
+        // `trimmed` (one pair of quotes removed) is only for the emptiness
+        // check and `is_relative_cd_arg`'s classification, which needs
+        // exactly that once-stripped text (its own doc comment). The
+        // original, unstripped `text` goes to `looks_like_unc`/`parse_unc`/
+        // `resolve_cd_target` below: each of those already removes one pair
+        // of quotes itself, so handing them `trimmed` here would strip a
+        // second pair on top of that (review fix-up, finding 3).
+        let trimmed = cmdline::strip_surrounding_quotes(text.trim());
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        let current = self.side_panel(side).path.clone();
+
+        if looks_like_unc(text) {
+            let unc = parse_unc(text)?;
+            if let Some(mount) = self.mounts.by_share(&unc.share) {
+                let target = mount.local_path(&unc);
+                let landing = cd_landing(&current, &target);
+                return self.navigate(side, target, landing);
+            }
+            let creds = self
+                .session_credentials
+                .get(&unc.share.server.to_ascii_lowercase())
+                .cloned();
+            self.start_open(side, unc, creds, Landing::Top);
+            return Ok(());
+        }
+
+        let mut target = cmdline::resolve_cd_target(&current, text)?;
+        if let Some(floor) = self.side_panel(side).floor.clone() {
+            if cmdline::is_relative_cd_arg(trimmed) && !target.starts_with(&floor) {
+                target = floor;
+            }
+        }
+
+        if self.mounts.is_network(&target) {
+            let landing = cd_landing(&current, &target);
+            return self.navigate(side, target, landing);
+        }
+
+        let metadata = std::fs::metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("The directory \"{}\" does not exist.", target.display())
+            } else {
+                format!("Cannot open \"{}\": {e}", target.display())
+            }
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!("\"{}\" is not a directory.", target.display()));
+        }
+
+        let landing = cd_landing(&current, &target);
+        self.navigate(side, target, landing)
+    }
+
     /// Runs the text currently in `command_line` (F12.4-F12.8), the same
     /// kind of direct navigation entry point `select_drive` above already
-    /// is: parses it via `cmdline::parse`, resolves a `cd` argument against
-    /// the active panel's path via `cmdline::resolve_cd_target`. When the
-    /// resolved target is a network path (F23.9), the on-disk checks below
-    /// are skipped and the request goes through `AppState::navigate`
-    /// instead, which starts a background read and returns at once: the
-    /// field is cleared and the active panel's pending read is recorded as
-    /// it starts (F23.3), the same way every other `navigate` call site
-    /// drops a stale pending read first, and `poll_net` applies the result
-    /// (or its F23.8 error) later. Otherwise (a local target) this checks
-    /// the resolved path actually exists and is a directory, and then
-    /// navigates there via `PanelState::change_dir` - followed, when the
-    /// target is exactly the current directory's parent, by `PanelState::
-    /// focus_name_ignore_case` re-focusing the directory just left, so the
-    /// cursor lands there (F1.10) rather than on row 0, matching `go_up`'s
-    /// own landing rule (see the comment on the `is_parent` branch below for
-    /// why this uses `change_dir` + re-focus rather than calling `go_up`
-    /// itself). Called by `ui/mod.rs::handle_keyboard`'s Enter case while
-    /// the command line has focus (5.4 "Keyboard (F10-F12)" step 3); giving
-    /// the field's focus back to the panels afterwards is that caller's
-    /// job, done unconditionally on Enter regardless of what this method
-    /// did.
+    /// is: parses it via `cmdline::parse`, and resolves a `cd` argument via
+    /// [`AppState::open_typed_path`] (5.9 "Typed paths"), which handles both
+    /// local and network (F23) targets and does all the checking. Called by
+    /// `ui/mod.rs::handle_keyboard`'s Enter case while the command line has
+    /// focus (5.4 "Keyboard (F10-F12)" step 3); giving the field's focus back
+    /// to the panels afterwards is that caller's job, done unconditionally on
+    /// Enter regardless of what this method did.
     ///
     /// - empty/whitespace-only text (`CommandLine::Empty`) does nothing at
     ///   all, not even clearing the field (F12.4's "Enter on an empty or
@@ -1597,22 +1900,11 @@ impl AppState {
     ///   `AppState::launcher`). Success clears the field and ends a Shift
     ///   sweep and an open search, as F12.7 does for `cd` (F21.5). A launcher
     ///   error opens an `Error` dialog and keeps the text (F21.6);
-    /// - a network target (F23.9) starts a background read through
-    ///   `navigate` and returns; its own `Err` (e.g. a path naming no share,
-    ///   F23.1) opens an `Error` dialog exactly like the local-path errors
-    ///   below, otherwise the field is cleared and the sweep/search end right
-    ///   away, same as a successful local `cd` - the active panel itself does
-    ///   not change until `poll_net` later applies the read's result;
-    /// - a `resolve_cd_target` error (e.g. a UNC path), a resolved local path
-    ///   that doesn't exist or isn't a directory, or a read failure once the
-    ///   target is confirmed to be a real directory, all open an `Error`
-    ///   dialog and leave the field's text in place (F12.5, F12.8);
-    /// - success clears the field (F12.7); marks are already cleared by
-    ///   `change_dir` itself (the `focus_name_ignore_case` re-focus that may
-    ///   follow doesn't touch marks), and an open search/a Shift sweep are
-    ///   cleared here too, so a test calling this method directly (not
-    ///   through `handle_keyboard`, whose own command-line-focused branch
-    ///   already ends the sweep every key) still sees F12.7's full effect.
+    /// - `CommandLine::Cd(Some(arg))` goes to `open_typed_path`: `Ok(())`
+    ///   (including an async start for a network target, F23.3/F23.9) clears
+    ///   the field and ends the sweep/an open search (F12.7); `Err(message)`
+    ///   opens an `Error` dialog and leaves the field's text in place
+    ///   (F12.5, F12.8).
     ///
     /// Ignored (like `select_drive`) while a dialog is open - never actually
     /// reachable through the keyboard, since the command line can't have
@@ -1652,118 +1944,19 @@ impl AppState {
             }
         };
 
-        let current = self.active_panel().path.clone();
-        let target = match cmdline::resolve_cd_target(&current, &arg) {
-            Ok(target) => target,
-            Err(message) => {
-                self.show_error(message);
-                return;
-            }
-        };
-
-        // F23.3/F23.9: a network folder is read in the background. The field
-        // is cleared as the request starts, and the worker does the existence
-        // checks with the F23.8 texts, so the disk is not touched here.
-        if self.mounts.is_network(&target) {
-            let side = self.active;
-            let is_parent = current
-                .parent()
-                .is_some_and(|parent| settings::same_folder(parent, &target));
-            let landing = match current.file_name() {
-                Some(name) if is_parent => Landing::Focus(name.to_string_lossy().into_owned()),
-                _ => Landing::Top,
-            };
-            match self.navigate(side, target, landing) {
-                Ok(()) => {
-                    self.end_shift_sweep();
-                    self.search = None; // F8.11
-                    self.command_line.clear();
-                }
-                Err(message) => self.show_error(message),
-            }
-            return;
-        }
-
-        let metadata = match std::fs::metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.show_error(format!(
-                    "The directory \"{}\" does not exist.",
-                    target.display()
-                ));
-                return;
-            }
-            Err(e) => {
-                self.show_error(format!("Cannot open \"{}\": {e}", target.display()));
-                return;
-            }
-        };
-        if !metadata.is_dir() {
-            self.show_error(format!("\"{}\" is not a directory.", target.display()));
-            return;
-        }
-
-        // F12.7: the resolved target is the parent of the current directory
-        // exactly when `cd ..`/`cd \x`/etc. resolved it by popping `current`'s
-        // own trailing component (`cmdline::resolve_cd_target`'s relative
-        // branch builds its stack from `current`'s own components), so this
-        // comparison lands on the cursor-on-the-directory-just-left landing
-        // for every such case, matching `go_up`'s own rule (F1.10). `settings::
-        // same_folder` (not `Path`'s own `PartialEq`, byte-for-byte) is what
-        // T31 already uses for every other "are these two Windows folders
-        // really the same" comparison in this codebase - without it, `cd
-        // D:\code` from `D:\Code\proj` (same folder, different letter case)
-        // would miss this branch and fall through to plain `change_dir`,
-        // landing the cursor on row 0 instead of on `[proj]` (F12.7).
-        //
-        // This branch deliberately calls `change_dir(target)` rather than
-        // `go_up()`: `go_up` derives the parent from `self.path.parent()`,
-        // i.e. the panel's own (on-disk-cased) current path, not from
-        // `target`, so it would navigate to the real on-disk case
-        // (`D:\Code`) and lose the case the user actually typed (`D:\CODE`),
-        // violating F12.6's "resolved path keeps the letter case the user
-        // typed". Using `target` directly for `change_dir` and then
-        // re-focusing the directory just left by name reproduces `go_up`'s
-        // cursor landing while keeping the typed case. The re-focus below
-        // uses `focus_name_ignore_case`, not `focus_name`: `left_name` comes
-        // from `current`, whose casing can itself differ from the real
-        // on-disk entry `change_dir(target)` just listed (e.g. `current` was
-        // `D:\CODE\proj` because an earlier `cd` preserved typed case per
-        // F12.6), so an exact-case lookup can miss it and strand the cursor
-        // on row 0; falling back to a case-insensitive match is what `go_up`
-        // itself does for the same reason (`PanelState::go_up`).
-        let is_parent = current
-            .parent()
-            .is_some_and(|parent| settings::same_folder(parent, &target));
-        let left_name = is_parent
-            .then(|| {
-                current
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .flatten();
-        // This branch stays local and calls `change_dir` directly rather than
-        // going through `navigate` (see the comment above), so it must drop
-        // the active panel's pending background read itself, the same way
-        // `navigate` does when it starts a new request: otherwise a stale
-        // network result for this panel (from a read `navigate` started
-        // earlier, still in flight) could arrive after this `cd` and jump the
-        // panel back into the share it just left.
-        self.net_pending[net_slot(self.active)] = None;
-        let result = self.active_panel_mut().change_dir(target.clone());
-
-        match result {
+        // F23.1-F23.3, F12.5-F12.8: `open_typed_path` resolves `arg` (local or
+        // network, UNC or not) and does all the checking; `Ok(())` (whether
+        // it navigated synchronously or just started a background read)
+        // clears the field and ends the sweep/search exactly as a successful
+        // `cd` always has (F12.7).
+        let side = self.active;
+        match self.open_typed_path(side, &arg) {
             Ok(()) => {
-                if let Some(name) = left_name {
-                    self.active_panel_mut().focus_name_ignore_case(&name);
-                }
                 self.end_shift_sweep();
                 self.search = None; // F8.11
                 self.command_line.clear();
             }
-            Err(ListError::Io { source, .. }) => {
-                self.show_error(format!("Cannot open \"{}\": {source}", target.display()));
-            }
+            Err(message) => self.show_error(message),
         }
     }
 
@@ -1920,6 +2113,46 @@ impl AppState {
                 self.exit_approved = true;
                 self.dialog = None;
                 return;
+            }
+            // F23.5: OK is disabled while the user name is blank - the same
+            // "no-op while OK is disabled" rule `Dialog::MkDir` enforces
+            // above (`mkdir_ok_enabled`). The dialog is taken either way (so
+            // its fields can be moved, not cloned, Q87) and put back
+            // unchanged when that's the case, same as leaving it alone.
+            //
+            // Otherwise the user (trimmed) and password go into a fresh
+            // `Credentials`, and a new `Open` job retries the connect with
+            // them (F23.3's status line again). `poll_net` applies the
+            // result: success keeps them in `session_credentials` for the
+            // rest of this session; a second refusal reopens this same
+            // dialog with the user name kept, an empty password, and the
+            // F23.5 error line.
+            Some(Dialog::Credentials { .. }) => {
+                let Some(Dialog::Credentials {
+                    side,
+                    unc,
+                    user,
+                    password,
+                    error,
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                if !credentials_ok_enabled(&user) {
+                    self.dialog = Some(Dialog::Credentials {
+                        side,
+                        unc,
+                        user,
+                        password,
+                        error,
+                    });
+                    return;
+                }
+                let creds = Credentials {
+                    user: user.trim().to_string(),
+                    password,
+                };
+                self.start_open(side, unc, Some(creds), Landing::Top);
             }
             None => {}
         }
@@ -2414,6 +2647,24 @@ pub fn mkdir_ok_enabled(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+/// Whether `Dialog::Credentials`'s OK button/Enter should be active (F23.5:
+/// "OK is disabled while the user name is blank") - the same "non-blank"
+/// rule as [`mkdir_ok_enabled`], applied to the user name field. The
+/// password field has no such rule: a blank password is a legitimate value
+/// to try (some accounts have none).
+pub fn credentials_ok_enabled(user: &str) -> bool {
+    !user.trim().is_empty()
+}
+
+/// `Dialog::Credentials`'s prompt line (F23.5): `The share "\\srv\share"
+/// refused access. Enter a user name and password for the server "srv".`
+pub fn credentials_message(unc: &UncPath) -> String {
+    format!(
+        "The share \"\\\\{}\\{}\" refused access. Enter a user name and password for the server \"{}\".",
+        unc.share.server, unc.share.share, unc.share.server,
+    )
+}
+
 /// F3.1's prefill rule for `Dialog::Transfer`'s editable target field
 /// (shared with F4.1): one **file** as the (only) source -> `<other panel
 /// path>\<file name>`; otherwise (several sources, or a single directory) ->
@@ -2595,6 +2846,7 @@ pub fn combine_startup_errors(messages: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Mount;
     use crate::theme::{DARK, LIGHT};
 
     #[test]
@@ -3501,5 +3753,147 @@ mod tests {
         );
         state.dismiss_finished_summary();
         assert!(!state.ops.is_visible(far_future));
+    }
+
+    // ---- Review fix-up (findings 1 and 2): `poll_net`'s Credentials
+    // branch (F23.5, Q86) ------------------------------------------------
+
+    /// A `PendingNav` for a `share`'s folder, with a placeholder `id` the
+    /// caller can match against a hand-built `NetResult` - used by both
+    /// tests below to drive `poll_net` without ever starting a real
+    /// `worker::spawn` thread (this module has the private access
+    /// `tests/app.rs` doesn't, per this review fix-up's instructions).
+    fn pending_for_test(share: ShareName, id: u64, unc: Option<UncPath>) -> PendingNav {
+        let shown = unc
+            .as_ref()
+            .map(|u| u.display())
+            .unwrap_or_else(|| share.root_text());
+        let mut pending = PendingNav::new(share, shown, Landing::Top, None, String::new());
+        pending.id = id;
+        pending.unc = unc;
+        pending
+    }
+
+    /// Finding 1 (MAJOR): `poll_net`'s Credentials branch must require both
+    /// "this was an `Open`" (`pending.unc.is_some()`) *and* "the share never
+    /// actually connected" (`!connected`, i.e. `result.mount.is_none()`) -
+    /// not `pending.unc.is_some()` alone.
+    ///
+    /// `net::worker::run`'s `list()` only ever produces
+    /// `NetFailure::NotFound`/`NotDir`/`Read` today (never
+    /// `NetFailure::Net`), so an `Open` job's `connect` succeeding (`mount:
+    /// Some(_)`) alongside a `NetFailure::Net(AccessDenied(_))` outcome
+    /// cannot actually arise from `run` as written - that combination only
+    /// becomes reachable once a future worker (T72's Windows backend) adds
+    /// a classifier to `list()` that can turn a folder-level OS error into
+    /// `NetFailure::Net` too. So this test builds the `NetResult` by hand,
+    /// bypassing `start_read`/`worker::spawn` entirely, to prove the
+    /// `!connected` guard already behaves correctly now, ahead of that
+    /// future worker - it is dead code for today's real backends, but
+    /// correct defensive coding for T72's.
+    #[test]
+    fn poll_net_credentials_dialog_requires_both_an_open_and_a_failed_connect() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share = ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        };
+        let unc = UncPath {
+            share: share.clone(),
+            rest: Vec::new(),
+        };
+        let mount = Mount {
+            share: share.clone(),
+            local_root: PathBuf::from(r"\\srv\share\"),
+            owned: false,
+        };
+
+        state.net_pending[net_slot(Side::Left)] =
+            Some(pending_for_test(share.clone(), 7, Some(unc.clone())));
+        state
+            .net_tx
+            .send(NetResult {
+                id: 7,
+                side: Side::Left,
+                // The share *did* connect (unlike a real `Open` refusal,
+                // where `connect` itself fails and `mount` is `None`) -
+                // see this test's doc comment for why only a hand-built
+                // `NetResult` can reach this combination today.
+                mount: Some(mount.clone()),
+                outcome: Err(NetFailure::Net(NetError::AccessDenied(
+                    "Access is denied.".to_string(),
+                ))),
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert_eq!(
+            state.mounts.by_share(&share),
+            Some(&mount),
+            "a result's mount is always recorded, even alongside a failure (F23.10)"
+        );
+        match &state.dialog {
+            Some(Dialog::Error { message }) => {
+                let expected = folder_error_message(
+                    &NetFailure::Net(NetError::AccessDenied("Access is denied.".to_string())),
+                    &unc.display(),
+                    &share,
+                );
+                assert_eq!(message, &expected);
+            }
+            other => panic!(
+                "expected a plain Error dialog, not Dialog::Credentials, once the \
+                 share actually connected, got {other:?}"
+            ),
+        }
+    }
+
+    /// Finding 2 (MAJOR): a bare `AccessDenied` on a `List` (`pending.unc`
+    /// is `None`, as it always is for a folder inside an already-open
+    /// share) must give the ordinary F1.11/F12.8 error, never
+    /// `Dialog::Credentials` - exhaustively proving `poll_net`'s Credentials
+    /// branch really is keyed on `pending.unc`/`connected`, not merely on
+    /// which `NetFailure` came back. `tests/app.rs`'s own
+    /// `a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_error_not_a_dialog`
+    /// is a real-filesystem integration-level complement to this - it shows
+    /// a real OS denial surfaces as a plain error, but (its corrected doc
+    /// comment now says) it cannot itself exercise this match arm, since a
+    /// real ACL denial only ever reaches `poll_net` as `NetFailure::Read`,
+    /// never `NetFailure::Net`.
+    #[test]
+    fn poll_net_access_denied_on_a_list_never_opens_credentials_dialog() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share = ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        };
+
+        state.net_pending[net_slot(Side::Left)] = Some(pending_for_test(share.clone(), 3, None));
+        state
+            .net_tx
+            .send(NetResult {
+                id: 3,
+                side: Side::Left,
+                mount: None,
+                outcome: Err(NetFailure::Net(NetError::AccessDenied(
+                    "Access is denied.".to_string(),
+                ))),
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        let expected = folder_error_message(
+            &NetFailure::Net(NetError::AccessDenied("Access is denied.".to_string())),
+            &share.root_text(),
+            &share,
+        );
+        assert_eq!(
+            state.dialog,
+            Some(Dialog::Error { message: expected }),
+            "a `List`'s AccessDenied (pending.unc is None) must never open \
+             Dialog::Credentials"
+        );
     }
 }

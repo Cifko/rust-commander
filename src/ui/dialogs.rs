@@ -32,9 +32,10 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::app::{
-    confirm_exit_message, mkdir_ok_enabled, transfer_ok_enabled, transfer_prompt, transfer_title,
-    Dialog,
+    confirm_exit_message, credentials_message, credentials_ok_enabled, mkdir_ok_enabled,
+    transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
 };
+use crate::net::UncPath;
 use crate::ops::OpKind;
 use crate::ui::palette::{set_text_field_selection, Palette};
 
@@ -142,6 +143,21 @@ pub fn show(
             in_progress,
             dont_ask,
         } => show_confirm_exit(ctx, *in_progress, dont_ask, just_opened),
+        Dialog::Credentials {
+            unc,
+            user,
+            password,
+            error,
+            ..
+        } => show_credentials(
+            ctx,
+            unc,
+            user,
+            password,
+            error.as_deref(),
+            just_opened,
+            palette,
+        ),
     }
 }
 
@@ -680,6 +696,74 @@ pub(crate) fn show_confirm_exit_with_ids(
             });
         });
     (outcome, yes_id, no_id)
+}
+
+/// A minimal, functional rendering of F23.5's "Connect to server" dialog
+/// (`Dialog::Credentials`): title, the share/server message
+/// ([`credentials_message`]), a `User name:` field, a `Password:` field
+/// (`egui::TextEdit::password`, F23.5's "shows each character as a bullet"),
+/// an inline error line in `palette.error_text` when `error` is `Some`
+/// (F23.5's "The user name or password was not accepted..." line), and OK
+/// (disabled while the user name is blank, [`credentials_ok_enabled`])/
+/// Cancel.
+///
+/// Deliberately plain next to [`text_input_modal`]'s elaborate focus/
+/// select-all choreography above: the full screen (the F23.5 prefill/focus
+/// rules, Tab order between the two fields, the F19.7 spacing checks) is a
+/// later task's job per DESIGN.md's F23 task list ("Screens for shares");
+/// this exists so this task's logic (`AppState::confirm_dialog`'s
+/// `Dialog::Credentials` arm, `AppState::poll_net`) has a real dialog to
+/// drive end to end.
+fn show_credentials(
+    ctx: &egui::Context,
+    unc: &UncPath,
+    user: &mut String,
+    password: &mut String,
+    error: Option<&str>,
+    just_opened: bool,
+    palette: &Palette,
+) -> Option<DialogOutcome> {
+    let ok_enabled = credentials_ok_enabled(user);
+    let message = credentials_message(unc);
+    let user_field_id = egui::Id::new("credentials_dialog").with("user");
+    if just_opened && user.is_empty() {
+        // F23.5: "Focus starts in `User name:` when it is empty, and
+        // otherwise in `Password:`" - the empty-user half only; the other
+        // half, and the repeat-open focus fix `text_input_modal` needs, are
+        // this dialog's later, full-polish task.
+        ctx.memory_mut(|m| m.request_focus(user_field_id));
+    }
+    let mut outcome = None;
+    egui::Modal::new(egui::Id::new("credentials_dialog"))
+        .frame(modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Connect to server");
+            ui.separator();
+            ui.label(message);
+            ui.add_space(4.0);
+            ui.label("User name:");
+            ui.add(egui::TextEdit::singleline(user).id(user_field_id));
+            ui.add_space(4.0);
+            ui.label("Password:");
+            ui.add(egui::TextEdit::singleline(password).password(true));
+            if let Some(message) = error {
+                ui.add_space(4.0);
+                ui.colored_label(palette.error_text, message);
+            }
+            dialog_button_row(ui, |ui| {
+                if ui
+                    .add_enabled(ok_enabled, egui::Button::new("OK"))
+                    .clicked()
+                {
+                    outcome = Some(DialogOutcome::Confirm);
+                }
+                if ui.button("Cancel").clicked() {
+                    outcome = Some(DialogOutcome::Cancel);
+                }
+            });
+        });
+    outcome
 }
 
 /// T29/F9.1: real-rendering checks that every dialog's error text is

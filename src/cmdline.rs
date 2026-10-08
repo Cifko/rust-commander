@@ -100,7 +100,9 @@ fn strip_d_switch(text: &str) -> String {
 /// checks that separately (F12.7/F12.8).
 ///
 /// - trims `arg`, drops one surrounding pair of `"`, and treats `/` as `\`;
-/// - `\\server\share\…` (UNC) is rejected with the F12.6 message;
+/// - UNC text (`\\server\share\…`, F23.1) never reaches this function: callers
+///   (`AppState::open_typed_path`) check `net::looks_like_unc` first, and
+///   resolve it with `net::parse_unc` instead (5.9 "Typed paths");
 /// - `D:\x\y` (absolute) and `D:x`/`D:` (drive-relative, resolved at the
 ///   drive's root) both anchor at that drive's root;
 /// - `\x` and `\` anchor at the active panel's drive root;
@@ -114,10 +116,6 @@ pub fn resolve_cd_target(current: &Path, arg: &str) -> Result<PathBuf, String> {
     let trimmed = arg.trim();
     let unquoted = strip_surrounding_quotes(trimmed);
     let normalized = unquoted.replace('/', "\\");
-
-    if normalized.starts_with(r"\\") {
-        return Err("Network paths are not supported.".to_string());
-    }
 
     let arg_path = Path::new(&normalized);
     let mut components = arg_path.components().peekable();
@@ -213,11 +211,44 @@ fn fold_components<'a>(
 }
 
 /// Removes one pair of surrounding double quotes from `text`, if present
-/// (F12.6). A single stray quote (e.g. just `"`) is left alone.
-fn strip_surrounding_quotes(text: &str) -> &str {
+/// (F12.6). A single stray quote (e.g. just `"`) is left alone. `pub(crate)`
+/// so `AppState::open_typed_path` (F23.1/F23.2, 5.9 "Typed paths") can apply
+/// this once, up front, to classify the text (is it empty once dequoted? is
+/// it a *relative* `cd` argument, via [`is_relative_cd_arg`]?) - but it must
+/// hand the *original*, un-stripped text to `net::looks_like_unc`/
+/// `net::parse_unc`/[`resolve_cd_target`] themselves, not this function's
+/// result: each of those three already removes its own single pair, so
+/// feeding them the already-stripped text would silently remove a *second*
+/// pair on top of that (e.g. `cd ""x""` would wrongly resolve to `x` instead
+/// of the correct, once-stripped `"x"`). That double strip is a real bug,
+/// not a harmless one - see this review's finding 3 (`AppState::
+/// open_typed_path`).
+pub(crate) fn strip_surrounding_quotes(text: &str) -> &str {
     if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
         &text[1..text.len() - 1]
     } else {
         text
     }
+}
+
+/// True when `arg` (already trimmed, with one pair of quotes removed) is a
+/// *relative* `cd` argument for [`resolve_cd_target`] - neither rooted on a
+/// drive (`D:\x`, `D:`) nor on the active panel's drive (`\x`, `\`). UNC text
+/// is handled by callers before this ever runs.
+///
+/// `AppState::open_typed_path` uses this for F23's floor rule (5.9 "Typed
+/// paths"): when the panel is inside a share whose mount is an ordinary local
+/// folder (the test seam, and a later macOS/Linux pass, Q81) rather than a
+/// real UNC path, a *relative* target that `resolve_cd_target` resolved to
+/// outside that share's root is clamped back to the root - exactly the cases
+/// this function calls relative, so `cd ..`/`cd ..\..` can't walk out of the
+/// mount folder into the real local filesystem above it. An absolute target
+/// (`cd D:\`, `cd \x`) is deliberately never clamped: the user explicitly
+/// named a different root, so leaving the share is the point.
+pub(crate) fn is_relative_cd_arg(arg: &str) -> bool {
+    let normalized = arg.replace('/', "\\");
+    !matches!(
+        Path::new(&normalized).components().next(),
+        Some(Component::Prefix(_)) | Some(Component::RootDir)
+    )
 }
