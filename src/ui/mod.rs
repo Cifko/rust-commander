@@ -255,6 +255,15 @@ impl CommanderApp {
             self.state.on_job_events(job_events);
         }
 
+        // F23.9: apply the network reads that finished since the last frame
+        // (none while a dialog is open), and ask for a repaint at the nearest
+        // timeout, so it fires without any input.
+        let net_now = Instant::now();
+        self.state.poll_net(net_now);
+        if let Some(remaining) = self.state.net_repaint_after(net_now) {
+            ctx.request_repaint_after(remaining);
+        }
+
         // The operations strip (F3.6: "hidden when no jobs exist"). Shown
         // first (when visible), so it reserves its space (by shrinking the
         // root `Ui`'s cursor) before the `CentralPanel` below measures what's
@@ -380,6 +389,7 @@ impl CommanderApp {
                                 .drive_menu
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Left),
+                            pending: self.state.pending_status(Side::Left),
                         },
                     );
                     let right_out = panel_view::show(
@@ -399,6 +409,7 @@ impl CommanderApp {
                                 .drive_menu
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Right),
+                            pending: self.state.pending_status(Side::Right),
                         },
                     );
                     (left_out, right_out)

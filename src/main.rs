@@ -10,6 +10,7 @@ use commander::settings::{
     SettingsLocation,
 };
 use commander::ui::CommanderApp;
+use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
     // Both panels start at the process's current working directory (F1.1,
@@ -99,7 +100,7 @@ fn main() -> anyhow::Result<()> {
             // no-op callback and swapping in a real one later.
             let ctx = cc.egui_ctx.clone();
             let mut state =
-                AppState::new_with_repaint(left, right, Box::new(move || ctx.request_repaint()));
+                AppState::new_with_repaint(left, right, Arc::new(move || ctx.request_repaint()));
             state.settings = settings;
             state.settings_location = settings_location;
             if let Some(message) = startup_error {

@@ -13,25 +13,32 @@ use std::path::PathBuf;
 #[cfg(windows)]
 use std::process::Command as ProcessCommand;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
-    mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled, transfer_prompt,
-    transfer_title, AppState, CloseDecision, Dialog, JobMeta, QuickSearch, SearchStatus,
-    SettingsDraft, SettingsTab, Side,
+    folder_error_message, mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled,
+    transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta, QuickSearch,
+    SearchStatus, SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
 use commander::fs::EntryKind;
-use commander::jobs::{JobEvent, JobOutcome};
+use commander::jobs::{JobEvent, JobId, JobOutcome, JobRun};
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
+use commander::net::worker::NetFailure;
+use commander::net::{
+    parse_unc, timeout_message, Credentials, Mount, NetBackend, NetError, ShareName,
+};
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
-use commander::panel::PanelState;
+use commander::panel::{Landing, PanelState};
 use commander::settings::{
     self, same_folder, DriveSelector, LoadOutcome, LocationOutcome, MatchMode, SettingsLocation,
 };
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
+use commander::ui::CommanderApp;
 
 /// Builds an `AppState` whose left and right panels are two distinct,
 /// non-empty temp directories, so cursor movement has more than one row to
@@ -7851,4 +7858,772 @@ fn enter_and_double_click_on_a_file_still_start_nothing() {
 
     assert!(requests.borrow().is_empty());
     assert_eq!(state.dialog, None);
+}
+
+// ---- F23.3, F23.8, F23.9 (T67): background reads ----------------------------
+//
+// The fake backend (Q95) maps `\\srv\share` to a tempdir that holds `docs\2026\`
+// and `a.txt`. It never touches a real server. A gate, when given, holds every
+// connect until the test drops the sender.
+
+/// The share `\\srv\share`.
+fn srv_share() -> ShareName {
+    ShareName {
+        server: "srv".to_string(),
+        share: "share".to_string(),
+    }
+}
+
+/// Parses UNC text the test writes out, failing the test if it is rejected.
+fn unc(text: &str) -> commander::net::UncPath {
+    parse_unc(text).unwrap_or_else(|e| panic!("{text} should parse: {e}"))
+}
+
+/// The fake backend (Q95): `\\srv\share` maps to `root`, any other share is
+/// missing. `owned` is what the mounts it hands out say (F23.10).
+struct FakeNet {
+    root: PathBuf,
+    owned: bool,
+    gate: Option<Mutex<Receiver<()>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl NetBackend for FakeNet {
+    fn connect(&self, share: &ShareName, _creds: Option<&Credentials>) -> Result<Mount, NetError> {
+        self.calls.lock().expect("calls").push(share.share.clone());
+        if let Some(gate) = &self.gate {
+            // Waits until the test drops the sender (a disconnect ends the wait too).
+            let _ = gate.lock().expect("gate").recv();
+        }
+        if *share == srv_share() {
+            Ok(Mount {
+                share: share.clone(),
+                local_root: self.root.clone(),
+                owned: self.owned,
+            })
+        } else {
+            Err(NetError::NoShare)
+        }
+    }
+
+    fn disconnect(&self, _mount: &Mount) {}
+}
+
+/// An `AppState` with the fake backend, a share tree in `share`, the left
+/// panel in `local` (holding `b.txt`), and a count of every repaint request.
+struct Net {
+    share: tempfile::TempDir,
+    local: tempfile::TempDir,
+    state: AppState,
+    repaints: Arc<AtomicUsize>,
+}
+
+fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
+    let share = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(share.path().join("docs").join("2026")).expect("mkdir -p");
+    std::fs::write(share.path().join("a.txt"), b"hello").expect("write a.txt");
+    let local = tempfile::tempdir().expect("tempdir");
+    std::fs::write(local.path().join("b.txt"), b"x").expect("write b.txt");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let counter = repaints.clone();
+    let left = PanelState::open(local.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(local.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    state.net_backend = Arc::new(FakeNet {
+        root: share.path().to_path_buf(),
+        owned,
+        gate: gate.map(Mutex::new),
+        calls,
+    });
+    Net {
+        share,
+        local,
+        state,
+        repaints,
+    }
+}
+
+/// Puts `\\srv\share` in the mounts, as if it had been opened already.
+fn mount_share(net: &mut Net) {
+    let root = net.share.path().to_path_buf();
+    net.state.mounts.add(Mount {
+        share: srv_share(),
+        local_root: root,
+        owned: false,
+    });
+}
+
+/// The share's root folder on disk.
+fn share_root(net: &Net) -> PathBuf {
+    net.share.path().to_path_buf()
+}
+
+/// Waits (with a deadline, never a fixed sleep) until the worker threads have
+/// sent `count` results in total. Each result is sent before its repaint runs,
+/// so once the count is reached the result is in the channel.
+fn wait_for_results(net: &Net, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.repaints.load(Ordering::SeqCst) < count {
+        assert!(
+            Instant::now() < deadline,
+            "the worker did not send result {count}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits for `count` results in total, then applies them with `poll_net`.
+fn await_result(net: &mut Net, count: usize) {
+    wait_for_results(net, count);
+    net.state.poll_net(Instant::now());
+}
+
+/// The entry names of one panel, in listing order.
+fn names_of(state: &AppState, side: Side) -> Vec<String> {
+    let panel = match side {
+        Side::Left => &state.left,
+        Side::Right => &state.right,
+    };
+    panel.entries.iter().map(|e| e.name.clone()).collect()
+}
+
+/// The row index of `name` in one panel.
+fn row_named(state: &AppState, side: Side, name: &str) -> usize {
+    let panel = match side {
+        Side::Left => &state.left,
+        Side::Right => &state.right,
+    };
+    panel
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} is not listed"))
+}
+
+/// A job that does nothing, submitted only to obtain a real `JobId`.
+fn empty_job(state: &mut AppState) -> JobId {
+    let run: JobRun = Box::new(|_ctx| JobOutcome {
+        cancelled: false,
+        errors: Vec::new(),
+        completed: Vec::new(),
+    });
+    state.submit_job(
+        JobMeta {
+            kind: OpKind::Copy,
+            sources: Vec::new(),
+            destination: None,
+        },
+        run,
+    )
+}
+
+#[test]
+fn a_navigation_into_a_share_reads_in_the_background_and_sets_the_floor() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    let local = net.local.path().to_path_buf();
+
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("the navigation starts");
+    // The panel keeps its old folder and shows the F23.3 status meanwhile.
+    assert_eq!(net.state.left.path, local);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Reading \\srv\share\...")
+    );
+
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.floor, Some(root));
+    // The share root has no `[..]` row (F23.4).
+    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+    assert_eq!(net.state.pending_status(Side::Left), None);
+}
+
+#[test]
+fn inside_a_share_go_up_stops_at_the_root_and_enter_reads_a_folder_in_the_background() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    // At the share root, going up or to the drive root does nothing (F23.4).
+    net.state.dispatch(Command::GoUp);
+    net.state.dispatch(Command::GoRoot);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.pending_status(Side::Left), None);
+    assert_eq!(net.state.left.floor, Some(root.clone()));
+
+    // Enter on `docs` starts the read; the panel stays put until it lands.
+    net.state.left.cursor = row_named(&net.state, Side::Left, "docs");
+    net.state.dispatch(Command::Enter);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Reading \\srv\share\docs...")
+    );
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root.join("docs"));
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "2026"]);
+
+    // Going up lands on `docs`, and the floor still holds.
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
+}
+
+#[test]
+fn a_blocked_read_keeps_the_old_listing_and_the_panel_stays_usable() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    let local = net.local.path().to_path_buf();
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+    net.state.poll_net(Instant::now());
+    assert_eq!(
+        net.state.left.path, local,
+        "the old folder stays while blocked"
+    );
+    assert!(net.state.pending_status(Side::Left).is_some());
+
+    // The cursor moves and the active panel switches while the read is pending.
+    net.state.dispatch(Command::CursorDown);
+    assert_eq!(net.state.left.cursor, 1);
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right);
+
+    drop(gate_tx);
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, share_root(&net).join("docs"));
+}
+
+#[test]
+fn a_frame_is_drawn_while_a_network_read_is_blocked() {
+    // The frames run on their own thread, so a frame that waited for the
+    // blocked connect would never report back and the test would fail.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<Option<String>>();
+    let frames = std::thread::spawn(move || {
+        let mut net = net_rig(Some(gate_rx), false);
+        net.state
+            .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+        let ctx = egui::Context::default();
+        let mut app = CommanderApp::new(net.state);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        let status = app.state.pending_status(Side::Left).map(str::to_string);
+        let _ = done_tx.send(status);
+    });
+
+    let status = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the frames returned while the connect is still blocked");
+    assert_eq!(status.as_deref(), Some(r"Connecting to \\srv\share..."));
+    drop(gate_tx);
+    frames.join().expect("the frame thread finishes");
+}
+
+#[test]
+fn a_newer_navigation_replaces_the_older_pending_read() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+
+    // The older request: a connect that is held back.
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    // The newer one: a listing of the share root, which is not gated.
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, root);
+
+    // Releasing the older connect lands its result, which is then ignored.
+    drop(gate_tx);
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.left.path, root,
+        "the first request's folder was not applied"
+    );
+    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+}
+
+#[test]
+fn a_timeout_with_an_injected_clock_shows_the_timeout_and_a_later_result_is_ignored() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    let local = net.local.path().to_path_buf();
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    // Not yet: the clock passed in is only a moment after the start.
+    net.state.poll_net(Instant::now());
+    assert_eq!(net.state.dialog, None);
+    // A clock 21 seconds on is past NET_TIMEOUT (20 s): the timeout error.
+    net.state.poll_net(Instant::now() + Duration::from_secs(21));
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"The server "srv" did not respond within 20 seconds."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.pending_status(Side::Left), None);
+
+    // The late result arrives after the error is closed, and is ignored.
+    net.state.cancel_dialog();
+    drop(gate_tx);
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, local);
+    assert_eq!(net.state.dialog, None);
+}
+
+#[test]
+fn a_timeout_with_a_short_real_clock_shows_the_timeout_error() {
+    // A 50 ms timeout behind the same seam (`net_timeout`), with the real clock.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    net.state.net_timeout = Duration::from_millis(50);
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    let until = net
+        .state
+        .net_repaint_after(Instant::now())
+        .expect("a read is pending");
+    assert!(until <= Duration::from_millis(50));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.state.dialog.is_none() {
+        assert!(Instant::now() < deadline, "the timeout never fired");
+        std::thread::sleep(Duration::from_millis(1));
+        net.state.poll_net(Instant::now());
+    }
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: timeout_message("srv"),
+        })
+    );
+    drop(gate_tx);
+}
+
+#[test]
+fn results_wait_while_a_dialog_is_open() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    let local = net.local.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    wait_for_results(&net, 1);
+
+    net.state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+    net.state.poll_net(Instant::now());
+    assert_eq!(
+        net.state.left.path, local,
+        "nothing is applied under a dialog"
+    );
+    assert!(net.state.pending_status(Side::Left).is_some());
+
+    net.state.cancel_dialog();
+    net.state.poll_net(Instant::now());
+    assert_eq!(net.state.left.path, root);
+}
+
+#[test]
+fn the_cd_text_is_cleared_when_the_request_starts() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.command_line = "cd docs".to_string();
+    net.state.run_command_line();
+    // Cleared at once, while the read is still pending.
+    assert!(net.state.command_line.is_empty());
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Reading \\srv\share\docs...")
+    );
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root.join("docs"));
+    assert_eq!(net.state.dialog, None);
+}
+
+#[test]
+fn a_missing_folder_in_a_share_gives_the_f23_8_not_found_error() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    let local = net.local.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, root.join("nosuch"), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"The directory "\\srv\share\nosuch" does not exist."#.to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+}
+
+#[test]
+fn a_file_in_a_share_gives_the_f23_8_not_a_directory_error() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.join("a.txt"), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#""\\srv\share\a.txt" is not a directory."#.to_string(),
+        })
+    );
+}
+
+#[test]
+fn a_stale_result_still_adds_its_owned_mount() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), true);
+    let local = net.local.path().to_path_buf();
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    // A local navigation drops the pending connect.
+    net.state
+        .navigate(Side::Left, local.clone(), Landing::Top)
+        .expect("a local folder is read at once");
+    assert!(net.state.mounts.by_share(&srv_share()).is_none());
+
+    drop(gate_tx);
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, local);
+    let mount = net
+        .state
+        .mounts
+        .by_share(&srv_share())
+        .expect("the stale connect's mount is kept (F23.10)");
+    assert!(mount.owned);
+}
+
+#[test]
+fn a_local_navigation_is_still_synchronous() {
+    let mut net = net_rig(None, false);
+    let sub = net.local.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+
+    net.state
+        .navigate(Side::Left, sub.clone(), Landing::Top)
+        .expect("a local folder is read at once");
+    assert_eq!(net.state.left.path, sub);
+    assert_eq!(net.state.left.floor, None);
+    assert_eq!(net.state.pending_status(Side::Left), None);
+    assert_eq!(net.state.net_repaint_after(Instant::now()), None);
+}
+
+#[test]
+fn a_job_finishing_refreshes_a_network_panel_in_the_background_and_keeps_marks() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    let docs = row_named(&net.state, Side::Left, "docs");
+    net.state.left.toggle_mark_at(docs);
+
+    // A file appears in the share after the listing was read.
+    std::fs::write(root.join("new.txt"), b"n").expect("write new.txt");
+
+    let id = empty_job(&mut net.state);
+    net.state.on_job_events(vec![JobEvent::Finished(
+        id,
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        },
+    )]);
+    // The refresh is silent: no status, and nothing changes until it lands.
+    assert_eq!(net.state.pending_status(Side::Left), None);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !names_of(&net.state, Side::Left).contains(&"new.txt".to_string()) {
+        assert!(Instant::now() < deadline, "the refresh never landed");
+        std::thread::sleep(Duration::from_millis(1));
+        net.state.poll_net(Instant::now());
+    }
+    assert!(net
+        .state
+        .left
+        .is_marked(row_named(&net.state, Side::Left, "docs")));
+    assert_eq!(net.state.dialog, None);
+}
+
+#[test]
+fn a_refresh_is_not_started_while_a_navigation_is_pending_in_that_panel() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    // A gated connect is now pending in the share panel.
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    let id = empty_job(&mut net.state);
+    net.state.on_job_events(vec![JobEvent::Finished(
+        id,
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        },
+    )]);
+    // The refresh did not replace the pending connect.
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    // Waits on the connect actually landing, not on the shared repaint
+    // counter: `empty_job` runs a real job on `JobQueue`'s own worker
+    // thread, whose Started/Finished events call the same shared `repaint`
+    // (by design, 5.9 "app.rs additions"), so counting repaints here would
+    // race with that unrelated job instead of the gated connect.
+    drop(gate_tx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.state.left.path != root.join("docs") {
+        assert!(Instant::now() < deadline, "the connect never landed");
+        std::thread::sleep(Duration::from_millis(1));
+        net.state.poll_net(Instant::now());
+    }
+}
+
+#[test]
+fn the_folder_error_texts_match_f23_8() {
+    let share = srv_share();
+    let shown = r"\\srv\share\docs";
+    assert_eq!(
+        folder_error_message(&NetFailure::NotFound, shown, &share),
+        r#"The directory "\\srv\share\docs" does not exist."#
+    );
+    assert_eq!(
+        folder_error_message(&NetFailure::NotDir, r"\\srv\share\a.txt", &share),
+        r#""\\srv\share\a.txt" is not a directory."#
+    );
+    assert_eq!(
+        folder_error_message(&NetFailure::Read("Access is denied.".into()), shown, &share),
+        r#"Cannot open "\\srv\share\docs": Access is denied."#
+    );
+    assert_eq!(
+        folder_error_message(&NetFailure::Read(String::new()), shown, &share),
+        r#"Cannot open "\\srv\share\docs""#
+    );
+    // A share-level refusal at the root names the root, as F23.8 does.
+    assert_eq!(
+        folder_error_message(
+            &NetFailure::Net(NetError::AccessDenied("Access is denied.".into())),
+            r"\\srv\share\",
+            &share
+        ),
+        r#"Cannot open "\\srv\share\": Access is denied."#
+    );
+    let disabled = "Network shares are disabled in this build (no network backend configured).";
+    assert_eq!(
+        folder_error_message(
+            &NetFailure::Net(NetError::Other(disabled.into())),
+            r"\\srv\share\",
+            &share
+        ),
+        format!(r#"Cannot open "\\srv\share\": {disabled}"#)
+    );
+    let nosuch = ShareName {
+        server: "srv".to_string(),
+        share: "nosuch".to_string(),
+    };
+    assert_eq!(
+        folder_error_message(&NetFailure::Net(NetError::NoShare), shown, &nosuch),
+        r#"The share "\\srv\nosuch" does not exist."#
+    );
+    assert_eq!(
+        folder_error_message(
+            &NetFailure::Net(NetError::Unreachable("timed out".into())),
+            shown,
+            &share
+        ),
+        r#"Cannot reach the server "srv": timed out"#
+    );
+}
+
+#[test]
+fn a_local_cd_while_a_network_read_is_pending_drops_the_stale_result() {
+    // Reproduces the pre-T68 situation where `cd` to a local path still goes
+    // through `run_command_line`'s own `change_dir` branch, not `navigate`
+    // (T68 is the one that routes every `cd` through `navigate`). Even so,
+    // this local `cd` must drop the panel's pending network read, or a late
+    // result for the share could later jump the panel back into it.
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    let local = net.local.path().to_path_buf();
+    let other = local.join("other");
+    std::fs::create_dir(&other).expect("mkdir");
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    assert!(net.state.pending_status(Side::Left).is_some());
+
+    net.state.command_line = format!("cd {}", other.display());
+    net.state.run_command_line();
+    assert_eq!(net.state.left.path, other);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        None,
+        "the local cd must drop the pending connect"
+    );
+
+    // Releasing the gate lets the share connect finish, but its result is
+    // for an id this panel no longer waits on, so it must not be applied.
+    drop(gate_tx);
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.left.path, other,
+        "the stale network result was not applied"
+    );
+}
+
+#[test]
+fn net_repaint_after_returns_none_while_a_dialog_is_open() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    net.state.net_timeout = Duration::from_millis(1);
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+
+    // Well past the (shortened) timeout: with no dialog open, a real
+    // duration (not `None`) means `poll_net` still wants to be woken, so the
+    // F23.8 timeout error can be shown without any input.
+    let later = Instant::now() + Duration::from_secs(1);
+    assert!(
+        net.state.net_repaint_after(later).is_some(),
+        "sanity: expired and no dialog open"
+    );
+
+    // While a dialog is open, `poll_net` returns at once and leaves every
+    // pending read alone (F23.9), even one that is already past its
+    // timeout, so forcing a repaint until the dialog closes would only
+    // spin the UI thread in a busy redraw loop for no effect.
+    net.state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+    assert_eq!(net.state.net_repaint_after(later), None);
+
+    // Closing the dialog goes back to a real duration.
+    net.state.cancel_dialog();
+    assert!(net.state.net_repaint_after(later).is_some());
+
+    drop(gate_tx);
+}
+
+#[test]
+fn a_second_silent_refresh_supersedes_the_first_with_its_own_focus() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    // F1.16's job-finish refresh starts a silent background read with no
+    // focus (`refresh_side(Side::Left, None)`).
+    let id = empty_job(&mut net.state);
+    net.state.on_job_events(vec![JobEvent::Finished(
+        id,
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        },
+    )]);
+    assert_eq!(net.state.pending_status(Side::Left), None, "still silent");
+
+    // F2.7's mkdir refresh starts a second silent read on the very same
+    // panel, with its own focus, before the first one is applied. It must
+    // supersede the first (drop its request, so its late result is
+    // ignored), not be blocked by it - only a *navigation* pending there
+    // should block a new refresh (F23.9).
+    net.state.dialog = Some(Dialog::MkDir {
+        text: "newdir".to_string(),
+        error: None,
+    });
+    net.state.confirm_dialog();
+    assert_eq!(net.state.dialog, None, "mkdir on a real folder succeeds");
+
+    // The directory is created before the second refresh starts, so only a
+    // read that actually started after it (the second one, if it was not
+    // dropped by the bug) lists it and can land the cursor on it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        net.state.poll_net(Instant::now());
+        let landed = names_of(&net.state, Side::Left).contains(&"newdir".to_string())
+            && net.state.left.entries[net.state.left.cursor].name == "newdir";
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second refresh's own focus never landed on the cursor"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }

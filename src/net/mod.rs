@@ -7,6 +7,8 @@
 //! and the `NetBackend` seam. It touches no OS API and no window; the Windows
 //! backend comes in a later task.
 
+pub mod worker;
+
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

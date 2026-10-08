@@ -11,19 +11,26 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
-use crate::fs::{list_drives, EntryKind, ListError};
+use crate::fs::{is_root, list_drives, read_dir, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::launch::{self, LaunchRequest, Launcher};
+use crate::net::worker::{self, NetFailure, NetJob, NetResult};
+use crate::net::{
+    net_error_message, parse_unc, timeout_message, Credentials, Mounts, NetBackend, NetError,
+    NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
+};
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, Destination, OpKind};
-use crate::panel::PanelState;
+use crate::panel::{Landing, PanelState};
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{self, same_folder, Settings, SettingsError, SettingsLocation};
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
@@ -460,6 +467,104 @@ pub struct AppState {
     /// request, the same safe-default pattern as `trasher_factory`, so a test
     /// can never start a program. `main.rs` sets `launch::SystemLauncher`.
     pub launcher: Box<dyn Launcher>,
+    /// F23.9 / Q95: connects to shares for the background reads (5.9 "Test
+    /// seam"). `new`/`new_with_repaint` install a `NoNetBackend` that refuses
+    /// every share, so a test can never touch the network. Only `main.rs`
+    /// installs the real backend.
+    pub net_backend: Arc<dyn NetBackend>,
+    /// F23.4/F23.6: the shares open in this session, and the local folder each
+    /// one is reached through.
+    pub mounts: Mounts,
+    /// F23.9: how long a network read may take before the F23.8 timeout error
+    /// (`NET_TIMEOUT`, 20 seconds). Tests set it shorter.
+    pub net_timeout: Duration,
+    /// The pending background read of each panel, by [`net_slot`] (F23.9).
+    net_pending: [Option<PendingNav>; 2],
+    /// The id the next background read gets. Results with another id are stale.
+    net_next_id: u64,
+    /// Where the worker threads send their results (`poll_net` receives them).
+    net_tx: Sender<NetResult>,
+    net_rx: Receiver<NetResult>,
+    /// Wakes the UI when a worker has sent a result. Shared with `JobQueue`.
+    repaint: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// A background read of one panel's folder that has not been applied yet
+/// (F23.9). A request with landing `Keep` is a silent refresh (F1.16, F2.7):
+/// it shows no status and reports no failure.
+struct PendingNav {
+    /// The request's id, matched against [`NetResult::id`].
+    id: u64,
+    /// When the request started, for the F23.9 timeout.
+    started: Instant,
+    /// The share the folder is in, for the F23.8 texts.
+    share: ShareName,
+    /// The folder as the user sees it (F23.6), for the F23.8 texts.
+    shown: String,
+    /// Where the cursor goes when the listing is applied.
+    landing: Landing,
+    /// A name to put the cursor on after a silent refresh (F2.7's new folder).
+    focus: Option<String>,
+    /// The F23.3 status line text while the read is pending.
+    status: String,
+}
+
+impl PendingNav {
+    /// A request that starts now, with a placeholder id and start time.
+    /// `start_read` sets the real `id` and `started` once it knows which
+    /// slot (and so which background read) this request becomes.
+    fn new(
+        share: ShareName,
+        shown: String,
+        landing: Landing,
+        focus: Option<String>,
+        status: String,
+    ) -> Self {
+        Self {
+            id: 0,
+            started: Instant::now(),
+            share,
+            shown,
+            landing,
+            focus,
+            status,
+        }
+    }
+
+    /// True for a silent refresh (landing `Keep`).
+    fn silent(&self) -> bool {
+        self.landing == Landing::Keep
+    }
+}
+
+/// The index of `side`'s pending read in `AppState::net_pending`.
+fn net_slot(side: Side) -> usize {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+    }
+}
+
+/// The F23.8 Error dialog text for a failed folder read (`poll_net`). `shown`
+/// is the folder as the user sees it (F23.6), `share` its share.
+pub fn folder_error_message(failure: &NetFailure, shown: &str, share: &ShareName) -> String {
+    match failure {
+        NetFailure::Net(NetError::AccessDenied(reason))
+        | NetFailure::Net(NetError::Other(reason)) => cannot_open_message(shown, reason),
+        NetFailure::Net(err) => net_error_message(err, share),
+        NetFailure::NotFound => format!("The directory \"{shown}\" does not exist."),
+        NetFailure::NotDir => format!("\"{shown}\" is not a directory."),
+        NetFailure::Read(reason) => cannot_open_message(shown, reason),
+    }
+}
+
+/// `Cannot open "<path>": <reason>`, or without the reason when there is none.
+fn cannot_open_message(shown: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("Cannot open \"{shown}\"")
+    } else {
+        format!("Cannot open \"{shown}\": {reason}")
+    }
 }
 
 /// The safe default `Launcher` behind `AppState::launcher` (see that field's
@@ -503,7 +608,7 @@ impl AppState {
     /// [`AppState::new_with_repaint`] instead, so the real app is never left
     /// running with a no-op callback.
     pub fn new(left: PanelState, right: PanelState) -> Self {
-        Self::new_with_repaint(left, right, Box::new(|| {}))
+        Self::new_with_repaint(left, right, Arc::new(|| {}))
     }
 
     /// Same as [`AppState::new`], but with `jobs`'s `JobQueue` built with
@@ -522,14 +627,16 @@ impl AppState {
     pub fn new_with_repaint(
         left: PanelState,
         right: PanelState,
-        repaint: Box<dyn Fn() + Send>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let (net_tx, net_rx) = mpsc::channel();
+        let job_repaint = repaint.clone();
         Self {
             left,
             right,
             active: Side::Left,
             dialog: None,
-            jobs: JobQueue::new(repaint),
+            jobs: JobQueue::new(Box::new(move || job_repaint())),
             ops: OpsStripState::default(),
             page_rows: DEFAULT_PAGE_ROWS,
             settings: Settings::default(),
@@ -549,6 +656,14 @@ impl AppState {
             exit_approved: false,
             command_line: String::new(),
             launcher: Box::new(NoLauncher),
+            net_backend: Arc::new(NoNetBackend),
+            mounts: Mounts::default(),
+            net_timeout: NET_TIMEOUT,
+            net_pending: [None, None],
+            net_next_id: 1,
+            net_tx,
+            net_rx,
+            repaint,
         }
     }
 
@@ -653,27 +768,21 @@ impl AppState {
                 };
             }
             Command::Enter => {
-                if let Err(e) = self.active_panel_mut().enter() {
-                    self.dialog = Some(Dialog::Error {
-                        message: e.to_string(),
-                    });
-                }
+                let side = self.active;
+                let plan = self.active_panel().plan_enter();
+                self.navigate_plan(side, plan);
             }
             Command::GoUp => {
-                if let Err(e) = self.active_panel_mut().go_up() {
-                    self.dialog = Some(Dialog::Error {
-                        message: e.to_string(),
-                    });
-                }
+                let side = self.active;
+                let plan = self.active_panel().plan_up();
+                self.navigate_plan(side, plan);
             }
             // F11.6: `Command::Enter` (reused for Ctrl+PageDown) already
             // covers F11.5, so this is the only new dispatch arm T33 adds.
             Command::GoRoot => {
-                if let Err(e) = self.active_panel_mut().go_root() {
-                    self.dialog = Some(Dialog::Error {
-                        message: e.to_string(),
-                    });
-                }
+                let side = self.active;
+                let plan = self.active_panel().plan_root();
+                self.navigate_plan(side, plan);
             }
             Command::ToggleMark => self.active_panel_mut().toggle_mark(),
             Command::ToggleMarkAndDown => {
@@ -1175,11 +1284,8 @@ impl AppState {
         // (F8.11) itself, so both are covered even though `double_click_row`
         // doesn't do either a second time directly.
         self.click_row(side, row);
-        if let Err(e) = self.active_panel_mut().enter() {
-            self.dialog = Some(Dialog::Error {
-                message: e.to_string(),
-            });
-        }
+        let plan = self.side_panel(side).plan_enter();
+        self.navigate_plan(side, plan);
     }
 
     /// Drive-combo/buttons selection on `side`'s panel (F1.15/F18.3,
@@ -1201,13 +1307,246 @@ impl AppState {
         self.end_shift_sweep();
         self.search = None; // F8.11
         self.active = side;
-        let panel = self.panel_mut(side);
-        if let Err(e) = panel.change_dir(root) {
+        if let Err(message) = self.navigate(side, root, Landing::Top) {
             self.refresh_drives();
-            self.dialog = Some(Dialog::Error {
-                message: e.to_string(),
-            });
+            self.show_error(message);
         }
+    }
+
+    /// Navigates `side`'s panel to `target` with `landing` (F23.3, F23.9). Every
+    /// navigation goes through here, so a pending background read of that panel
+    /// is dropped first and its late result is ignored.
+    ///
+    /// A local folder is read now, as before, and `Err` is the F1.11 text. A
+    /// network folder starts a background read and returns `Ok` at once: the
+    /// panel keeps its old listing until `poll_net` applies the result.
+    pub fn navigate(
+        &mut self,
+        side: Side,
+        target: PathBuf,
+        landing: Landing,
+    ) -> Result<(), String> {
+        self.net_pending[net_slot(side)] = None;
+        if !self.mounts.is_network(&target) {
+            let entries = read_dir(&target).map_err(|e| e.to_string())?;
+            let panel = self.panel_mut(side);
+            panel.floor = None;
+            panel.apply_listing(target, entries, landing);
+            return Ok(());
+        }
+        let share = self.share_of(&target)?;
+        let has_parent = self.has_parent_row(&target);
+        let shown = self.mounts.display_path(&target);
+        let status = format!("Reading {shown}...");
+        let pending = PendingNav::new(share, shown, landing, None, status);
+        self.start_read(
+            side,
+            NetJob::List {
+                path: target,
+                has_parent,
+            },
+            pending,
+        );
+        Ok(())
+    }
+
+    /// Runs the plan of a `plan_enter`/`plan_up`/`plan_root` call (F1.10):
+    /// nothing for `None`, otherwise [`AppState::navigate`]. A failure shows
+    /// its message, and the panel does not change.
+    fn navigate_plan(&mut self, side: Side, plan: Option<(PathBuf, Landing)>) {
+        if let Some((path, landing)) = plan {
+            if let Err(message) = self.navigate(side, path, landing) {
+                self.show_error(message);
+            }
+        }
+    }
+
+    /// Starts connecting to a share that is not open yet, and then reading
+    /// `unc`'s folder (F23.3). `side`'s panel keeps its folder and shows
+    /// `Connecting to \\server\share...` until the result is applied by
+    /// `poll_net`. `creds` are the credentials for this attempt, if any.
+    pub fn start_open(
+        &mut self,
+        side: Side,
+        unc: UncPath,
+        creds: Option<Credentials>,
+        landing: Landing,
+    ) {
+        self.net_pending[net_slot(side)] = None;
+        let share = unc.share.clone();
+        let status = format!("Connecting to \\\\{}\\{}...", share.server, share.share);
+        let shown = unc.display();
+        let pending = PendingNav::new(share.clone(), shown, landing, None, status);
+        let job = NetJob::Open { share, unc, creds };
+        self.start_read(side, job, pending);
+    }
+
+    /// Starts `job` for `side` on a worker thread, as the panel's pending read.
+    /// Any earlier pending read of that panel must already be dropped.
+    fn start_read(&mut self, side: Side, job: NetJob, mut pending: PendingNav) {
+        let id = self.net_next_id;
+        self.net_next_id += 1;
+        pending.id = id;
+        pending.started = Instant::now();
+        self.net_pending[net_slot(side)] = Some(pending);
+        worker::spawn(
+            id,
+            side,
+            job,
+            self.net_backend.clone(),
+            self.net_tx.clone(),
+            self.repaint.clone(),
+        );
+    }
+
+    /// The share that `path` is in: its open mount's share, or the share its
+    /// UNC text names (F23.1). `Err` is the F23.1 text for a path that names no
+    /// share.
+    fn share_of(&self, path: &Path) -> Result<ShareName, String> {
+        if let Some(mount) = self.mounts.containing(path) {
+            return Ok(mount.share.clone());
+        }
+        parse_unc(&path.to_string_lossy()).map(|unc| unc.share)
+    }
+
+    /// True when a network folder listing gets a `[..]` row: every folder but a
+    /// drive root and a share root (F23.4).
+    fn has_parent_row(&self, path: &Path) -> bool {
+        let at_share_root = self
+            .mounts
+            .share_root_of(path)
+            .is_some_and(|root| root.as_path() == path);
+        !is_root(path) && !at_share_root
+    }
+
+    /// Re-reads `side`'s folder after an operation (F1.16, F2.7), keeping the
+    /// cursor and marks. A local panel is read now and its error is returned.
+    /// A network panel starts a silent background read, and does nothing
+    /// while a *navigation* is pending there (F23.9). A silent refresh
+    /// already pending there does not block this one: it is superseded (its
+    /// old request is dropped, so its late result is ignored) by a new
+    /// silent read with this call's own `focus`, the same way `navigate`
+    /// supersedes whatever was pending before it.
+    fn refresh_side(&mut self, side: Side, focus: Option<String>) -> Result<(), String> {
+        let path = self.side_panel(side).path.clone();
+        if !self.mounts.is_network(&path) {
+            let panel = self.panel_mut(side);
+            let result = panel.refresh().map_err(|e| e.to_string());
+            if let Some(name) = focus {
+                panel.focus_name(&name);
+            }
+            return result;
+        }
+        let blocked = self.net_pending[net_slot(side)]
+            .as_ref()
+            .is_some_and(|pending| !pending.silent());
+        if blocked {
+            return Ok(());
+        }
+        let share = self.share_of(&path)?;
+        let has_parent = self.has_parent_row(&path);
+        let shown = self.mounts.display_path(&path);
+        let pending = PendingNav::new(share, shown, Landing::Keep, focus, String::new());
+        self.start_read(side, NetJob::List { path, has_parent }, pending);
+        Ok(())
+    }
+
+    /// Applies the background reads that finished since the last call (F23.9).
+    /// Called by `ui/mod.rs` every frame, after `on_job_events`, with the
+    /// current time (a test passes a later one to reach the timeout).
+    ///
+    /// Nothing is taken while a dialog is open, so the results wait (F23.9).
+    /// Every result's mount is recorded, also a stale one's (F23.10). A result
+    /// whose id is not the panel's pending one is dropped. The others are
+    /// applied, or their F23.8 error is shown (nothing for a silent refresh).
+    /// After that, a pending read older than `net_timeout` gets the timeout
+    /// error, and is dropped, so a later result is ignored.
+    pub fn poll_net(&mut self, now: Instant) {
+        if self.dialog.is_some() {
+            return;
+        }
+        while self.dialog.is_none() {
+            let Ok(result) = self.net_rx.try_recv() else {
+                break;
+            };
+            if let Some(mount) = result.mount {
+                self.mounts.add(mount);
+            }
+            let slot = net_slot(result.side);
+            let is_current = self.net_pending[slot]
+                .as_ref()
+                .is_some_and(|pending| pending.id == result.id);
+            if !is_current {
+                continue;
+            }
+            let Some(pending) = self.net_pending[slot].take() else {
+                continue;
+            };
+            match result.outcome {
+                Ok((path, entries)) => {
+                    let floor = self.mounts.share_root_of(&path);
+                    let panel = self.panel_mut(result.side);
+                    panel.floor = floor;
+                    panel.apply_listing(path, entries, pending.landing);
+                    if let Some(name) = &pending.focus {
+                        panel.focus_name(name);
+                    }
+                }
+                Err(failure) => {
+                    if !pending.silent() {
+                        let message =
+                            folder_error_message(&failure, &pending.shown, &pending.share);
+                        self.show_error(message);
+                    }
+                }
+            }
+        }
+
+        for side in [Side::Left, Side::Right] {
+            let slot = net_slot(side);
+            let expired = self.net_pending[slot].as_ref().is_some_and(|pending| {
+                now.saturating_duration_since(pending.started) >= self.net_timeout
+            });
+            if !expired {
+                continue;
+            }
+            if let Some(pending) = self.net_pending[slot].take() {
+                if !pending.silent() {
+                    self.show_error(timeout_message(&pending.share.server));
+                }
+            }
+        }
+    }
+
+    /// The time until the nearest pending read times out (F23.9), so `ui/mod.rs`
+    /// can ask for a repaint then, without any input. `None` when nothing is
+    /// pending, and also while a dialog is open: `poll_net` leaves every
+    /// pending read (including an already-expired one) alone until the
+    /// dialog closes (F23.9), so forcing a repaint until then would only
+    /// spin the UI thread in a busy redraw loop for no effect.
+    pub fn net_repaint_after(&self, now: Instant) -> Option<Duration> {
+        if self.dialog.is_some() {
+            return None;
+        }
+        self.net_pending
+            .iter()
+            .flatten()
+            .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))
+            .min()
+    }
+
+    /// The F23.3 status text of `side`'s pending read, or `None` when it has
+    /// none (nothing pending, or a silent refresh).
+    pub fn pending_status(&self, side: Side) -> Option<&str> {
+        self.net_pending[net_slot(side)]
+            .as_ref()
+            .filter(|pending| !pending.silent())
+            .map(|pending| pending.status.as_str())
+    }
+
+    /// A path as the user sees it (F23.6). See [`Mounts::display_path`].
+    pub fn display_path(&self, path: &Path) -> String {
+        self.mounts.display_path(path)
     }
 
     /// F18.5: re-probes the drive list into `self.drives` via `list_drives_fn`
@@ -1226,10 +1565,17 @@ impl AppState {
     /// Runs the text currently in `command_line` (F12.4-F12.8), the same
     /// kind of direct navigation entry point `select_drive` above already
     /// is: parses it via `cmdline::parse`, resolves a `cd` argument against
-    /// the active panel's path via `cmdline::resolve_cd_target`, checks the
-    /// resolved path actually exists and is a directory, and then navigates
-    /// there via `PanelState::change_dir` - followed, when the target is
-    /// exactly the current directory's parent, by `PanelState::
+    /// the active panel's path via `cmdline::resolve_cd_target`. When the
+    /// resolved target is a network path (F23.9), the on-disk checks below
+    /// are skipped and the request goes through `AppState::navigate`
+    /// instead, which starts a background read and returns at once: the
+    /// field is cleared and the active panel's pending read is recorded as
+    /// it starts (F23.3), the same way every other `navigate` call site
+    /// drops a stale pending read first, and `poll_net` applies the result
+    /// (or its F23.8 error) later. Otherwise (a local target) this checks
+    /// the resolved path actually exists and is a directory, and then
+    /// navigates there via `PanelState::change_dir` - followed, when the
+    /// target is exactly the current directory's parent, by `PanelState::
     /// focus_name_ignore_case` re-focusing the directory just left, so the
     /// cursor lands there (F1.10) rather than on row 0, matching `go_up`'s
     /// own landing rule (see the comment on the `is_parent` branch below for
@@ -1251,8 +1597,14 @@ impl AppState {
     ///   `AppState::launcher`). Success clears the field and ends a Shift
     ///   sweep and an open search, as F12.7 does for `cd` (F21.5). A launcher
     ///   error opens an `Error` dialog and keeps the text (F21.6);
-    /// - a `resolve_cd_target` error (e.g. a UNC path), a resolved path that
-    ///   doesn't exist or isn't a directory, or a read failure once the
+    /// - a network target (F23.9) starts a background read through
+    ///   `navigate` and returns; its own `Err` (e.g. a path naming no share,
+    ///   F23.1) opens an `Error` dialog exactly like the local-path errors
+    ///   below, otherwise the field is cleared and the sweep/search end right
+    ///   away, same as a successful local `cd` - the active panel itself does
+    ///   not change until `poll_net` later applies the read's result;
+    /// - a `resolve_cd_target` error (e.g. a UNC path), a resolved local path
+    ///   that doesn't exist or isn't a directory, or a read failure once the
     ///   target is confirmed to be a real directory, all open an `Error`
     ///   dialog and leave the field's text in place (F12.5, F12.8);
     /// - success clears the field (F12.7); marks are already cleared by
@@ -1308,6 +1660,29 @@ impl AppState {
                 return;
             }
         };
+
+        // F23.3/F23.9: a network folder is read in the background. The field
+        // is cleared as the request starts, and the worker does the existence
+        // checks with the F23.8 texts, so the disk is not touched here.
+        if self.mounts.is_network(&target) {
+            let side = self.active;
+            let is_parent = current
+                .parent()
+                .is_some_and(|parent| settings::same_folder(parent, &target));
+            let landing = match current.file_name() {
+                Some(name) if is_parent => Landing::Focus(name.to_string_lossy().into_owned()),
+                _ => Landing::Top,
+            };
+            match self.navigate(side, target, landing) {
+                Ok(()) => {
+                    self.end_shift_sweep();
+                    self.search = None; // F8.11
+                    self.command_line.clear();
+                }
+                Err(message) => self.show_error(message),
+            }
+            return;
+        }
 
         let metadata = match std::fs::metadata(&target) {
             Ok(metadata) => metadata,
@@ -1367,6 +1742,14 @@ impl AppState {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .flatten();
+        // This branch stays local and calls `change_dir` directly rather than
+        // going through `navigate` (see the comment above), so it must drop
+        // the active panel's pending background read itself, the same way
+        // `navigate` does when it starts a new request: otherwise a stale
+        // network result for this panel (from a read `navigate` started
+        // earlier, still in flight) could arrive after this `cd` and jump the
+        // panel back into the share it just left.
+        self.net_pending[net_slot(self.active)] = None;
         let result = self.active_panel_mut().change_dir(target.clone());
 
         match result {
@@ -1416,14 +1799,13 @@ impl AppState {
                             Side::Left => Side::Right,
                             Side::Right => Side::Left,
                         };
-                        let _ = self.panel_mut(other).refresh();
-                        if let Err(e) = self.active_panel_mut().refresh() {
-                            self.dialog = Some(Dialog::Error {
-                                message: e.to_string(),
-                            });
-                        }
-                        if let Some(new_name) = new_path.file_name().and_then(|n| n.to_str()) {
-                            self.active_panel_mut().focus_name(new_name);
+                        let _ = self.refresh_side(other, None);
+                        let new_name = new_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string);
+                        if let Err(message) = self.refresh_side(self.active, new_name) {
+                            self.dialog = Some(Dialog::Error { message });
                         }
                     }
                     Err(e) => {
@@ -1923,13 +2305,8 @@ impl AppState {
                     self.ops.running = None;
                 }
 
-                // F3.11: both panels refresh when a job ends, regardless of
-                // outcome (success, error or cancel).
-                let _ = self.left.refresh();
-                let _ = self.right.refresh();
-
                 // F1.16 (via F3.11): only sources this job actually
-                // completed have their marks cleared. `refresh` above
+                // completed have their marks cleared. A refresh below
                 // already drops marks on names that no longer exist (a
                 // moved/deleted source), but a *copy*'s source stays listed
                 // in its own panel, so it needs to be unmarked explicitly
@@ -1946,6 +2323,12 @@ impl AppState {
                         }
                     }
                 }
+
+                // F3.11: both panels refresh when a job ends, regardless of
+                // outcome (success, error or cancel). A network panel's
+                // refresh runs in the background (F23.9).
+                let _ = self.refresh_side(Side::Left, None);
+                let _ = self.refresh_side(Side::Right, None);
 
                 self.ops.finished = Some(FinishedSummary {
                     kind,

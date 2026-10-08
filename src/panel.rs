@@ -8,6 +8,21 @@ use std::path::{Path, PathBuf};
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, Entry, EntryKind, ListError};
 
+/// Where the cursor goes after a listing is applied (F1.10, F1.16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// Row 0, and the marks are cleared (a move into another folder).
+    Top,
+    /// The row with this name (exact case first, then ignoring case; row 0 on
+    /// a miss), and the marks are cleared (going up lands on the folder just
+    /// left).
+    Focus(String),
+    /// F1.16's refresh rules: the cursor stays on the same name, or on the same
+    /// index clamped to the new list, and marks on names that are gone are
+    /// dropped.
+    Keep,
+}
+
 /// One panel's directory, listing, cursor and marks.
 pub struct PanelState {
     pub path: PathBuf,
@@ -16,6 +31,9 @@ pub struct PanelState {
     /// Marked item names, stored by name (not index) since indices shift on
     /// refresh/resort.
     marked: BTreeSet<String>,
+    /// The share root this panel may not leave (F23.4), or `None` for a
+    /// local folder. Set by the app when a network listing is applied.
+    pub floor: Option<PathBuf>,
 }
 
 impl PanelState {
@@ -27,6 +45,7 @@ impl PanelState {
             entries,
             cursor: 0,
             marked: BTreeSet::new(),
+            floor: None,
         })
     }
 
@@ -57,38 +76,123 @@ impl PanelState {
     /// to row 0, marks cleared), goes to the parent for `..`, and does
     /// nothing for a file.
     pub fn enter(&mut self) -> Result<(), ListError> {
-        let Some(entry) = self.entries.get(self.cursor) else {
-            return Ok(());
-        };
-        match entry.kind {
-            EntryKind::Parent => self.go_up(),
-            EntryKind::Dir => {
-                let target = self.path.join(&entry.name);
-                self.change_dir(target)
-            }
-            EntryKind::File => Ok(()),
+        match self.plan_enter() {
+            Some((path, landing)) => self.go_to(path, landing),
+            None => Ok(()),
         }
+    }
+
+    /// Where Enter on the cursor row goes (F1.10), without touching the disk:
+    /// `None` for a file, an empty panel, or `..` where there is no parent.
+    /// A directory gives `Top`; `..` gives [`PanelState::plan_up`].
+    pub fn plan_enter(&self) -> Option<(PathBuf, Landing)> {
+        let entry = self.entries.get(self.cursor)?;
+        match entry.kind {
+            EntryKind::Parent => self.plan_up(),
+            EntryKind::Dir => Some((self.path.join(&entry.name), Landing::Top)),
+            EntryKind::File => None,
+        }
+    }
+
+    /// Where going to the parent goes (F1.10), without touching the disk: the
+    /// parent, with the directory just left as the landing. `None` at a drive
+    /// root (F1.3), and at the share root `floor` (F23.4).
+    pub fn plan_up(&self) -> Option<(PathBuf, Landing)> {
+        if self.at_floor() {
+            return None;
+        }
+        // No parent at a drive root, which is what makes this a no-op there (F1.3).
+        let parent = self.path.parent()?.to_path_buf();
+        let landing = match self.path.file_name() {
+            Some(name) => Landing::Focus(name.to_string_lossy().into_owned()),
+            None => Landing::Top,
+        };
+        Some((parent, landing))
     }
 
     /// Goes to the parent directory, with the cursor landing on the
     /// directory just left (F1.10). A no-op at a drive root, which has no
     /// parent (F1.3).
     pub fn go_up(&mut self) -> Result<(), ListError> {
-        // No parent at a drive root, which is what makes this a no-op there (F1.3).
-        let Some(parent) = self.path.parent().map(Path::to_path_buf) else {
-            return Ok(());
-        };
-        let left_name = self
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-
-        self.change_dir(parent)?;
-
-        if let Some(name) = left_name {
-            self.focus_name_ignore_case(&name);
+        match self.plan_up() {
+            Some((path, landing)) => self.go_to(path, landing),
+            None => Ok(()),
         }
+    }
+
+    /// True when the panel is at its share root `floor` (F23.4).
+    fn at_floor(&self) -> bool {
+        self.floor.as_deref() == Some(self.path.as_path())
+    }
+
+    /// The root that `plan_root` goes to: `floor` when the panel is in a share,
+    /// otherwise the drive root (F11.6, F23.4).
+    fn root_target(&self) -> Option<PathBuf> {
+        match &self.floor {
+            Some(floor) => Some(floor.clone()),
+            None => self.path.ancestors().last().map(Path::to_path_buf),
+        }
+    }
+
+    /// Where Ctrl+\ goes (F11.6): the root (`floor` in a share, else the drive
+    /// root). `None` when already there. Landing on the directory just left
+    /// when the root is its direct parent, otherwise row 0.
+    pub fn plan_root(&self) -> Option<(PathBuf, Landing)> {
+        let root = self.root_target()?;
+        if self.path == root {
+            return None;
+        }
+        let landing = if self.path.parent() == Some(root.as_path()) {
+            match self.path.file_name() {
+                Some(name) => Landing::Focus(name.to_string_lossy().into_owned()),
+                None => Landing::Top,
+            }
+        } else {
+            Landing::Top
+        };
+        Some((root, landing))
+    }
+
+    /// Reads `path` and applies it with `landing`. On failure (F1.11) `self`
+    /// is left untouched.
+    fn go_to(&mut self, path: PathBuf, landing: Landing) -> Result<(), ListError> {
+        let entries = read_dir(&path)?;
+        // A local folder has no share root (F23.4).
+        self.floor = None;
+        self.apply_listing(path, entries, landing);
         Ok(())
+    }
+
+    /// Replaces the panel's directory and listing, and places the cursor and
+    /// marks as `landing` says (F1.10, F1.16). Used by the local navigation
+    /// methods here and by the app when a background read finishes (F23.9).
+    /// `floor` is not touched.
+    pub fn apply_listing(&mut self, path: PathBuf, entries: Vec<Entry>, landing: Landing) {
+        let old_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+        let old_cursor = self.cursor;
+
+        self.path = path;
+        self.entries = entries;
+        match landing {
+            Landing::Top => {
+                self.cursor = 0;
+                self.marked.clear();
+            }
+            Landing::Focus(name) => {
+                self.cursor = 0;
+                self.marked.clear();
+                self.focus_name_ignore_case(&name);
+            }
+            Landing::Keep => {
+                self.cursor = old_name
+                    .and_then(|name| self.entries.iter().position(|e| e.name == name))
+                    .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
+
+                let existing: BTreeSet<&str> =
+                    self.entries.iter().map(|e| e.name.as_str()).collect();
+                self.marked.retain(|name| existing.contains(name.as_str()));
+            }
+        }
     }
 
     /// Goes to the root of the panel's drive (F11.6, Ctrl+\), exactly as
@@ -99,16 +203,9 @@ impl PanelState {
     /// `change_dir`). On failure (F1.11) `self` is left untouched, like
     /// `go_up`/`change_dir`.
     pub fn go_root(&mut self) -> Result<(), ListError> {
-        let Some(root) = self.path.ancestors().last().map(Path::to_path_buf) else {
-            return Ok(());
-        };
-        if self.path == root {
-            return Ok(());
-        }
-        if self.path.parent() == Some(root.as_path()) {
-            self.go_up()
-        } else {
-            self.change_dir(root)
+        match self.plan_root() {
+            Some((path, landing)) => self.go_to(path, landing),
+            None => Ok(()),
         }
     }
 
@@ -117,12 +214,7 @@ impl PanelState {
     /// are cleared, like `open`. On failure (F1.11) `self` is left
     /// untouched and the error is returned to the caller.
     pub fn change_dir(&mut self, path: PathBuf) -> Result<(), ListError> {
-        let entries = read_dir(&path)?;
-        self.path = path;
-        self.entries = entries;
-        self.cursor = 0;
-        self.marked.clear();
-        Ok(())
+        self.go_to(path, Landing::Top)
     }
 
     /// Re-reads the current directory (F1.16). The cursor stays on the same
@@ -132,18 +224,8 @@ impl PanelState {
     /// which clears all marks because it moves to a different directory). On
     /// failure (F1.11) `self` is left untouched.
     pub fn refresh(&mut self) -> Result<(), ListError> {
-        let entries = read_dir(&self.path)?;
-        let old_name = self.entries.get(self.cursor).map(|e| e.name.clone());
-        let old_cursor = self.cursor;
-
-        self.entries = entries;
-        self.cursor = old_name
-            .and_then(|name| self.entries.iter().position(|e| e.name == name))
-            .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
-
-        let existing: BTreeSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
-        self.marked.retain(|name| existing.contains(name.as_str()));
-        Ok(())
+        let path = self.path.clone();
+        self.go_to(path, Landing::Keep)
     }
 
     /// Moves the cursor to the row named `name`, if present (used after

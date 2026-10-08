@@ -9,4 +9,4 @@ pub mod entry;
 pub mod listing;
 
 pub use entry::{split_name_ext, Entry, EntryKind};
-pub use listing::{is_root, list_drives, read_dir, sort_entries, ListError};
+pub use listing::{is_root, list_drives, read_dir, read_dir_with_parent, sort_entries, ListError};

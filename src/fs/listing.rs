@@ -36,9 +36,16 @@ pub fn is_root(path: &Path) -> bool {
 /// a drive root (F1.3), then every entry, sorted per [`sort_entries`]
 /// (F1.2).
 pub fn read_dir(path: &Path) -> Result<Vec<Entry>, ListError> {
+    read_dir_with_parent(path, !is_root(path))
+}
+
+/// [`read_dir`] with the leading `..` row decided by the caller instead of by
+/// [`is_root`]. Network folders (F23.4) use it: a share root has no `..` row
+/// even though it is not a drive root.
+pub fn read_dir_with_parent(path: &Path, has_parent: bool) -> Result<Vec<Entry>, ListError> {
     let mut entries = Vec::new();
 
-    if !is_root(path) {
+    if has_parent {
         entries.push(Entry {
             name: "..".to_string(),
             kind: EntryKind::Parent,

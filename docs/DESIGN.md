@@ -4871,7 +4871,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
       - `take_owned` returns only the owned mounts.
     - `NoNetBackend::connect` returns the disabled message.
   - Deps: T42.
-- [ ] T67 (F23): Background navigation.
+- [x] T67 (F23): Background navigation.
   - `fs::read_dir_with_parent`.
   - `panel.rs`: `Landing`, `floor`, `plan_enter`, `plan_up`, `plan_root` and `apply_listing`.
     The existing `enter`, `go_up`, `go_root`, `change_dir` and `refresh` are built on them.

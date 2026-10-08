@@ -1335,3 +1335,206 @@ fn mark_and_move_on_empty_panel_is_a_safe_noop() {
     panel.mark_and_move(-1, true);
     assert_eq!(panel.cursor, 0);
 }
+
+// ---- F23.9 (T67): navigation plans, the floor and `apply_listing` ----------
+
+/// The row index of `name` in `panel`, for cursor placement in the tests below.
+fn row_of(panel: &PanelState, name: &str) -> usize {
+    panel
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} is not listed"))
+}
+
+#[test]
+fn plan_enter_on_a_directory_row_goes_into_it_on_top() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.cursor = row_of(&panel, "sub");
+
+    let plan = panel.plan_enter();
+    assert_eq!(
+        plan,
+        Some((dir.path().join("sub"), commander::panel::Landing::Top))
+    );
+}
+
+#[test]
+fn plan_enter_on_a_file_row_is_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    File::create(dir.path().join("a.txt")).expect("create file");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.cursor = row_of(&panel, "a.txt");
+
+    assert_eq!(panel.plan_enter(), None);
+}
+
+#[test]
+fn plan_enter_on_the_parent_row_goes_up_landing_on_the_folder_left() {
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir");
+    let panel = PanelState::open(sub.clone()).expect("open");
+    assert_eq!(panel.entries[0].name, "..");
+
+    assert_eq!(
+        panel.plan_enter(),
+        Some((dir.path().to_path_buf(), Landing::Focus("sub".to_string())))
+    );
+}
+
+#[test]
+fn plan_up_and_plan_root_are_none_at_a_drive_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().ancestors().last().expect("a root").to_path_buf();
+    let panel = PanelState::open(root.clone()).expect("open the drive root");
+
+    assert_eq!(panel.plan_up(), None);
+    assert_eq!(panel.plan_root(), None);
+}
+
+#[test]
+fn plan_root_goes_to_the_drive_root_on_top_unless_it_is_the_direct_parent() {
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = drive_root(dir.path());
+    let deep = dir.path().join("one").join("two");
+    std::fs::create_dir_all(&deep).expect("mkdir -p");
+
+    let panel = PanelState::open(deep).expect("open");
+    assert_eq!(panel.plan_root(), Some((root.clone(), Landing::Top)));
+
+    // A direct child of the drive root (e.g. `C:\Users`) lands focused on the
+    // directory just left, the same rule `go_up`/`go_root` use. This reads a
+    // real, pre-existing first-level directory of the host drive (never
+    // writing to it), per `first_level_dir`'s doc comment above.
+    let first_level = first_level_dir(dir.path());
+    let panel = PanelState::open(first_level.clone()).expect("open first-level dir");
+    let name = first_level
+        .file_name()
+        .expect("first-level dir has a name")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(panel.plan_root(), Some((root, Landing::Focus(name))));
+}
+
+#[test]
+fn a_floor_stops_plan_up_and_is_where_plan_root_goes() {
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let share = dir.path().join("share");
+    let docs = share.join("docs");
+    std::fs::create_dir_all(&docs).expect("mkdir -p");
+
+    let mut panel = PanelState::open(share.clone()).expect("open the share root");
+    panel.floor = Some(share.clone());
+    // At the floor there is no parent to go to (F23.4).
+    assert_eq!(panel.plan_up(), None);
+    assert_eq!(panel.plan_root(), None);
+
+    let mut panel = PanelState::open(docs.clone()).expect("open docs");
+    panel.floor = Some(share.clone());
+    assert_eq!(
+        panel.plan_up(),
+        Some((share.clone(), Landing::Focus("docs".to_string())))
+    );
+    assert_eq!(
+        panel.plan_root(),
+        Some((share.clone(), Landing::Focus("docs".to_string())))
+    );
+
+    let deeper = docs.join("2026");
+    std::fs::create_dir(&deeper).expect("mkdir");
+    let mut panel = PanelState::open(deeper).expect("open");
+    panel.floor = Some(share.clone());
+    assert_eq!(panel.plan_root(), Some((share, Landing::Top)));
+}
+
+#[test]
+fn apply_listing_top_puts_the_cursor_on_row_0_and_clears_marks() {
+    use commander::fs::read_dir;
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    File::create(dir.path().join("a.txt")).expect("create file");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.toggle_mark_at(row_of(&panel, "a.txt"));
+    panel.cursor = row_of(&panel, "a.txt");
+
+    let entries = read_dir(dir.path()).expect("read");
+    panel.apply_listing(dir.path().to_path_buf(), entries, Landing::Top);
+    assert_eq!(panel.cursor, 0);
+    assert_eq!(panel.summary().marked_files, 0);
+}
+
+#[test]
+fn apply_listing_focus_puts_the_cursor_on_the_named_row_and_clears_marks() {
+    use commander::fs::read_dir;
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    File::create(dir.path().join("a.txt")).expect("create file");
+    File::create(dir.path().join("B.txt")).expect("create file");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.toggle_mark_at(row_of(&panel, "a.txt"));
+
+    let entries = read_dir(dir.path()).expect("read");
+    panel.apply_listing(
+        dir.path().to_path_buf(),
+        entries,
+        Landing::Focus("b.txt".to_string()),
+    );
+    assert_eq!(panel.entries[panel.cursor].name, "B.txt");
+    assert_eq!(panel.summary().marked_files, 0);
+}
+
+#[test]
+fn apply_listing_keep_follows_the_cursor_name_and_drops_only_vanished_marks() {
+    use commander::fs::read_dir;
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        File::create(dir.path().join(name)).expect("create file");
+    }
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.toggle_mark_at(row_of(&panel, "a.txt"));
+    panel.toggle_mark_at(row_of(&panel, "b.txt"));
+    panel.cursor = row_of(&panel, "c.txt");
+
+    // a.txt vanishes; the others stay.
+    std::fs::remove_file(dir.path().join("a.txt")).expect("remove");
+    let entries = read_dir(dir.path()).expect("read");
+    panel.apply_listing(dir.path().to_path_buf(), entries, Landing::Keep);
+
+    assert_eq!(panel.entries[panel.cursor].name, "c.txt");
+    assert!(panel.is_marked(row_of(&panel, "b.txt")));
+    assert_eq!(panel.summary().marked_files, 1);
+}
+
+#[test]
+fn apply_listing_keep_clamps_the_index_when_the_cursor_name_is_gone() {
+    use commander::fs::read_dir;
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a.txt", "b.txt"] {
+        File::create(dir.path().join(name)).expect("create file");
+    }
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.cursor = row_of(&panel, "b.txt");
+
+    std::fs::remove_file(dir.path().join("b.txt")).expect("remove");
+    let entries = read_dir(dir.path()).expect("read");
+    panel.apply_listing(dir.path().to_path_buf(), entries, Landing::Keep);
+
+    // Only `..` and `a.txt` are left: the old index 2 clamps to the last row.
+    assert_eq!(panel.cursor, panel.entries.len() - 1);
+    assert_eq!(panel.entries[panel.cursor].name, "a.txt");
+}

@@ -101,6 +101,9 @@ pub struct PanelChrome<'a> {
     pub drive_selector: DriveSelector,
     pub drives: &'a [PathBuf],
     pub drive_menu: Option<&'a DriveMenu>,
+    /// F23.3: the status text of this panel's pending network read, shown in
+    /// place of F1.14's status text on the same line (`AppState::pending_status`).
+    pub pending: Option<&'a str>,
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -152,6 +155,7 @@ pub fn show(
         drive_selector,
         drives,
         drive_menu,
+        pending,
     } = chrome;
     let header = path_header(ui, panel, side, active, drive_selector, drives, palette);
     let drive_selected = header.drive_selected;
@@ -500,9 +504,13 @@ pub fn show(
                 // F1.14's status line, horizontally centered within the
                 // panel's width - or, while this panel has an open quick
                 // search (F8.3), that line instead (T27).
-                centered(ui, |ui| match search {
-                    Some(search) => quick_search_line(ui, search, mode, palette),
-                    None => {
+                centered(ui, |ui| match (search, pending) {
+                    (Some(search), _) => quick_search_line(ui, search, mode, palette),
+                    // F23.3: a pending network read shows its status instead.
+                    (None, Some(text)) => {
+                        ui.label(egui::RichText::new(text).color(palette.muted_text));
+                    }
+                    (None, None) => {
                         ui.label(format_status(&panel.summary()));
                     }
                 });
@@ -1903,6 +1911,7 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        pending: None,
                         palette: &test_palette(),
                     },
                 );
@@ -1969,6 +1978,7 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        pending: None,
                         palette: &palette,
                     },
                 );
@@ -2065,6 +2075,7 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        pending: None,
                         palette: &test_palette(),
                     },
                 );
@@ -2131,6 +2142,7 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        pending: None,
                         palette: &palette,
                     },
                 );
@@ -2209,6 +2221,7 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            pending: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2260,6 +2273,7 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            pending: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2321,6 +2335,7 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            pending: None,
                             palette: &palette,
                         },
                     );
@@ -2860,6 +2875,7 @@ mod tests {
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
                         drive_menu: None,
+                        pending: None,
                         palette: &palette,
                     },
                 );
@@ -3185,6 +3201,7 @@ mod tests {
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
                         drive_menu: None,
+                        pending: None,
                         palette: &test_palette(),
                     },
                 );
@@ -3321,6 +3338,7 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            pending: None,
                             palette,
                         },
                     );
@@ -3828,6 +3846,7 @@ mod tests {
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
                                 drive_menu: None,
+                                pending: None,
                                 palette: &palette,
                             },
                         );
@@ -3931,6 +3950,7 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            pending: None,
                             palette: &palette,
                         },
                     );
@@ -4019,6 +4039,7 @@ mod tests {
                 drive_selector: DriveSelector::Combo,
                 drives: &[],
                 drive_menu: None,
+                pending: None,
                 palette: &palette,
             };
 
@@ -4148,6 +4169,7 @@ mod tests {
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
                                 drive_menu: None,
+                                pending: None,
                                 palette: &palette,
                             },
                         );
