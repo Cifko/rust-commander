@@ -313,10 +313,11 @@ impl CommanderApp {
         // the strip already left, one level in from the window's true bottom
         // edge - `ops_strip::show`'s doc comment explains the same "shown
         // first reserves space first" ordering this relies on. The active
-        // path is cloned before the closure since `command_line::show` also
+        // path is resolved to its F23.6 display form (a UNC path inside an
+        // open share) before the closure, since `command_line::show` also
         // needs `&mut self.state.command_line`, and both can't be borrowed
         // from `self.state` at once.
-        let command_line_prompt_path = self.state.active_panel().path.clone();
+        let command_line_prompt_path = self.state.display_path(&self.state.active_panel().path);
         egui::Panel::bottom("command_line").show(ui, |ui| {
             command_line::show(
                 ui,
@@ -371,6 +372,14 @@ impl CommanderApp {
                 } else {
                     (None, self.state.search.as_ref())
                 };
+                // F23.6: each panel's path as the user sees it - the UNC form
+                // inside an open share, unchanged otherwise - computed once
+                // per frame here (needs `&self.state`, which `PanelChrome`
+                // itself has no access to) and handed down as a plain `&str`,
+                // the same "resolve against `AppState` here, pass the result
+                // down" shape `pending_status` below already uses.
+                let left_shown = self.state.display_path(&self.state.left.path);
+                let right_shown = self.state.display_path(&self.state.right.path);
                 ui.columns(2, |columns| {
                     let left_out = panel_view::show(
                         &mut columns[0],
@@ -390,6 +399,7 @@ impl CommanderApp {
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Left),
                             pending: self.state.pending_status(Side::Left),
+                            shown_path: &left_shown,
                         },
                     );
                     let right_out = panel_view::show(
@@ -410,6 +420,7 @@ impl CommanderApp {
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Right),
                             pending: self.state.pending_status(Side::Right),
+                            shown_path: &right_shown,
                         },
                     );
                     (left_out, right_out)
@@ -4040,7 +4051,7 @@ mod command_line_keyboard_tests {
     fn run(state: &mut AppState, ctx: &egui::Context, raw_input: egui::RawInput) {
         let mut out = ctx.run_ui(raw_input, |ui| {
             handle_keyboard(ctx, state);
-            let path = state.active_panel().path.clone();
+            let path = state.display_path(&state.active_panel().path);
             command_line::show(ui, &path, &mut state.command_line, &test_palette());
         });
         out.textures_delta.clear();
@@ -6274,6 +6285,646 @@ mod front_elision_tests {
             "no painted text should contain the ellipsis when both paths \
              fit: {texts:?}"
         );
+    }
+}
+
+/// T70 (F23, "Screens for shares"): the path header, the `cd` prompt, the
+/// drive combo/buttons and the F23.3 status line all show a panel inside an
+/// open share as its UNC path (F23.6) - driven through the real
+/// `CommanderApp::frame`, the same "headless (embedded) main-window frame"
+/// shape `front_elision_tests` above already uses - plus the F23.9 pending/
+/// timeout behaviour, driven with a fake, gateable `NetBackend` (5.9 "Test
+/// seam", the same pattern `tests/app.rs`'s own `FakeNet` uses), and the
+/// Credentials dialog's Tab order and empty-user-name Enter rule.
+#[cfg(test)]
+mod f23_screens_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, Side};
+    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName};
+    use crate::panel::PanelState;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn collect_texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => acc.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn srv_share() -> ShareName {
+        ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        }
+    }
+
+    fn bob_pw() -> Credentials {
+        Credentials {
+            user: "bob".to_string(),
+            password: "pw".to_string(),
+        }
+    }
+
+    /// The fake backend (5.9 "Test seam"): `\\srv\share` maps to `root`
+    /// unconditionally when `needs_creds` is `false`, or only for `bob`/`pw`
+    /// otherwise (any other attempt, including the first, with no
+    /// credentials, is refused). `gate`, when given, blocks every `connect`
+    /// until the test drops the sender - the same "hold a pending read open
+    /// on purpose" technique `tests/app.rs`'s own `FakeNet` uses to drive
+    /// F23.3/F23.9's pending/timeout behaviour.
+    struct FakeNet {
+        root: PathBuf,
+        needs_creds: bool,
+        gate: Option<Mutex<Receiver<()>>>,
+    }
+
+    impl NetBackend for FakeNet {
+        fn connect(
+            &self,
+            share: &ShareName,
+            creds: Option<&Credentials>,
+        ) -> Result<Mount, NetError> {
+            if let Some(gate) = &self.gate {
+                let _ = gate.lock().expect("gate").recv();
+            }
+            if *share != srv_share() {
+                return Err(NetError::NoShare);
+            }
+            if self.needs_creds && creds != Some(&bob_pw()) {
+                return Err(NetError::AccessDenied(String::new()));
+            }
+            Ok(Mount {
+                share: share.clone(),
+                local_root: self.root.clone(),
+                owned: false,
+            })
+        }
+
+        fn disconnect(&self, _mount: &Mount) {}
+    }
+
+    /// A left/right panel pair on plain local tempdirs, plus the share
+    /// tempdir (`docs\` inside it) the fake backend maps `\\srv\share` to -
+    /// not yet mounted or navigated to (callers do that themselves, directly
+    /// via `mounts.add`/panel field overrides for the synchronous tests
+    /// below, or through the real `open_typed_path`/`poll_net` flow for the
+    /// asynchronous ones).
+    fn app_rig() -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let share_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(share_dir.path().join("docs")).unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(local_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(local_dir.path().to_path_buf()).unwrap();
+        (
+            share_dir,
+            local_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// Puts the left panel inside the (already-mounted, per `app_rig`'s
+    /// fake share) `\\srv\share\docs` folder directly - `mounts.add`/
+    /// `path`/`floor` are all `pub` exactly so a test can do this without
+    /// going through a real background `Open`/`List` job (5.9 "Display":
+    /// `Mounts::display_path` only ever reads `mounts`/`path`, so this is a
+    /// faithful, synchronous stand-in for what `poll_net` would have left
+    /// behind).
+    fn mount_left_panel_in_the_share(app: &mut CommanderApp, share_dir: &std::path::Path) {
+        app.state.mounts.add(Mount {
+            share: srv_share(),
+            local_root: share_dir.to_path_buf(),
+            owned: false,
+        });
+        app.state.left.path = share_dir.join("docs");
+        app.state.left.floor = Some(share_dir.to_path_buf());
+    }
+
+    #[test]
+    fn header_and_prompt_show_the_unc_path_for_a_panel_in_a_share() {
+        let (share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_in_the_share(&mut app, share_dir.path());
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == r"\\srv\share\docs"),
+            "expected the UNC header text among {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == r"\\srv\share\docs>"),
+            "expected the UNC cd prompt among {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains(&share_dir.path().display().to_string())),
+            "the share's real, local tempdir path must never be shown, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn combo_label_is_double_backslash_for_a_panel_in_a_share() {
+        let (share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_in_the_share(&mut app, share_dir.path());
+        app.state.settings.panels.drive_selector = crate::settings::DriveSelector::Combo;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == r"\\"),
+            "expected the combo's own closed-box text to be exactly \\\\, got {texts:?}"
+        );
+    }
+
+    /// Every painted colour of a `Shape::Text` whose full text equals
+    /// `text`, across every panel's own button for that drive letter (there
+    /// is one per panel in `buttons_mode_has_no_drive_button_selected_for_a_panel_in_a_share`
+    /// below, `C:` for both the share panel and the local one).
+    ///
+    /// Deliberately **not** `galley.job.sections[..].format.color` (unlike
+    /// `ui/dialogs.rs`'s own `theme_wiring_tests::painted_text_color`, which
+    /// is fine for an ordinary `Label`): a `selectable_label` (what
+    /// `drive_buttons_row` builds each button from) lays its text out with
+    /// `Color32::PLACEHOLDER` sections and only gets its real colour at
+    /// *paint* time, via `TextShape::override_text_color` (if set) or else
+    /// `fallback_color` - exactly as `panel_view.rs`'s own
+    /// `buttons_mode_paints_the_selected_buttons_label_in_on_accent` test
+    /// already documents and relies on. Reading `format.color` here would
+    /// always see the placeholder sentinel (`#40_FE_00_80`) and never
+    /// `on_accent`, regardless of whether the button is actually drawn
+    /// selected - silently passing even with `in_share` wired to always be
+    /// `false`.
+    fn painted_text_colors(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Vec<egui::Color32> {
+        fn walk(shape: &egui::Shape, text: &str, acc: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    acc.push(
+                        text_shape
+                            .override_text_color
+                            .unwrap_or(text_shape.fallback_color),
+                    );
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, text, &mut acc);
+        }
+        acc
+    }
+
+    #[test]
+    fn buttons_mode_has_no_drive_button_selected_for_a_panel_in_a_share() {
+        let (share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_in_the_share(&mut app, share_dir.path());
+        app.state.settings.panels.drive_selector = crate::settings::DriveSelector::Buttons;
+        app.state.drives = vec![PathBuf::from(r"C:\")];
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // F23.6/F23.11: no local drive letter should be drawn selected
+        // (its label painted in `on_accent`, T47/F18.2) while the panel is
+        // in a share, even though the panel's own real (local, fake-backend)
+        // path happens to sit on a real local drive underneath. The right
+        // panel is a genuinely local one on the same drive, so its own `C:`
+        // button legitimately *is* selected (on_accent) - only the share
+        // panel's own button must not be.
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "C:"),
+            "expected the C: drive button to still be drawn, got {texts:?}"
+        );
+        let colors = painted_text_colors(&out.shapes, "C:");
+        assert_eq!(
+            colors.len(),
+            2,
+            "expected one C: button per panel (share, local), got {colors:?}"
+        );
+        assert!(
+            colors.contains(&palette.on_accent),
+            "the local (non-share) panel's own C: button should still be \
+             drawn selected, got {colors:?}"
+        );
+        assert!(
+            colors.iter().any(|c| *c != palette.on_accent),
+            "no drive button should be drawn selected for the panel that is \
+             in a share, got {colors:?}"
+        );
+    }
+
+    /// F23.3/F23.9: while the fake backend's `connect` is blocked on the
+    /// gate, the left panel's status line shows `Connecting to
+    /// \\srv\share...` instead of F1.14's usual text, and the panel stays on
+    /// its old (local) listing.
+    #[test]
+    fn status_line_shows_connecting_while_the_open_is_blocked() {
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        app.state.net_backend = Arc::new(FakeNet {
+            root: PathBuf::new(),
+            needs_creds: false,
+            gate: Some(Mutex::new(gate_rx)),
+        });
+
+        app.state
+            .open_typed_path(Side::Left, r"\\srv\share\docs")
+            .expect("starting a background Open should not itself fail");
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == r"Connecting to \\srv\share..."),
+            "expected the F23.3 connecting status among {texts:?}"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// F23.9's timeout (20s in production, shortened here via the public
+    /// `net_timeout` test seam): with no result and no input events at all,
+    /// a later frame's `poll_net` (called every frame by `CommanderApp::
+    /// frame` itself, after `on_job_events`) turns the still-blocked open
+    /// into the F23.8 timeout error - driven by nothing but repeated real
+    /// `app.frame` passes with no key/pointer events at all (unlike every
+    /// other `CommanderApp::frame` test in this file, which only ever
+    /// builds one or two frames to inspect, this one must actually run
+    /// enough of them for `net_timeout`, shortened here via the public test
+    /// seam, to elapse), each of which calls `poll_net` and
+    /// `ctx.request_repaint_after(net_repaint_after)` exactly as the real
+    /// app does. `tests/app.rs`'s own `wait_for_net_condition`'s "poll with
+    /// a deadline, never sleep a fixed time" pattern is reused for the loop
+    /// itself, since a headless test has no real OS event loop to let
+    /// `request_repaint_after`'s wakeup actually interrupt.
+    #[test]
+    fn a_timeout_fires_with_no_input_events_through_the_repaint_after() {
+        let (_gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        app.state.net_timeout = Duration::from_millis(20);
+        app.state.net_backend = Arc::new(FakeNet {
+            root: PathBuf::new(),
+            needs_creds: false,
+            gate: Some(Mutex::new(gate_rx)),
+        });
+
+        app.state
+            .open_typed_path(Side::Left, r"\\srv\share\docs")
+            .expect("starting a background Open should not itself fail");
+
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut first_frame_repaint_delay = None;
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            // Captured on the very first pass only: this is what actually
+            // proves `request_repaint_after(net_repaint_after)` is the thing
+            // waking this loop up with no input events at all - without it,
+            // this test would still pass (just by polling fast enough on its
+            // own `std::thread::sleep`) even if that call were deleted
+            // outright.
+            first_frame_repaint_delay
+                .get_or_insert(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay);
+            out.textures_delta.clear();
+            if matches!(app.state.dialog, Some(Dialog::Error { .. })) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timeout error never appeared"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            first_frame_repaint_delay.is_some_and(|delay| delay <= app.state.net_timeout),
+            "expected the very first frame to have scheduled a repaint no \
+             later than net_timeout ({:?}) via request_repaint_after, got \
+             {:?}",
+            app.state.net_timeout,
+            first_frame_repaint_delay
+        );
+
+        let Some(Dialog::Error { message }) = &app.state.dialog else {
+            unreachable!("checked by the loop above");
+        };
+        assert_eq!(
+            message, "The server \"srv\" did not respond within 20 seconds.",
+            "unexpected timeout message: {message} (F23.8's wording always \
+             quotes the real `NET_TIMEOUT` constant, not the shortened \
+             `net_timeout` this test uses to make the trigger itself fast)"
+        );
+    }
+
+    /// F23.5: Tab moves from `User name:` to `Password:` while the
+    /// Credentials dialog is open - the generic "no dialog is open" keyboard
+    /// interception in `handle_keyboard` only ever consumes Enter/Esc for an
+    /// open dialog, so Tab reaches egui's own default focus-traversal
+    /// unobstructed.
+    #[test]
+    fn tab_moves_from_user_name_to_password_in_the_credentials_dialog() {
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            unc: crate::net::parse_unc(r"\\srv\share").unwrap(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+
+        let ctx = egui::Context::default();
+        let mut warm_up = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+
+        let user_field_id = egui::Id::new("credentials_dialog").with("user");
+        let password_field_id = egui::Id::new("credentials_dialog").with("password");
+        assert!(
+            ctx.memory(|m| m.has_focus(user_field_id)),
+            "User name should be focused once the dialog is visible (empty user)"
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            ctx.memory(|m| m.has_focus(password_field_id)),
+            "Tab should move focus from User name: to Password:"
+        );
+    }
+
+    /// F23.5: "OK is disabled while the user name is blank" - Enter with an
+    /// empty user name must leave the Credentials dialog open rather than
+    /// confirming it (`AppState::confirm_dialog`'s own `credentials_ok_enabled`
+    /// guard, exercised here through the real keyboard path, not called
+    /// directly).
+    #[test]
+    fn enter_with_an_empty_user_name_keeps_the_credentials_dialog_open() {
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            unc: crate::net::parse_unc(r"\\srv\share").unwrap(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+
+        let ctx = egui::Context::default();
+        let mut warm_up = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Credentials { .. })),
+            "the dialog should stay open, got {:?}",
+            app.state.dialog
+        );
+    }
+
+    /// F23.5's whole dialog flow, driven through the real app rather than
+    /// `ui/dialogs.rs`'s own direct `show_credentials` calls: the message,
+    /// both labels and the typed password's bullets (not plaintext) appear
+    /// once the share's first attempt (no credentials at all) is refused; a
+    /// wrong retry shows the F23.5 "not accepted" error line and reopens the
+    /// same dialog; and the correct `bob`/`pw` (`bob_pw`) finally closes it
+    /// and opens the share. Each background attempt is driven to completion
+    /// with the same deadline-polling loop `a_timeout_fires_with_no_input_
+    /// events_through_the_repaint_after` above uses, since `FakeNet` here has
+    /// no gate at all (every `connect` returns immediately on its own
+    /// worker thread).
+    #[test]
+    fn credentials_dialog_shows_text_bullets_and_error_then_opens_the_share() {
+        let (share_dir, _local_dir, mut app) = app_rig();
+        app.state.net_backend = Arc::new(FakeNet {
+            root: share_dir.path().to_path_buf(),
+            needs_creds: true,
+            gate: None,
+        });
+
+        app.state
+            .open_typed_path(Side::Left, r"\\srv\share\docs")
+            .expect("starting a background Open should not itself fail");
+
+        let ctx = egui::Context::default();
+
+        // First attempt (no credentials at all): wait for the Credentials
+        // dialog to open.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if matches!(app.state.dialog, Some(Dialog::Credentials { .. })) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the credentials dialog never opened"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // One more settled frame to inspect exactly what is painted.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| {
+                t == r#"The share "\\srv\share" refused access. Enter a user name and password for the server "srv"."#
+            }),
+            "expected the F23.5 message among {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "User name:"),
+            "expected the User name: label among {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Password:"),
+            "expected the Password: label among {texts:?}"
+        );
+        assert!(
+            !matches!(
+                &app.state.dialog,
+                Some(Dialog::Credentials { error: Some(_), .. })
+            ),
+            "the very first attempt tried no credentials at all, so there \
+             should be no error line yet, got {:?}",
+            app.state.dialog
+        );
+
+        // Type a user name and a wrong password.
+        {
+            let Some(Dialog::Credentials { user, password, .. }) = &mut app.state.dialog else {
+                panic!("expected the credentials dialog to still be open");
+            };
+            *user = "bob".to_string();
+            *password = "wrong".to_string();
+        }
+
+        // The typed password must be painted as bullets, never plaintext.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        assert!(
+            texts.iter().any(|t| t == "•••••"),
+            "expected the typed password to be painted as 5 bullets, \
+             got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "wrong"),
+            "the typed password must never be painted in plaintext, \
+             got {texts:?}"
+        );
+
+        // Submit the wrong credentials (Enter = OK) and wait for the
+        // refusal to come back as the F23.5 error line.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if matches!(
+                &app.state.dialog,
+                Some(Dialog::Credentials { error: Some(_), .. })
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the refusal error never came back, got {:?}",
+                app.state.dialog
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "The user name or password was not accepted"),
+            "expected the F23.5 refusal line among {texts:?}"
+        );
+        assert!(
+            matches!(&app.state.dialog, Some(Dialog::Credentials { password, .. }) if password.is_empty()),
+            "the retried dialog should have an empty password, got {:?}",
+            app.state.dialog
+        );
+
+        // Now type the accepted credentials and submit again.
+        {
+            let Some(Dialog::Credentials { user, password, .. }) = &mut app.state.dialog else {
+                panic!("expected the credentials dialog to still be open after the refusal");
+            };
+            *user = bob_pw().user;
+            *password = bob_pw().password;
+        }
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if app.state.dialog.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dialog never closed after the accepted credentials, got {:?}",
+                app.state.dialog
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // The share should now be open at the typed folder. `confirm_dialog`
+        // clears `self.dialog` as soon as the typed credentials are
+        // well-formed (src/app.rs's `Dialog::Credentials` arm), *before* the
+        // background `Open` job it starts has actually run and `poll_net`
+        // has applied its result - so the dialog closing is not proof the
+        // share has finished opening yet. Poll with the same deadline
+        // pattern as the loops above instead of inspecting a single frame,
+        // so a loaded machine gets more than one chance to let that
+        // background job land before this gives up.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            let texts = collect_texts(&out);
+            out.textures_delta.clear();
+            if texts.iter().any(|t| t == r"\\srv\share\docs") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected the share to be open at the typed folder, got {texts:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 

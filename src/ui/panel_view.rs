@@ -45,6 +45,10 @@ const SIZE_SAMPLE: &str = "999,999,999,999";
 /// The widest possible Date value (F1.7): `00-00-0000 00:00`.
 const DATE_SAMPLE: &str = "00-00-0000 00:00";
 
+/// F23.6: the drive combo's own selected text while the panel is in an open
+/// share, in place of a drive letter.
+const UNC_COMBO_LABEL: &str = r"\\";
+
 /// What a mouse action on a row means, before it is turned into a change to
 /// `AppState` (Q3):
 /// - a plain click moves the cursor there and activates the panel;
@@ -104,6 +108,14 @@ pub struct PanelChrome<'a> {
     /// F23.3: the status text of this panel's pending network read, shown in
     /// place of F1.14's status text on the same line (`AppState::pending_status`).
     pub pending: Option<&'a str>,
+    /// F23.6: this panel's current path as the user sees it
+    /// (`AppState::display_path`) - a UNC path (`\\srv\share\docs`) while the
+    /// panel is inside an open share, the local path unchanged otherwise.
+    /// [`path_header`] paints this (and its front-elision/tooltip) instead of
+    /// `panel.path.display()` directly, so a share's real, local mount path
+    /// (kept in `panel.path` itself for the file operations that need it,
+    /// T69) never leaks into anything the header shows or hovers.
+    pub shown_path: &'a str,
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -156,8 +168,18 @@ pub fn show(
         drives,
         drive_menu,
         pending,
+        shown_path,
     } = chrome;
-    let header = path_header(ui, panel, side, active, drive_selector, drives, palette);
+    let header = path_header_shown(
+        ui,
+        panel,
+        side,
+        active,
+        drive_selector,
+        drives,
+        palette,
+        shown_path,
+    );
     let drive_selected = header.drive_selected;
 
     // F20.2/F20.5 (T61): the drive menu popup, if this side's menu is open.
@@ -635,6 +657,36 @@ fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     );
 }
 
+/// Test-only convenience wrapper around [`path_header_shown`] (T70): calls
+/// it with `shown_path` set to `panel.path.display()`, exactly what every
+/// `path_header` test wrote by hand before `PanelChrome` grew its own
+/// `shown_path` field - so none of them had to change when `show` itself
+/// moved to [`path_header_shown`] for F23.6. See that function's own doc
+/// comment for what this (and `show`, the only other caller) actually
+/// draws.
+#[cfg(test)]
+fn path_header(
+    ui: &mut Ui,
+    panel: &PanelState,
+    side: Side,
+    active: bool,
+    drive_selector: DriveSelector,
+    drives: &[PathBuf],
+    palette: &Palette,
+) -> HeaderOutput {
+    let shown_path = panel.path.display().to_string();
+    path_header_shown(
+        ui,
+        panel,
+        side,
+        active,
+        drive_selector,
+        drives,
+        palette,
+        &shown_path,
+    )
+}
+
 /// Draws the path header line, highlighted with the accent colour when this
 /// panel is active and muted otherwise (F1.9, section 5 "Colours"), plus,
 /// in `DriveSelector::Combo` mode (F1.15, unchanged by T38), a drive-
@@ -654,7 +706,29 @@ fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 /// reads the already-computed `drives` (`AppState::drives`, kept fresh by
 /// `ui/mod.rs`/`AppState::refresh_drives`, F18.5), since there is no popup
 /// to gate a probe on.
-fn path_header(
+///
+/// Paints `shown_path` (F23.6's display path, `AppState::display_path`/
+/// `PanelChrome::shown_path`) in the header and its tooltip instead of
+/// `panel.path.display()` directly, and - via `panel.floor.is_some()`,
+/// `true` only while the panel is inside an open share (`AppState::
+/// poll_net` and `AppState::navigate` set it to `Some`; `PanelState::go_to`,
+/// in `src/panel.rs`, is the only other writer, clearing it back to `None` -
+/// those three are `floor`'s only writers) - never highlighting a drive, in
+/// the combo list or the buttons row, and showing `\\` as the combo's own
+/// selected text, while the panel is in a share (F23.6: "The drive combo
+/// shows `\\`... No drive is highlighted"). `show` is the only production
+/// caller, and always passes a real `shown_path`/relies on `in_share`;
+/// [`path_header`] above is only a test-only convenience wrapper that every
+/// pre-T70 test still calls (`in_share` is always `false` there, matching a
+/// local, non-share panel's behaviour exactly).
+///
+/// 8 plain parameters (one over clippy's default limit): kept this way
+/// rather than bundled into a chrome-style struct (as `PanelChrome` is for
+/// [`show`]) because, unlike `show`, this has only two call sites in the
+/// whole crate - [`show`] itself and [`path_header`] above - neither of
+/// which repeats across dozens of tests the way `PanelChrome` literals do.
+#[allow(clippy::too_many_arguments)]
+fn path_header_shown(
     ui: &mut Ui,
     panel: &PanelState,
     side: Side,
@@ -662,6 +736,7 @@ fn path_header(
     drive_selector: DriveSelector,
     drives: &[PathBuf],
     palette: &Palette,
+    shown_path: &str,
 ) -> HeaderOutput {
     let color = if active {
         palette.active_header
@@ -669,13 +744,21 @@ fn path_header(
         palette.muted_text
     };
     let current_drive = drive_root(&panel.path);
+    let in_share = panel.floor.is_some();
 
     // F18.2/F18.4: the buttons row is its own line, above the combo/path
     // line below - drawn first so it ends up visually on top.
     // `selector_rect` is the drive selector's own rect (the buttons row, or
     // the combo box below), the anchor of the T61 drive menu popup.
     let (mut drive_selected, mut selector_rect) = if drive_selector == DriveSelector::Buttons {
-        drive_buttons_row(ui, panel, current_drive.as_deref(), drives, palette)
+        drive_buttons_row(
+            ui,
+            panel,
+            current_drive.as_deref(),
+            drives,
+            palette,
+            in_share,
+        )
     } else {
         (None, egui::Rect::NOTHING)
     };
@@ -702,7 +785,11 @@ fn path_header(
                 Side::Left => "panel_left_drive_combo",
                 Side::Right => "panel_right_drive_combo",
             })
-            .selected_text(drive_combo_label(current_drive.as_deref()))
+            .selected_text(if in_share {
+                UNC_COMBO_LABEL.to_string()
+            } else {
+                drive_combo_label(current_drive.as_deref())
+            })
             .show_ui(ui, |ui| {
                 // T54 (5.7, Q59 revised): the first statement, before
                 // anything else in the closure - so the highlighted
@@ -724,7 +811,11 @@ fn path_header(
                     fresh
                 };
                 for drive in drives {
-                    let is_selected = current_drive.as_deref() == Some(drive.as_path());
+                    // F23.6/F23.11: never highlighted while in a share, even
+                    // if a fake backend's local mount folder happens to sit
+                    // on one of these very drives.
+                    let is_selected =
+                        !in_share && current_drive.as_deref() == Some(drive.as_path());
                     let text = drive_combo_label(Some(&drive));
                     // Report the click whenever it would change the panel's
                     // folder, including a click on the panel's *current* drive
@@ -772,11 +863,14 @@ fn path_header(
         // front elision just performed (5.5).
         let available = ui.available_width();
         let font_id = TextStyle::Body.resolve(ui.style());
-        let full_path = panel.path.display().to_string();
-        let elided_path = elide_path_front(&full_path, |candidate| {
+        // F23.6: `shown_path` (the UNC form inside an open share,
+        // `panel.path.display()` unchanged otherwise - see `path_header`/
+        // `path_header_shown`'s own doc comments) is what gets front-elided
+        // and painted here, never `panel.path` itself.
+        let elided_path = elide_path_front(shown_path, |candidate| {
             measure_text(ui, candidate, font_id.clone()) <= available
         });
-        let was_elided = elided_path != full_path;
+        let was_elided = elided_path != shown_path;
         let response =
             ui.add(egui::Label::new(RichText::new(elided_path).color(color).strong()).extend());
         // `.extend()` (unlike `.truncate()`) doesn't get egui's own
@@ -790,7 +884,7 @@ fn path_header(
         // was elided, so a short/already-fitting path doesn't grow a
         // redundant tooltip that repeats what's already on screen.
         if was_elided {
-            response.on_hover_text(full_path);
+            response.on_hover_text(shown_path);
         }
     });
     ui.separator();
@@ -839,12 +933,20 @@ struct HeaderOutput {
 /// what egui's own focus currently is, and clears any Tab-driven focus move
 /// every frame no dialog is open, the same generic mechanism that already
 /// covers the menu bar's `Settings` button.
+///
+/// `in_share` (F23.6/F23.11, T70) is `true` only while the panel is inside an
+/// open share (`panel.floor.is_some()`, checked by the caller,
+/// [`path_header_shown`]): no button is drawn selected then, regardless of
+/// `current_drive` - which otherwise could spuriously match a local drive a
+/// fake backend's mount folder (tests) or a stale `current_drive` happens to
+/// sit on.
 fn drive_buttons_row(
     ui: &mut Ui,
     panel: &PanelState,
     current_drive: Option<&Path>,
     drives: &[PathBuf],
     palette: &Palette,
+    in_share: bool,
 ) -> (Option<PathBuf>, egui::Rect) {
     let mut drive_selected = None;
     let row = ui.horizontal_wrapped(|ui| {
@@ -857,7 +959,7 @@ fn drive_buttons_row(
         // (5.5 "Not global").
         ui.visuals_mut().selection.stroke.color = palette.on_accent;
         for drive in drives {
-            let is_selected = current_drive == Some(drive.as_path());
+            let is_selected = !in_share && current_drive == Some(drive.as_path());
             let text = drive_combo_label(Some(drive));
             if ui.selectable_label(is_selected, text).clicked() && panel.path != *drive {
                 drive_selected = Some(drive.clone());
@@ -1912,6 +2014,7 @@ mod tests {
                         drives: &[],
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &test_palette(),
                     },
                 );
@@ -1979,6 +2082,7 @@ mod tests {
                         drives: &[],
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &palette,
                     },
                 );
@@ -2039,6 +2143,173 @@ mod tests {
         );
     }
 
+    /// Every painted rect (each `Shape::Rect`'s own rect, each
+    /// `Shape::Text`'s painted rect), in paint order - the same comparison
+    /// `ui/mod.rs`'s own `spacing_invariant_tests::painted_rects` (T51,
+    /// F19.7) runs across a whole frame, scoped here to a single
+    /// `path_header`/`path_header_shown` call.
+    fn header_painted_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.rect),
+                egui::Shape::Text(t) => {
+                    out.push(egui::Rect::from_min_size(t.pos, t.galley.size()));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// F19.7 (T70, F23.5/F23.6/F23.9's own "the T51 layout helper's rects
+    /// ... are identical to before" test bullet): a local, non-share panel's
+    /// header must paint exactly the same rects whether `show` computes
+    /// `shown_path`/`in_share` itself through [`path_header_shown`], or a
+    /// caller already worked out the equivalent values by hand (the pre-T70
+    /// [`path_header`] test wrapper, which every pre-T70 test still calls -
+    /// see its own doc comment). `panel.floor` is `None` either way (a plain
+    /// local tempdir), so `in_share` is `false` on both sides - this is
+    /// exactly the "T70's changes are not in play" case for a local panel.
+    #[test]
+    fn path_header_rects_for_a_local_panel_are_unchanged_by_t70() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let palette = test_palette();
+
+        fn render(
+            panel: &PanelState,
+            palette: &Palette,
+            via_shown: bool,
+        ) -> (Vec<egui::Rect>, egui::Rect) {
+            let ctx = egui::Context::default();
+            let mut header: Option<HeaderOutput> = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 60.0), |ui| {
+                    header = Some(if via_shown {
+                        let shown_path = panel.path.display().to_string();
+                        path_header_shown(
+                            ui,
+                            panel,
+                            Side::Left,
+                            true,
+                            DriveSelector::Combo,
+                            &[],
+                            palette,
+                            &shown_path,
+                        )
+                    } else {
+                        path_header(
+                            ui,
+                            panel,
+                            Side::Left,
+                            true,
+                            DriveSelector::Combo,
+                            &[],
+                            palette,
+                        )
+                    });
+                });
+            });
+            output.textures_delta.clear();
+            let header = header.expect("the closure above always builds it");
+            (header_painted_rects(&output.shapes), header.selector_rect)
+        }
+
+        let (rects_before, selector_before) = render(&panel, &palette, false);
+        let (rects_after, selector_after) = render(&panel, &palette, true);
+
+        assert_eq!(
+            selector_before, selector_after,
+            "the drive selector's own rect should be identical"
+        );
+        assert_eq!(
+            rects_before, rects_after,
+            "a local panel's header rects must be identical whether painted \
+             through the pre-T70 `path_header` wrapper or through \
+             `path_header_shown` directly"
+        );
+    }
+
+    /// F19.7/F23.3 (T70, the same DESIGN.md test bullet as the test above):
+    /// "With a pending status, the status line's rect is unchanged." The
+    /// status band itself - the same band `status_band_is_one_text_line_
+    /// tall_with_even_padding` above measures (the table's own bottom edge
+    /// plus the strip gap, down to the panel's own bottom edge) - is
+    /// computed independently of whatever text is painted inside it, so it
+    /// must come out identical whether `PanelChrome::pending` carries
+    /// F23.3's connecting status or is `None` (F1.14's usual status text).
+    #[test]
+    fn status_band_rect_is_unchanged_by_a_pending_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let palette = test_palette();
+
+        fn render(
+            panel: &PanelState,
+            palette: &Palette,
+            pending: Option<&str>,
+        ) -> (egui::Rect, f32) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            pending,
+                            shown_path: &panel.path.display().to_string(),
+                            palette,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom)
+        }
+
+        let (table_before, bottom_before) = render(&panel, &palette, None);
+        let (table_after, bottom_after) =
+            render(&panel, &palette, Some(r"Connecting to \\srv\share..."));
+
+        assert_eq!(
+            table_before, table_after,
+            "the table area above the status band should not move when a \
+             pending status is shown"
+        );
+        assert_eq!(
+            bottom_before, bottom_after,
+            "the status band's bottom edge (the panel's own bottom edge) \
+             should not move when a pending status is shown"
+        );
+    }
+
     /// F8.3, driven through the real `show` (not just `quick_search_line_text`
     /// in isolation, unlike `quick_search_line_text_examples` above): with an
     /// open search passed in, the painted status-line area shows the
@@ -2076,6 +2347,7 @@ mod tests {
                         drives: &[],
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &test_palette(),
                     },
                 );
@@ -2143,6 +2415,7 @@ mod tests {
                         drives: &[],
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &palette,
                     },
                 );
@@ -2222,6 +2495,7 @@ mod tests {
                             drives: &[],
                             drive_menu: None,
                             pending: None,
+                            shown_path: &panel.path.display().to_string(),
                             palette: &test_palette(),
                         },
                     );
@@ -2274,6 +2548,7 @@ mod tests {
                             drives: &[],
                             drive_menu: None,
                             pending: None,
+                            shown_path: &panel.path.display().to_string(),
                             palette: &test_palette(),
                         },
                     );
@@ -2336,6 +2611,7 @@ mod tests {
                             drives: &[],
                             drive_menu: None,
                             pending: None,
+                            shown_path: &panel.path.display().to_string(),
                             palette: &palette,
                         },
                     );
@@ -2876,6 +3152,7 @@ mod tests {
                         drives: &drives,
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &palette,
                     },
                 );
@@ -3202,6 +3479,7 @@ mod tests {
                         drives: &drives,
                         drive_menu: None,
                         pending: None,
+                        shown_path: &panel.path.display().to_string(),
                         palette: &test_palette(),
                     },
                 );
@@ -3339,6 +3617,7 @@ mod tests {
                             drives: &[],
                             drive_menu: None,
                             pending: None,
+                            shown_path: &panel.path.display().to_string(),
                             palette,
                         },
                     );
@@ -3847,6 +4126,7 @@ mod tests {
                                 drives: &[],
                                 drive_menu: None,
                                 pending: None,
+                                shown_path: &panel.path.display().to_string(),
                                 palette: &palette,
                             },
                         );
@@ -3951,6 +4231,7 @@ mod tests {
                             drives: &[],
                             drive_menu: None,
                             pending: None,
+                            shown_path: &panel.path.display().to_string(),
                             palette: &palette,
                         },
                     );
@@ -4032,6 +4313,7 @@ mod tests {
             let ctx = egui::Context::default();
             crate::ui::palette::apply_theme(&ctx, theme);
             let expected = crate::ui::palette::visuals_for(theme);
+            let shown_path = panel.path.display().to_string();
 
             let chrome = || PanelChrome {
                 search: None,
@@ -4040,6 +4322,7 @@ mod tests {
                 drives: &[],
                 drive_menu: None,
                 pending: None,
+                shown_path: &shown_path,
                 palette: &palette,
             };
 
@@ -4170,6 +4453,7 @@ mod tests {
                                 drives: &[],
                                 drive_menu: None,
                                 pending: None,
+                                shown_path: &panel.path.display().to_string(),
                                 palette: &palette,
                             },
                         );

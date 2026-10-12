@@ -5363,7 +5363,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
     - `ops/mv.rs` unit tests: raw error 17 is cross-device on Windows, and raw error 18 is
       cross-device under `#[cfg(unix)]`.
   - Deps: T68.
-- [ ] T70 (F23): Screens for shares.
+- [x] T70 (F23): Screens for shares.
   - `panel_view`:
     - `PanelChrome.shown_path` and `pending`;
     - the header and the tooltip use `shown_path`;

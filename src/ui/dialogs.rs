@@ -698,22 +698,45 @@ pub(crate) fn show_confirm_exit_with_ids(
     (outcome, yes_id, no_id)
 }
 
-/// A minimal, functional rendering of F23.5's "Connect to server" dialog
-/// (`Dialog::Credentials`): title, the share/server message
-/// ([`credentials_message`]), a `User name:` field, a `Password:` field
-/// (`egui::TextEdit::password`, F23.5's "shows each character as a bullet"),
-/// an inline error line in `palette.error_text` when `error` is `Some`
-/// (F23.5's "The user name or password was not accepted..." line), and OK
-/// (disabled while the user name is blank, [`credentials_ok_enabled`])/
-/// Cancel.
+/// F23.5's "Connect to server" dialog (`Dialog::Credentials`): title, the
+/// share/server message ([`credentials_message`]), a `User name:` field, a
+/// `Password:` field (`egui::TextEdit::password`, F23.5's "shows each
+/// character as a bullet"), an inline error line in `palette.error_text`
+/// when `error` is `Some` (F23.5's "The user name or password was not
+/// accepted..." line), and OK (disabled while the user name is blank,
+/// [`credentials_ok_enabled`])/Cancel.
 ///
-/// Deliberately plain next to [`text_input_modal`]'s elaborate focus/
-/// select-all choreography above: the full screen (the F23.5 prefill/focus
-/// rules, Tab order between the two fields, the F19.7 spacing checks) is a
-/// later task's job per DESIGN.md's F23 task list ("Screens for shares");
-/// this exists so this task's logic (`AppState::confirm_dialog`'s
-/// `Dialog::Credentials` arm, `AppState::poll_net`) has a real dialog to
-/// drive end to end.
+/// T70 brings this up to the same standard as [`text_input_modal`]'s own
+/// field, in three ways (all deferred by T68's own doc comment, which this
+/// replaces):
+///
+/// - **Focus on first open.** F23.5: "Focus starts in `User name:` when it
+///   is empty, and otherwise in `Password:`" - `target_field_id` picks which
+///   one. Like [`text_input_modal_with_focus_snapshot`], that field is given
+///   focus **both before and after** it is built, on the frame `just_opened`
+///   is true: a pre-build request (before either field exists this frame)
+///   is what makes a *repeat* open of this dialog's always-reused
+///   `"credentials_dialog"` modal id - which skips egui's disabled "sizing
+///   pass" - focused on its first visible frame; a post-build request
+///   (via the target field's own `Response`) is what survives into the
+///   *next* frame on this dialog's first-ever open, which egui shows as a
+///   disabled sizing pass that silently drops any focus requested before the
+///   field was ever registered. See that function's doc comment for the
+///   full mechanism; both halves are needed for either case to always end up
+///   focused by its first actually-visible frame.
+/// - **Password focus after a failed retry.** Giving `Password:` its own
+///   stable `.id()` (`password_field_id`, alongside the existing
+///   `user_field_id`) is what lets `target_field_id` point at it at all when
+///   `user` is already filled in (a retry, F23.5's "Refused again: the
+///   dialog opens again with the user name kept, an empty password") -
+///   without one, a field built with no explicit id can't be the target of
+///   a `request_focus` issued before it exists.
+/// - **Selection colours.** Both fields are now built inside their own
+///   `ui.scope`/`set_text_field_selection` (T54, 5.7, Q59 revised), the same
+///   scoped-to-just-this-field pattern every other dialog's text field
+///   already uses, so a selection made in either reads with the theme's
+///   `cursor_text`/`cursor_background` instead of egui's low-contrast base
+///   pair.
 fn show_credentials(
     ctx: &egui::Context,
     unc: &UncPath,
@@ -723,17 +746,49 @@ fn show_credentials(
     just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
+    credentials_with_focus_snapshot(ctx, unc, user, password, error, just_opened, palette).0
+}
+
+/// Same as [`show_credentials`], but also returns whether the User name and
+/// Password fields' own `Response`s already reported `has_focus()` at the
+/// moment [`egui::TextEdit::show`] built each of them - i.e. *before* the
+/// post-build `request_focus` call below runs - the same build-time
+/// "what was this field's own rendering actually based on" snapshot
+/// [`text_input_modal_with_focus_snapshot`] returns for its one field, here
+/// for both. `pub(crate)` only so `ui/mod.rs`'s credentials focus regression
+/// tests can assert against it (checking memory *after* the whole frame
+/// completes can't tell a fixed repeat-open apart from a regressed one: a
+/// post-build-only request still leaves memory reporting focused by the end
+/// of that same frame either way - see
+/// [`text_input_modal_with_focus_snapshot`]'s own doc comment); `show_credentials`
+/// itself just discards both.
+pub(crate) fn credentials_with_focus_snapshot(
+    ctx: &egui::Context,
+    unc: &UncPath,
+    user: &mut String,
+    password: &mut String,
+    error: Option<&str>,
+    just_opened: bool,
+    palette: &Palette,
+) -> (Option<DialogOutcome>, bool, bool) {
     let ok_enabled = credentials_ok_enabled(user);
     let message = credentials_message(unc);
     let user_field_id = egui::Id::new("credentials_dialog").with("user");
-    if just_opened && user.is_empty() {
-        // F23.5: "Focus starts in `User name:` when it is empty, and
-        // otherwise in `Password:`" - the empty-user half only; the other
-        // half, and the repeat-open focus fix `text_input_modal` needs, are
-        // this dialog's later, full-polish task.
-        ctx.memory_mut(|m| m.request_focus(user_field_id));
+    let password_field_id = egui::Id::new("credentials_dialog").with("password");
+    // F23.5: "Focus starts in `User name:` when it is empty, and otherwise
+    // in `Password:`".
+    let target_field_id = if user.is_empty() {
+        user_field_id
+    } else {
+        password_field_id
+    };
+    if just_opened {
+        // Repeat-open half of the fix - see this function's own doc comment.
+        ctx.memory_mut(|m| m.request_focus(target_field_id));
     }
     let mut outcome = None;
+    let mut user_focused_at_build = false;
+    let mut password_focused_at_build = false;
     egui::Modal::new(egui::Id::new("credentials_dialog"))
         .frame(modal_frame(ctx))
         .show(ctx, |ui| {
@@ -743,10 +798,36 @@ fn show_credentials(
             ui.label(message);
             ui.add_space(4.0);
             ui.label("User name:");
-            ui.add(egui::TextEdit::singleline(user).id(user_field_id));
+            let user_response = ui
+                .scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    ui.add(egui::TextEdit::singleline(user).id(user_field_id))
+                })
+                .inner;
+            user_focused_at_build = user_response.has_focus();
+            if just_opened && target_field_id == user_field_id {
+                // First-ever-open half of the fix - see this function's own
+                // doc comment.
+                user_response.request_focus();
+            }
             ui.add_space(4.0);
             ui.label("Password:");
-            ui.add(egui::TextEdit::singleline(password).password(true));
+            let password_response = ui
+                .scope(|ui| {
+                    set_text_field_selection(ui.visuals_mut(), palette);
+                    ui.add(
+                        egui::TextEdit::singleline(password)
+                            .id(password_field_id)
+                            .password(true),
+                    )
+                })
+                .inner;
+            password_focused_at_build = password_response.has_focus();
+            if just_opened && target_field_id == password_field_id {
+                // First-ever-open half of the fix - see this function's own
+                // doc comment.
+                password_response.request_focus();
+            }
             if let Some(message) = error {
                 ui.add_space(4.0);
                 ui.colored_label(palette.error_text, message);
@@ -763,7 +844,7 @@ fn show_credentials(
                 }
             });
         });
-    outcome
+    (outcome, user_focused_at_build, password_focused_at_build)
 }
 
 /// T29/F9.1: real-rendering checks that every dialog's error text is
@@ -1482,6 +1563,295 @@ mod theme_wiring_tests {
                      for {theme:?}"
                 );
             }
+        }
+    }
+}
+
+/// T70 (F23, "Screens for shares"): the three polish items T68's own
+/// `show_credentials` doc comment deferred to this task - focus on first
+/// open, Password's focus after a failed retry, and the T54 selection
+/// colours - each checked against a real, headless `egui::Context`, the
+/// same way `theme_wiring_tests` above checks every other dialog.
+#[cfg(test)]
+mod credentials_screen_tests {
+    use super::*;
+    use crate::app::Side;
+    use crate::net::parse_unc;
+    use crate::theme::LIGHT;
+    use std::path::Path;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn srv_share_unc() -> UncPath {
+        parse_unc(r"\\srv\share").expect(r"\\srv\share should parse")
+    }
+
+    /// A fresh, never-yet-shown `Dialog::Credentials`: `user`/`password`
+    /// empty, no error - the shape `poll_net` hands `AppState::dialog` the
+    /// very first time a share refuses access (F23.5).
+    fn fresh_dialog() -> Dialog {
+        Dialog::Credentials {
+            side: Side::Left,
+            unc: srv_share_unc(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        }
+    }
+
+    /// Every `Shape::Rect`'s rect and stroke, walking into `Shape::Vec`
+    /// nesting - mirrors `ui/command_line.rs`'s own `rect_shapes` test
+    /// helper, used here for the focused field's own border.
+    fn rect_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Stroke)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Stroke)>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push((rect_shape.rect, rect_shape.stroke)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// T68 finding 1 (deferred to T70): a brand-new `"credentials_dialog"`
+    /// modal id's very first open is egui's own disabled "sizing pass" (see
+    /// `text_input_modal`'s doc comment for the full mechanism) - a
+    /// `request_focus` issued only *before* the field is built is silently
+    /// reverted that frame, so (pre-T70) the field never ended up focused at
+    /// all, not even one frame later. Two frames: the first is the sizing
+    /// pass, the second is the dialog's first actually-visible frame, which
+    /// must already show `User name:` focused (F23.5: "Focus starts in
+    /// `User name:` when it is empty").
+    #[test]
+    fn user_name_field_focuses_by_the_first_visible_frame_on_a_first_ever_open() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+        let mut dialog = fresh_dialog();
+        let user_field_id = egui::Id::new("credentials_dialog").with("user");
+
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut dialog, Path::new(r"C:\"), true, &palette);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut dialog, Path::new(r"C:\"), false, &palette);
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            ctx.memory(|m| m.has_focus(user_field_id)),
+            "the credentials dialog's User name field should be focused by \
+             the frame it first becomes visible (T70)"
+        );
+    }
+
+    /// T68 finding 2 (deferred to T70): after a failed retry the user name
+    /// is kept and the dialog reopens with `error: Some(..)` (F23.5:
+    /// "Refused again: the dialog opens again with the user name kept, an
+    /// empty password") - focus must start in `Password:` then, not `User
+    /// name:`. Reproduced as a genuine *repeat* open of the same
+    /// `"credentials_dialog"` modal id, not an open/close/reopen cycle: no
+    /// frame here ever renders the dialog closed (a retry is a direct
+    /// `Dialog::Credentials { .. }` -> `Dialog::Credentials { .. }` state
+    /// transition in `AppState::confirm_dialog`/`poll_net`, never an
+    /// intervening `None`). Two warm-up frames render a throwaway
+    /// `fresh_dialog()` instance first, so `egui`'s own cached `AreaState`
+    /// for that id is primed exactly as it would be after a dialog that was
+    /// already shown once, skipping the sizing pass entirely on the frame
+    /// that follows; the retry's own fields (user kept, password empty, an
+    /// error set) are then built directly and handed to
+    /// [`credentials_with_focus_snapshot`] - there is no second frame to
+    /// "catch up" on this time, so only its build-time snapshot (not
+    /// `ctx.memory` checked after the frame, which a post-build-only
+    /// request would also satisfy by the end of the very same frame) can
+    /// tell a genuine fix from a regression.
+    #[test]
+    fn password_field_focuses_immediately_on_a_retry_reopen() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+
+        // First open/close cycle: warms up "credentials_dialog"'s cached
+        // `AreaState`, same two-frames-then-cancel shape
+        // `f7_mkdir_dialog_focuses_immediately_on_a_repeat_open` uses.
+        let mut warm_up_dialog = fresh_dialog();
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut warm_up_dialog, Path::new(r"C:\"), true, &palette);
+        });
+        warm_up.textures_delta.clear();
+        let mut warm_up2 = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(
+                &ctx,
+                &mut warm_up_dialog,
+                Path::new(r"C:\"),
+                false,
+                &palette,
+            );
+        });
+        warm_up2.textures_delta.clear();
+
+        // The retry reopen: user kept, password empty, an error set.
+        let mut user = "bob".to_string();
+        let mut password = String::new();
+        let error = "The user name or password was not accepted: access denied".to_string();
+        let mut user_focused = true;
+        let mut password_focused = false;
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            let (_, u, p) = credentials_with_focus_snapshot(
+                &ctx,
+                &srv_share_unc(),
+                &mut user,
+                &mut password,
+                Some(&error),
+                true,
+                &palette,
+            );
+            user_focused = u;
+            password_focused = p;
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !user_focused,
+            "User name should not be the one focused after a failed retry"
+        );
+        assert!(
+            password_focused,
+            "Password should already be focused, at build time, on the very \
+             frame a retried credentials dialog reopens (T70) - not one \
+             frame later"
+        );
+    }
+
+    /// T68 finding 3 (deferred to T70): both fields are built inside their
+    /// own `set_text_field_selection` scope (T54, 5.7), so a focused field's
+    /// border reads `cursor_text` - not egui's unmodified base
+    /// `selection.stroke`, and not `on_accent` - the same check `ui/
+    /// command_line.rs`'s own `focused_field_border_and_caret_use_cursor_
+    /// text_not_on_accent_or_the_base_selection_stroke` runs for the command
+    /// line's field. Checked for both fields (User name empty - so it is the
+    /// one focused - and User name filled in - so Password is).
+    #[test]
+    fn both_fields_use_the_focused_border_colour_from_set_text_field_selection() {
+        for user_is_empty in [true, false] {
+            let ctx = egui::Context::default();
+            let palette = Palette::from(&LIGHT);
+            let base_selection_stroke = crate::ui::palette::visuals_for(&LIGHT)
+                .selection
+                .stroke
+                .color;
+            let mut user = if user_is_empty {
+                String::new()
+            } else {
+                "bob".to_string()
+            };
+            let mut password = String::new();
+            let field_id = egui::Id::new("credentials_dialog").with(if user_is_empty {
+                "user"
+            } else {
+                "password"
+            });
+
+            let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = credentials_with_focus_snapshot(
+                    &ctx,
+                    &srv_share_unc(),
+                    &mut user,
+                    &mut password,
+                    None,
+                    true,
+                    &palette,
+                );
+            });
+            warm_up.textures_delta.clear();
+
+            let mut visible = ctx.run_ui(windowed_input(), |_ui| {
+                let _ = credentials_with_focus_snapshot(
+                    &ctx,
+                    &srv_share_unc(),
+                    &mut user,
+                    &mut password,
+                    None,
+                    false,
+                    &palette,
+                );
+            });
+            visible.textures_delta.clear();
+
+            // One more frame, with time advanced well past the modal's own
+            // fade-in animation (`egui::Modal`/`Area` ease in their opacity
+            // over `Style::animation_time`, which would otherwise multiply
+            // every colour painted inside it - including the focused
+            // field's border - by a partial, in-between-frames opacity
+            // factor here, same "let the animation settle first" fix the
+            // tooltip tests elsewhere in this crate already apply for their
+            // own delayed-by-design egui animations) - no new pointer/key
+            // events, so nothing else about the dialog's own state changes.
+            let settled_input = egui::RawInput {
+                time: Some(1.0),
+                ..windowed_input()
+            };
+            let mut output = ctx.run_ui(settled_input, |_ui| {
+                let _ = credentials_with_focus_snapshot(
+                    &ctx,
+                    &srv_share_unc(),
+                    &mut user,
+                    &mut password,
+                    None,
+                    false,
+                    &palette,
+                );
+            });
+            output.textures_delta.clear();
+
+            let field_rect = ctx
+                .read_response(field_id)
+                .expect("the focused field's response should have been recorded this pass")
+                .rect;
+            // The *tightest* stroked rect containing `field_rect`, not just
+            // the first one found - the dialog's own outer popup frame
+            // (`modal_frame`) also strokes a rect that contains every
+            // field, and would otherwise shadow the field's own, much
+            // smaller frame (mirrors `theme_wiring_tests::
+            // tightest_containing_rect`'s own "smallest area wins" rule).
+            let border = rect_shapes(&output.shapes)
+                .into_iter()
+                .filter(|(rect, stroke)| {
+                    stroke.width > 0.0 && rect.expand(1.0).contains_rect(field_rect)
+                })
+                .min_by(|(a, _), (b, _)| a.area().partial_cmp(&b.area()).unwrap())
+                .unwrap_or_else(|| {
+                    panic!("expected a stroked rect around the focused field's rect {field_rect:?}")
+                });
+
+            assert_eq!(
+                border.1.color, palette.cursor_text,
+                "the focused field's border should be cursor_text (user_is_empty={user_is_empty})"
+            );
+            assert_ne!(
+                border.1.color, palette.on_accent,
+                "the focused field's border must not be on_accent (user_is_empty={user_is_empty})"
+            );
+            assert_ne!(
+                border.1.color, base_selection_stroke,
+                "the focused field's border must not be the unmodified base \
+                 selection.stroke colour (user_is_empty={user_is_empty})"
+            );
         }
     }
 }

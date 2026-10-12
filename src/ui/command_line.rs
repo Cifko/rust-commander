@@ -27,8 +27,11 @@ pub fn command_line_id() -> egui::Id {
 
 /// Draws the command line bar (F12.1): the prompt `<active panel path>>`
 /// (e.g. `D:\Code\proj>`) followed by a `TextEdit` that fills the rest of
-/// the row's width. `active_path` is the active panel's current path -
-/// `ui/mod.rs` passes `state.active_panel().path`, so the prompt follows
+/// the row's width. `active_path` is the active panel's current path *as
+/// shown* (F23.6) - `ui/mod.rs` passes `state.display_path(&state.
+/// active_panel().path)`, not the panel's raw path directly, so a panel
+/// inside an open share gets its UNC form here too (F23.6: "the command-line
+/// prompt" is one of the surfaces that shows it) - so the prompt follows
 /// the active panel (F12.1's "The prompt follows the active panel, so after
 /// Tab it shows the other panel's path"). `text` is `AppState::command_line`,
 /// edited in place. Colours are left to `egui`'s current style (set every
@@ -36,12 +39,7 @@ pub fn command_line_id() -> egui::Id {
 /// currently applied (F12.10, F9.1) with no extra plumbing here - except the
 /// field's own selection/focus-border/caret colours, which `palette` (T54,
 /// 5.7, Q59 revised) overrides on a scope around just that field.
-pub fn show(
-    ui: &mut egui::Ui,
-    active_path: &std::path::Path,
-    text: &mut String,
-    palette: &Palette,
-) {
+pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &Palette) {
     ui.horizontal(|ui| {
         // T44/F12.1 (UX review finding 1): the prompt elides from the
         // *front* (keeping the closing `>` visible) instead of cutting the
@@ -61,9 +59,8 @@ pub fn show(
         // would undo the elision (5.5).
         let half_width = ui.available_width() * 0.5;
         let font_id = egui::TextStyle::Body.resolve(ui.style());
-        let path_text = active_path.display().to_string();
-        let full_prompt = format!("{path_text}>");
-        let prompt = cd_prompt(&path_text, |candidate| {
+        let full_prompt = format!("{active_path}>");
+        let prompt = cd_prompt(active_path, |candidate| {
             measure_text(ui, candidate, font_id.clone()) <= half_width
         });
         let was_elided = prompt != full_prompt;
@@ -260,7 +257,7 @@ mod tests {
 
             let palette = Palette::from(theme);
             let mut text = String::new();
-            let path = std::path::Path::new(r"D:\Code\proj");
+            let path = r"D:\Code\proj";
             let mut output = ctx.run_ui(windowed_input(), |ui| {
                 show(ui, path, &mut text, &palette);
             });
@@ -339,7 +336,7 @@ mod tests {
             let expected = visuals_for(theme);
 
             let mut text = String::new();
-            let path = std::path::Path::new(r"D:\Code\proj");
+            let path = r"D:\Code\proj";
             let mut calling_ui_selection = None;
             let mut calling_ui_text_cursor = None;
             let mut output = ctx.run_ui(windowed_input(), |ui| {
@@ -385,7 +382,7 @@ mod tests {
     fn show_paints_the_prompt_and_the_field_text() {
         let ctx = egui::Context::default();
         let mut text = "cd src".to_string();
-        let path = std::path::Path::new(r"D:\Code\proj");
+        let path = r"D:\Code\proj";
         let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
@@ -424,7 +421,7 @@ mod tests {
         focus_and_move_cursor_to_end(&ctx, &text);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
-            show(ui, std::path::Path::new(r"D:\x"), &mut text, &palette);
+            show(ui, r"D:\x", &mut text, &palette);
         });
         output.textures_delta.clear();
 
@@ -454,15 +451,13 @@ mod tests {
     fn show_leaves_the_field_a_real_share_of_the_row_behind_a_long_path() {
         let ctx = egui::Context::default();
         let mut text = String::new();
-        let long_path = std::path::PathBuf::from(
-            r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one",
-        );
+        let long_path = r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one";
         let row_width: f32 = 500.0;
         let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
             ui.allocate_ui(egui::vec2(row_width, 24.0), |ui| {
-                show(ui, &long_path, &mut text, &palette);
+                show(ui, long_path, &mut text, &palette);
             });
         });
         output.textures_delta.clear();
@@ -494,16 +489,14 @@ mod tests {
     fn show_caps_the_prompt_at_half_the_bar_width() {
         let ctx = egui::Context::default();
         let mut text = String::new();
-        let long_path = std::path::PathBuf::from(
-            r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one-for-good-measure\and-still-more-padding-to-be-sure",
-        );
+        let long_path = r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one-for-good-measure\and-still-more-padding-to-be-sure";
         let row_width: f32 = 400.0;
         let half_width = row_width * 0.5;
         let palette = Palette::from(&LIGHT);
 
         let mut output = ctx.run_ui(windowed_input(), |ui| {
             ui.allocate_ui(egui::vec2(row_width, 24.0), |ui| {
-                show(ui, &long_path, &mut text, &palette);
+                show(ui, long_path, &mut text, &palette);
             });
         });
         output.textures_delta.clear();
@@ -537,7 +530,7 @@ mod tests {
     /// on top of `windowed_input`'s 1200x800 `screen_rect`.
     fn render_show(
         ctx: &egui::Context,
-        active_path: &std::path::Path,
+        active_path: &str,
         text: &mut String,
         mut input: egui::RawInput,
     ) -> egui::FullOutput {
@@ -585,13 +578,11 @@ mod tests {
     fn show_paints_a_full_prompt_tooltip_only_when_hovered_and_front_elided() {
         let ctx = egui::Context::default();
         let mut text = String::new();
-        let long_path = std::path::PathBuf::from(
-            r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one",
-        );
-        let full_prompt = format!("{}>", long_path.display());
+        let long_path = r"D:\Code\a-very-long-directory-name-that-keeps-on-going\another-long-segment\yet-another-one";
+        let full_prompt = format!("{long_path}>");
 
         // Pass 0 (no pointer): find the elided prompt's own painted rect.
-        let output0 = render_show(&ctx, &long_path, &mut text, Default::default());
+        let output0 = render_show(&ctx, long_path, &mut text, Default::default());
         let texts0 = collect_texts(&output0.shapes);
         let elided = texts0
             .iter()
@@ -611,7 +602,7 @@ mod tests {
         hover_input
             .events
             .push(egui::Event::PointerMoved(rect.center()));
-        let _ = render_show(&ctx, &long_path, &mut text, hover_input);
+        let _ = render_show(&ctx, long_path, &mut text, hover_input);
 
         // Passes 2 and 3: let enough time pass (no new `PointerMoved`, so
         // the pointer stays right where pass 1 left it) - pass 2 opens the
@@ -621,8 +612,8 @@ mod tests {
             time: Some(1.0),
             ..Default::default()
         };
-        let _ = render_show(&ctx, &long_path, &mut text, later_input());
-        let output3 = render_show(&ctx, &long_path, &mut text, later_input());
+        let _ = render_show(&ctx, long_path, &mut text, later_input());
+        let output3 = render_show(&ctx, long_path, &mut text, later_input());
         let texts3 = collect_texts(&output3.shapes);
         assert!(
             texts3.contains(&full_prompt),
@@ -639,8 +630,8 @@ mod tests {
     #[test]
     fn show_has_no_tooltip_when_hovered_and_the_prompt_already_fits() {
         let ctx = egui::Context::default();
-        let short_path = std::path::Path::new(r"D:\x");
-        let short_prompt = format!("{}>", short_path.display());
+        let short_path = r"D:\x";
+        let short_prompt = format!("{short_path}>");
         let mut text = String::new();
 
         let output0 = render_show(&ctx, short_path, &mut text, Default::default());
