@@ -1705,17 +1705,14 @@ impl AppState {
                     // any further failure is a folder-level one inside an
                     // already-open share, same as a `List`'s (`pending.unc`
                     // is `None`), and falls through to the ordinary
-                    // F1.11/F12.8 error below, with no dialog. Today
-                    // `net::worker::run`'s `list()` only ever produces
-                    // `NetFailure::NotFound`/`NotDir`/`Read`, never
-                    // `NetFailure::Net`, so an `Open` whose `connect`
-                    // succeeded can't yet reach this match arm at all - the
-                    // `!connected` guard is dead code for now, kept as
-                    // correct defensive coding for when a future worker
-                    // (T72's Windows backend, which adds
-                    // `classify_windows_error` to `list()`) can turn a
-                    // folder-level OS error into `NetFailure::Net` too, even
-                    // after a successful connect.
+                    // F1.11/F12.8 error below, with no dialog. This guard is
+                    // reachable now that `net::worker::run`'s `list()` runs a
+                    // real OS read on Windows (T72): `classify_windows_error`
+                    // can turn a folder-level error inside an already-open
+                    // share (for example an ACL-denied subfolder) into
+                    // `NetFailure::Net(NetError::AccessDenied(..))` too, and
+                    // that case must *not* reopen the Credentials dialog -
+                    // only an `Open`'s own connect failing does.
                     if let (Some(unc), NetFailure::Net(NetError::AccessDenied(reason)), false) =
                         (&pending.unc, &failure, connected)
                     {
@@ -1856,6 +1853,49 @@ impl AppState {
     /// opening) all call this.
     pub fn cancel_path_edit(&mut self) {
         self.path_edit = None;
+    }
+
+    /// F23.10: closes every share the app itself opened, best effort, when
+    /// the app is about to exit. `ui/mod.rs` calls this on the frame
+    /// `exit_approved` becomes `true`, before it sends
+    /// `ViewportCommand::Close` (5.9 "Exit").
+    ///
+    /// The result channel is drained first (any mount a background read just
+    /// finished is recorded, so an owned mount is never forgotten even if its
+    /// result landed after the close was already approved), then every
+    /// pending request is dropped and `session_credentials` is cleared
+    /// (F23.5/Q87: nothing survives past the session). `take_owned` removes
+    /// the mounts the app made (Q87: a mount that already existed before the
+    /// app started is left alone) and a single thread calls
+    /// `net_backend.disconnect` on each of them in turn, then signals a
+    /// channel. This method waits for that with `recv_timeout(budget)` and
+    /// returns either way, so a `disconnect` stuck in the OS cannot delay the
+    /// close past `budget` - a connection a still-blocked worker thread is
+    /// itself in the middle of opening cannot be closed by the app at all
+    /// (Q87).
+    pub fn disconnect_all(&mut self, budget: Duration) {
+        while let Ok(result) = self.net_rx.try_recv() {
+            if let Some(mount) = result.mount {
+                self.mounts.add(mount);
+            }
+        }
+        self.net_pending = [None, None];
+        self.session_credentials.clear();
+
+        let owned = self.mounts.take_owned();
+        if owned.is_empty() {
+            return;
+        }
+        let backend = self.net_backend.clone();
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for mount in &owned {
+                backend.disconnect(mount);
+            }
+            // A send error only means the caller stopped waiting already.
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(budget);
     }
 
     /// F18.5: re-probes the drive list into `self.drives` via `list_drives_fn`
@@ -3184,6 +3224,26 @@ mod tests {
                 "Launching programs is disabled in this build (no launcher configured)."
                     .to_string()
             )
+        );
+    }
+
+    // ---- T72: `AppState::net_backend` defaults to a refusing `NoNetBackend`
+    // (F23.9/F23.11/Q95, the same pattern as the trasher/launcher tests
+    // above) - only `main.rs` installs `SystemNetBackend` -----------------
+
+    #[test]
+    fn default_net_backend_refuses_instead_of_connecting() {
+        let (_left_dir, _right_dir, state) = two_panel_state();
+        let share = ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        };
+        assert_eq!(
+            state.net_backend.connect(&share, None),
+            Err(NetError::Other(
+                "Network shares are disabled in this build (no network backend configured)."
+                    .to_string()
+            ))
         );
     }
 

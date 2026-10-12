@@ -120,6 +120,16 @@ fn main() -> anyhow::Result<()> {
             // launcher. `AppState`'s default is a refusing `NoLauncher`, so
             // tests never start a program.
             state.launcher = Box::new(commander::launch::SystemLauncher);
+            // F23.11 (5.9 "Backends"): the only place that installs the real
+            // network backend. `AppState`'s default is a refusing
+            // `NoNetBackend`, so no test can touch a real share. This pass
+            // builds the Windows backend only (T72, Q81); off Windows the
+            // default `NoNetBackend` stays, so a UNC path gives F23.12's
+            // error until the macOS/Linux backends land (T74, T75).
+            #[cfg(windows)]
+            {
+                state.net_backend = Arc::new(commander::net::windows::SystemNetBackend);
+            }
             Ok(Box::new(CommanderApp::new(state)))
         }),
     )

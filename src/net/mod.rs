@@ -4,12 +4,14 @@
 //! module holds the UNC text parser (F23.1), the share and path types, the
 //! in-memory credentials (F23.5), the error texts (F23.8), the mount registry
 //! that maps a share to the local folder it is reached through (F23.4, F23.6)
-//! and the `NetBackend` seam. It touches no OS API and no window; the Windows
-//! backend comes in a later task.
+//! and the `NetBackend` seam. It touches no OS API and no window itself; the
+//! real backend is `windows::SystemNetBackend` (T72).
 
+pub mod windows;
 pub mod worker;
 
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -224,6 +226,17 @@ pub enum NetError {
     Other(String),
 }
 
+/// The OS's text for an I/O error, without Rust's ` (os error N)` suffix.
+/// Shared by `worker.rs` (F23.8's `Read` text) and `windows.rs`
+/// (`classify_windows_error`'s reason text).
+pub(crate) fn os_text(e: &io::Error) -> String {
+    let text = e.to_string();
+    match (e.raw_os_error(), text.rfind(" (os error ")) {
+        (Some(_), Some(cut)) => text[..cut].to_string(),
+        _ => text,
+    }
+}
+
 /// `": <reason>"`, or nothing when the reason is empty.
 fn with_reason(reason: &str) -> String {
     if reason.is_empty() {
@@ -329,10 +342,19 @@ pub struct Mounts {
 }
 
 impl Mounts {
-    /// Adds a mount, replacing the entry for the same share.
+    /// Adds a mount, replacing the entry for the same share. `owned` is
+    /// OR'd with the entry it replaces (if any), rather than overwritten
+    /// outright: a stale no-credentials `Open` result landing after a
+    /// with-credentials `Open` has already connected (`owned: true`) must
+    /// not silently turn that into `owned: false` and leak the connection at
+    /// exit, since `take_owned`/`disconnect_all` would then never see it.
     pub fn add(&mut self, mount: Mount) {
         match self.list.iter_mut().find(|m| m.share == mount.share) {
-            Some(slot) => *slot = mount,
+            Some(slot) => {
+                let owned = slot.owned || mount.owned;
+                *slot = mount;
+                slot.owned = owned;
+            }
             None => self.list.push(mount),
         }
     }

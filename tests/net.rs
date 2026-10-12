@@ -7,6 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use commander::net::windows::classify_windows_error;
 use commander::net::{
     looks_like_unc, net_error_message, parse_unc, split_user, timeout_message, Credentials, Mount,
     Mounts, NetBackend, NetError, NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
@@ -446,10 +447,29 @@ fn mounts_add_replaces_the_entry_for_the_same_share() {
     mounts.add(mount(share("srv", "share"), first.path(), true));
     mounts.add(mount(share("SRV", "Share"), second.path(), false));
 
+    // `local_root` (and everything else) comes from the newer mount, but
+    // `owned` is OR'd with the entry it replaces, not overwritten outright
+    // (see `mounts_add_ors_owned_with_the_entry_it_replaces` below) - a
+    // stale no-credentials `Open` result landing after a with-credentials
+    // one already connected must not turn `owned: true` into `owned: false`
+    // and leak the connection at exit.
     let found = mounts.by_share(&share("srv", "share")).expect("mount");
     assert_eq!(found.local_root, second.path());
-    assert!(!found.owned);
-    assert_eq!(mounts.take_owned().len(), 0);
+    assert!(found.owned);
+    assert_eq!(mounts.take_owned().len(), 1);
+}
+
+#[test]
+fn mounts_add_ors_owned_with_the_entry_it_replaces() {
+    let first = tempfile::tempdir().expect("tempdir");
+    let second = tempfile::tempdir().expect("tempdir");
+    let mut mounts = Mounts::default();
+    mounts.add(mount(share("srv", "share"), first.path(), true));
+    mounts.add(mount(share("srv", "share"), second.path(), false));
+
+    let found = mounts.by_share(&share("srv", "share")).expect("mount");
+    assert!(found.owned);
+    assert_eq!(mounts.take_owned().len(), 1);
 }
 
 #[test]
@@ -466,6 +486,47 @@ fn mounts_take_owned_returns_only_owned_mounts() {
     assert!(mounts.by_share(&share("a", "one")).is_none());
     assert!(mounts.by_share(&share("b", "two")).is_some());
     assert!(mounts.take_owned().is_empty());
+}
+
+// ---- F23.11: classify_windows_error (5.9 "Backends" table, T72) -----------
+
+#[test]
+fn classify_windows_error_access_denied_codes() {
+    for code in [5, 86, 1244, 1326, 1327, 1330, 1331, 1909] {
+        assert!(
+            matches!(
+                classify_windows_error(code),
+                Some(NetError::AccessDenied(_))
+            ),
+            "code {code} should classify as AccessDenied"
+        );
+    }
+}
+
+#[test]
+fn classify_windows_error_unreachable_codes() {
+    for code in [51, 53, 59, 64, 121, 1203, 1222, 1231, 1232] {
+        assert!(
+            matches!(classify_windows_error(code), Some(NetError::Unreachable(_))),
+            "code {code} should classify as Unreachable"
+        );
+    }
+}
+
+#[test]
+fn classify_windows_error_no_share_and_credential_conflict() {
+    assert_eq!(classify_windows_error(67), Some(NetError::NoShare));
+    assert_eq!(
+        classify_windows_error(1219),
+        Some(NetError::CredentialConflict)
+    );
+}
+
+#[test]
+fn classify_windows_error_unrecognised_code_is_none() {
+    for code in [0, 1, 2, 3, 32] {
+        assert_eq!(classify_windows_error(code), None, "code {code}");
+    }
 }
 
 #[test]

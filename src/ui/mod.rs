@@ -183,6 +183,18 @@ impl CommanderApp {
         // no-op) and F17.8's "already open, unchanged" case (where the
         // dialog instance is untouched, so `dialog_was_open` staying `true`
         // is correct and this must *not* fire).
+        // F23.10 (5.9 "Exit"): snapshotted *before* `on_close_requested` runs,
+        // so the F17.4 "nothing to ask, close at once" branch - which sets
+        // `exit_approved = true` itself, inside that very call, with no
+        // `Dialog::ConfirmExit` involved at all - can still be told apart
+        // from "already approved on an earlier frame" below. Without this,
+        // `exit_approved_before` (captured further down, *after* this block
+        // runs) would already read `true` on the very same frame F17.4 just
+        // set it, so the F17 Yes button's own `disconnect_all` call site
+        // (below, guarded by `exit_approved && !exit_approved_before`) would
+        // never fire for F17.4 - leaving every connection the app made open
+        // past exit for anyone with "don't ask again" ticked.
+        let approved_at_frame_start = self.state.exit_approved;
         let confirm_exit_open_before =
             matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }));
         if ctx.current_pass_index() == 0 && ctx.input(|i| i.viewport().close_requested()) {
@@ -190,7 +202,15 @@ impl CommanderApp {
                 CloseDecision::Wait => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
-                CloseDecision::Close => {}
+                CloseDecision::Close => {
+                    // F17.4: `on_close_requested` just approved the exit
+                    // itself, with no dialog and so no later Yes-button call
+                    // site to do this instead - this is disconnect_all's only
+                    // chance to run for this path (5.9 "Exit"/F23.10).
+                    if !approved_at_frame_start {
+                        self.state.disconnect_all(std::time::Duration::from_secs(2));
+                    }
+                }
             }
         }
         if !confirm_exit_open_before
@@ -571,6 +591,9 @@ impl CommanderApp {
         // request then reads `exit_approved` and returns `Close` at once
         // (`on_close_requested`'s first check).
         if self.state.exit_approved && !exit_approved_before {
+            // F23.10 (5.9 "Exit"): closes every share the app itself opened,
+            // best effort, before the window actually goes away.
+            self.state.disconnect_all(std::time::Duration::from_secs(2));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Computed after the outcome above is applied, so it reflects

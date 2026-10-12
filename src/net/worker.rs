@@ -107,26 +107,32 @@ fn run(id: u64, side: Side, job: NetJob, backend: &dyn NetBackend) -> NetResult 
 
 /// Checks that `path` is a folder and lists it (F23.8's folder-level cases).
 fn list(path: &Path, has_parent: bool) -> Result<(PathBuf, Vec<Entry>), NetFailure> {
-    // On Windows, `classify_windows_error` gets the first look at a failure
-    // here (5.9 "Worker"); that is added with the Windows backend (T72).
     let metadata = fs::metadata(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => NetFailure::NotFound,
-        _ => NetFailure::Read(os_text(&e)),
+        _ => classify_read_error(&e),
     })?;
     if !metadata.is_dir() {
         return Err(NetFailure::NotDir);
     }
     let entries = read_dir_with_parent(path, has_parent).map_err(|e| match e {
-        ListError::Io { source, .. } => NetFailure::Read(os_text(&source)),
+        ListError::Io { source, .. } => NetFailure::Read(super::os_text(&source)),
     })?;
     Ok((path.to_path_buf(), entries))
 }
 
-/// The OS's text for an I/O error, without Rust's ` (os error N)` suffix.
-fn os_text(e: &io::Error) -> String {
-    let text = e.to_string();
-    match (e.raw_os_error(), text.rfind(" (os error ")) {
-        (Some(_), Some(cut)) => text[..cut].to_string(),
-        _ => text,
+/// Classifies a folder-level read error that is not already `NotFound` (5.9
+/// "Worker"): on Windows, `classify_windows_error` gets the first look, so an
+/// OS-level access-denied/unreachable/etc. reaches the same `NetFailure::Net`
+/// path a connect failure does. Anything it does not recognise, and every
+/// error off Windows (where there is no OS code to classify), becomes `Read`
+/// with the OS's text.
+fn classify_read_error(e: &io::Error) -> NetFailure {
+    #[cfg(windows)]
+    if let Some(err) = e
+        .raw_os_error()
+        .and_then(super::windows::classify_windows_error)
+    {
+        return NetFailure::Net(err);
     }
+    NetFailure::Read(super::os_text(e))
 }

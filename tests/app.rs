@@ -7943,11 +7943,21 @@ struct FakeNet {
     owned: bool,
     gate: Option<Mutex<Receiver<()>>>,
     calls: ConnectCalls,
+    /// Every `disconnect` call the fake has seen, by share name, in order
+    /// (F23.10/T72: `disconnect_all`'s "only owned mounts" rule).
+    disconnects: DisconnectCalls,
+    /// When set, `disconnect` blocks for this long before it returns and
+    /// records the call - T72's "a fake whose `disconnect` blocks still lets
+    /// `disconnect_all` return within the budget plus 200 ms".
+    disconnect_delay: Option<Duration>,
 }
 
 /// One `connect` call the fake backend recorded: the share name, and the
 /// credentials it was given (if any).
 type ConnectCalls = Arc<Mutex<Vec<(String, Option<Credentials>)>>>;
+
+/// The share names `FakeNet::disconnect` has been called with, in order.
+type DisconnectCalls = Arc<Mutex<Vec<String>>>;
 
 impl NetBackend for FakeNet {
     fn connect(&self, share: &ShareName, creds: Option<&Credentials>) -> Result<Mount, NetError> {
@@ -7979,18 +7989,28 @@ impl NetBackend for FakeNet {
         Err(NetError::NoShare)
     }
 
-    fn disconnect(&self, _mount: &Mount) {}
+    fn disconnect(&self, mount: &Mount) {
+        if let Some(delay) = self.disconnect_delay {
+            std::thread::sleep(delay);
+        }
+        self.disconnects
+            .lock()
+            .expect("disconnects")
+            .push(mount.share.share.clone());
+    }
 }
 
 /// An `AppState` with the fake backend, a share tree in `share`, the left
-/// panel in `local` (holding `b.txt`), a count of every repaint request, and
-/// every `connect` the fake has seen so far (T68).
+/// panel in `local` (holding `b.txt`), a count of every repaint request,
+/// every `connect` the fake has seen so far (T68), and every `disconnect`
+/// (T72).
 struct Net {
     share: tempfile::TempDir,
     local: tempfile::TempDir,
     state: AppState,
     repaints: Arc<AtomicUsize>,
     calls: ConnectCalls,
+    disconnects: DisconnectCalls,
 }
 
 fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
@@ -8001,6 +8021,7 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
     std::fs::write(local.path().join("b.txt"), b"x").expect("write b.txt");
 
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let disconnects = Arc::new(Mutex::new(Vec::new()));
     let repaints = Arc::new(AtomicUsize::new(0));
     let counter = repaints.clone();
     let left = PanelState::open(local.path().to_path_buf()).expect("open left");
@@ -8017,6 +8038,8 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
         owned,
         gate: gate.map(Mutex::new),
         calls: calls.clone(),
+        disconnects: disconnects.clone(),
+        disconnect_delay: None,
     });
     Net {
         share,
@@ -8024,6 +8047,7 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
         state,
         repaints,
         calls,
+        disconnects,
     }
 }
 
@@ -9547,6 +9571,188 @@ fn f3_on_a_file_in_a_share_launches_with_the_real_mount_local_path() {
         }
         other => panic!("expected LaunchRequest::Associated, got {other:?}"),
     }
+}
+
+// ---- T72 (F23.10): `disconnect_all` -----------------------------------------
+
+/// F23.13's exit example: "Approving the close: the fake's `disconnect` is
+/// called once for each share the fake reported as owned, and never for the
+/// others." `net_rig(.., true)` makes the fake's own `srv_share` mount owned;
+/// a second mount is added directly, unowned, for a share the fake never saw
+/// (mirroring `mount_share`'s technique) so both sides of the rule are
+/// exercised in one test.
+#[test]
+fn disconnect_all_disconnects_only_owned_mounts() {
+    let mut net = net_rig(None, true);
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share"), None, Landing::Top);
+    await_result(&mut net, 1);
+    let mount = net
+        .state
+        .mounts
+        .by_share(&srv_share())
+        .expect("the connect succeeded");
+    assert!(mount.owned, "net_rig(.., true) hands out owned mounts");
+
+    let other_root = tempfile::tempdir().expect("tempdir");
+    net.state.mounts.add(Mount {
+        share: other_share(),
+        local_root: other_root.path().to_path_buf(),
+        owned: false,
+    });
+
+    net.state.disconnect_all(Duration::from_secs(2));
+
+    assert_eq!(
+        *net.disconnects.lock().unwrap_or_else(|p| p.into_inner()),
+        vec!["share".to_string()],
+        "only the owned mount must be disconnected"
+    );
+    assert!(
+        net.state.mounts.by_share(&srv_share()).is_none(),
+        "the owned mount must be gone after disconnect_all"
+    );
+    assert!(
+        net.state.mounts.by_share(&other_share()).is_some(),
+        "an unowned mount must not be touched"
+    );
+}
+
+/// T72: "A fake whose `disconnect` blocks still lets `disconnect_all` return
+/// within the budget plus 200 ms." The swapped-in fake's `disconnect` sleeps
+/// far longer than the budget; `disconnect_all` must still return promptly
+/// (it only waits on a channel with `recv_timeout`, never on the thread
+/// itself, 5.9 "Exit").
+#[test]
+fn disconnect_all_returns_within_the_budget_even_when_disconnect_blocks() {
+    let mut net = net_rig(None, true);
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share"), None, Landing::Top);
+    await_result(&mut net, 1);
+    assert!(net.state.mounts.by_share(&srv_share()).is_some());
+
+    net.state.net_backend = Arc::new(FakeNet {
+        root: share_root(&net),
+        owned: true,
+        gate: None,
+        calls: Arc::new(Mutex::new(Vec::new())),
+        disconnects: Arc::new(Mutex::new(Vec::new())),
+        disconnect_delay: Some(Duration::from_secs(2)),
+    });
+
+    let budget = Duration::from_millis(200);
+    let start = Instant::now();
+    net.state.disconnect_all(budget);
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < budget + Duration::from_millis(200),
+        "disconnect_all must return within the budget plus 200ms even when \
+         disconnect blocks, took {elapsed:?}"
+    );
+}
+
+/// F23.10/Q87: `disconnect_all` clears `session_credentials`, so a share that
+/// needed credentials before asks again (an empty, un-prefilled dialog)
+/// after the app's own mounts are gone - rather than reconnecting silently
+/// with the credentials from before. Reuses the `bob`/`pw` dance from
+/// `credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_the_same_server`.
+#[test]
+fn disconnect_all_clears_session_credentials() {
+    let mut net = net_rig(None, true);
+
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    match &mut net.state.dialog {
+        Some(Dialog::Credentials { user, password, .. }) => {
+            *user = "bob".to_string();
+            *password = "pw".to_string();
+        }
+        other => panic!("expected Dialog::Credentials, got {other:?}"),
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.dialog, None, "the share should have opened");
+
+    net.state.disconnect_all(Duration::from_secs(2));
+
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 3);
+    match &net.state.dialog {
+        Some(Dialog::Credentials {
+            user,
+            password,
+            error,
+            ..
+        }) => {
+            assert_eq!(
+                user.as_str(),
+                "",
+                "session credentials must be gone after disconnect_all"
+            );
+            assert_eq!(password.as_str(), "");
+            assert!(error.is_none(), "nothing was tried yet on this attempt");
+        }
+        other => panic!("expected Dialog::Credentials again, got {other:?}"),
+    }
+}
+
+/// Finding 1 of T72's review round (5.9 "Exit"/F23.10, F17.4): the "nothing
+/// to ask, close at once" fast path - `confirm_exit` off, nothing running -
+/// must call `disconnect_all` too, exactly like the F17/F17.3 dialog's own
+/// Yes button does. This drives the real close-handling call site in
+/// `ui/mod.rs` via `CommanderApp::frame` with a genuine root-viewport close
+/// request, rather than calling `AppState::disconnect_all` directly (which
+/// `disconnect_all_disconnects_only_owned_mounts` above already covers) -
+/// the bug this guards against was in the *wiring* (`exit_approved_before`
+/// read too late to tell the F17.4 branch apart from "already approved"),
+/// not in `disconnect_all` itself.
+#[test]
+fn f17_4_close_path_disconnects_owned_mounts_through_the_real_ui_wiring() {
+    let mut net = net_rig(None, true);
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share"), None, Landing::Top);
+    await_result(&mut net, 1);
+    assert!(
+        net.state.mounts.by_share(&srv_share()).is_some(),
+        "sanity: the owned mount is connected"
+    );
+    net.state.settings.general.confirm_exit = false;
+    let disconnects = net.disconnects.clone();
+
+    let ctx = egui::Context::default();
+    let mut app = CommanderApp::new(net.state);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .expect("the default RawInput always has a root viewport entry")
+        .events
+        .push(egui::ViewportEvent::Close);
+
+    let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+    out.textures_delta.clear();
+
+    assert!(
+        app.state.exit_approved,
+        "sanity: F17.4 (nothing running, confirm_exit off) must approve the \
+         exit at once"
+    );
+    assert_eq!(
+        *disconnects.lock().unwrap_or_else(|p| p.into_inner()),
+        vec!["share".to_string()],
+        "the F17.4 close path must disconnect the owned mount through \
+         ui/mod.rs's real close-handling wiring, not just a direct \
+         AppState::disconnect_all call"
+    );
 }
 
 /// Regression check (no change to F5 for local folders, Q89): a local

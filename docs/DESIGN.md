@@ -5418,7 +5418,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
   - Manual check: long paths (front elision of the prefill), Slovak or Czech letters in the
     field, and a click on the inactive panel's header.
   - Deps: T70.
-- [ ] T72 (F23): The Windows backend, wiring and closing at exit.
+- [x] T72 (F23): The Windows backend, wiring and closing at exit.
   - `net/windows.rs`: `classify_windows_error` and the `#[cfg(windows)]` `SystemNetBackend`
     (5.9 "Backends", Windows), with the `mpr` FFI and a `// SAFETY:` comment on each call.
   - `main.rs` sets `state.net_backend = Arc::new(SystemNetBackend)`. On macOS and Linux, until
