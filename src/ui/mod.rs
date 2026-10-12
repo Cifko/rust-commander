@@ -217,6 +217,13 @@ impl CommanderApp {
         if self.state.dialog.is_some() {
             self.state.drive_menu = None;
         }
+        // F23.2 (T71): a dialog closes the open path edit too, with no
+        // change - the same "a dialog closes X" rule as the drive menu just
+        // above (5.9 "Path field": "`CommanderApp::frame` clears `path_edit`
+        // on every frame where `dialog` is `Some`").
+        if self.state.dialog.is_some() {
+            self.state.path_edit = None;
+        }
         // F20.2 (T61): the frame a drive menu opens, close any open popup
         // (the drive combo list), as `close_stray_popups_on_dialog_open`
         // does for dialogs.
@@ -380,7 +387,30 @@ impl CommanderApp {
                 // down" shape `pending_status` below already uses.
                 let left_shown = self.state.display_path(&self.state.left.path);
                 let right_shown = self.state.display_path(&self.state.right.path);
-                ui.columns(2, |columns| {
+                // F23.2: a local, caller-owned copy of the open path edit's
+                // own text (if any), fed to whichever side's `show` call
+                // matches `edit_side` below and written back once both calls
+                // return - never a live reference into `AppState::path_edit`
+                // itself (`panel_view::PanelChrome::path_edit`'s own doc
+                // comment: this module never mutates `AppState` itself, so
+                // neither does `ui/panel_view.rs`). Computed here, before
+                // `self.state.pending_status(..)` below borrows the whole of
+                // `self.state` immutably for each side in turn - the same
+                // "snapshot it first" reason `left_shown`/`right_shown`
+                // already are.
+                let mut edit_text = self.state.path_edit.as_ref().map(|edit| edit.text.clone());
+                let edit_side = self.state.path_edit.as_ref().map(|edit| edit.side);
+                let edit_focus_pending = self
+                    .state
+                    .path_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.focus_pending);
+                let (left_out, right_out) = ui.columns(2, |columns| {
+                    let (left_edit_text, right_edit_text) = match edit_side {
+                        Some(Side::Left) => (edit_text.as_mut(), None),
+                        Some(Side::Right) => (None, edit_text.as_mut()),
+                        None => (None, None),
+                    };
                     let left_out = panel_view::show(
                         &mut columns[0],
                         &self.state.left,
@@ -400,6 +430,10 @@ impl CommanderApp {
                                 .filter(|menu| menu.side == Side::Left),
                             pending: self.state.pending_status(Side::Left),
                             shown_path: &left_shown,
+                            path_edit: left_edit_text.map(|text| panel_view::PathEditChrome {
+                                text,
+                                focus_pending: edit_focus_pending,
+                            }),
                         },
                     );
                     let right_out = panel_view::show(
@@ -421,10 +455,28 @@ impl CommanderApp {
                                 .filter(|menu| menu.side == Side::Right),
                             pending: self.state.pending_status(Side::Right),
                             shown_path: &right_shown,
+                            path_edit: right_edit_text.map(|text| panel_view::PathEditChrome {
+                                text,
+                                focus_pending: edit_focus_pending,
+                            }),
                         },
                     );
                     (left_out, right_out)
-                })
+                });
+                // F23.2: write back whatever this frame's in-place typing
+                // left `edit_text` with, and this field's one-shot
+                // `focus_pending` is always spent after this frame's render
+                // (see `PathEditChrome`'s own doc comment) - `path_edit`
+                // itself may already be `None` here (Enter/Esc/Tab/the
+                // focus-loss rule all run in `handle_keyboard`, earlier this
+                // same frame), in which case there is nothing to write back.
+                if let Some(edit) = self.state.path_edit.as_mut() {
+                    if let Some(text) = edit_text {
+                        edit.text = text;
+                    }
+                    edit.focus_pending = false;
+                }
+                (left_out, right_out)
             })
             .inner;
 
@@ -457,6 +509,33 @@ impl CommanderApp {
         }
         if let Some(drive) = right_out.drive_selected {
             self.state.select_drive(Side::Right, drive);
+        }
+        // F23.2: a click on a panel's own path label this frame
+        // (`ui/panel_view.rs::path_header_shown`'s `Sense::click()`, only
+        // reported while that side is *not* already being edited - see
+        // `PanelOutput::path_clicked`'s own doc comment) opens the field,
+        // starting next frame (`AppState::begin_path_edit`, which also makes
+        // `side` the active panel).
+        //
+        // `panel_view::prime_path_edit_focus` is called right here, in the
+        // very same frame as the click - *before* the field is ever built
+        // (that happens next frame) - so it already has focus from its very
+        // first paint onward (post-T71 review finding 2: requesting focus
+        // only after the field is built left its first visible frame
+        // unfocused, with a one-frame window where a key event landed on
+        // `handle_panel_keyboard` instead of the field - see `prime_path_
+        // edit_focus`'s own doc comment).
+        if left_out.path_clicked {
+            self.state.begin_path_edit(Side::Left);
+            if let Some(edit) = &self.state.path_edit {
+                panel_view::prime_path_edit_focus(&ctx, edit.side, &edit.text);
+            }
+        }
+        if right_out.path_clicked {
+            self.state.begin_path_edit(Side::Right);
+            if let Some(edit) = &self.state.path_edit {
+                panel_view::prime_path_edit_focus(&ctx, edit.side, &edit.text);
+            }
         }
 
         // Rendered last, so the dialog paints on top of the panels above
@@ -638,6 +717,24 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if ctx.current_pass_index() > 0 {
         return;
     }
+    // F23.2 (T71, 5.9 "Path field"): "On any frame after the first where the
+    // field does not have focus, `cancel_path_edit` runs. That covers a
+    // click elsewhere." Checked up front, every frame, regardless of which
+    // branch below ends up running - `focus_pending` (still `true` on the
+    // very first frame) exempts that one frame as a defensive fallback, the
+    // same way `ui/dialogs.rs`'s focus-snapshot machinery treats a field's
+    // first-ever build specially. In the normal case this exemption never
+    // actually has to fire: `panel_view::prime_path_edit_focus` (called
+    // from the click handler that opens the edit, before this very frame)
+    // already gives the field focus one frame earlier than this, so
+    // `has_focus` below is already `true` on this, the field's first frame
+    // too.
+    if let Some(edit) = &state.path_edit {
+        if !edit.focus_pending && !ctx.memory(|m| m.has_focus(panel_view::path_edit_id(edit.side)))
+        {
+            state.cancel_path_edit();
+        }
+    }
     if state.dialog.is_none() {
         // F12.3/5.4 "Keyboard (F10-F12)" step 3 vs step 4: which of the two
         // branches below applies this frame depends on whether the command
@@ -649,8 +746,17 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // F20.3/5.8 "Keyboard (F20-F22)" step 3 (T61): an open drive menu
         // takes every key and every typed character, whichever part of the
         // window had focus, so it is checked before the command-line branch.
+        // F23.2 (T71, 5.9 "Path field"): a new step before the command-line
+        // branch - a path edit's own field, once it actually has focus,
+        // takes Enter/Esc/Tab the same way the command line does below.
         if state.drive_menu.is_some() {
             handle_drive_menu_keyboard(ctx, state);
+        } else if state
+            .path_edit
+            .as_ref()
+            .is_some_and(|edit| ctx.memory(|m| m.has_focus(panel_view::path_edit_id(edit.side))))
+        {
+            handle_path_edit_keyboard(ctx, state);
         } else if ctx.memory(|m| m.has_focus(command_line::command_line_id())) {
             handle_command_line_keyboard(ctx, state);
         } else {
@@ -993,6 +1099,59 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if surrender_focus {
         ctx.memory_mut(|m| m.surrender_focus(command_line::command_line_id()));
     }
+}
+
+/// `handle_keyboard`'s new step before step 4 (DESIGN.md 5.9 "Path field",
+/// F23.2): a path edit's own field already has keyboard focus. Enter
+/// confirms it the same way `cd <text>` would (`AppState::confirm_path_edit`),
+/// Esc cancels it with no navigation, and Tab cancels it and then dispatches
+/// `Command::SwitchPanel` - the same "Tab still switches panels, even from
+/// inside a text field" exception `map_command_line_key` gives the command
+/// line. Every other key and text event (typing, Backspace, Delete, the
+/// arrows, Alt+F1/Alt+F2, every other Ctrl combination, ...) is left alone
+/// in the input queue, for the `TextEdit` to pick up once it is built later
+/// this same frame - unlike the command line, nothing else is mapped here,
+/// per 5.9's "every other key and text event stays with the field and
+/// reaches nothing else".
+fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    // F7.4/F11.3-style: every key this function handles on its own (Enter/
+    // Esc/Tab) acts like an ordinary command as far as a Shift sweep is
+    // concerned, so this ends one unconditionally, the same as
+    // `handle_command_line_keyboard`'s own first step.
+    state.end_shift_sweep();
+
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if !modifiers.matches_exact(egui::Modifiers::NONE) {
+                return true;
+            }
+            match key {
+                egui::Key::Enter => {
+                    state.confirm_path_edit();
+                    false
+                }
+                egui::Key::Escape => {
+                    state.cancel_path_edit();
+                    false
+                }
+                egui::Key::Tab => {
+                    state.cancel_path_edit();
+                    state.dispatch(Command::SwitchPanel);
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
 }
 
 /// F6.4 fix-up (post-T23 review, finding 2): closes every currently-open
@@ -8512,5 +8671,497 @@ mod drive_menu_tests {
     #[test]
     fn buttons_mode_no_rect_moves_when_the_menu_opens() {
         assert_rects_unchanged_by_the_menu(DriveSelector::Buttons);
+    }
+}
+
+/// T71 (F23.2): the editable path header, driven through the real
+/// `CommanderApp::frame` - `handle_keyboard`'s new step, `AppState::
+/// begin_path_edit`/`confirm_path_edit`/`cancel_path_edit`, and `ui/
+/// panel_view.rs`'s field - the same "real frames, real input events"
+/// approach `drive_menu_tests` above uses for its own popup. Only plain
+/// local tempdirs are needed here: the UNC/share side of `confirm_path_edit`
+/// (reusing `open_typed_path`'s own credentials flow) is already covered,
+/// with the fake net backend, by `tests/app.rs`'s `confirm_path_edit_with_an_
+/// unmounted_unc_share_opens_it_like_cd`; this module is only about the
+/// click/keyboard wiring around it.
+#[cfg(test)]
+mod path_edit_tests {
+    use super::*;
+    use crate::app::{AppState, QuickSearch, SearchStatus, Side};
+    use crate::panel::PanelState;
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    /// A `CommanderApp` with both panels on `dir` (plain local tempdirs).
+    fn app_in(dir: &std::path::Path) -> CommanderApp {
+        let left = PanelState::open(dir.to_path_buf()).unwrap();
+        let right = PanelState::open(dir.to_path_buf()).unwrap();
+        CommanderApp::new(AppState::new(left, right))
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A primary-button press and release at `pos`, as one frame's events.
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// One whole frame of `app` with `events`.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output.
+    fn settle(ctx: &egui::Context, app: &mut CommanderApp, passes: usize) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(frame(ctx, app, Vec::new()));
+        }
+        last.expect("at least one pass")
+    }
+
+    /// The screen-space rect of the first `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting) whose text is exactly `text`, or `None`.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Clicks `dir`'s left panel's path label (found by its own painted
+    /// text), then settles one more frame so the field itself is actually
+    /// built (`ui/panel_view.rs::path_header_shown`) for the first time.
+    /// This click handler already primes the field's focus and selection
+    /// one frame earlier, synchronously, the instant `AppState::
+    /// begin_path_edit` opens the edit (`panel_view::prime_path_edit_focus`'s
+    /// own doc comment - post-T71 review finding 2), so this one settle
+    /// pass is already the field's first *focused* paint, not merely its
+    /// first visible one - see `typing_on_the_fields_very_first_painted_
+    /// frame_is_not_lost` below for the regression this fixed.
+    fn open_left_path_edit(dir: &std::path::Path) -> (egui::Context, CommanderApp) {
+        let ctx = egui::Context::default();
+        let mut app = app_in(dir);
+        let shown = app.state.display_path(&app.state.left.path);
+
+        let out = settle(&ctx, &mut app, 1);
+        let label_rect = text_rect(&out.shapes, &shown).expect("the path label should be painted");
+
+        frame(&ctx, &mut app, click_events(label_rect.center()));
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|edit| edit.side),
+            Some(Side::Left),
+            "sanity: the click should have opened the left path edit"
+        );
+
+        settle(&ctx, &mut app, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+            "sanity: the field should be focused by now"
+        );
+        (ctx, app)
+    }
+
+    /// Post-T71 review finding 2: a keystroke that arrives on the field's
+    /// very first *painted* frame (the frame right after the click that
+    /// opened it, since that click's own frame only computes `path_clicked`
+    /// and runs `begin_path_edit` *after* drawing - the field isn't built
+    /// until the next frame) must reach the field itself, not
+    /// `handle_panel_keyboard`. Before the fix, `handle_keyboard` ran (and
+    /// routed this frame's events) *before* `ui/panel_view.rs::
+    /// path_header_shown` ever built the field and requested its focus, so
+    /// this exact frame's keystroke fell through to the panel keymap
+    /// instead and was lost to the field - `panel_view::
+    /// prime_path_edit_focus`, called synchronously from the click handler
+    /// itself (one frame earlier than the field is ever built), is what
+    /// closes that gap. Deliberately does *not* go through
+    /// `open_left_path_edit` (which already settles an extra frame before
+    /// returning, past the exact frame this test needs to probe).
+    #[test]
+    fn typing_on_the_fields_very_first_painted_frame_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_in(dir.path());
+        let shown = app.state.display_path(&app.state.left.path);
+
+        let out = settle(&ctx, &mut app, 1);
+        let label_rect = text_rect(&out.shapes, &shown).expect("the path label should be painted");
+
+        // The click's own frame: opens the edit, but the field itself is
+        // not drawn until the next frame.
+        frame(&ctx, &mut app, click_events(label_rect.center()));
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|edit| edit.side),
+            Some(Side::Left),
+            "sanity: the click should have opened the left path edit"
+        );
+
+        // The field's very first painted frame - with a keystroke in the
+        // very same frame, not a separate one after it.
+        frame(&ctx, &mut app, vec![egui::Event::Text("z".to_string())]);
+
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|edit| edit.text.as_str()),
+            Some("z"),
+            "the keystroke on the field's first painted frame must reach \
+             the field (replacing its select-all'd text), not the panel \
+             keymap (which would have started a quick search instead)"
+        );
+        assert!(
+            app.state.search.is_none(),
+            "sanity: the keystroke must not have been misrouted into a \
+             quick search"
+        );
+
+        // A second keystroke, on the very next frame, must *append* to the
+        // first rather than replace it. This is what an earlier version of
+        // this test missed: `ui/panel_view.rs::path_header_shown` used to
+        // unconditionally re-run its own post-build `request_focus` +
+        // select-all whenever `edit.focus_pending` was still set - which it
+        // still was on this field's first painted frame above, since
+        // nothing had cleared it yet - re-selecting all of `edit.text`
+        // (by then already "z") right after this module's own priming had
+        // already focused/selected the field a frame earlier. That left
+        // "z" selected going into this second frame, so this keystroke
+        // would have replaced it instead of appending to it.
+        frame(&ctx, &mut app, vec![egui::Event::Text("y".to_string())]);
+
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|edit| edit.text.as_str()),
+            Some("zy"),
+            "a keystroke on the frame after the field's first painted \
+             frame must append to its text, not replace it - the field's \
+             text must not still be (re-)selected by then"
+        );
+    }
+
+    /// F23.2: a click on the header opens the field with all of its text
+    /// selected and focused.
+    #[test]
+    fn clicking_the_header_opens_the_field_focused_and_all_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, app) = open_left_path_edit(dir.path());
+
+        let field_id = panel_view::path_edit_id(Side::Left);
+        let shown = app.state.display_path(&app.state.left.path);
+        let state = egui::text_edit::TextEditState::load(&ctx, field_id)
+            .expect("the field's TextEditState should have been stored");
+        let range = state
+            .cursor
+            .char_range()
+            .expect("a cursor range should be set");
+        let expected = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(shown.chars().count()),
+        );
+        assert_eq!(range, expected, "the whole text should be selected");
+    }
+
+    /// F23.2/F12.5: typing a relative subfolder and pressing Enter navigates
+    /// there, exactly like `cd <subfolder>` - `AppState::confirm_path_edit`
+    /// reusing `open_typed_path`.
+    #[test]
+    fn typing_a_relative_subfolder_and_enter_navigates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+
+        // Typing and confirming are two separate frames: `handle_keyboard`
+        // reacts to this frame's events *before* the `TextEdit` widget is
+        // even built to apply them, so an Enter in the very same frame as
+        // the typing would still see the field's *previous* text.
+        frame(&ctx, &mut app, vec![egui::Event::Text("docs".to_string())]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+
+        assert_eq!(app.state.left.path, dir.path().join("docs"));
+        assert!(app.state.path_edit.is_none());
+    }
+
+    /// F23.2: Esc cancels the edit with no navigation, reverting to the
+    /// plain label.
+    #[test]
+    fn esc_restores_the_label_with_no_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+        let path_before = app.state.left.path.clone();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+
+        assert!(app.state.path_edit.is_none());
+        assert_eq!(app.state.left.path, path_before);
+    }
+
+    /// Post-T71 review finding 3: Esc must reach `handle_path_edit_
+    /// keyboard`'s own dedicated arm (`cancel_path_edit`), not merely
+    /// appear to cancel the field via `handle_keyboard`'s generic "lost
+    /// focus" fallback check - which, before the fix, is all that ran:
+    /// `TextEdit`'s default event filter doesn't capture Escape, so `egui`
+    /// itself surrendered the field's focus in `Context::begin_pass`
+    /// *before* `handle_keyboard` ever looked at `ctx.memory`'s
+    /// `has_focus`, leaving the Escape key event itself still unconsumed
+    /// and falling through to `handle_panel_keyboard`'s own, unrelated
+    /// "Escape closes an open quick search" behaviour. Proven by forcing a
+    /// quick search open *after* the field (bypassing `begin_path_edit`'s
+    /// own F23.2 guard that would normally prevent this combination in
+    /// real use) and checking it survives this Esc untouched -
+    /// `cancel_path_edit` itself has no such side effect, only
+    /// `begin_path_edit`'s own closing of an already-open search does
+    /// (finding 1, covered separately in `tests/app.rs`).
+    #[test]
+    fn esc_cancels_through_its_own_handler_leaving_an_unrelated_search_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+        app.state.search = Some(QuickSearch {
+            query: "z".to_string(),
+            status: SearchStatus::Found,
+        });
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+
+        assert!(app.state.path_edit.is_none(), "Esc cancels the field");
+        assert!(
+            app.state.search.is_some(),
+            "the Escape event must be consumed by handle_path_edit_keyboard \
+             itself, not fall through to handle_panel_keyboard's own \
+             Escape-closes-search behaviour"
+        );
+    }
+
+    /// F23.2: Tab closes the field (no navigation) and still switches
+    /// panels, the same "Tab still switches panels, even from inside a text
+    /// field" exception the command line already has (F12.3).
+    #[test]
+    fn tab_closes_the_field_and_switches_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+        assert_eq!(app.state.active, Side::Left);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+
+        assert!(app.state.path_edit.is_none());
+        assert_eq!(app.state.active, Side::Right);
+    }
+
+    /// F23.2 (5.9 "Path field"): a click on a row closes the field - egui's
+    /// own default "a click elsewhere surrenders this widget's focus"
+    /// behaviour loses the field's focus the same frame as the click, and
+    /// `handle_keyboard`'s focus-loss check then runs `cancel_path_edit` on
+    /// the very next frame.
+    #[test]
+    fn a_click_on_a_row_closes_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+
+        let row_rect = {
+            let out = settle(&ctx, &mut app, 1);
+            // F1.7: the Name column shows the file's stem only ("a"), the
+            // extension in its own Ext column - `row_name_text`'s own doc
+            // comment.
+            text_rect(&out.shapes, "a").expect("the row's Name cell should be painted")
+        };
+        frame(&ctx, &mut app, click_events(row_rect.center()));
+        settle(&ctx, &mut app, 1);
+
+        assert!(app.state.path_edit.is_none());
+    }
+
+    /// F23.2: while the field has focus, none of Space (F1.12's mark),
+    /// Delete (F5), F7 (F2's MkDir), Alt+F1 (F20's drive menu) or a typed
+    /// letter (F8/F12's "starts a search or the command line") reach the
+    /// panels or the command line - "every other key and text event stays
+    /// with the field and reaches nothing else" (5.9 "Path field").
+    #[test]
+    fn while_focused_space_delete_f7_alt_f1_and_a_letter_reach_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let (ctx, mut app) = open_left_path_edit(dir.path());
+        let cursor = app.state.left.cursor;
+        assert!(
+            !app.state.left.is_marked(cursor),
+            "sanity: nothing marked yet"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::Space, egui::Modifiers::NONE),
+                egui::Event::Text(" ".to_string()),
+            ],
+        );
+        assert!(
+            !app.state.left.is_marked(cursor),
+            "Space must not mark while the field has focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "Delete must not open a dialog while the field has focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F7, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "F7 must not open a dialog while the field has focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+        );
+        assert!(
+            app.state.drive_menu.is_none(),
+            "Alt+F1 must not open the drive menu while the field has focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::X, egui::Modifiers::NONE),
+                egui::Event::Text("x".to_string()),
+            ],
+        );
+        assert!(
+            app.state.search.is_none(),
+            "a typed letter must not start a quick search while the field \
+             has focus"
+        );
+        assert!(
+            app.state.command_line.is_empty(),
+            "a typed letter must not start the command line while the \
+             field has focus"
+        );
+
+        // Still open and focused throughout - none of the above closed it.
+        assert!(app.state.path_edit.is_some());
+        assert!(ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))));
+    }
+
+    /// Tester finding 5 (coverage gap): T71's own Tests list asks for "both
+    /// table areas... identical with the field open and with the label",
+    /// but every other F19.7 check in this module only compares the side
+    /// the field is actually open on against itself. Drives two *real*
+    /// side-by-side panels (unlike `panel_view.rs`'s own single-panel
+    /// `path_edit_open_does_not_move_the_table_or_the_status_band`) and
+    /// checks that opening the field on the left leaves the right panel's
+    /// own table area exactly where it was.
+    #[test]
+    fn opening_the_field_on_one_side_does_not_move_the_other_sides_table() {
+        fn list_background_rects(out: &egui::FullOutput, fill: egui::Color32) -> Vec<egui::Rect> {
+            fn walk(shape: &egui::Shape, fill: egui::Color32, found: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) if r.fill == fill => found.push(r.rect),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, found)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, fill, &mut found);
+            }
+            found
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app_in(dir.path());
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        let before = settle(&ctx, &mut app, 1);
+        let mut before_rects = list_background_rects(&before, palette.list_background);
+        before_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            before_rects.len(),
+            2,
+            "both panels' tables should be painted"
+        );
+        let right_table_before = before_rects[1];
+
+        let shown = app.state.display_path(&app.state.left.path);
+        let label_rect =
+            text_rect(&before.shapes, &shown).expect("the left label should be painted");
+        frame(&ctx, &mut app, click_events(label_rect.center()));
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|edit| edit.side),
+            Some(Side::Left),
+            "sanity: the click should have opened the left path edit"
+        );
+        let after = settle(&ctx, &mut app, 1);
+        let mut after_rects = list_background_rects(&after, palette.list_background);
+        after_rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            after_rects.len(),
+            2,
+            "both panels' tables should still be painted"
+        );
+        let right_table_after = after_rects[1];
+
+        assert_eq!(
+            right_table_before, right_table_after,
+            "the right panel's own table area must not move when the left \
+             panel's path field opens"
+        );
     }
 }

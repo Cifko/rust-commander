@@ -5392,7 +5392,7 @@ pass, except the T42 UNC-error case, which T68 replaces.
   - Manual check: the dialog in all three built-in themes, and the share header in both
     drive-selector modes.
   - Deps: T68, T54, T61.
-- [ ] T71 (F23): The editable path header.
+- [x] T71 (F23): The editable path header.
   - `PathEdit`, `begin_path_edit`, `confirm_path_edit` and `cancel_path_edit` in `app.rs`.
   - The label's click, the field and the outline in `panel_view`.
   - The keyboard step and the focus-loss rule in `ui/mod.rs` (5.9 "Path field").

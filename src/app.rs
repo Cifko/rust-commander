@@ -407,6 +407,22 @@ pub struct DriveMenu {
     pub highlighted: usize,
 }
 
+/// F23.2's editable path header (`AppState::path_edit`): `Some` exactly
+/// while `side`'s path header is in edit mode, holding the field's current
+/// text and whether this is the first frame since `begin_path_edit` opened
+/// it (`ui/panel_view.rs::path_header_shown` consumes `focus_pending` to
+/// give the field keyboard focus and select all of `text`; `ui/mod.rs`'s
+/// write-back after that frame's `panel_view::show` calls then clears it
+/// back to `false`, since the one-shot request is always spent after that
+/// frame's render). Only one side can be in edit mode at a time, the same
+/// "at most one" shape `Dialog`/`drive_menu` already have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathEdit {
+    pub side: Side,
+    pub text: String,
+    pub focus_pending: bool,
+}
+
 /// The whole application's state: both panels, which one is active, the
 /// current dialog (at most one at a time - all dialogs in this app are
 /// modal), and the job queue/operations strip state.
@@ -567,6 +583,10 @@ pub struct AppState {
     /// F23.9: how long a network read may take before the F23.8 timeout error
     /// (`NET_TIMEOUT`, 20 seconds). Tests set it shorter.
     pub net_timeout: Duration,
+    /// F23.2: the editable path header's own state, `Some` exactly while one
+    /// panel's header is in edit mode. `begin_path_edit`/`confirm_path_edit`/
+    /// `cancel_path_edit` are the only writers.
+    pub path_edit: Option<PathEdit>,
     /// The pending background read of each panel, by [`net_slot`] (F23.9).
     net_pending: [Option<PendingNav>; 2],
     /// The id the next background read gets. Results with another id are stale.
@@ -795,6 +815,7 @@ impl AppState {
             net_backend: Arc::new(NoNetBackend),
             mounts: Mounts::default(),
             net_timeout: NET_TIMEOUT,
+            path_edit: None,
             net_pending: [None, None],
             net_next_id: 1,
             net_tx,
@@ -1780,6 +1801,61 @@ impl AppState {
     /// A path as the user sees it (F23.6). See [`Mounts::display_path`].
     pub fn display_path(&self, path: &Path) -> String {
         self.mounts.display_path(path)
+    }
+
+    /// F23.2: turns `side`'s path header into an editable field, pre-filled
+    /// with that panel's display path (`display_path`, F23.6), and makes
+    /// `side` the active panel - the same "a mouse action on a panel
+    /// activates it" rule every other click on a panel already follows.
+    /// Ignored while a dialog is open (`dialog.is_some()`): `ui/mod.rs`
+    /// calls this from `PanelOutput::path_clicked`, and a dialog already
+    /// blocks every other mouse/keyboard input the same way. Replaces
+    /// whatever edit (if any) was already open for the other side.
+    ///
+    /// F23.2 also lists this click's own side effects, the same "opening
+    /// something closes these other things first" shape `click_row`/
+    /// `select_drive` (F8.11) already have: "Opening it closes an open quick
+    /// search, the drive menu ..., and ends a Shift sweep." (The bookmark
+    /// popup, F24.8, is the one piece of that sentence with nothing to close
+    /// yet - it is added once F24 exists.)
+    pub fn begin_path_edit(&mut self, side: Side) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.end_shift_sweep();
+        self.search = None;
+        self.drive_menu = None;
+        self.active = side;
+        let text = self.display_path(&self.side_panel(side).path);
+        self.path_edit = Some(PathEdit {
+            side,
+            text,
+            focus_pending: true,
+        });
+    }
+
+    /// F23.2: submits the open path edit (if any) exactly like `cd <text>`
+    /// does - [`AppState::open_typed_path`] (5.9 "Typed paths"). Takes
+    /// `path_edit` first, so the field closes either way: `Ok(())`
+    /// (including an async share connect starting, F23.3, or empty text
+    /// doing nothing at all, F23.2's "Empty text only closes it") is
+    /// `open_typed_path`'s own success; `Err(message)` shows (or queues) the
+    /// same F12.8/F23.8 `Error` dialog text a failed `cd` would.
+    pub fn confirm_path_edit(&mut self) {
+        let Some(edit) = self.path_edit.take() else {
+            return;
+        };
+        if let Err(message) = self.open_typed_path(edit.side, &edit.text) {
+            self.show_error(message);
+        }
+    }
+
+    /// F23.2: closes the open path edit (if any) with no navigation - Esc,
+    /// Tab (before it dispatches `SwitchPanel`), and the generic "the field
+    /// lost focus" rule (5.9 "Path field": a click elsewhere, or a dialog
+    /// opening) all call this.
+    pub fn cancel_path_edit(&mut self) {
+        self.path_edit = None;
     }
 
     /// F18.5: re-probes the drive list into `self.drives` via `list_drives_fn`

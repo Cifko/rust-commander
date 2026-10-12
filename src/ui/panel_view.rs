@@ -24,7 +24,10 @@ use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
-use crate::ui::palette::{blend_towards, set_list_selection, Palette, CONTAINER_RADIUS};
+use crate::ui::palette::{
+    blend_towards, set_list_selection, set_text_field_selection, Palette, CONTAINER_RADIUS,
+    CONTROL_RADIUS,
+};
 
 /// Extra horizontal room added to a measured fixed-column text width, so a
 /// column is never so tight that its widest possible value clips (cell
@@ -81,6 +84,11 @@ pub struct PanelOutput {
     /// frame (not on the frame the menu opened). `ui/mod.rs` applies it with
     /// `AppState::close_drive_menu`.
     pub drive_menu_dismissed: bool,
+    /// F23.2: the user clicked this panel's path label this frame (only ever
+    /// `true` while this panel is *not* already in edit mode - the label
+    /// isn't even drawn once it is, see [`path_header_shown`]). `ui/mod.rs`
+    /// applies it with `AppState::begin_path_edit`.
+    pub path_clicked: bool,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -116,6 +124,26 @@ pub struct PanelChrome<'a> {
     /// (kept in `panel.path` itself for the file operations that need it,
     /// T69) never leaks into anything the header shows or hovers.
     pub shown_path: &'a str,
+    /// F23.2: `Some` exactly on the one side whose path header is in edit
+    /// mode (`AppState::path_edit`, filtered by side the same way
+    /// `drive_menu` above is) - `path_header_shown` draws an editable field
+    /// instead of the plain label while this is `Some`. `text` is a local,
+    /// caller-owned copy of `AppState::path_edit`'s own text, not a live
+    /// reference into `AppState` itself (this module never mutates
+    /// `PanelState`/`AppState`, see the module doc comment): `ui/mod.rs`
+    /// clones it in before `show` runs, and writes back whatever the field's
+    /// own in-place typing left it with afterwards.
+    pub path_edit: Option<PathEditChrome<'a>>,
+}
+
+/// [`PanelChrome::path_edit`]'s payload (F23.2): the field's current text
+/// (a local copy, see that field's own doc comment) and whether this is the
+/// first frame since `AppState::begin_path_edit` opened it - the frame
+/// `path_header_shown` gives the field keyboard focus and selects all of its
+/// text, mirroring `AppState::path_edit`'s own `focus_pending` flag.
+pub struct PathEditChrome<'a> {
+    pub text: &'a mut String,
+    pub focus_pending: bool,
 }
 
 /// Renders one panel (path header, table, status line) into `ui`. `side`
@@ -169,6 +197,7 @@ pub fn show(
         drive_menu,
         pending,
         shown_path,
+        path_edit,
     } = chrome;
     let header = path_header_shown(
         ui,
@@ -179,6 +208,7 @@ pub fn show(
         drives,
         palette,
         shown_path,
+        path_edit,
     );
     let drive_selected = header.drive_selected;
 
@@ -545,6 +575,7 @@ pub fn show(
         drive_selected,
         drive_menu_choice,
         drive_menu_dismissed,
+        path_clicked: header.path_clicked,
     }
 }
 
@@ -684,6 +715,7 @@ fn path_header(
         drives,
         palette,
         &shown_path,
+        None,
     )
 }
 
@@ -722,7 +754,7 @@ fn path_header(
 /// pre-T70 test still calls (`in_share` is always `false` there, matching a
 /// local, non-share panel's behaviour exactly).
 ///
-/// 8 plain parameters (one over clippy's default limit): kept this way
+/// 9 plain parameters (two over clippy's default limit): kept this way
 /// rather than bundled into a chrome-style struct (as `PanelChrome` is for
 /// [`show`]) because, unlike `show`, this has only two call sites in the
 /// whole crate - [`show`] itself and [`path_header`] above - neither of
@@ -737,6 +769,7 @@ fn path_header_shown(
     drives: &[PathBuf],
     palette: &Palette,
     shown_path: &str,
+    mut path_edit: Option<PathEditChrome<'_>>,
 ) -> HeaderOutput {
     let color = if active {
         palette.active_header
@@ -750,6 +783,7 @@ fn path_header_shown(
     // line below - drawn first so it ends up visually on top.
     // `selector_rect` is the drive selector's own rect (the buttons row, or
     // the combo box below), the anchor of the T61 drive menu popup.
+    let mut path_clicked = false;
     let (mut drive_selected, mut selector_rect) = if drive_selector == DriveSelector::Buttons {
         drive_buttons_row(
             ui,
@@ -863,43 +897,274 @@ fn path_header_shown(
         // front elision just performed (5.5).
         let available = ui.available_width();
         let font_id = TextStyle::Body.resolve(ui.style());
-        // F23.6: `shown_path` (the UNC form inside an open share,
-        // `panel.path.display()` unchanged otherwise - see `path_header`/
-        // `path_header_shown`'s own doc comments) is what gets front-elided
-        // and painted here, never `panel.path` itself.
-        let elided_path = elide_path_front(shown_path, |candidate| {
-            measure_text(ui, candidate, font_id.clone()) <= available
-        });
-        let was_elided = elided_path != shown_path;
-        let response =
-            ui.add(egui::Label::new(RichText::new(elided_path).color(color).strong()).extend());
-        // `.extend()` (unlike `.truncate()`) doesn't get egui's own
-        // `show_tooltip_when_elided` hover tooltip - it was never truncated
-        // by egui, so egui has no idea the text was shortened at all - so
-        // when `elide_path_front` actually dropped something, attach the
-        // full path as an explicit hover tooltip ourselves (found both by
-        // the code reviewer and by the ux-reviewer driving the real app:
-        // without this, there was no way left in the app to see a folder's
-        // full path short of maximizing the window). Skip it when nothing
-        // was elided, so a short/already-fitting path doesn't grow a
-        // redundant tooltip that repeats what's already on screen.
-        if was_elided {
-            response.on_hover_text(shown_path);
+        match &mut path_edit {
+            // F23.2: while this side is being edited, an editable field
+            // takes the label's exact place - same remaining width
+            // (`desired_width(available)`, the same `available` the label
+            // itself would have been elided to below, F19.7), the label's
+            // own font, and no frame/margin of its own (a `TextEdit`'s
+            // default frame and text margin would otherwise both shift and
+            // visibly box the text, unlike the plain label), so nothing in
+            // the header - or anything below it - moves. `edit.text` is a
+            // local copy `ui/mod.rs` owns (never a live reference into
+            // `AppState::path_edit`, see `PanelChrome::path_edit`'s own doc
+            // comment), so this module still never mutates `AppState`
+            // itself. T54 (5.7)'s selection/caret colours are scoped to just
+            // this field, like every other text field in the app.
+            Some(edit) => {
+                let field_id = path_edit_id(side);
+                // MINOR (post-T71 review finding 4): `desired_width` is
+                // `available` minus a few pixels, not `available` itself -
+                // the outline painted below is now drawn a few pixels
+                // *outside* the field's own rect (`expand2`, see that
+                // comment), so reserving the full `available` here would
+                // push the outline's right edge past this column's own
+                // boundary (overlapping the drive combo/separator) and clip
+                // the caret at the end of a long path.
+                let field_width = (available - 3.0).max(0.0);
+                // F23.2 (post-T71 review finding, this task): `ui/mod.rs::
+                // CommanderApp::frame` already calls `prime_path_edit_focus`
+                // for `field_id` *before* this field is ever built (see that
+                // function's own doc comment), so on the normal, already-
+                // primed path this field already has focus - and a correctly
+                // installed `escape: true` event filter, from `handle_events`
+                // noticing `id_previous_frame == field_id` - the instant it's
+                // built below. Captured *before* `ui.add` so it reflects the
+                // state `prime_path_edit_focus` left behind, not anything
+                // `handle_events` itself may change while building the field.
+                let primed = ui.ctx().memory(|m| m.has_focus(field_id));
+                let response = ui
+                    .scope(|ui| {
+                        set_text_field_selection(ui.visuals_mut(), palette);
+                        ui.add(
+                            egui::TextEdit::singleline(edit.text)
+                                .id(field_id)
+                                .font(TextStyle::Body)
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(field_width)
+                                // MINOR (finding 3): `TextEdit`'s own
+                                // default event filter doesn't capture
+                                // Escape (`escape: false` - see its own doc
+                                // comment: "tab and escape [move focus
+                                // away] by default"), so `egui` itself
+                                // would otherwise surrender this field's
+                                // focus the instant it sees an
+                                // `Event::Key(Escape)`, in `Context::
+                                // begin_pass` - *before* `handle_keyboard`
+                                // (which runs inside the very same pass,
+                                // but afterwards) ever gets to look at
+                                // `ctx.memory(|m| m.has_focus(..))` to
+                                // decide whether `handle_path_edit_keyboard`
+                                // 's own Escape arm (`cancel_path_edit`)
+                                // applies this frame. Without this, that
+                                // arm is never actually reached - the
+                                // field already reads as unfocused by the
+                                // time `handle_keyboard` checks, so Esc
+                                // falls through to whichever of the command
+                                // line/panel keymap would otherwise handle
+                                // it, which can have its own, unrelated
+                                // side effects (e.g. closing an open quick
+                                // search). The same fix
+                                // `ui/command_line.rs`'s own field already
+                                // has, for the same reason.
+                                .event_filter(egui::EventFilter {
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    tab: false,
+                                    escape: true,
+                                }),
+                        )
+                    })
+                    .inner;
+                // F23.2: "On the first frame, the field requests focus and
+                // selects all of its text." `ui/mod.rs::CommanderApp::
+                // frame` already primes both of these
+                // (`prime_path_edit_focus`, below) the instant `AppState::
+                // begin_path_edit` opens the edit - *before* this field is
+                // ever built - so by the time this module first draws it,
+                // it already has focus (and this selection) from this very
+                // first paint onward (post-T71 review finding 2: a request
+                // made only here, after the field is built, left that very
+                // first frame unfocused, and any key event arriving during
+                // it went to `handle_panel_keyboard` instead of this
+                // field - a one-frame window `ui/mod.rs::handle_keyboard`'s
+                // own doc comment on the dispatch order explains).
+                // Repeating the request/selection here is then a no-op in
+                // that normal, already-primed case; it only matters for a
+                // caller that builds this field directly - as this
+                // module's own unit tests do - without going through `ui/
+                // mod.rs`'s priming call first. Gated on `!primed` (post-T71
+                // review finding, this task): when `ui/mod.rs` already
+                // primed this field, repeating `request_focus` here would
+                // re-run `Memory::request_focus`, which resets the focused
+                // widget's event filter back to `TextEdit`'s own default
+                // (`escape: false`) - wiping out the `escape: true` filter
+                // `handle_events` just installed above on this very same
+                // build, since priming already made `id_previous_frame ==
+                // field_id` by the time it ran. It would also re-select all
+                // of `edit.text`, which by this point already contains
+                // whatever the user typed *this* frame, clobbering that
+                // keystroke's effect by the next frame instead of appending
+                // to it.
+                if edit.focus_pending && !primed {
+                    response.request_focus();
+                    select_all_path_edit_text(ui.ctx(), field_id, edit.text);
+                }
+                // F23.2: "The outline is painted on top" - an accent-
+                // coloured border the plain label never has, so edit mode
+                // reads as clearly editable. MINOR (finding 4): at
+                // `CONTROL_RADIUS`, not `CONTAINER_RADIUS` - this field is
+                // only ~15-18px tall, and `CONTAINER_RADIUS` on something
+                // this short draws a near-pill whose stroke visually
+                // collides with the glyphs/caret right at the field's own
+                // edges. Painted a few pixels outside the field's own rect
+                // (`expand2`, not the field's exact rect), so there is
+                // breathing room around the glyphs/caret without allocating
+                // any extra layout space - painting-only, so this changes
+                // nothing about which width anything else gets (F19.7
+                // safe).
+                ui.painter().rect_stroke(
+                    response.rect.expand2(egui::vec2(3.0, 2.0)),
+                    egui::CornerRadius::same(CONTROL_RADIUS),
+                    egui::Stroke::new(1.0, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            None => {
+                // T44/F1.9 (UX review finding 1): the header elides from the
+                // *front* (keeping the trailing path component visible, so two
+                // panels in sibling folders never show the same header) instead of
+                // the end, via the shared, egui-free `elide_path_front` (5.5
+                // "Front elision of paths"). `fits` lays a candidate out with the
+                // same font metrics `measure_text` already uses for column sizing
+                // (`layout_no_wrap`, matching what the label below actually paints)
+                // and compares it against the width left in this `horizontal` after
+                // the combo box (or the full header width in buttons mode, since
+                // nothing else has claimed any of it yet) - the same "whole header
+                // text is elided to the width left after the drive combo" rule 5.5
+                // spells out.
+                //
+                // A plain `ui.label` here would otherwise have no wrap and no clip
+                // (`Ui::wrap_mode` defaults to `TextWrapMode::Extend` inside this
+                // `horizontal`'s non-wrapping layout, see `egui::Ui::wrap_mode`),
+                // laid out at its full natural text width regardless of how much
+                // room is actually left - and because `Ui::horizontal` allocates
+                // the space its child actually used (`Ui::scope_dyn` ->
+                // `advance_cursor_after_rect` -> `Placer::expand_to_include_rect`),
+                // an oversized label rect would widen *this whole panel's*
+                // `Ui::max_rect`/cursor for the rest of the frame, throwing off
+                // everything painted below in the same `Ui` (this was the exact
+                // mechanism behind an earlier long-path rendering corruption bug).
+                // Pre-eliding the text to a string that already fits `fits` avoids
+                // that without needing egui's own truncation: `.extend()` (no wrap,
+                // no clip, no egui-added `…`) is used instead of `.truncate()`
+                // precisely because a `…` added by egui at the end would undo the
+                // front elision just performed (5.5).
+                //
+                // F23.2: `Sense::click()` (plus `on_hover_cursor`'s text-cursor
+                // hint) turns a click here into `path_clicked` - `ui/mod.rs`
+                // applies it with `AppState::begin_path_edit`, replacing this
+                // very label with the field above on the next frame.
+                let elided_path = elide_path_front(shown_path, |candidate| {
+                    measure_text(ui, candidate, font_id.clone()) <= available
+                });
+                let was_elided = elided_path != shown_path;
+                let response = ui
+                    .add(
+                        egui::Label::new(RichText::new(elided_path).color(color).strong())
+                            .sense(egui::Sense::click())
+                            .extend(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Text);
+                if response.clicked() {
+                    path_clicked = true;
+                }
+                // `.extend()` (unlike `.truncate()`) doesn't get egui's own
+                // `show_tooltip_when_elided` hover tooltip - it was never truncated
+                // by egui, so egui has no idea the text was shortened at all - so
+                // when `elide_path_front` actually dropped something, attach the
+                // full path as an explicit hover tooltip ourselves (found both by
+                // the code reviewer and by the ux-reviewer driving the real app:
+                // without this, there was no way left in the app to see a folder's
+                // full path short of maximizing the window). Skip it when nothing
+                // was elided, so a short/already-fitting path doesn't grow a
+                // redundant tooltip that repeats what's already on screen.
+                if was_elided {
+                    response.on_hover_text(shown_path);
+                }
+            }
         }
     });
     ui.separator();
     HeaderOutput {
         drive_selected,
         selector_rect,
+        path_clicked,
     }
 }
 
 /// What [`path_header`] reports back to [`show`]: the drive root picked this
-/// frame (see `path_header`'s own doc comment) and the rect of the drive
-/// selector (combo box or buttons row) that the drive menu anchors to (T61).
+/// frame (see `path_header`'s own doc comment), the rect of the drive
+/// selector (combo box or buttons row) that the drive menu anchors to (T61),
+/// and whether the path label was clicked this frame (F23.2, `None` while
+/// this side is already being edited - see [`path_header_shown`]'s `match`).
 struct HeaderOutput {
     drive_selected: Option<PathBuf>,
     selector_rect: egui::Rect,
+    path_clicked: bool,
+}
+
+/// F23.2: the stable `egui::Id` of `side`'s path-edit `TextEdit`, shared
+/// between [`path_header_shown`] (which builds the field under this id) and
+/// `ui/mod.rs::handle_keyboard` (which checks its focus, the same
+/// `command_line::command_line_id`-style contract `ui/command_line.rs`
+/// documents for its own field).
+pub fn path_edit_id(side: Side) -> egui::Id {
+    egui::Id::new(match side {
+        Side::Left => "path_edit_field_left",
+        Side::Right => "path_edit_field_right",
+    })
+}
+
+/// F23.2: selects all of `text` in the field `field_id`'s own
+/// `TextEditState` - the same "pre-selected" effect `ui/dialogs.rs::
+/// store_select_all` gives a freshly opened dialog field, duplicated here
+/// (rather than imported) since this module has no other reason to depend
+/// on `ui/dialogs.rs` and the whole function is a handful of lines.
+fn select_all_path_edit_text(ctx: &egui::Context, field_id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, field_id).unwrap_or_default();
+    let select_all = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(0),
+        egui::text::CCursor::new(text.chars().count()),
+    );
+    state.cursor.set_char_range(Some(select_all));
+    state.store(ctx, field_id);
+}
+
+/// F23.2 (post-T71 review finding 2): gives `side`'s path-edit field
+/// keyboard focus and pre-selects all of `text`, *before* the field is ever
+/// built - `ui/mod.rs::CommanderApp::frame` calls this the instant
+/// `AppState::begin_path_edit` opens the edit (the same frame as the click
+/// that opened it, right after `path_header_shown` has drawn this frame's
+/// plain label - the field itself isn't built until the *next* frame).
+///
+/// Unlike `ui/dialogs.rs`'s modal fields (`text_input_modal`'s own doc
+/// comment on `store_select_all`'s before-and-after dance), there is no
+/// first-ever-open "sizing pass" to work around here: this field is never
+/// inside an `egui::Area`/`egui::Modal` of its own - the panel's `Ui` is
+/// always enabled - so a single request made before the field exists at
+/// all is always enough. `egui::Context::begin_pass` on the very next
+/// frame already has the focus (and the stored selection) in place before
+/// `path_header_shown` ever runs that frame, so `ui/mod.rs::handle_keyboard`
+/// (which runs *before* this module draws anything) already routes that
+/// frame's keyboard input to `handle_path_edit_keyboard` instead of
+/// `handle_panel_keyboard`, and the field paints already focused/selected
+/// on its very first visible frame.
+pub fn prime_path_edit_focus(ctx: &egui::Context, side: Side, text: &str) {
+    let field_id = path_edit_id(side);
+    ctx.memory_mut(|m| m.request_focus(field_id));
+    select_all_path_edit_text(ctx, field_id, text);
 }
 
 /// F18.2/F18.4's drive-buttons row (`DriveSelector::Buttons`), drawn by
@@ -2015,6 +2280,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &test_palette(),
                     },
                 );
@@ -2083,6 +2349,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &palette,
                     },
                 );
@@ -2201,6 +2468,7 @@ mod tests {
                             &[],
                             palette,
                             &shown_path,
+                            None,
                         )
                     } else {
                         path_header(
@@ -2275,6 +2543,7 @@ mod tests {
                             drive_menu: None,
                             pending,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette,
                         },
                     );
@@ -2307,6 +2576,520 @@ mod tests {
             bottom_before, bottom_after,
             "the status band's bottom edge (the panel's own bottom edge) \
              should not move when a pending status is shown"
+        );
+    }
+
+    /// F19.7 (T71, the same invariant the two tests above check for F23.3's
+    /// pending status): opening the path edit field in place of the plain
+    /// label must not move the table area or the status band either -
+    /// `PanelChrome::path_edit` only ever replaces the label's own widget
+    /// within the header row (same remaining width, F19.7's "the path field
+    /// takes exactly the label's rect"), so everything below it (table,
+    /// status line) stays exactly where it was.
+    #[test]
+    fn path_edit_open_does_not_move_the_table_or_the_status_band() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let palette = test_palette();
+
+        fn render(panel: &PanelState, palette: &Palette, editing: bool) -> (egui::Rect, f32) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut text = panel.path.display().to_string();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: editing.then_some(PathEditChrome {
+                                text: &mut text,
+                                focus_pending: false,
+                            }),
+                            palette,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom)
+        }
+
+        let (table_before, bottom_before) = render(&panel, &palette, false);
+        let (table_after, bottom_after) = render(&panel, &palette, true);
+
+        assert_eq!(
+            table_before, table_after,
+            "the table area above the status band should not move when the \
+             path edit field is open"
+        );
+        assert_eq!(
+            bottom_before, bottom_after,
+            "the status band's bottom edge should not move when the path \
+             edit field is open"
+        );
+    }
+
+    /// F23.2: a click on the plain path label (`path_edit: None`) reports
+    /// `HeaderOutput::path_clicked` - `ui/mod.rs` applies it with
+    /// `AppState::begin_path_edit`. The same two-pass "find the rect, then
+    /// click it" technique `buttons_mode_click_on_the_other_drive_button_
+    /// reports_drive_selected` below uses for a drive button.
+    #[test]
+    fn clicking_the_path_label_reports_path_clicked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let shown_path = panel.path.display().to_string();
+        let ctx = egui::Context::default();
+
+        // Pass 1: pure layout, to find the label's own painted rect.
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &test_palette(),
+            );
+        });
+        let label_rect =
+            text_rect(&output.shapes, &shown_path).expect("the label should be painted");
+        output.textures_delta.clear();
+
+        // Pass 2: a synthetic click squarely on the label's text.
+        let mut path_clicked = false;
+        let mut output = ctx.run_ui(click_input(label_rect.center()), |ui| {
+            path_clicked = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &test_palette(),
+            )
+            .path_clicked;
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            path_clicked,
+            "clicking the label should report path_clicked"
+        );
+    }
+
+    /// F23.2 (Q85): clicking the drive combo - a different, non-overlapping
+    /// widget on the same header row - must not also open the path field.
+    #[test]
+    fn clicking_the_drive_combo_does_not_report_path_clicked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let ctx = egui::Context::default();
+
+        // Pass 1: pure layout, to find the drive combo's own rect (T61's
+        // `selector_rect`, the drive menu's own anchor).
+        let mut selector_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            selector_rect = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &test_palette(),
+            )
+            .selector_rect;
+        });
+        output.textures_delta.clear();
+
+        // Pass 2: a synthetic click squarely on the drive combo.
+        let mut path_clicked = false;
+        let mut output = ctx.run_ui(click_input(selector_rect.center()), |ui| {
+            path_clicked = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &test_palette(),
+            )
+            .path_clicked;
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            !path_clicked,
+            "clicking the drive combo must not open the path field"
+        );
+    }
+
+    /// F23.2: "On the first frame, the field requests focus and selects all
+    /// of its text" - driven through the real `path_header_shown`, not just
+    /// `AppState`'s own `focus_pending` bookkeeping.
+    #[test]
+    fn opening_the_path_edit_field_focuses_it_and_selects_all_its_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let shown_path = panel.path.display().to_string();
+        let ctx = egui::Context::default();
+        let mut text = shown_path.clone();
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &test_palette(),
+                &shown_path,
+                Some(PathEditChrome {
+                    text: &mut text,
+                    focus_pending: true,
+                }),
+            );
+        });
+        output.textures_delta.clear();
+
+        let field_id = path_edit_id(Side::Left);
+        assert!(
+            ctx.memory(|m| m.has_focus(field_id)),
+            "the field should have keyboard focus on the first frame"
+        );
+        let state = egui::text_edit::TextEditState::load(&ctx, field_id)
+            .expect("the field's TextEditState should have been stored");
+        let range = state
+            .cursor
+            .char_range()
+            .expect("a cursor range should be set");
+        let expected = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(shown_path.chars().count()),
+        );
+        assert_eq!(range, expected, "the whole text should be selected");
+    }
+
+    /// T54 (5.7)/F23.2: the path edit field's own `set_text_field_selection`
+    /// scope (the same scoped-colours pattern every other text field in the
+    /// app uses) - the caret is painted with `palette.cursor_text`, not
+    /// egui's low-contrast base `text_cursor.stroke.color`. Checks the caret
+    /// (a `Shape::LineSegment`, mirroring `ui/command_line.rs`'s own
+    /// equivalent test) rather than the select-all highlight itself, since
+    /// that is baked straight into the galley's own text mesh rather than
+    /// painted as a separate shape. Two passes, like `ui/dialogs.rs`'s own
+    /// focus-on-open fields: `egui::TextEdit` paints a field's caret from
+    /// whatever `has_focus` it already finds *at the start* of the pass
+    /// that builds it - the first pass's own post-build `request_focus`
+    /// (`focus_pending`) only takes effect for the *next* pass's paint,
+    /// exactly like every other first-ever-opened text field in this app.
+    #[test]
+    fn path_edit_field_uses_set_text_field_selection_colours() {
+        use crate::ui::palette::visuals_for;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let shown_path = panel.path.display().to_string();
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let mut text = shown_path.clone();
+        let field_id = path_edit_id(Side::Left);
+
+        let render = |ctx: &egui::Context, text: &mut String, focus_pending: bool| {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    &palette,
+                    &shown_path,
+                    Some(PathEditChrome {
+                        text,
+                        focus_pending,
+                    }),
+                );
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Pass 1: `focus_pending`, matching `AppState::begin_path_edit`'s
+        // first frame - requests focus, visible from the *next* pass onward
+        // (see this test's own doc comment).
+        let _ = render(&ctx, &mut text, true);
+        // Pass 2: a later frame of the same still-open edit (`focus_pending`
+        // already spent, per `ui/mod.rs::frame`'s own write-back) - this is
+        // the first pass that actually paints the focused field's caret.
+        let output = render(&ctx, &mut text, false);
+
+        let field_rect = ctx
+            .read_response(field_id)
+            .expect("the field's response should have been recorded this pass")
+            .rect;
+
+        fn line_segments(
+            shapes: &[egui::epaint::ClippedShape],
+        ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<([egui::Pos2; 2], egui::Stroke)>) {
+                match shape {
+                    egui::Shape::LineSegment { points, stroke } => out.push((*points, *stroke)),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        // The caret's own line segment is a touch taller than the field's
+        // measured response rect (egui lays it out from the font's row
+        // height, not the response rect itself), so only its *x* position -
+        // not both endpoints' *y* - is checked against the field's rect.
+        let caret = line_segments(&output.shapes)
+            .into_iter()
+            .find(|(points, stroke)| {
+                stroke.width > 0.0
+                    && points.iter().all(|p| {
+                        (field_rect.left() - 1.0..=field_rect.right() + 1.0).contains(&p.x)
+                    })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a stroked line segment (the caret) inside the \
+                     focused field's rect {field_rect:?}"
+                )
+            });
+        assert_eq!(
+            caret.1.color, palette.cursor_text,
+            "the caret should be palette.cursor_text, got {:?}",
+            caret.1
+        );
+        assert_ne!(
+            palette.cursor_text,
+            visuals_for(&LIGHT).text_cursor.stroke.color,
+            "sanity: cursor_text must actually differ from the base caret \
+             colour for the check above to be meaningful"
+        );
+    }
+
+    /// MINOR (post-T71 review finding 4): the outline painted over the open
+    /// path-edit field uses `CONTROL_RADIUS`, not the near-pill
+    /// `CONTAINER_RADIUS` a field this short (~15-18px tall) would
+    /// otherwise draw with its stroke colliding with the glyphs/caret, and
+    /// stays inside the header row even though it is painted a few pixels
+    /// *outside* the field's own rect (`expand2`, for breathing room): it
+    /// must not reach past the drive combo on its left (`selector_rect`)
+    /// or past the header's own right edge (the column separator -
+    /// simulated here by the allocated `Ui`'s own width, since
+    /// `path_header_shown` is never given more room than that in
+    /// production either).
+    #[test]
+    fn path_edit_outline_uses_control_radius_and_stays_within_the_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let shown_path = panel.path.display().to_string();
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let mut text = shown_path.clone();
+        const WIDTH: f32 = 300.0;
+
+        let mut selector_rect = egui::Rect::NOTHING;
+        let mut header_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let resp = ui.allocate_ui(egui::vec2(WIDTH, 100.0), |ui| {
+                let out = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    &palette,
+                    &shown_path,
+                    Some(PathEditChrome {
+                        text: &mut text,
+                        focus_pending: false,
+                    }),
+                );
+                selector_rect = out.selector_rect;
+            });
+            header_rect = resp.response.rect;
+        });
+        output.textures_delta.clear();
+
+        fn stroked_rects(
+            shapes: &[egui::epaint::ClippedShape],
+            color: egui::Color32,
+        ) -> Vec<(egui::Rect, egui::CornerRadius)> {
+            fn walk(
+                shape: &egui::Shape,
+                color: egui::Color32,
+                out: &mut Vec<(egui::Rect, egui::CornerRadius)>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(r) if r.stroke.color == color => {
+                        out.push((r.rect, r.corner_radius));
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, color, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                walk(&clipped.shape, color, &mut out);
+            }
+            out
+        }
+
+        let (outline_rect, radius) = stroked_rects(&output.shapes, palette.accent)
+            .into_iter()
+            .next()
+            .expect("the field's accent outline should have been painted");
+
+        assert_eq!(
+            radius,
+            egui::CornerRadius::same(CONTROL_RADIUS),
+            "the outline must use CONTROL_RADIUS, not the near-pill CONTAINER_RADIUS"
+        );
+        assert!(
+            outline_rect.right() <= header_rect.right() + 0.5,
+            "the outline {outline_rect:?} must not reach past the header's \
+             own right edge {header_rect:?} (the column separator)"
+        );
+        assert!(
+            outline_rect.left() >= selector_rect.right() - 0.5,
+            "the outline {outline_rect:?} must not overlap the drive combo \
+             {selector_rect:?}"
+        );
+    }
+
+    /// Tester finding 5 (coverage gap): compares the field's own painted
+    /// rect with the plain label's, at the same available width, driven
+    /// through the real `path_header_shown` for both (`DriveSelector::
+    /// Buttons` with no drives, so nothing else claims any of this row's
+    /// width - the same technique `path_header_shows_the_full_path_when_
+    /// it_fits_and_elides_right_at_the_boundary` above uses). A path chosen
+    /// to exactly fill the available width (so the label is never elided)
+    /// pins both rects' positions and widths precisely - this is what
+    /// would have caught a mutation that widened the field's own
+    /// `desired_width` by 40px, which no test before this one did (every
+    /// other F19.7 check in this file only compares the *table*'s rect,
+    /// which the header's own internal width changes never move).
+    #[test]
+    fn path_edit_field_rect_matches_the_labels_rect_minus_the_outline_margin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let path_text = r"C:\src";
+        panel.path = PathBuf::from(path_text);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+
+        let natural_width = {
+            let mut w = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                w = measure_text(ui, path_text, TextStyle::Body.resolve(ui.style()));
+            });
+            output.textures_delta.clear();
+            w
+        };
+        assert!(natural_width > 0.0, "sanity: the path text has some width");
+
+        // The label, unelided (`available` equals its own natural width
+        // exactly, so `elide_path_front`'s `fits` check keeps it whole).
+        let mut label_output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(natural_width, 100.0), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &[],
+                    &palette,
+                    path_text,
+                    None,
+                );
+            });
+        });
+        label_output.textures_delta.clear();
+        let label_rect =
+            text_rect(&label_output.shapes, path_text).expect("the label should be painted");
+
+        // The field, at the same available width.
+        let mut text = path_text.to_string();
+        let field_id = path_edit_id(Side::Left);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(natural_width, 100.0), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &[],
+                    &palette,
+                    path_text,
+                    Some(PathEditChrome {
+                        text: &mut text,
+                        focus_pending: false,
+                    }),
+                );
+            });
+        });
+        output.textures_delta.clear();
+        let field_rect = ctx
+            .read_response(field_id)
+            .expect("the field's response should have been recorded this pass")
+            .rect;
+
+        assert!(
+            (field_rect.left() - label_rect.left()).abs() <= 0.5,
+            "the field must start where the label did: {field_rect:?} vs {label_rect:?}"
+        );
+        assert!(
+            (field_rect.top() - label_rect.top()).abs() <= 1.0,
+            "the field must be on the same row as the label: {field_rect:?} vs {label_rect:?}"
+        );
+        assert!(
+            (label_rect.width() - field_rect.width() - 3.0).abs() <= 0.5,
+            "the field should be exactly 3px narrower than the label \
+             (finding 4's outline-breathing-room adjustment), got label \
+             width {} vs field width {}",
+            label_rect.width(),
+            field_rect.width()
         );
     }
 
@@ -2348,6 +3131,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &test_palette(),
                     },
                 );
@@ -2416,6 +3200,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &palette,
                     },
                 );
@@ -2496,6 +3281,7 @@ mod tests {
                             drive_menu: None,
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2549,6 +3335,7 @@ mod tests {
                             drive_menu: None,
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette: &test_palette(),
                         },
                     );
@@ -2612,6 +3399,7 @@ mod tests {
                             drive_menu: None,
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette: &palette,
                         },
                     );
@@ -3153,6 +3941,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &palette,
                     },
                 );
@@ -3480,6 +4269,7 @@ mod tests {
                         drive_menu: None,
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
                         palette: &test_palette(),
                     },
                 );
@@ -3618,6 +4408,7 @@ mod tests {
                             drive_menu: None,
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette,
                         },
                     );
@@ -4127,6 +4918,7 @@ mod tests {
                                 drive_menu: None,
                                 pending: None,
                                 shown_path: &panel.path.display().to_string(),
+                                path_edit: None,
                                 palette: &palette,
                             },
                         );
@@ -4232,6 +5024,7 @@ mod tests {
                             drive_menu: None,
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
                             palette: &palette,
                         },
                     );
@@ -4323,6 +5116,7 @@ mod tests {
                 drive_menu: None,
                 pending: None,
                 shown_path: &shown_path,
+                path_edit: None,
                 palette: &palette,
             };
 
@@ -4454,6 +5248,7 @@ mod tests {
                                 drive_menu: None,
                                 pending: None,
                                 shown_path: &panel.path.display().to_string(),
+                                path_edit: None,
                                 palette: &palette,
                             },
                         );

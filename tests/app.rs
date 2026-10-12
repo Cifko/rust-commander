@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use commander::app::{
     folder_error_message, mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled,
-    transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta, QuickSearch,
-    SearchStatus, SettingsDraft, SettingsTab, Side,
+    transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta, PathEdit,
+    QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
 use commander::fs::EntryKind;
@@ -9593,4 +9593,231 @@ fn local_delete_still_uses_the_trasher_with_the_f5_1_text() {
         vec![left_dir.path().join("a.txt")],
         "a local delete must still go through the trasher"
     );
+}
+
+// ---- T71 (F23): the editable path header --------------------------------
+
+/// `begin_path_edit` makes `side`'s panel active (the same "a mouse action
+/// on a panel activates it" rule every other click already follows) and
+/// pre-fills the field with that panel's display path (F23.6).
+#[test]
+fn begin_path_edit_makes_the_panel_active_and_prefills_the_display_path() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+
+    state.begin_path_edit(Side::Right);
+
+    assert_eq!(state.active, Side::Right);
+    assert_eq!(
+        state.path_edit,
+        Some(PathEdit {
+            side: Side::Right,
+            text: right_dir.path().display().to_string(),
+            focus_pending: true,
+        })
+    );
+}
+
+/// `begin_path_edit` is ignored while a dialog is open - a dialog already
+/// blocks every other input the same way.
+#[test]
+fn begin_path_edit_is_ignored_while_a_dialog_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.begin_path_edit(Side::Right);
+
+    assert_eq!(state.active, Side::Left, "the active panel must not change");
+    assert_eq!(state.path_edit, None);
+}
+
+/// Post-T71 review finding 1: `begin_path_edit` closes an open quick search
+/// first - F23.2's "Opening it closes an open quick search, the drive menu
+/// ..., and ends a Shift sweep", the same side effect `click_row`/
+/// `select_drive` (F8.11) already have for their own mouse actions.
+#[test]
+fn begin_path_edit_closes_an_open_quick_search() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.active = Side::Left;
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search should be open");
+
+    state.begin_path_edit(Side::Left);
+
+    assert!(state.search.is_none(), "the open search is closed first");
+}
+
+/// Post-T71 review finding 1: `begin_path_edit` closes an open drive menu
+/// first (F23.2).
+#[test]
+fn begin_path_edit_closes_an_open_drive_menu() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(
+        state.drive_menu.is_some(),
+        "sanity: the menu should be open"
+    );
+
+    state.begin_path_edit(Side::Right);
+
+    assert!(
+        state.drive_menu.is_none(),
+        "the open drive menu is closed first"
+    );
+}
+
+/// Post-T71 review finding 1: `begin_path_edit` ends a Shift sweep (F23.2),
+/// the same "SelectDown after the sweep ended recomputes s" check
+/// `drive_menu_ends_a_shift_sweep` already uses for the drive menu's own
+/// equivalent rule.
+#[test]
+fn begin_path_edit_ends_a_shift_sweep() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.active = Side::Left;
+    // A sweep with s = false: the start row (1) was marked, so SelectDown
+    // unmarks it and moves on to row 2.
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    state.dispatch(Command::SelectDown);
+    assert!(!state.left.is_marked(1));
+
+    state.begin_path_edit(Side::Left);
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(2),
+        "begin_path_edit ended the sweep, so this SelectDown recomputes s \
+         (row 2 is unmarked, so s = true) instead of reusing s = false"
+    );
+}
+
+/// `confirm_path_edit` with a relative subfolder works exactly like
+/// `cd <subfolder>` (F12.9's `cd src` example, reused by `f12_state`).
+#[test]
+fn confirm_path_edit_with_a_relative_subfolder_navigates_like_cd() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: "src".to_string(),
+        focus_pending: false,
+    });
+
+    state.confirm_path_edit();
+
+    assert_eq!(state.left.path, proj.join("src"));
+    assert_eq!(state.left.cursor, 0, "F12.7: row 0 otherwise");
+    assert_eq!(state.path_edit, None, "the field closes either way");
+    assert!(state.dialog.is_none());
+}
+
+/// `confirm_path_edit` with `..` works exactly like `cd ..` (F12.9's
+/// example): the cursor lands on the directory just left.
+#[test]
+fn confirm_path_edit_with_dotdot_navigates_like_cd() {
+    let (root, _right_dir, mut state) = f12_state();
+    state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: "..".to_string(),
+        focus_pending: false,
+    });
+
+    state.confirm_path_edit();
+
+    assert_eq!(state.left.path, root.path());
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(cursor_name, "proj");
+    assert_eq!(state.path_edit, None);
+}
+
+/// `confirm_path_edit` with an absolute local path navigates straight there,
+/// exactly like `cd <absolute path>`.
+#[test]
+fn confirm_path_edit_with_an_absolute_local_path_navigates_like_cd() {
+    let (root, _right_dir, mut state) = f12_state();
+    let target = root.path().join("proj").join("src");
+    state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: target.display().to_string(),
+        focus_pending: false,
+    });
+
+    state.confirm_path_edit();
+
+    assert_eq!(state.left.path, target);
+    assert_eq!(state.path_edit, None);
+}
+
+/// `confirm_path_edit` with a UNC path naming a share that isn't open yet
+/// (`\\srv\share`, the fake backend's `FakeNet`) starts the same background
+/// `Open` job `cd \\srv\share` would (F23.1/F23.3): the field closes at
+/// once (the connect is async), and the panel lands at the share's root once
+/// the result arrives.
+#[test]
+fn confirm_path_edit_with_an_unmounted_unc_share_opens_it_like_cd() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    net.state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: r"\\srv\share".to_string(),
+        focus_pending: false,
+    });
+
+    net.state.confirm_path_edit();
+
+    assert_eq!(
+        net.state.path_edit, None,
+        "the field closes at once, while the connect is still pending"
+    );
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.dialog, None);
+}
+
+/// F12.8's "nothing exists at the resolved path" case, through
+/// `confirm_path_edit` instead of `run_command_line`: the field closes
+/// either way, no navigation happens, and the F12.8 `Error` dialog opens
+/// with the resolved path.
+#[test]
+fn confirm_path_edit_with_a_missing_target_closes_the_edit_and_shows_the_error() {
+    let (root, _right_dir, mut state) = f12_state();
+    let proj = root.path().join("proj");
+    let path_before = state.left.path.clone();
+    state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: "nosuch".to_string(),
+        focus_pending: false,
+    });
+
+    state.confirm_path_edit();
+
+    assert_eq!(state.path_edit, None, "the field closes either way");
+    assert_eq!(state.left.path, path_before, "no navigation on an error");
+    let expected = format!(
+        "The directory \"{}\" does not exist.",
+        proj.join("nosuch").display()
+    );
+    assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
+}
+
+/// F23.2's "Empty text only closes it": text that trims to nothing just
+/// closes the field, with no navigation and no error.
+#[test]
+fn confirm_path_edit_with_empty_text_only_closes_it() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let path_before = state.left.path.clone();
+    state.path_edit = Some(PathEdit {
+        side: Side::Left,
+        text: "   ".to_string(),
+        focus_pending: false,
+    });
+
+    state.confirm_path_edit();
+
+    assert_eq!(state.path_edit, None);
+    assert_eq!(state.left.path, path_before);
+    assert!(state.dialog.is_none());
 }
