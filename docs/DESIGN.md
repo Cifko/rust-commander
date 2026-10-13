@@ -6396,7 +6396,7 @@ Every existing test must still pass, except the cases these tasks say to change.
       - F19.7: the T51 layout helper's rects are identical in a share list and in a local
         folder.
   - Deps: T80.
-- [ ] T82 (F23): The Windows share-list backend.
+- [x] T82 (F23): The Windows share-list backend.
   - `net/windows.rs`: `SystemNetBackend::list_shares` with the `WNetOpenEnumW`,
     `WNetEnumResourceW`, `WNetCloseEnum` and `WNetGetLastErrorW` FFI, the `IPC$` session with
     `RESOURCETYPE_ANY` (`add_connection` gains the resource type), and the clean-up rules (5.11
