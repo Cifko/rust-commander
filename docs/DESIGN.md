@@ -6354,7 +6354,7 @@ Every existing test must still pass, except the cases these tasks say to change.
     - a `net/worker.rs` unit test with a fake backend: a `Shares` job's result has the path
       `\\srv`, the sorted entries and the session mount; an error result has no mount.
   - Deps: T72.
-- [ ] T80 (F23): Opening a share list (the model).
+- [x] T80 (F23): Opening a share list (the model).
   - `app.rs`:
     - `open_typed_path`: the `Server` branch, its landing, and the share-list relative-text step
       (5.11 "Typed text"). The UNC `Path` branch moves into the private `open_unc`;
