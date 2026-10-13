@@ -6482,7 +6482,9 @@ mod front_elision_tests {
 mod f23_screens_tests {
     use super::*;
     use crate::app::{AppState, Dialog, Side};
-    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName, UncTarget};
+    use crate::net::{
+        share_entries, Credentials, Mount, NetBackend, NetError, ShareName, UncTarget,
+    };
     use crate::panel::PanelState;
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
@@ -6611,6 +6613,20 @@ mod f23_screens_tests {
         app.state.left.floor = Some(share_dir.to_path_buf());
     }
 
+    /// Puts the left panel into a `\\srv` share list directly (F23.14, T81):
+    /// `path`/`floor` both equal `\\srv` (`share_list_server`'s own rule, 5.11
+    /// "Share-list panels"), and `entries` are `share_entries`' own rows for
+    /// `Music`/`private`/`share` - no real navigation/`list_shares` call, the
+    /// same synchronous stand-in `mount_left_panel_in_the_share` above is for
+    /// an open share.
+    fn mount_left_panel_as_a_share_list(app: &mut CommanderApp) {
+        app.state.left.path = PathBuf::from(r"\\srv");
+        app.state.left.floor = Some(PathBuf::from(r"\\srv"));
+        app.state.left.entries =
+            share_entries(["Music", "private", "share"].map(String::from).as_ref());
+        app.state.left.cursor = 0;
+    }
+
     #[test]
     fn header_and_prompt_show_the_unc_path_for_a_panel_in_a_share() {
         let (share_dir, _local_dir, mut app) = app_rig();
@@ -6735,6 +6751,109 @@ mod f23_screens_tests {
             colors.iter().any(|c| *c != palette.on_accent),
             "no drive button should be drawn selected for the panel that is \
              in a share, got {colors:?}"
+        );
+    }
+
+    /// F23.14 (T81): in a share list the header reads `\\srv` (as typed, no
+    /// trailing `\`) and, in combo mode, the drive combo's own closed-box
+    /// text is `\\` - the exact same `in_share` rendering F23.6 already gives
+    /// an open share's own root, reached here through a share-list-shaped
+    /// panel (`path`/`floor` both `\\srv`) instead.
+    #[test]
+    fn header_and_combo_show_the_server_path_for_a_share_list() {
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_as_a_share_list(&mut app);
+        app.state.settings.panels.drive_selector = crate::settings::DriveSelector::Combo;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        assert!(
+            texts.iter().any(|t| t == r"\\srv"),
+            "expected the share list's own header text among {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == r"\\"),
+            "expected the combo's own closed-box text to be exactly \\\\, got {texts:?}"
+        );
+    }
+
+    /// F23.14 (T81): the same "no drive button is drawn selected" invariant
+    /// `buttons_mode_has_no_drive_button_selected_for_a_panel_in_a_share`
+    /// above checks for an open share, now for a share list.
+    #[test]
+    fn buttons_mode_has_no_drive_button_selected_for_a_share_list() {
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_as_a_share_list(&mut app);
+        app.state.settings.panels.drive_selector = crate::settings::DriveSelector::Buttons;
+        app.state.drives = vec![PathBuf::from(r"C:\")];
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "C:"),
+            "expected the C: drive button to still be drawn, got {texts:?}"
+        );
+        let colors = painted_text_colors(&out.shapes, "C:");
+        assert_eq!(
+            colors.len(),
+            2,
+            "expected one C: button per panel (share list, local), got {colors:?}"
+        );
+        assert!(
+            colors.contains(&palette.on_accent),
+            "the local (non-share-list) panel's own C: button should still \
+             be drawn selected, got {colors:?}"
+        );
+        assert!(
+            colors.iter().any(|c| *c != palette.on_accent),
+            "no drive button should be drawn selected for the panel showing \
+             a share list, got {colors:?}"
+        );
+    }
+
+    /// F23.14 (T81): the share list's rows read `[Music]`, `[private]` and
+    /// `[share]` (sorted, `share_entries`' own rule), each with `<DIR>` in
+    /// the Size column - shown exactly like directories (F1.4/F1.5), with no
+    /// `[..]` row.
+    #[test]
+    fn share_list_rows_show_bracketed_names_with_dir() {
+        let (_share_dir, _local_dir, mut app) = app_rig();
+        mount_left_panel_as_a_share_list(&mut app);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+
+        for name in ["[Music]", "[private]", "[share]"] {
+            assert!(
+                texts.iter().any(|t| t == name),
+                "expected {name:?} among the painted rows, got {texts:?}"
+            );
+        }
+        let parent_row_count = texts.iter().filter(|t| t.as_str() == "[..]").count();
+        assert_eq!(
+            parent_row_count, 1,
+            "the share list itself has no `[..]` row, so the only painted \
+             `[..]` must be the right (local) panel's own parent row, got \
+             {parent_row_count} among {texts:?}"
+        );
+        // `row_size_text` (`src/ui/panel_view.rs`) gives `<DIR>` for both
+        // `EntryKind::Dir` and `EntryKind::Parent`, so the expected count is
+        // the 3 share rows plus the right panel's one `[..]` row, not just
+        // the share rows alone.
+        let dir_count = texts.iter().filter(|t| t.as_str() == "<DIR>").count();
+        assert_eq!(
+            dir_count, 4,
+            "expected 4 `<DIR>` cells (the 3 share rows plus the right \
+             panel's `[..]` row), got {dir_count} among {texts:?}"
         );
     }
 

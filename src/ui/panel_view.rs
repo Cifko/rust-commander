@@ -2579,6 +2579,83 @@ mod tests {
         );
     }
 
+    /// F19.7 (F23.14, T81, the same invariant the test above checks for
+    /// F23.3's pending status): a share list panel (`floor` equal to `path`,
+    /// no `[..]` row, every entry a `Dir`, F23.14) must not move the table
+    /// area or the status band either, compared with an ordinary local panel
+    /// that happens to have the same number of rows - only `path`/`floor`/
+    /// `entries`/`shown_path` differ between the two renders below, nothing
+    /// about the table/status layout itself.
+    #[test]
+    fn share_list_does_not_move_the_table_or_the_status_band() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(tempdir.path().join(name), b"x").expect("write");
+        }
+        // Three rows: `..`, `a.txt`, `b.txt` - the same row count as the
+        // three-share list below (which has no `[..]` row of its own).
+        let local_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let mut share_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        share_panel.path = PathBuf::from(r"\\srv");
+        share_panel.floor = Some(PathBuf::from(r"\\srv"));
+        share_panel.entries = vec![dir("Music"), dir("private"), dir("share")];
+        let palette = test_palette();
+
+        fn render(panel: &PanelState, palette: &Palette, shown_path: &str) -> (egui::Rect, f32) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            pending: None,
+                            shown_path,
+                            path_edit: None,
+                            palette,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom)
+        }
+
+        let local_shown = local_panel.path.display().to_string();
+        let (table_local, bottom_local) = render(&local_panel, &palette, &local_shown);
+        let (table_share, bottom_share) = render(&share_panel, &palette, r"\\srv");
+
+        assert_eq!(
+            table_local, table_share,
+            "the table area must sit in exactly the same place for a share \
+             list as for a local folder with the same row count"
+        );
+        assert_eq!(
+            bottom_local, bottom_share,
+            "the panel's own bottom edge (the status band's bottom edge) \
+             must not move either"
+        );
+    }
+
     /// F19.7 (T71, the same invariant the two tests above check for F23.3's
     /// pending status): opening the path edit field in place of the plain
     /// label must not move the table area or the status band either -

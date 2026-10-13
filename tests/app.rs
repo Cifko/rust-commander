@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
-    credentials_message, folder_error_message, mkdir_ok_enabled, settings_load_error_message,
-    transfer_ok_enabled, transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta,
-    PathEdit, QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
+    credentials_message, folder_error_message, mkdir_ok_enabled, not_a_folder_target_message,
+    settings_load_error_message, transfer_ok_enabled, transfer_prompt, transfer_title, AppState,
+    CloseDecision, Dialog, JobMeta, PathEdit, QuickSearch, SearchStatus, SettingsDraft,
+    SettingsTab, Side,
 };
 use commander::command::Command;
 use commander::format::format_status;
@@ -9720,6 +9721,494 @@ fn a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_err
         other => panic!("expected Dialog::Error, got {other:?}"),
     }
     assert_eq!(net.state.left.path, net.local.path());
+}
+
+// ---- T81 (F23): working in a share list -----------------------------------
+
+/// F23.14 "Working in the share list" (T81): Enter on a share-list row opens
+/// that share exactly as typing its UNC path would (F23.3-F23.5), through
+/// `enter_row`/`open_unc` - Ctrl+PageDown sends the identical `Command::Enter`,
+/// so this also covers it.
+#[test]
+fn enter_on_a_share_list_row_opens_that_share() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "share");
+
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+    assert_eq!(
+        net.state.left.path,
+        PathBuf::from(r"\\srv"),
+        "the panel keeps the share list until the open lands"
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, share_root(&net));
+    assert_eq!(net.state.left.floor, Some(share_root(&net)));
+    assert!(names_of(&net.state, Side::Left).contains(&"docs".to_string()));
+}
+
+/// Same as above, but through a double-click (`double_click_row`) instead of
+/// the keyboard.
+#[test]
+fn double_click_on_a_share_list_row_opens_that_share() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let row = row_named(&net.state, Side::Left, "share");
+
+    net.state.double_click_row(Side::Left, row);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, share_root(&net));
+    assert_eq!(net.state.left.floor, Some(share_root(&net)));
+}
+
+/// Sanity check: `enter_row` reads only the cursor row and its `EntryKind`,
+/// never `is_marked` - a marked share-list row (unreachable through the UI,
+/// since the dispatch guards above never let a share-list row get marked in
+/// the first place) still opens exactly like an unmarked one. This forces
+/// the mark directly through `PanelState::set_mark_at`, bypassing
+/// `dispatch`'s guards entirely, precisely to check `enter_row` itself has
+/// no implicit dependence on "nothing is ever marked here" holding true.
+#[test]
+fn enter_on_a_share_list_row_opens_that_share_even_if_the_row_is_marked() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let row = row_named(&net.state, Side::Left, "share");
+    net.state.left.cursor = row;
+    net.state.left.set_mark_at(row, true);
+    assert!(
+        net.state.left.is_marked(row),
+        "the mark must actually be set for this sanity check to mean anything"
+    );
+
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, share_root(&net));
+    assert_eq!(net.state.left.floor, Some(share_root(&net)));
+}
+
+/// F23.14 "Working in the share list" / "Enter": "A share that is already
+/// open is shown at once (F23.4)" - with `\\srv\share` already mounted,
+/// Enter on its row in the share list goes straight to `open_unc`'s
+/// already-mounted branch (`navigate`): the status is F23.3's "already
+/// open" wording, `Reading \\srv\share...`, never `Connecting to
+/// \\srv\share...` (no reconnect, no credentials round trip), and it lands
+/// on the share's own listing without the share list ever being asked for
+/// again.
+#[test]
+fn enter_on_a_share_list_row_for_an_already_open_share_shows_it_at_once() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+    net.state.left.cursor = row_named(&net.state, Side::Left, "share");
+
+    net.state.dispatch(Command::Enter);
+
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Reading \\srv\share\...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, share_root(&net));
+    assert_eq!(net.state.left.floor, Some(share_root(&net)));
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "the already-mounted share must not call list_shares again"
+    );
+}
+
+/// F23.14 "Working in the share list" (T81): marking, `MkDir`, `Copy`,
+/// `Move`, `Delete`, `View` and `Edit` do nothing at all while the active
+/// panel shows a share list - no dialog, no error, and neither the listing,
+/// the cursor nor any mark changes.
+#[test]
+fn commands_that_do_nothing_in_a_share_list() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    let commands = [
+        Command::ToggleMark,
+        Command::ToggleMarkAndDown,
+        Command::SelectUp,
+        Command::SelectDown,
+        Command::SelectPageUp,
+        Command::SelectPageDown,
+        Command::MkDir,
+        Command::Copy,
+        Command::Move,
+        Command::Delete,
+        Command::View,
+        Command::Edit,
+    ];
+    for cmd in commands {
+        let names_before = names_of(&net.state, Side::Left);
+        let cursor_before = net.state.left.cursor;
+
+        net.state.dispatch(cmd);
+
+        assert_eq!(net.state.dialog, None, "{cmd:?} must not open a dialog");
+        assert_eq!(
+            names_of(&net.state, Side::Left),
+            names_before,
+            "{cmd:?} must not change the listing"
+        );
+        assert_eq!(
+            net.state.left.cursor, cursor_before,
+            "{cmd:?} must not move the cursor"
+        );
+        assert_eq!(
+            net.state.left.summary().marked_files + net.state.left.summary().marked_dirs,
+            0,
+            "{cmd:?} must not mark anything"
+        );
+    }
+}
+
+/// F23.14 "Working in the share list" (T81): Ctrl+click does nothing either -
+/// no mark, no dialog.
+#[test]
+fn ctrl_click_on_a_share_list_row_does_nothing() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let row = row_named(&net.state, Side::Left, "private");
+
+    net.state.ctrl_click_row(Side::Left, row);
+
+    assert_eq!(
+        net.state.left.summary().marked_files + net.state.left.summary().marked_dirs,
+        0
+    );
+    assert_eq!(net.state.dialog, None);
+}
+
+/// Review fix-up (T81 code review finding 4): a Ctrl+click in a share list
+/// still closes an open quick search first (F8.11: "A mouse click,
+/// double-click, Ctrl+click or drive selection on either panel also closes
+/// it first"), exactly like `click_row`/`select_drive` already do, even
+/// though the click itself goes on to do nothing else there (no mark, no
+/// dialog) - `ctrl_click_row`'s share-list early return must run *after*
+/// `end_shift_sweep`/`self.search = None`, not before.
+#[test]
+fn ctrl_click_on_a_share_list_row_still_closes_an_open_quick_search_first() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let row = row_named(&net.state, Side::Left, "private");
+
+    net.state.dispatch(Command::QuickSearchType('p'));
+    assert!(
+        net.state.search.is_some(),
+        "quick search should be open before the Ctrl+click"
+    );
+    let cursor_before = net.state.left.cursor;
+
+    net.state.ctrl_click_row(Side::Left, row);
+
+    assert!(
+        net.state.search.is_none(),
+        "Ctrl+click must close the open quick search even in a share list"
+    );
+    assert_eq!(
+        net.state.left.summary().marked_files + net.state.left.summary().marked_dirs,
+        0,
+        "Ctrl+click must still mark nothing in a share list"
+    );
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(
+        net.state.left.cursor, cursor_before,
+        "Ctrl+click must not move the cursor in a share list"
+    );
+}
+
+/// F23.14 "Working in the share list": `cd share\docs`, typed while a share
+/// list is showing, is resolved relative to the server (`join_server`) into
+/// `cd \\srv\share\docs`, which then opens through the ordinary (not yet
+/// open) UNC path, landing on `docs`'s own listing.
+#[test]
+fn cd_relative_text_in_a_share_list_resolves_against_the_server() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    net.state.command_line = r"cd share\docs".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+
+    assert_eq!(net.state.left.path, share_root(&net).join("docs"));
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "2026"]);
+}
+
+/// F23.14 "Working in the share list" / 5.11's "Guards" note ("`GoUp` and
+/// `GoRoot` already do nothing through `floor`"): Backspace/Ctrl+PageUp
+/// (both map to `Command::GoUp`, `src/ui/keys.rs`) and Ctrl+\
+/// (`Command::GoRoot`) do nothing at a share list - there is no dedicated
+/// share-list guard for either, they rely entirely on `plan_up`/`plan_root`
+/// returning `None` once `floor` equals `path` (2.24's note that this relies
+/// on `floor` rather than `Path::parent()`). `cd ..` and `cd .` reach the
+/// same no-op through `join_server`'s own "`..`/`.` stop at the server"
+/// rule, so the command line still clears (a successful no-op, like F12.5's
+/// bare `cd`), but nothing else about the panel changes and `list_shares` is
+/// never called again by any of the four.
+#[test]
+fn cd_dotdot_in_a_share_list_does_nothing() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+    let cursor_before = net.state.left.cursor;
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "GoUp");
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")), "GoUp");
+    assert_eq!(net.state.left.cursor, cursor_before, "GoUp");
+    assert_eq!(net.state.dialog, None, "GoUp");
+    assert_eq!(net.state.pending_status(Side::Left), None, "GoUp");
+
+    net.state.dispatch(Command::GoRoot);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "GoRoot");
+    assert_eq!(
+        net.state.left.floor,
+        Some(PathBuf::from(r"\\srv")),
+        "GoRoot"
+    );
+    assert_eq!(net.state.left.cursor, cursor_before, "GoRoot");
+    assert_eq!(net.state.dialog, None, "GoRoot");
+    assert_eq!(net.state.pending_status(Side::Left), None, "GoRoot");
+
+    net.state.command_line = "cd ..".to_string();
+    net.state.run_command_line();
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "cd ..");
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")), "cd ..");
+    assert_eq!(net.state.command_line, "", "cd ..");
+    assert_eq!(net.state.dialog, None, "cd ..");
+    assert_eq!(net.state.pending_status(Side::Left), None, "cd ..");
+    assert_eq!(net.state.left.cursor, cursor_before, "cd ..");
+
+    net.state.command_line = "cd .".to_string();
+    net.state.run_command_line();
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "cd .");
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")), "cd .");
+    assert_eq!(net.state.command_line, "", "cd .");
+    assert_eq!(net.state.dialog, None, "cd .");
+    assert_eq!(net.state.pending_status(Side::Left), None, "cd .");
+    assert_eq!(net.state.left.cursor, cursor_before, "cd .");
+
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "none of GoUp, GoRoot, `cd ..` or `cd .` must ever call list_shares again"
+    );
+}
+
+/// F23.14 "Working in the share list": quick search (F8-style, a typed
+/// letter) moves the cursor among the share rows exactly as it does in a
+/// folder - the F23.14 example's "Alt+P: the cursor moves to `[private]`".
+#[test]
+fn quick_search_in_a_share_list_moves_the_cursor_among_share_rows() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.cursor, 0, "starts on row 0 ([Music])");
+
+    net.state.dispatch(Command::QuickSearchType('p'));
+
+    assert_eq!(
+        net.state.left.cursor,
+        row_named(&net.state, Side::Left, "private"),
+        "a quick search for 'p' should move the cursor to [private]"
+    );
+}
+
+/// F23.14 "F5/F6 into a share list": F5 and F6, with a cursor item in the
+/// *active* (local) panel while the *inactive* panel shows a share list,
+/// show the exact F23.14 error text instead of opening `Dialog::Transfer`.
+#[test]
+fn copy_and_move_toward_a_share_list_in_the_other_panel_show_the_not_a_folder_error() {
+    let mut net = net_rig(None, false);
+    net.state.active = Side::Right;
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    net.state.active = Side::Left;
+    net.state.left.cursor = row_named(&net.state, Side::Left, "b.txt");
+
+    for cmd in [Command::Copy, Command::Move] {
+        net.state.dispatch(cmd);
+        assert_eq!(
+            net.state.dialog,
+            Some(Dialog::Error {
+                message: not_a_folder_target_message(r"\\srv"),
+            }),
+            "{cmd:?} toward a share list must show the F23.14 error, not open Dialog::Transfer"
+        );
+        net.state.dialog = None;
+    }
+}
+
+/// F23.6/F23.14 regression check: typing a bare server (`\\srv`) into the
+/// Copy/Move target field itself (as opposed to the *other panel* being a
+/// share list, tested above) still gives `parse_unc`'s own F23.1
+/// "share name is missing" text and keeps the dialog open - unchanged by
+/// T81, since `map_transfer_target` goes through `parse_unc`, not
+/// `parse_unc_target`.
+#[test]
+fn copy_target_text_of_a_bare_server_keeps_the_dialog_open_with_the_share_missing_error() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Right, root.clone(), Landing::Top)
+        .expect("the share root read starts");
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "b.txt");
+
+    net.state.dispatch(Command::Copy);
+    assert!(
+        matches!(net.state.dialog, Some(Dialog::Transfer { .. })),
+        "expected Dialog::Transfer, got {:?}",
+        net.state.dialog
+    );
+    if let Some(Dialog::Transfer { text, .. }) = &mut net.state.dialog {
+        *text = r"\\srv".to_string();
+    }
+
+    net.state.confirm_dialog();
+
+    match &net.state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, r"\\srv");
+            assert_eq!(
+                error.as_deref(),
+                Some(r"Type a share name after the server, for example \\srv\share.")
+            );
+        }
+        other => panic!("expected Dialog::Transfer to stay open, got {other:?}"),
+    }
+}
+
+/// F23.14 "F21's working folder": a command typed in the command line while
+/// the active panel shows a share list starts in the Windows folder
+/// (`SystemRoot`, or `C:\Windows` when that is not set) - `\\srv` is not a
+/// real folder, so the recording launcher must never see it as `cwd`.
+#[test]
+fn f21_working_folder_is_the_windows_folder_for_a_share_list() {
+    let mut net = net_rig(None, false);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    net.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    net.state.command_line = "dir".to_string();
+    net.state.run_command_line();
+
+    let expected_cwd = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir".to_string()),
+            cwd: expected_cwd,
+        }],
+        "the Windows folder must be used as cwd, not \\\\srv"
+    );
+    assert_eq!(
+        net.state.command_line, "",
+        "a successful start clears the field"
+    );
+}
+
+/// F23.14 "Refresh": a share list is never re-read (no `list_shares` call,
+/// no pending status, no listing change) after a file operation finishes -
+/// `refresh_side` returns at once for a share-list side.
+#[test]
+fn a_share_list_is_never_re_read_after_a_job() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+    let names_before = names_of(&net.state, Side::Left);
+
+    let id = empty_job(&mut net.state);
+    net.state.on_job_events(vec![JobEvent::Finished(
+        id,
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        },
+    )]);
+
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        None,
+        "no background re-read was started for the share-list side"
+    );
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "a share list must never be re-read (list_shares) after a job"
+    );
+    assert_eq!(names_of(&net.state, Side::Left), names_before);
+}
+
+/// F23.14's "Opening" step, reached directly through `open_typed_path`
+/// rather than the command line - the same call F24.4's bookmark Enter uses
+/// (a bookmarked `\\srv` lists the shares again, 5.11 "Typed text").
+#[test]
+fn open_typed_path_for_a_bare_server_works_directly_like_a_bookmark() {
+    let mut net = net_rig(None, false);
+
+    net.state
+        .open_typed_path(Side::Left, r"\\srv")
+        .expect("a bare server name must be accepted");
+    await_result(&mut net, 1);
+
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
 }
 
 // ---- T69 (F23): copy, move, delete and view in shares --------------------

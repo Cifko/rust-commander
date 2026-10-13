@@ -943,6 +943,17 @@ impl AppState {
             self.drive_menu = None;
         }
 
+        // F23.14 "Working in the share list" (T81): while the active panel
+        // shows a share list, marking, `MkDir`, `Copy`, `Move`, `Delete`,
+        // `View` and `Edit` do nothing at all - no dialog, no error, and
+        // nothing else changes. `GoUp`/`GoRoot` already do nothing there
+        // through `floor` (F23.4), so they need no guard here, and `Enter`
+        // is not guarded either - `enter_row` (below) handles a share list
+        // itself.
+        if is_blocked_in_share_list(&cmd) && self.share_list_server(self.active).is_some() {
+            return;
+        }
+
         match cmd {
             Command::CursorUp => self.active_panel_mut().move_cursor(-1),
             Command::CursorDown => self.active_panel_mut().move_cursor(1),
@@ -966,8 +977,7 @@ impl AppState {
             }
             Command::Enter => {
                 let side = self.active;
-                let plan = self.active_panel().plan_enter();
-                self.navigate_plan(side, plan);
+                self.enter_row(side);
             }
             Command::GoUp => {
                 let side = self.active;
@@ -1015,15 +1025,26 @@ impl AppState {
             Command::Copy => {
                 let sources = self.active_panel().targets();
                 if !sources.is_empty() {
-                    let single_kind = single_source_kind(self.active_panel(), &sources);
-                    let other_display = self.display_path(&self.inactive_panel().path);
-                    let text = transfer_prefill(&other_display, &sources, single_kind);
-                    self.dialog = Some(Dialog::Transfer {
-                        kind: OpKind::Copy,
-                        sources,
-                        text,
-                        error: None,
-                    });
+                    // F23.14 "F5/F6 into a share list" (T81): the *inactive*
+                    // panel, not the active one dispatch already guarded
+                    // above, is checked here - a share list in the other
+                    // panel is not a valid Copy/Move target.
+                    if self.share_list_server(self.inactive_side()).is_some() {
+                        let message = not_a_folder_target_message(
+                            &self.display_path(&self.inactive_panel().path),
+                        );
+                        self.show_error(message);
+                    } else {
+                        let single_kind = single_source_kind(self.active_panel(), &sources);
+                        let other_display = self.display_path(&self.inactive_panel().path);
+                        let text = transfer_prefill(&other_display, &sources, single_kind);
+                        self.dialog = Some(Dialog::Transfer {
+                            kind: OpKind::Copy,
+                            sources,
+                            text,
+                            error: None,
+                        });
+                    }
                 }
             }
             // F4.1: opens the same `Dialog::Transfer` machinery as
@@ -1035,15 +1056,24 @@ impl AppState {
             Command::Move => {
                 let sources = self.active_panel().targets();
                 if !sources.is_empty() {
-                    let single_kind = single_source_kind(self.active_panel(), &sources);
-                    let other_display = self.display_path(&self.inactive_panel().path);
-                    let text = transfer_prefill(&other_display, &sources, single_kind);
-                    self.dialog = Some(Dialog::Transfer {
-                        kind: OpKind::Move,
-                        sources,
-                        text,
-                        error: None,
-                    });
+                    // F23.14 "F5/F6 into a share list" (T81): see
+                    // `Command::Copy` above.
+                    if self.share_list_server(self.inactive_side()).is_some() {
+                        let message = not_a_folder_target_message(
+                            &self.display_path(&self.inactive_panel().path),
+                        );
+                        self.show_error(message);
+                    } else {
+                        let single_kind = single_source_kind(self.active_panel(), &sources);
+                        let other_display = self.display_path(&self.inactive_panel().path);
+                        let text = transfer_prefill(&other_display, &sources, single_kind);
+                        self.dialog = Some(Dialog::Transfer {
+                            kind: OpKind::Move,
+                            sources,
+                            text,
+                            error: None,
+                        });
+                    }
                 }
             }
             // F5.1: opens the delete confirm dialog for the active panel's
@@ -1436,6 +1466,16 @@ impl AppState {
         }
     }
 
+    /// The `Side` of [`AppState::inactive_panel`] (T81: `Command::Copy`/
+    /// `Command::Move` need the side itself, not just the panel, to call
+    /// `share_list_server`).
+    fn inactive_side(&self) -> Side {
+        match self.active {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+
     /// A panel `side`'s `PanelState`, mutably, regardless of which one is
     /// currently active (used by the mouse handlers below, which can act on
     /// either panel, not just the active one).
@@ -1474,6 +1514,14 @@ impl AppState {
         }
         self.end_shift_sweep();
         self.search = None; // F8.11
+
+        // F23.14 "Working in the share list" (T81): Ctrl+click marks nothing
+        // there either, but (like every other mouse click, F8.11) it still
+        // closes an open quick search and ends a Shift sweep first, so this
+        // guard runs after the two calls above, not before.
+        if self.share_list_server(side).is_some() {
+            return;
+        }
         self.panel_mut(side).toggle_mark_at(row);
     }
 
@@ -1491,6 +1539,39 @@ impl AppState {
         // (F8.11) itself, so both are covered even though `double_click_row`
         // doesn't do either a second time directly.
         self.click_row(side, row);
+        self.enter_row(side);
+    }
+
+    /// Enter on the cursor row (F1.10), reused by `Command::Enter` (and so by
+    /// Ctrl+PageDown, which sends the same command, F11.6) and by
+    /// `double_click_row` above (T81). In a share list
+    /// (`share_list_server`), with the cursor on a `Dir` entry (a listed
+    /// share), this opens `\\<server>\<share>` exactly as typing that UNC
+    /// path would (`open_unc`, the same helper `open_typed_path`'s UNC
+    /// `Path` branch already uses) - an `Err` goes to `show_error`, just as
+    /// `navigate_plan`'s own failures do. Otherwise (not a share list, or no
+    /// `Dir` entry under the cursor, which the share list never actually
+    /// shows) this is exactly the old `navigate_plan(side,
+    /// plan_enter())` call, unchanged.
+    fn enter_row(&mut self, side: Side) {
+        if let Some(server) = self.share_list_server(side) {
+            let panel = self.side_panel(side);
+            let dir_name = panel
+                .entries
+                .get(panel.cursor)
+                .filter(|entry| entry.kind == EntryKind::Dir)
+                .map(|entry| entry.name.clone());
+            if let Some(share) = dir_name {
+                let unc = UncPath {
+                    share: ShareName { server, share },
+                    rest: Vec::new(),
+                };
+                if let Err(message) = self.open_unc(side, unc) {
+                    self.show_error(message);
+                }
+                return;
+            }
+        }
         let plan = self.side_panel(side).plan_enter();
         self.navigate_plan(side, plan);
     }
@@ -1674,6 +1755,13 @@ impl AppState {
     /// silent read with this call's own `focus`, the same way `navigate`
     /// supersedes whatever was pending before it.
     fn refresh_side(&mut self, side: Side, focus: Option<String>) -> Result<(), String> {
+        // F23.14 "Refresh" (T81): a share list is never re-read after a file
+        // operation - it has no folder on disk to re-read, and `floor` (not
+        // `mounts.is_network`, which differs per OS for `\\srv`) is what
+        // tells a share list apart from an open share's own root.
+        if self.share_list_server(side).is_some() {
+            return Ok(());
+        }
         let path = self.side_panel(side).path.clone();
         if !self.mounts.is_network(&path) {
             let panel = self.panel_mut(side);
@@ -2230,7 +2318,8 @@ impl AppState {
     ///   nothing else (F12.5's "`cd` alone: does nothing, and the field is
     ///   cleared" - deliberately different from the `Empty` case above);
     /// - any other text (`CommandLine::Run`) is started in a new terminal
-    ///   window in the active panel's folder (F21.2-F21.4, through
+    ///   window in the active panel's folder, or the Windows folder when
+    ///   that panel shows a share list (F21.2-F21.4, F23.14, through
     ///   `AppState::launcher`). Success clears the field and ends a Shift
     ///   sweep and an open search, as F12.7 does for `cd` (F21.5). A launcher
     ///   error opens an `Error` dialog and keeps the text (F21.6);
@@ -2258,12 +2347,18 @@ impl AppState {
             CommandLine::Cd(Some(arg)) => arg,
             CommandLine::Run(command) => {
                 // F21.2-F21.6: the command runs in a new terminal window in
-                // the active panel's folder. Only a successful start clears
-                // the field, as F12.7 does for `cd` (F21.5).
+                // the active panel's folder, or the Windows folder when that
+                // panel shows a share list (`\\srv` is not a real folder,
+                // F23.14, T81). Only a successful start clears the field, as
+                // F12.7 does for `cd` (F21.5).
+                let cwd = match self.share_list_server(self.active) {
+                    Some(_) => windows_folder(),
+                    None => self.active_panel().path.clone(),
+                };
                 let request = launch::terminal_request(
                     &self.settings.programs,
                     &command,
-                    &self.active_panel().path,
+                    &cwd,
                     &launch::comspec(),
                 );
                 match self.launcher.launch(&request) {
@@ -2980,6 +3075,30 @@ fn is_drive_menu_command(cmd: &Command) -> bool {
     )
 }
 
+/// Whether `cmd` is one of the commands F23.14 "Working in the share list"
+/// (T81) says do nothing at all while the active panel shows a share list:
+/// marking, `MkDir` (F7), `Copy`/`Move` (F5/F6), `Delete` (F8) and `View`/
+/// `Edit` (F3/F4). `GoUp`/`GoRoot` are not here - they already do nothing in
+/// a share list through `floor` (F23.4) - and neither is `Enter`, which
+/// `enter_row` handles itself.
+fn is_blocked_in_share_list(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::ToggleMark
+            | Command::ToggleMarkAndDown
+            | Command::SelectUp
+            | Command::SelectDown
+            | Command::SelectPageUp
+            | Command::SelectPageDown
+            | Command::MkDir
+            | Command::Copy
+            | Command::Move
+            | Command::Delete
+            | Command::View
+            | Command::Edit
+    )
+}
+
 /// The drive root (`C:\`) of `path`, as `ui/panel_view.rs`'s `drive_root`
 /// computes it. Repeated here so this egui-free module does not depend on
 /// `ui`.
@@ -3037,6 +3156,23 @@ pub fn credentials_message(target: &UncTarget) -> String {
             "The server \"\\\\{server}\" refused to list its shares. Enter a user name and password for the server \"{server}\".",
         ),
     }
+}
+
+/// F23.14's F5/F6 text for a share list in the *other* panel (`shown` is
+/// that panel's `display_path`, for example `\\srv`): `"\\srv" lists the
+/// shares of a server and is not a folder. Open one of its shares first.`
+pub fn not_a_folder_target_message(shown: &str) -> String {
+    format!("\"{shown}\" lists the shares of a server and is not a folder. Open one of its shares first.")
+}
+
+/// F23.14's F21 working-folder fallback, for a panel that shows a share list
+/// (`\\srv` is not a real folder): the `SystemRoot` environment variable, or
+/// `C:\Windows` when it is not set or empty.
+fn windows_folder() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
 /// The `EntryKind` of `sources`' one item, read from `panel`'s already-known
@@ -4405,6 +4541,29 @@ mod tests {
             "a `List`'s AccessDenied (pending.kind is PendingKind::List) must \
              never open Dialog::Credentials"
         );
+    }
+
+    // ---- Review fix-up (T81 finding 2): `refresh_side` must return early
+    // for a share-list side, not merely happen to fail harmlessly --------
+
+    /// Before this fix, a share-list side (`floor` equals `path`, no real
+    /// folder behind `\\srv`) fell through `refresh_side` to
+    /// `self.share_of(&path)?`, which cannot find `\\srv` in `self.mounts`
+    /// and returns `Err` - `tests/app.rs`'s
+    /// `a_share_list_is_never_re_read_after_a_job` integration test happens
+    /// to pass either way, since that pre-existing failure path also leaves
+    /// the panel untouched (T81 code review finding 2). This white-box test
+    /// instead calls `refresh_side` directly and asserts `Ok(())`, which
+    /// only the F23.14 "Refresh" early return - not the pre-existing failure
+    /// path - produces.
+    #[test]
+    fn refresh_side_returns_ok_at_once_for_a_share_list_side() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.left.path = share_root.clone();
+        state.left.floor = Some(share_root);
+
+        assert_eq!(state.refresh_side(Side::Left, None), Ok(()));
     }
 
     /// A `Mounts` with one fake, already-open mount for `\\srv\share`,

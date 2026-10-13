@@ -1854,4 +1854,59 @@ mod credentials_screen_tests {
             );
         }
     }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` - the same walk as `theme_wiring_tests::text_rect`, copied here
+    /// since that one is private to its own sibling module.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// F23.14 (T81): the "Connect to server" dialog shows
+    /// [`credentials_message`]'s `UncTarget::Server` text (`"The server
+    /// \"\\srv\" refused to list its shares. ..."`), not the `UncTarget::Path`
+    /// one - reached through the exact same `show`/`show_credentials` path a
+    /// share's own Credentials dialog uses, only with a different `target`.
+    #[test]
+    fn credentials_dialog_shows_the_server_text_for_a_share_list() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+        let target = UncTarget::Server("srv".to_string());
+        let mut dialog = Dialog::Credentials {
+            side: Side::Left,
+            target: target.clone(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        };
+
+        // The first frame of a brand-new `"credentials_dialog"` modal id is
+        // egui's own disabled sizing pass (see `show_credentials`'s doc
+        // comment) - the message is only actually painted on the frame
+        // after.
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut dialog, Path::new(r"C:\"), true, &palette);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut output = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = show(&ctx, &mut dialog, Path::new(r"C:\"), false, &palette);
+        });
+        output.textures_delta.clear();
+
+        let message = credentials_message(&target);
+        assert!(
+            text_rect(&output.shapes, &message).is_some(),
+            "expected {message:?} to be painted"
+        );
+    }
 }
