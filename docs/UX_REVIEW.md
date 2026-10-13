@@ -303,3 +303,40 @@ prompts wrap at any character, so OK/Cancel stay on screen.
 
 - [ ] T59 (F2): Cap every modal's width to the main window's width minus 32 px and let long path
   prompts wrap at any character, so OK/Cancel stay on screen at narrow window sizes (MkDir/Copy/Error).
+
+### 13. An Error dialog opened once at a wide window keeps that width after the window is narrowed, instead of re-wrapping (Medium, pre-existing)
+
+**What's wrong:** Found during T81's UX review, driving the real app. If an Error dialog has
+already been shown once while the main window was wide, then the window is narrowed to about
+364-464px and a new, long Error dialog is shown, the dialog keeps the old (wide) width rather than
+wrapping its text to the current window size - it extends past both window edges, hiding the
+title and the OK button. A fresh process launched directly at the narrow size wraps correctly, so
+this is a stale-width bug, not a text-wrapping bug. It affects `show_error`'s modal generically
+(`src/ui/dialogs.rs`), not any one error message, so any sufficiently long error text can trigger
+it after a resize.
+
+**Why it matters:** At a narrow window size, a user who has already seen one Error dialog loses
+the ability to read or dismiss the next long one with the mouse (though Esc still works).
+
+**Proposed fix:** Make the Error modal recompute its width from the current window size on every
+open, the same way a fresh process does, instead of reusing a size left over from an earlier open.
+
+- [ ] T86 (F10): Fix the Error dialog so it re-wraps to the current window width on every open,
+  instead of keeping a stale width from an earlier, wider open.
+
+### 14. Ctrl+click on a row in the inactive panel marks it without making that panel active (Low, pre-existing)
+
+**What's wrong:** Found during T81's UX review. Ctrl+click on a row in the panel that is not the
+active one marks/unmarks that row, but leaves the other panel active - so the mark changes on a
+panel whose focus ring and cursor highlight don't move there. This is long-standing
+`ctrl_click_row` behaviour, not something T81 introduced.
+
+**Why it matters:** A mark made this way is easy to lose track of, since nothing about the active
+panel's own highlighting changed to reflect it. Minor: the mark itself is still correct and
+visible once the user does look at that panel.
+
+**Proposed fix:** Make Ctrl+click also switch the active panel to the one clicked, consistent with
+a plain click (F1.9), before applying the mark toggle.
+
+- [ ] T87 (F1): Make Ctrl+click switch the active panel to the one clicked, then toggle its mark,
+  instead of marking a row in a panel that stays inactive.
