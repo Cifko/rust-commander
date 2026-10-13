@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use commander::app::{
     credentials_message, folder_error_message, mkdir_ok_enabled, not_a_folder_target_message,
     settings_load_error_message, transfer_ok_enabled, transfer_prompt, transfer_title, AppState,
-    CloseDecision, Dialog, JobMeta, PathEdit, QuickSearch, SearchStatus, SettingsDraft,
-    SettingsTab, Side,
+    BookmarkMenu, CloseDecision, Dialog, JobMeta, PathEdit, QuickSearch, SearchStatus,
+    SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
 use commander::format::format_status;
@@ -3726,6 +3726,839 @@ fn cancel_settings_leaves_bookmark_list_unchanged_in_memory_and_file() {
     assert!(
         !loc.file().exists(),
         "Cancel must not write the settings file"
+    );
+}
+
+// ---- T77 (F24): bookmark popup model, commands and keys -----------------
+
+/// `path.display().to_string()` - the exact text a local path is stored/
+/// shown as (F23.6/F24.7), for building the expected bookmark strings.
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+/// Loads `loc`'s settings file back and returns its bookmark paths, panicking
+/// if the file doesn't load.
+fn load_bookmarks(loc: &SettingsLocation) -> Vec<String> {
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(settings) => settings.bookmarks.paths,
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F24.9's setup: a tempdir settings location; `L` (with subfolders `a` and
+/// `b`) and `R`, two more tempdirs; the left panel in `L`, the right panel in
+/// `R`, left active; and `L\a`/`R` already bookmarked in memory, in that
+/// order (nothing has saved yet, so the file itself starts out empty/
+/// missing). Returns `L`, `R` and the settings tempdir (so all three live
+/// long enough), the location, and the state.
+fn bookmark_state() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    SettingsLocation,
+    AppState,
+) {
+    let l_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(l_dir.path().join("a")).expect("create L\\a");
+    std::fs::create_dir(l_dir.path().join("b")).expect("create L\\b");
+    let r_dir = tempfile::tempdir().expect("tempdir");
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+
+    let left = PanelState::open(l_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(r_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.settings_location = Some(loc.clone());
+    state.active = Side::Left;
+    state
+        .settings
+        .bookmarks
+        .paths
+        .push(path_text(&l_dir.path().join("a")));
+    state.settings.bookmarks.paths.push(path_text(r_dir.path()));
+    (l_dir, r_dir, settings_dir, loc, state)
+}
+
+/// F24.9's full worked example, driven through `dispatch` alone (no
+/// keyboard/UI involved - that's T78): opening the popup, Insert (twice, the
+/// second a no-op duplicate), Ctrl+Up x3, Esc, then a second open/Down/Enter
+/// and a third open/Delete/Enter. Each step checks `settings.toml`'s actual
+/// content, not just the in-memory list, per the task's "each case also
+/// checks the file" instruction.
+#[test]
+fn f24_9_worked_example() {
+    let (l_dir, r_dir, _settings_dir, loc, mut state) = bookmark_state();
+    let l = l_dir.path().to_path_buf();
+    let l_a = l_dir.path().join("a");
+    let r = r_dir.path().to_path_buf();
+
+    // Ctrl+D: `L\a` is highlighted (`L` itself is not bookmarked).
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(
+        state.bookmark_menu,
+        Some(BookmarkMenu {
+            side: Side::Left,
+            highlighted: 0,
+            error: None,
+        })
+    );
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r)]
+    );
+
+    // Insert: `L` is appended and highlighted, and the file holds the three
+    // paths in order.
+    state.dispatch(Command::BookmarkAdd);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 2);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r), path_text(&l)]
+    );
+    assert_eq!(load_bookmarks(&loc), state.settings.bookmarks.paths);
+
+    // Insert again: nothing is added, `L` stays highlighted, and the file is
+    // unchanged.
+    let file_text_before = std::fs::read_to_string(loc.file()).expect("read settings.toml");
+    state.dispatch(Command::BookmarkAdd);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 2);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r), path_text(&l)]
+    );
+    assert_eq!(
+        std::fs::read_to_string(loc.file()).expect("read settings.toml"),
+        file_text_before,
+        "a duplicate Insert must not save"
+    );
+
+    // Ctrl+Up, Ctrl+Up: the list is `L`, `L\a`, `R`, with `L` highlighted.
+    state.dispatch(Command::BookmarkMoveUp);
+    state.dispatch(Command::BookmarkMoveUp);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l), path_text(&l_a), path_text(&r)]
+    );
+
+    // Ctrl+Up again: nothing changes (already at the top).
+    state.dispatch(Command::BookmarkMoveUp);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l), path_text(&l_a), path_text(&r)]
+    );
+
+    // Esc: the popup closes, and the file holds `L`, `L\a`, `R`.
+    state.dispatch(Command::BookmarkClose);
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(
+        load_bookmarks(&loc),
+        vec![path_text(&l), path_text(&l_a), path_text(&r)]
+    );
+
+    // Ctrl+D (`L` is highlighted - the left panel is still in `L`), Down,
+    // Enter: the left panel shows `L\a` with the cursor on row 0.
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+    state.dispatch(Command::BookmarkDown);
+    state.dispatch(Command::BookmarkJump);
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(state.left.path, l_a);
+    assert_eq!(state.left.cursor, 0);
+
+    // Ctrl+D (`L\a` is highlighted), Delete: the list is `L`, `R`, and `R`
+    // is highlighted. Enter: the left panel shows `R`; the right panel is
+    // still in `R` and is not active.
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 1);
+    state.dispatch(Command::BookmarkRemove);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 1);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l), path_text(&r)]
+    );
+    assert_eq!(
+        load_bookmarks(&loc),
+        vec![path_text(&l), path_text(&r)],
+        "the removed entry (`L\\a`) must be gone from the file, not just memory"
+    );
+    state.dispatch(Command::BookmarkJump);
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(state.left.path, r);
+    assert_eq!(state.right.path, r);
+    assert_eq!(state.active, Side::Left, "the right panel is not active");
+}
+
+/// F24.9's separate example: the left panel is moved to `L\a` with `cd`
+/// typed in another letter case, and Ctrl+D still highlights `L\a`
+/// (`same_folder`'s case-insensitive comparison, F24.2).
+#[test]
+fn opening_the_popup_highlights_a_bookmark_regardless_of_letter_case() {
+    let (l_dir, _r_dir, _settings_dir, _loc, mut state) = bookmark_state();
+    let l_a = l_dir.path().join("a");
+    state.command_line = format!("cd {}", l_a.display().to_string().to_uppercase());
+
+    state.run_command_line();
+    assert!(
+        same_folder(&state.left.path, &l_a),
+        "sanity: the cd succeeded"
+    );
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert_eq!(
+        state.bookmark_menu.as_ref().unwrap().highlighted,
+        0,
+        "L\\a is highlighted even though the cd used another letter case"
+    );
+}
+
+/// F24.9's separate example: `L\b` is bookmarked and then deleted outside
+/// the app. Going to it shows the F12.8 "does not exist" error, the panel
+/// stays where it was, and the bookmark is still in the list.
+#[test]
+fn jump_to_a_bookmark_whose_folder_was_deleted_shows_the_error_and_keeps_the_bookmark() {
+    let (l_dir, _r_dir, _settings_dir, _loc, mut state) = bookmark_state();
+    let l_b = l_dir.path().join("b");
+
+    state.command_line = "cd b".to_string();
+    state.run_command_line();
+    assert_eq!(state.left.path, l_b, "sanity: now in L\\b");
+
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    assert!(
+        state.settings.bookmarks.paths.contains(&path_text(&l_b)),
+        "sanity: L\\b is bookmarked"
+    );
+    state.dispatch(Command::BookmarkClose);
+
+    state.command_line = "cd ..".to_string();
+    state.run_command_line();
+    assert_eq!(state.left.path, l_dir.path(), "sanity: back in L");
+
+    std::fs::remove_dir(&l_b).expect("remove L\\b outside the app");
+
+    state.dispatch(Command::BookmarkMenu);
+    let index = state
+        .settings
+        .bookmarks
+        .position(&path_text(&l_b))
+        .expect("L\\b is still bookmarked");
+    state.bookmark_menu.as_mut().unwrap().highlighted = index;
+    state.dispatch(Command::BookmarkJump);
+
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!("The directory \"{}\" does not exist.", l_b.display()),
+        })
+    );
+    assert_eq!(
+        state.left.path,
+        l_dir.path(),
+        "the panel stays where it was"
+    );
+    assert!(
+        state.settings.bookmarks.paths.contains(&path_text(&l_b)),
+        "the bookmark stays in the list"
+    );
+}
+
+/// 5.10 "Dispatch": every `Bookmark*` command besides `BookmarkMenu` itself
+/// is ignored while no popup is open - no change to the bookmark list and no
+/// panel navigation.
+#[test]
+fn bookmark_commands_are_ignored_while_no_popup_is_open() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    let before = state.settings.bookmarks.paths.clone();
+    let left_path_before = state.left.path.clone();
+
+    for cmd in [
+        Command::BookmarkUp,
+        Command::BookmarkDown,
+        Command::BookmarkHome,
+        Command::BookmarkEnd,
+        Command::BookmarkJump,
+        Command::BookmarkClose,
+        Command::BookmarkAdd,
+        Command::BookmarkRemove,
+        Command::BookmarkMoveUp,
+        Command::BookmarkMoveDown,
+    ] {
+        state.dispatch(cmd);
+    }
+
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(state.settings.bookmarks.paths, before);
+    assert_eq!(state.left.path, left_path_before);
+}
+
+/// F24.3, with the popup actually open: BookmarkUp moves the highlight back
+/// up, clamped at the top (no wrap-around), and BookmarkHome jumps straight
+/// to the top from anywhere in the list. Neither saves anything (no list
+/// mutation), so there's nothing to check in the file here.
+#[test]
+fn bookmark_up_and_home_move_the_highlight_with_the_popup_open() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+
+    state.dispatch(Command::BookmarkDown);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 1);
+
+    state.dispatch(Command::BookmarkUp);
+    assert_eq!(
+        state.bookmark_menu.as_ref().unwrap().highlighted,
+        0,
+        "BookmarkUp moves the highlight back up"
+    );
+
+    state.dispatch(Command::BookmarkUp);
+    assert_eq!(
+        state.bookmark_menu.as_ref().unwrap().highlighted,
+        0,
+        "already at the top: BookmarkUp is a no-op"
+    );
+
+    state.dispatch(Command::BookmarkDown);
+    state.dispatch(Command::BookmarkHome);
+    assert_eq!(
+        state.bookmark_menu.as_ref().unwrap().highlighted,
+        0,
+        "BookmarkHome jumps straight to the top"
+    );
+}
+
+/// F24.6, with the popup actually open: Ctrl+Down on a middle entry swaps it
+/// with its lower neighbour, moving the highlight along with it, and the
+/// file reflects the new order; Ctrl+Down again, now on the last entry,
+/// no-ops (no wrap-around) and leaves the file untouched.
+#[test]
+fn bookmark_move_down_swaps_with_the_next_entry_and_no_ops_at_the_bottom() {
+    let (l_dir, r_dir, _settings_dir, loc, mut state) = bookmark_state();
+    let l = l_dir.path().to_path_buf();
+    let l_a = l_dir.path().join("a");
+    let r = r_dir.path().to_path_buf();
+
+    // Insert: the list is `L\a`, `R`, `L` (three entries, `L` highlighted).
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r), path_text(&l)]
+    );
+
+    // Highlight the middle entry (`R`) and move it down: it swaps with `L`,
+    // and the highlight follows it to index 2.
+    state.bookmark_menu.as_mut().unwrap().highlighted = 1;
+    state.dispatch(Command::BookmarkMoveDown);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 2);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&l), path_text(&r)]
+    );
+    assert_eq!(load_bookmarks(&loc), state.settings.bookmarks.paths);
+
+    // Already at the bottom (`R`, index 2): BookmarkMoveDown does nothing,
+    // in memory or in the file.
+    state.dispatch(Command::BookmarkMoveDown);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 2);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&l), path_text(&r)]
+    );
+    assert_eq!(load_bookmarks(&loc), state.settings.bookmarks.paths);
+}
+
+/// F24.1/F10.2: `BookmarkMenu` is ignored while a modal dialog
+/// (`Dialog::MkDir`, standing in for "any modal dialog") is open.
+#[test]
+fn bookmark_menu_is_ignored_while_a_dialog_is_open() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(state.bookmark_menu.is_none());
+}
+
+/// F24.1: opening the popup closes an open quick search first (mirroring
+/// `drive_menu_closes_an_open_quick_search`).
+#[test]
+fn bookmark_menu_closes_an_open_quick_search() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search should be open");
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(state.search.is_none(), "the open search is closed first");
+    assert!(state.bookmark_menu.is_some());
+}
+
+/// F24.1: opening the popup ends a Shift sweep (mirroring
+/// `drive_menu_ends_a_shift_sweep`).
+#[test]
+fn bookmark_menu_ends_a_shift_sweep() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    // A sweep with s = false: the start row (1) was marked, so SelectDown
+    // unmarks it and moves on to row 2.
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    state.dispatch(Command::SelectDown);
+    assert!(!state.left.is_marked(1));
+
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(2),
+        "the popup ended the sweep, so this SelectDown recomputes s (row 2 \
+         is unmarked, so s = true) instead of reusing s = false"
+    );
+}
+
+/// 5.10 "Dispatch": any command that isn't a `Bookmark*` one closes the open
+/// popup first (mirroring `dispatching_another_command_while_the_menu_is_open_closes_it_first`).
+#[test]
+fn dispatching_cursor_down_while_the_bookmark_popup_is_open_closes_it_first() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_some());
+
+    state.dispatch(Command::CursorDown);
+
+    assert!(state.bookmark_menu.is_none(), "the popup closes first");
+    assert_eq!(state.left.cursor, 1, "then CursorDown runs as usual");
+}
+
+/// F24.1/5.10: `BookmarkMenu` closes an open drive menu first, so opening
+/// the bookmark popup always leaves the drive menu closed.
+#[test]
+fn bookmark_menu_closes_an_open_drive_menu() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(
+        state.drive_menu.is_some(),
+        "sanity: the menu should be open"
+    );
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(
+        state.drive_menu.is_none(),
+        "BookmarkMenu closes the open drive menu first"
+    );
+    assert!(state.bookmark_menu.is_some());
+}
+
+/// F24.1/5.10: `DriveMenu(Left)` closes an open bookmark popup first, so at
+/// most one of the two is ever open.
+#[test]
+fn drive_menu_closes_an_open_bookmark_popup() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    state.dispatch(Command::BookmarkMenu);
+    assert!(
+        state.bookmark_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    assert!(
+        state.bookmark_menu.is_none(),
+        "DriveMenu(Left) closes the open bookmark popup first"
+    );
+    assert!(state.drive_menu.is_some());
+}
+
+/// F23.2/F24.8: `begin_path_edit` closes an open bookmark popup first
+/// (mirroring `begin_path_edit_closes_an_open_drive_menu`).
+#[test]
+fn begin_path_edit_closes_an_open_bookmark_popup() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert!(
+        state.bookmark_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+
+    state.begin_path_edit(Side::Right);
+
+    assert!(
+        state.bookmark_menu.is_none(),
+        "the open bookmark popup is closed first"
+    );
+}
+
+/// 5.10 "jump_to_bookmark": ignored while a modal dialog is open - the popup
+/// stays open (the dialog guard at the very top of `jump_to_bookmark`
+/// returns before it ever takes the popup) and the panel does not move.
+#[test]
+fn jump_to_bookmark_does_nothing_while_a_dialog_is_open() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_some(), "sanity");
+    let left_path_before = state.left.path.clone();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.jump_to_bookmark(0);
+
+    assert!(
+        state.bookmark_menu.is_some(),
+        "the popup must stay open - the dialog guard returns first"
+    );
+    assert_eq!(state.left.path, left_path_before);
+}
+
+/// F24.4/F12.7: jumping to the bookmarked parent of the current folder lands
+/// the cursor on the folder just left, the same landing rule `cd ..` uses
+/// (`run_command_line_cd_dotdot_lands_cursor_on_the_directory_just_left`).
+#[test]
+fn jump_to_bookmark_at_the_parent_lands_on_the_folder_just_left() {
+    let (root, _right_dir, mut state) = f12_state();
+    state.settings.bookmarks.paths.push(path_text(root.path()));
+
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkJump);
+
+    assert!(state.bookmark_menu.is_none());
+    assert_eq!(state.left.path, root.path());
+    let cursor_name = &state.left.entries[state.left.cursor].name;
+    assert_eq!(
+        cursor_name, "proj",
+        "F12.7's landing: the cursor lands on the directory just left"
+    );
+}
+
+/// F24.7/F6.9/Q104: with no settings location, Insert still applies for this
+/// session and the popup shows the save-failure line; a later successful
+/// save (once a location is set) clears it.
+#[test]
+fn bookmark_add_with_no_settings_location_keeps_the_entry_and_shows_the_error_until_the_next_save()
+{
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.settings_location = None;
+
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        state.settings.bookmarks.paths.last(),
+        Some(&path_text(&state.left.path.clone())),
+        "the add still applies in memory for this session"
+    );
+    assert_eq!(
+        state.bookmark_menu.as_ref().and_then(|m| m.error.clone()),
+        Some("Bookmarks could not be saved: no settings file location is configured".to_string())
+    );
+
+    // Setting a location and saving again (a move this time) clears the
+    // error line.
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    state.dispatch(Command::BookmarkMoveUp);
+
+    assert_eq!(
+        state.bookmark_menu.as_ref().and_then(|m| m.error.clone()),
+        None,
+        "the next successful save clears the error line"
+    );
+    assert_eq!(
+        load_bookmarks(&loc),
+        state.settings.bookmarks.paths,
+        "the entry kept in memory while there was no location is now in the file too"
+    );
+}
+
+/// F24.9's example: Settings is opened, a bookmark is added through the
+/// popup while it is open, and Settings OK is pressed - the bookmark is
+/// still in the list and in the file (5.10 "Settings OK", T76's own
+/// guarantee now reached through the popup's real commands instead of a
+/// direct push).
+#[test]
+fn settings_ok_keeps_a_bookmark_added_through_the_popup_while_it_was_open() {
+    let (_l, _r, _s, loc, mut state) = bookmark_state();
+
+    state.dispatch(Command::OpenSettings);
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    let added = state.settings.bookmarks.paths.clone();
+
+    state.confirm_settings();
+
+    assert_eq!(state.settings.bookmarks.paths, added);
+    assert_eq!(load_bookmarks(&loc), added);
+}
+
+/// F24.9's example: with no bookmarks, Enter/Delete/Ctrl+Up all do nothing,
+/// and the popup stays open.
+#[test]
+fn with_no_bookmarks_jump_remove_and_move_up_do_nothing() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.settings.bookmarks.paths.clear();
+
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_some());
+
+    state.dispatch(Command::BookmarkJump);
+    assert!(
+        state.bookmark_menu.is_some(),
+        "Enter with no bookmarks does nothing and the popup stays open"
+    );
+    state.dispatch(Command::BookmarkRemove);
+    assert!(state.settings.bookmarks.paths.is_empty());
+    state.dispatch(Command::BookmarkMoveUp);
+    assert!(state.settings.bookmarks.paths.is_empty());
+    assert!(state.bookmark_menu.is_some());
+}
+
+/// F24.9's UNC examples, with the F23.13 fake network backend: a bookmark to
+/// a share not yet open connects in the background with the F23.3 status and
+/// lands in the bookmarked subfolder; a bookmark to a share that refuses
+/// access with no credentials opens `Connect to server` (the popup that
+/// offered it already closed); and a bookmark to another share on the same
+/// server, once credentials are accepted, reuses them with no dialog
+/// (F23.5/F23.10).
+#[test]
+fn f24_9_unc_bookmarks_connect_show_credentials_and_reuse_session_credentials() {
+    let mut net = net_rig(None, false);
+    net.state.settings.bookmarks.paths = vec![
+        r"\\srv\share\docs".to_string(),
+        r"\\srv\private".to_string(),
+        r"\\srv\other".to_string(),
+    ];
+
+    // `\\srv\share\docs`: the share is not open yet, so Enter connects in
+    // the background with the F23.3 status, then lands in `docs`.
+    net.state.dispatch(Command::BookmarkMenu);
+    assert_eq!(net.state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+    net.state.dispatch(Command::BookmarkJump);
+    assert!(
+        net.state.bookmark_menu.is_none(),
+        "the popup closes at once"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, share_root(&net).join("docs"));
+    assert_eq!(net.state.dialog, None);
+
+    // `\\srv\private`: refused without credentials, so `Connect to server`
+    // opens.
+    net.state.dispatch(Command::BookmarkMenu);
+    assert_eq!(
+        net.state.bookmark_menu.as_ref().unwrap().highlighted,
+        0,
+        "the panel is now in \\\\srv\\share\\docs, which is bookmark 0"
+    );
+    net.state.dispatch(Command::BookmarkDown);
+    net.state.dispatch(Command::BookmarkJump);
+    assert!(net.state.bookmark_menu.is_none());
+    await_result(&mut net, 2);
+    match &net.state.dialog {
+        Some(Dialog::Credentials { target, .. }) => {
+            assert_eq!(target, &UncTarget::Path(unc(r"\\srv\private")));
+        }
+        other => panic!("expected Dialog::Credentials, got {other:?}"),
+    }
+
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 3);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, share_root(&net));
+
+    // `\\srv\other`, on the same server: the session credentials just
+    // accepted are reused, with no dialog.
+    net.state.dispatch(Command::BookmarkMenu);
+    net.state.dispatch(Command::BookmarkEnd);
+    net.state.dispatch(Command::BookmarkJump);
+    await_result(&mut net, 4);
+    assert_eq!(
+        net.state.dialog, None,
+        "the session credentials for srv are reused"
+    );
+    assert_eq!(net.state.left.path, share_root(&net));
+
+    assert_eq!(
+        net.calls.lock().expect("calls").as_slice(),
+        [
+            ("share".to_string(), None),
+            ("private".to_string(), None),
+            ("private".to_string(), Some(bob_pw())),
+            ("other".to_string(), Some(bob_pw())),
+        ],
+        "None for the first private attempt, bob/pw after OK, and reused for other"
+    );
+}
+
+/// F24.9's example: in `\\srv\share\docs`, Ctrl+D, Insert stores the shown
+/// UNC text `\\srv\share\docs`, not the fake's local tempdir path - in the
+/// file as well as in memory, per the task's "each case also checks the
+/// file" instruction.
+#[test]
+fn bookmark_add_in_a_share_stores_the_shown_unc_text_not_the_local_root() {
+    let mut net = net_rig(None, false);
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    net.state.settings_location = Some(loc.clone());
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "docs");
+    net.state.dispatch(Command::Enter);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root.join("docs"), "sanity");
+
+    net.state.dispatch(Command::BookmarkMenu);
+    net.state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        net.state.settings.bookmarks.paths,
+        vec![r"\\srv\share\docs".to_string()]
+    );
+    assert_eq!(load_bookmarks(&loc), vec![r"\\srv\share\docs".to_string()]);
+}
+
+/// F24.1: "Ctrl+D while the popup is open closes it" - opening it twice in a
+/// row on the same active panel, with nothing else happening in between,
+/// closes it rather than reopening a fresh one (which would look the same
+/// here since the highlight is unchanged, but would matter if the bookmark
+/// list changed underneath - `toggle_bookmark_menu` must take the "already
+/// open" branch, not fall through to the "reopen" one).
+#[test]
+fn bookmark_menu_opened_twice_in_a_row_closes_on_the_second_press() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_some(), "sanity: it opens");
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(state.bookmark_menu.is_none(), "the second press closes it");
+}
+
+/// F24.1/5.10 edge case: Ctrl+D while the popup is open always just closes
+/// it (`toggle_bookmark_menu`'s very first check), even if `self.active`
+/// changed to a different panel in between - which the ordinary dispatch
+/// path can never produce (any other command closes the popup first, 5.10
+/// "Dispatch"), but a direct caller (or a test) can. It must not reopen a
+/// fresh popup on the new active side.
+#[test]
+fn bookmark_menu_toggle_always_closes_even_if_active_panel_changed_underneath_it() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(
+        state.bookmark_menu.as_ref().map(|m| m.side),
+        Some(Side::Left)
+    );
+
+    // Not reachable through ordinary dispatch: change the active panel
+    // without going through a command that would have closed the popup.
+    state.active = Side::Right;
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(
+        state.bookmark_menu.is_none(),
+        "Ctrl+D while the popup is open closes it, regardless of which \
+         panel is active now"
+    );
+}
+
+/// F24.5/Q101: `BookmarkAdd` highlights the *existing* entry's own index
+/// when the panel's folder is already bookmarked, even if the popup was
+/// highlighting a different row at the time - `position`'s match, not the
+/// previously highlighted index, decides where the highlight lands, and
+/// nothing is saved (consistent with T76's `BookmarkSettings::add`).
+#[test]
+fn bookmark_add_duplicate_highlights_its_own_index_not_the_previously_highlighted_row() {
+    let (l_dir, r_dir, _settings_dir, loc, mut state) = bookmark_state();
+    let l = l_dir.path().to_path_buf();
+    let l_a = l_dir.path().join("a");
+    let r = r_dir.path().to_path_buf();
+
+    // Insert: `L` is appended (at index 2) and the file is saved.
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r), path_text(&l)]
+    );
+    let file_text_before = std::fs::read_to_string(loc.file()).expect("read settings.toml");
+
+    // Move the highlight away from `L`'s own entry (index 2) to the first
+    // one.
+    state.dispatch(Command::BookmarkHome);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().highlighted, 0);
+
+    // Insert again: the panel is still in `L`, already bookmarked at index
+    // 2, so nothing is added, the file is unchanged, and the highlight
+    // moves to index 2 - not staying at the unrelated row 0 it was on.
+    state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        state.bookmark_menu.as_ref().unwrap().highlighted,
+        2,
+        "the highlight follows the existing entry's own index"
+    );
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![path_text(&l_a), path_text(&r), path_text(&l)],
+        "no duplicate is added"
+    );
+    assert_eq!(
+        std::fs::read_to_string(loc.file()).expect("read settings.toml"),
+        file_text_before,
+        "a duplicate Insert must not save"
+    );
+}
+
+/// 5.10 "Dispatch": opening the bookmark popup closes an open quick search
+/// *and* an open drive menu in the same dispatch call. The combination
+/// (both open at once) is not reachable through ordinary dispatch - opening
+/// the drive menu already closes any open search (F20's own convention) -
+/// but setting `state.search` directly after opening the drive menu
+/// exercises both closing rules together, confirming they do not interfere
+/// with each other.
+#[test]
+fn bookmark_menu_closes_both_an_open_quick_search_and_an_open_drive_menu_at_once() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(state.drive_menu.is_some(), "sanity: the drive menu is open");
+    state.search = Some(QuickSearch {
+        query: "a".to_string(),
+        status: SearchStatus::Found,
+    });
+
+    state.dispatch(Command::BookmarkMenu);
+
+    assert!(state.search.is_none(), "the quick search is closed");
+    assert!(state.drive_menu.is_none(), "the drive menu is closed");
+    assert!(
+        state.bookmark_menu.is_some(),
+        "the bookmark popup opens fresh"
     );
 }
 

@@ -91,4 +91,41 @@ pub enum Command {
     /// setting, or its Windows file association when that is empty). Maps
     /// plain F4 from T64 onward, like `View`.
     Edit,
+    /// F24.1: Ctrl+D, toggles the bookmark popup on the active panel - open
+    /// (highlighting the bookmark for the panel's current folder, or 0) if
+    /// none is open, or closes the popup if one is already open.
+    /// `ui/keys.rs::map_key`/`map_command_line_key` map Ctrl+D to this from
+    /// T77 onward, next to the F20 drive-menu keys this command is
+    /// explicitly modeled on (5.10).
+    BookmarkMenu,
+    /// F24.3: Up/Down/Home/End move the highlight in the open bookmark
+    /// popup, clamped to the list with no wrap-around (an empty list leaves
+    /// `highlighted` untouched). Ignored while no popup is open.
+    BookmarkUp,
+    BookmarkDown,
+    BookmarkHome,
+    BookmarkEnd,
+    /// F24.4: Enter (or a click on a row, T78) goes to the highlighted
+    /// bookmark (`AppState::jump_to_bookmark`), closing the popup. With no
+    /// bookmarks it does nothing and the popup stays open. Ignored while no
+    /// popup is open.
+    BookmarkJump,
+    /// F24.3/F24.8: Esc closes the open bookmark popup with no other
+    /// change (`AppState::close_bookmark_menu`). Ignored while no popup is
+    /// open.
+    BookmarkClose,
+    /// F24.5: Insert adds the panel's current folder to the bookmark list
+    /// (appended and highlighted, then saved), unless it is already
+    /// bookmarked, in which case the existing entry is highlighted instead
+    /// and nothing is saved. Ignored while no popup is open.
+    BookmarkAdd,
+    /// F24.6: Delete removes the highlighted bookmark at once (no
+    /// confirmation, Q107), then saves. With no bookmarks it does nothing.
+    /// Ignored while no popup is open.
+    BookmarkRemove,
+    /// F24.6: Ctrl+Up/Ctrl+Down swap the highlighted bookmark with its
+    /// neighbour above/below (doing nothing at that edge), then save.
+    /// Ignored while no popup is open.
+    BookmarkMoveUp,
+    BookmarkMoveDown,
 }

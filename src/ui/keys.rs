@@ -18,9 +18,10 @@ use crate::command::Command;
 /// one Alt exception; every other Alt key maps to `None`); **Ctrl (only) +
 /// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
-/// goes to the drive root respectively (F11, Q53); **Shift (only)** together
-/// with ArrowUp/ArrowDown/PageUp/PageDown marks and moves (F7, T24); plain
-/// F3/F4 view and edit the cursor's file (F22.1); every
+/// goes to the drive root respectively (F11, Q53); **Ctrl (only) + D** opens
+/// or closes the bookmark popup on the active panel (F24.1, T77); **Shift
+/// (only)** together with ArrowUp/ArrowDown/PageUp/PageDown marks and moves
+/// (F7, T24); plain F3/F4 view and edit the cursor's file (F22.1); every
 /// other modifier combination (Shift+Alt, Ctrl+Alt, Ctrl+Shift,
 /// Ctrl+anything-else, Shift+anything-but-the-four-movement-keys, ...) maps
 /// to `None` here -
@@ -50,6 +51,11 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::PageUp => Some(Command::GoUp),
             Key::PageDown => Some(Command::Enter),
             Key::Backslash => Some(Command::GoRoot),
+            // F24.1: Ctrl+D (only) opens/closes the bookmark popup - a free
+            // key (Q96), unlike the four above which double up on an
+            // existing meaning. Shift+Ctrl+D and Ctrl+Alt+D (AltGr) fall
+            // through to `None` below since this branch is exact-Ctrl only.
+            Key::D => Some(Command::BookmarkMenu),
             _ => None,
         };
     }
@@ -101,11 +107,12 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// field keeps every other key for itself (typing, Backspace, Delete, the
 /// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
-/// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1) and Alt+F1/
-/// Alt+F2 (F20.1) are mapped here - the same commands `map_key` already maps
-/// those same keys to, kept as a separate function (rather than reusing
-/// `map_key` wholesale) because `map_key`'s own no-modifier scheme maps far
-/// more keys than these, none of which the command line is supposed to dispatch
+/// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1), Ctrl+D
+/// (F24.1, T77) and Alt+F1/Alt+F2 (F20.1) are mapped here - the same
+/// commands `map_key` already maps those same keys to, kept as a separate
+/// function (rather than reusing `map_key` wholesale) because `map_key`'s
+/// own no-modifier scheme maps far more keys than these, none of which the
+/// command line is supposed to dispatch
 /// (e.g. `map_key(Key::Enter, Modifiers::NONE)` is `Some(Command::Enter)`,
 /// but Enter while the field has focus must instead run the command line
 /// (F12.5) - `ui/mod.rs::handle_command_line_keyboard` handles Enter and Esc
@@ -130,6 +137,9 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::PageUp => Some(Command::GoUp),
             Key::PageDown => Some(Command::Enter),
             Key::Backslash => Some(Command::GoRoot),
+            // F24.1: "It also works while the command line has focus. The
+            // field keeps its text and its focus."
+            Key::D => Some(Command::BookmarkMenu),
             _ => None,
         };
     }
@@ -172,6 +182,42 @@ fn drive_menu_letter(key: Key) -> Option<char> {
     alt_fallback_char(key)
         .filter(char::is_ascii_lowercase)
         .map(|c| c.to_ascii_uppercase())
+}
+
+/// Maps one key press to a [`Command`] while the bookmark popup (F24) is
+/// open, per DESIGN.md 5.10's table, mirroring [`map_drive_menu_key`]'s own
+/// shape: the popup takes every key press and every typed character, so this
+/// maps only the keys it gives a meaning to - Up/Down/Home/End move the
+/// highlight, Enter goes to the highlighted bookmark, Esc closes the popup,
+/// Insert adds and Delete removes, and Ctrl+Up/Ctrl+Down (exact Ctrl, next to
+/// Ctrl+D itself, which closes the popup like Esc, F24.1) move the
+/// highlighted entry. Unlike the drive menu, there is no letter-to-choose
+/// key, no type-to-filter (Q98), and Alt+F1/Alt+F2 are deliberately *not*
+/// mapped here (F24.3: "no drive menu" while the popup is open) - every other
+/// key, including those two, gives `None`.
+pub fn map_bookmark_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
+    if mods.matches_exact(Modifiers::CTRL) {
+        return match key {
+            Key::ArrowUp => Some(Command::BookmarkMoveUp),
+            Key::ArrowDown => Some(Command::BookmarkMoveDown),
+            Key::D => Some(Command::BookmarkMenu),
+            _ => None,
+        };
+    }
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::ArrowUp => Some(Command::BookmarkUp),
+        Key::ArrowDown => Some(Command::BookmarkDown),
+        Key::Home => Some(Command::BookmarkHome),
+        Key::End => Some(Command::BookmarkEnd),
+        Key::Enter => Some(Command::BookmarkJump),
+        Key::Escape => Some(Command::BookmarkClose),
+        Key::Insert => Some(Command::BookmarkAdd),
+        Key::Delete => Some(Command::BookmarkRemove),
+        _ => None,
+    }
 }
 
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
@@ -728,5 +774,117 @@ mod tests {
             assert_eq!(map_command_line_key(key, Modifiers::CTRL), None);
             assert_eq!(map_command_line_key(key, Modifiers::SHIFT), None);
         }
+    }
+
+    /// F24.1: Ctrl (only) + D opens/closes the bookmark popup, in both
+    /// `map_key` and `map_command_line_key` - including the mirrored
+    /// `CTRL | COMMAND` combination real Windows key events carry (the same
+    /// style as `ctrl_comma_opens_settings_with_mirrored_command_modifier`).
+    #[test]
+    fn ctrl_d_opens_the_bookmark_menu() {
+        assert_eq!(
+            map_key(Key::D, Modifiers::CTRL),
+            Some(Command::BookmarkMenu)
+        );
+        assert_eq!(
+            map_key(Key::D, Modifiers::CTRL | Modifiers::COMMAND),
+            Some(Command::BookmarkMenu)
+        );
+        assert_eq!(
+            map_command_line_key(Key::D, Modifiers::CTRL),
+            Some(Command::BookmarkMenu)
+        );
+        assert_eq!(
+            map_command_line_key(Key::D, Modifiers::CTRL | Modifiers::COMMAND),
+            Some(Command::BookmarkMenu)
+        );
+    }
+
+    /// F24.1: "Only Ctrl alone counts" - plain `d` (F12.2's command line),
+    /// Alt+D (F8.1's quick search) and Shift+Ctrl+D/Ctrl+Alt+D (AltGr) all
+    /// give `None` in `map_key`, so none of them is mistaken for the
+    /// bookmark shortcut.
+    #[test]
+    fn d_without_exact_ctrl_gives_none_in_map_key() {
+        assert_eq!(map_key(Key::D, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::D, Modifiers::ALT), None);
+        assert_eq!(map_key(Key::D, Modifiers::CTRL | Modifiers::SHIFT), None);
+        assert_eq!(map_key(Key::D, Modifiers::CTRL | Modifiers::ALT), None);
+    }
+
+    /// F24.3/5.10: the full `map_bookmark_menu_key` table.
+    #[test]
+    fn map_bookmark_menu_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_bookmark_menu_key(Key::ArrowUp, none),
+            Some(Command::BookmarkUp)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::ArrowDown, none),
+            Some(Command::BookmarkDown)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::Home, none),
+            Some(Command::BookmarkHome)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::End, none),
+            Some(Command::BookmarkEnd)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::Enter, none),
+            Some(Command::BookmarkJump)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::Escape, none),
+            Some(Command::BookmarkClose)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::Insert, none),
+            Some(Command::BookmarkAdd)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::Delete, none),
+            Some(Command::BookmarkRemove)
+        );
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(
+            map_bookmark_menu_key(Key::ArrowUp, ctrl),
+            Some(Command::BookmarkMoveUp)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::ArrowDown, ctrl),
+            Some(Command::BookmarkMoveDown)
+        );
+        assert_eq!(
+            map_bookmark_menu_key(Key::D, ctrl),
+            Some(Command::BookmarkMenu)
+        );
+    }
+
+    /// F24.3: everything else gives `None` - Tab, Space, a plain letter,
+    /// Shift+Up (no Select* equivalent inside the popup) and Alt+F1/Alt+F2
+    /// (no drive menu while the popup is open).
+    #[test]
+    fn map_bookmark_menu_key_gives_none_for_everything_else() {
+        assert_eq!(map_bookmark_menu_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_bookmark_menu_key(Key::Space, Modifiers::NONE), None);
+        assert_eq!(map_bookmark_menu_key(Key::A, Modifiers::NONE), None);
+        assert_eq!(map_bookmark_menu_key(Key::ArrowUp, Modifiers::SHIFT), None);
+        assert_eq!(
+            map_bookmark_menu_key(Key::F1, Modifiers::ALT),
+            None,
+            "Alt+F1 must not open the drive menu while the bookmark popup is open"
+        );
+        assert_eq!(map_bookmark_menu_key(Key::F2, Modifiers::ALT), None);
+    }
+
+    /// F24.1/5.10: the drive menu's own key table does not accidentally
+    /// respond to Ctrl+D - the bookmark popup takes it instead (and at most
+    /// one of the two is ever open).
+    #[test]
+    fn map_drive_menu_key_does_not_map_ctrl_d() {
+        assert_eq!(map_drive_menu_key(Key::D, Modifiers::CTRL), None);
     }
 }

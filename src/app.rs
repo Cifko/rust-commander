@@ -411,6 +411,19 @@ pub struct DriveMenu {
     pub highlighted: usize,
 }
 
+/// F24's bookmark popup (`AppState::bookmark_menu`): `Some` exactly while it
+/// is open over `side`'s panel, mirroring `DriveMenu`'s own shape (5.10). The
+/// bookmark list itself lives only in `self.settings.bookmarks.paths` - this
+/// struct holds no copy of it, only which entry is highlighted and the F24.7
+/// save-error line (`None` until a save fails).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkMenu {
+    pub side: Side,
+    /// Meaningless while `self.settings.bookmarks.paths` is empty.
+    pub highlighted: usize,
+    pub error: Option<String>,
+}
+
 /// F23.2's editable path header (`AppState::path_edit`): `Some` exactly
 /// while `side`'s path header is in edit mode, holding the field's current
 /// text and whether this is the first frame since `begin_path_edit` opened
@@ -537,6 +550,10 @@ pub struct AppState {
     /// F20: `Some` exactly while a drive menu is open (at most one at a
     /// time). `AppState::new`/`new_with_repaint` leave this `None`.
     pub drive_menu: Option<DriveMenu>,
+    /// F24: `Some` exactly while the bookmark popup is open. At most one of
+    /// `drive_menu` and this is ever `Some` (5.10 "Dispatch": each closes the
+    /// other). `AppState::new`/`new_with_repaint` leave this `None`.
+    pub bookmark_menu: Option<BookmarkMenu>,
     /// F16.1: `true` while the Queue window should be showing. Unlike
     /// `settings_window` there is no separate draft to hold - F16.2-F16.5's
     /// whole content is read straight from `self.ops`/`self.jobs`, so a
@@ -846,6 +863,7 @@ impl AppState {
             drives: Vec::new(),
             list_drives_fn: list_drives,
             drive_menu: None,
+            bookmark_menu: None,
             queue_window: false,
             queue_focus_request: false,
             exit_approved: false,
@@ -938,9 +956,21 @@ impl AppState {
         // F20.3/5.8 "Dispatch": any command that isn't a `DriveMenu*` one
         // closes an open drive menu first. The keyboard never reaches this
         // case (keys go to the menu instead, 5.8 "Keyboard"), but direct
-        // callers can.
+        // callers can. Since `Command::BookmarkMenu` isn't a `DriveMenu*`
+        // command, this already closes the drive menu for it too (5.10).
         if self.drive_menu.is_some() && !is_drive_menu_command(&cmd) {
             self.drive_menu = None;
+        }
+
+        // 5.10 "Dispatch": the bookmark popup's own version of the rule
+        // above - any command that isn't a `Bookmark*` one closes it first.
+        // Since `Command::DriveMenu(..)` isn't a `Bookmark*` command, this
+        // already closes the bookmark popup for it too, so at most one of
+        // the two popups is ever open (the keyboard never sends either
+        // across - each popup takes every key - but direct callers and
+        // tests can).
+        if self.bookmark_menu.is_some() && !is_bookmark_command(&cmd) {
+            self.bookmark_menu = None;
         }
 
         // F23.14 "Working in the share list" (T81): while the active panel
@@ -1213,6 +1243,101 @@ impl AppState {
             // F22.1-F22.4: F3 and F4 open the cursor's file (5.8 "Dispatch").
             Command::View => self.open_cursor_file(OpenKey::View),
             Command::Edit => self.open_cursor_file(OpenKey::Edit),
+            // F24.1: Ctrl+D's toggle (5.10 "Dispatch").
+            Command::BookmarkMenu => self.toggle_bookmark_menu(),
+            // F24.3: the highlight moves stop at the first/last entry (no
+            // wrap-around), against `self.settings.bookmarks.paths`, not any
+            // copy on the menu itself. All of these are ignored while no
+            // popup is open.
+            Command::BookmarkUp => {
+                if let Some(menu) = &mut self.bookmark_menu {
+                    menu.highlighted = menu.highlighted.saturating_sub(1);
+                }
+            }
+            Command::BookmarkDown => {
+                let last = self.settings.bookmarks.paths.len().saturating_sub(1);
+                if let Some(menu) = &mut self.bookmark_menu {
+                    menu.highlighted = (menu.highlighted + 1).min(last);
+                }
+            }
+            Command::BookmarkHome => {
+                if let Some(menu) = &mut self.bookmark_menu {
+                    menu.highlighted = 0;
+                }
+            }
+            Command::BookmarkEnd => {
+                let last = self.settings.bookmarks.paths.len().saturating_sub(1);
+                if let Some(menu) = &mut self.bookmark_menu {
+                    menu.highlighted = last;
+                }
+            }
+            // F24.4: with a non-empty list, go to the highlighted bookmark.
+            // With no bookmarks (or no popup open), this does nothing and
+            // the popup (if any) stays open.
+            Command::BookmarkJump => {
+                if let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted)
+                {
+                    if !self.settings.bookmarks.paths.is_empty() {
+                        self.jump_to_bookmark(highlighted);
+                    }
+                }
+            }
+            // F24.3/F24.8: Esc.
+            Command::BookmarkClose => self.close_bookmark_menu(),
+            // F24.5: appends the panel's current folder (as its shown path,
+            // F23.6) unless it is already bookmarked, in which case the
+            // existing entry is highlighted instead and nothing is saved.
+            Command::BookmarkAdd => {
+                if let Some(side) = self.bookmark_menu.as_ref().map(|menu| menu.side) {
+                    let text = self.display_path(&self.side_panel(side).path);
+                    let (index, added) = self.settings.bookmarks.add(&text);
+                    if let Some(menu) = &mut self.bookmark_menu {
+                        menu.highlighted = index;
+                    }
+                    if added {
+                        self.save_bookmarks();
+                    }
+                }
+            }
+            // F24.6: removes the highlighted bookmark at once (no
+            // confirmation, Q107). The highlight moves to the bookmark that
+            // took its place, or to the new last one (0 for an empty list).
+            Command::BookmarkRemove => {
+                if let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted)
+                {
+                    if self.settings.bookmarks.remove(highlighted) {
+                        let last = self.settings.bookmarks.paths.len().saturating_sub(1);
+                        if let Some(menu) = &mut self.bookmark_menu {
+                            menu.highlighted = highlighted.min(last);
+                        }
+                        self.save_bookmarks();
+                    }
+                }
+            }
+            // F24.6: Ctrl+Up/Ctrl+Down swap the highlighted bookmark with
+            // its neighbour above/below, doing nothing at that edge.
+            Command::BookmarkMoveUp => {
+                if let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted)
+                {
+                    if let Some(index) = self.settings.bookmarks.move_entry(highlighted, true) {
+                        if let Some(menu) = &mut self.bookmark_menu {
+                            menu.highlighted = index;
+                        }
+                        self.save_bookmarks();
+                    }
+                }
+            }
+            Command::BookmarkMoveDown => {
+                if let Some(highlighted) = self.bookmark_menu.as_ref().map(|menu| menu.highlighted)
+                {
+                    if let Some(index) = self.settings.bookmarks.move_entry(highlighted, false) {
+                        if let Some(menu) = &mut self.bookmark_menu {
+                            menu.highlighted = index;
+                        }
+                        self.save_bookmarks();
+                    }
+                }
+            }
         }
     }
 
@@ -1326,6 +1451,82 @@ impl AppState {
     /// change.
     pub fn close_drive_menu(&mut self) {
         self.drive_menu = None;
+    }
+
+    /// F24.1/5.10's toggle: if the popup is already open, it closes (Ctrl+D
+    /// is "like Esc" per F24.1). Otherwise it opens on the active panel,
+    /// highlighting the bookmark for its current folder (`same_folder`
+    /// through `BookmarkSettings::position`), or the first entry.
+    fn toggle_bookmark_menu(&mut self) {
+        if self.bookmark_menu.is_some() {
+            self.bookmark_menu = None;
+            return;
+        }
+        let side = self.active;
+        let current = self.display_path(&self.side_panel(side).path);
+        let highlighted = self.settings.bookmarks.position(&current).unwrap_or(0);
+        self.bookmark_menu = Some(BookmarkMenu {
+            side,
+            highlighted,
+            error: None,
+        });
+    }
+
+    /// F24.4 (Enter, or a click on a row, T78): closes the bookmark popup
+    /// and goes to its `index`-th bookmark in the popup's own panel, exactly
+    /// as `cd <bookmark>` typed there would (F12.5-F12.8, F23.1-F23.8).
+    /// Ignored while a modal dialog is open. A no-op (besides closing the
+    /// popup) when `index` is out of range, or when the panel is already in
+    /// that folder (`same_folder`, F24.2) - only the popup closes then. On
+    /// `open_typed_path`'s error, shows the F12.8/F23.8 Error dialog; the
+    /// command line is never touched.
+    pub fn jump_to_bookmark(&mut self, index: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(menu) = self.bookmark_menu.take() else {
+            return;
+        };
+        let Some(text) = self.settings.bookmarks.paths.get(index).cloned() else {
+            return;
+        };
+        let side = menu.side;
+        let current = self.display_path(&self.side_panel(side).path);
+        if same_folder(Path::new(&current), Path::new(&text)) {
+            return;
+        }
+        self.end_shift_sweep();
+        self.search = None;
+        self.active = side;
+        if let Err(message) = self.open_typed_path(side, &text) {
+            self.show_error(message);
+        }
+    }
+
+    /// F24.3 Esc, F24.8: closes the bookmark popup, if one is open, with no
+    /// other change.
+    pub fn close_bookmark_menu(&mut self) {
+        self.bookmark_menu = None;
+    }
+
+    /// F24.7: saves `self.settings` at once, after every bookmark add,
+    /// remove and move (never only when the popup closes). On success,
+    /// clears any save-error line the popup was showing; on failure
+    /// (including no settings location, F6.9), the change still applies for
+    /// this session and the popup's `error` line is set to the F24.7
+    /// wording. Never opens a dialog (Q104) - unlike `confirm_settings`'s
+    /// own save-failure path, this never calls `show_error`.
+    fn save_bookmarks(&mut self) {
+        let result = match &self.settings_location {
+            Some(loc) => settings::save_to(&loc.file(), &self.settings),
+            None => Err(SettingsError::NoLocation),
+        };
+        if let Some(menu) = &mut self.bookmark_menu {
+            menu.error = match result {
+                Ok(()) => None,
+                Err(e) => Some(format!("Bookmarks could not be saved: {e}")),
+            };
+        }
     }
 
     /// `side`'s panel, read-only (the immutable twin of `panel_mut`).
@@ -2029,9 +2230,8 @@ impl AppState {
     /// F23.2 also lists this click's own side effects, the same "opening
     /// something closes these other things first" shape `click_row`/
     /// `select_drive` (F8.11) already have: "Opening it closes an open quick
-    /// search, the drive menu ..., and ends a Shift sweep." (The bookmark
-    /// popup, F24.8, is the one piece of that sentence with nothing to close
-    /// yet - it is added once F24 exists.)
+    /// search, the drive menu, the bookmark popup (F24.8), and ends a Shift
+    /// sweep."
     pub fn begin_path_edit(&mut self, side: Side) {
         if self.dialog.is_some() {
             return;
@@ -2039,6 +2239,7 @@ impl AppState {
         self.end_shift_sweep();
         self.search = None;
         self.drive_menu = None;
+        self.bookmark_menu = None;
         self.active = side;
         let text = self.display_path(&self.side_panel(side).path);
         self.path_edit = Some(PathEdit {
@@ -3076,6 +3277,27 @@ fn is_drive_menu_command(cmd: &Command) -> bool {
             | Command::DriveMenuChoose
             | Command::DriveMenuClose
             | Command::DriveMenuLetter(_)
+    )
+}
+
+/// Whether `cmd` is one of the `Command::Bookmark*` variants (F24), so
+/// `dispatch` knows which commands leave an open bookmark popup alone (5.10
+/// "Dispatch": every other command closes it first) - the popup's own
+/// version of [`is_drive_menu_command`].
+fn is_bookmark_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::BookmarkMenu
+            | Command::BookmarkUp
+            | Command::BookmarkDown
+            | Command::BookmarkHome
+            | Command::BookmarkEnd
+            | Command::BookmarkJump
+            | Command::BookmarkClose
+            | Command::BookmarkAdd
+            | Command::BookmarkRemove
+            | Command::BookmarkMoveUp
+            | Command::BookmarkMoveDown
     )
 }
 
