@@ -6198,7 +6198,7 @@ so these tasks start at T76. Do them in the order listed, after T72. T73-T75 are
 Each one goes ahead on the assumptions in section 16 (Q96-Q107). Every existing test must still
 pass.
 
-- [ ] T76 (F24): Bookmarks in the settings file.
+- [x] T76 (F24): Bookmarks in the settings file.
   - `settings.rs`: `BookmarkSettings` with `position`, `add`, `remove` and `move_entry`, and
     `Settings::bookmarks` (5.10 schema and interfaces).
   - `app.rs`: `confirm_settings` keeps the live list (5.10 "Settings OK").
