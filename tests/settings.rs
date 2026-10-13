@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 use commander::settings::{
     default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
-    read_location_file, same_folder, save_to, sync_location_file, to_toml_string, DriveSelector,
-    GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings, ProgramSettings,
-    QuickSearchSettings, Settings, SettingsLocation, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
+    read_location_file, same_folder, save_to, sync_location_file, to_toml_string, BookmarkSettings,
+    DriveSelector, GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings,
+    ProgramSettings, QuickSearchSettings, Settings, SettingsLocation, LOCATION_FILE_NAME,
+    SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -1061,4 +1062,80 @@ fn default_settings_write_the_programs_table() {
     );
     assert!(text.contains("viewer = \"\""), "{text}");
     assert!(text.contains("editor = \"\""), "{text}");
+}
+
+// ---- T76 (F24, 5.10): the `[bookmarks]` table -----------------------------
+
+/// F24.7: the default bookmark list is empty.
+#[test]
+fn bookmark_settings_default_is_empty_list() {
+    assert_eq!(BookmarkSettings::default().paths, Vec::<String>::new());
+    assert_eq!(Settings::default().bookmarks.paths, Vec::<String>::new());
+}
+
+/// F24.7: a round trip through the settings file keeps every backslash and
+/// the exact order of the three example paths (a local folder, a drive root,
+/// and a UNC path).
+#[test]
+fn bookmarks_round_trip_keeps_backslashes_and_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    let settings = Settings {
+        bookmarks: BookmarkSettings {
+            paths: vec![
+                r"D:\Projects".to_string(),
+                r"C:\".to_string(),
+                r"\\srv\share\docs".to_string(),
+            ],
+        },
+        ..Default::default()
+    };
+
+    save_to(&path, &settings).expect("save_to");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.bookmarks.paths, settings.bookmarks.paths),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F6.6/5.10: a file with no `[bookmarks]` section at all loads an empty
+/// list, not an error.
+#[test]
+fn file_without_bookmarks_table_loads_empty_list() {
+    let loaded = from_toml_str("[general]\nconfirm_exit = false\n").expect("valid file");
+    assert_eq!(loaded.bookmarks.paths, Vec::<String>::new());
+}
+
+/// 5.10: `paths = "x"` (a string instead of an array) makes the whole
+/// settings file invalid.
+#[test]
+fn bookmarks_paths_wrong_type_is_invalid() {
+    assert!(from_toml_str("[bookmarks]\npaths = \"x\"\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[bookmarks]\npaths = \"x\"\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// 5.10: `paths = [1]` (an array with a non-string element) also makes the
+/// whole settings file invalid.
+#[test]
+fn bookmarks_paths_wrong_element_type_is_invalid() {
+    assert!(from_toml_str("[bookmarks]\npaths = [1]\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[bookmarks]\npaths = [1]\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// F24.7: the default settings, when written out, include the `[bookmarks]`
+/// table with an empty `paths` array.
+#[test]
+fn default_settings_write_the_bookmarks_table() {
+    let text = to_toml_string(&Settings::default());
+    assert!(text.contains("[bookmarks]"), "{text}");
+    assert!(text.contains("paths = []"), "{text}");
 }

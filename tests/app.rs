@@ -3626,6 +3626,109 @@ fn settings_reopens_on_general_after_programs_was_selected() {
     }
 }
 
+// ---- T76 (F24, 5.10): confirm_settings keeps the live bookmark list -----
+
+/// 5.10 "Settings OK": a bookmark pushed directly into
+/// `state.settings.bookmarks` while the Settings window is open (standing in
+/// for what the not-yet-built F24 popup will do) survives `confirm_settings`:
+/// it ends up in both `state.settings` and the written file.
+#[test]
+fn confirm_settings_keeps_a_bookmark_pushed_directly_into_live_settings() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    state
+        .settings
+        .bookmarks
+        .paths
+        .push(r"D:\Projects".to_string());
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![r"D:\Projects".to_string()]
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert_eq!(saved.bookmarks.paths, vec![r"D:\Projects".to_string()])
+        }
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// The same scenario, but with the settings folder also changed on the same
+/// OK (the F6.16-style "moved settings file" pattern): the bookmark ends up
+/// in the MOVED file, not left behind in the old one.
+#[test]
+fn confirm_settings_keeps_a_bookmark_in_the_moved_settings_file() {
+    let (_left, _right, _a, mut state) = f6_16_state();
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+    }
+    state
+        .settings
+        .bookmarks
+        .paths
+        .push(r"D:\Projects".to_string());
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful move closes the dialog"
+    );
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![r"D:\Projects".to_string()]
+    );
+    match settings::load_from(&new_folder.join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => {
+            assert_eq!(loaded.bookmarks.paths, vec![r"D:\Projects".to_string()])
+        }
+        other => panic!("expected the moved file to load back, got {other:?}"),
+    }
+}
+
+/// Cancel (instead of confirm) leaves the bookmark list unchanged: a change
+/// already made to the live `state.settings.bookmarks` is not reverted by
+/// dropping the draft, and Cancel never writes the settings file at all.
+#[test]
+fn cancel_settings_leaves_bookmark_list_unchanged_in_memory_and_file() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    state
+        .settings
+        .bookmarks
+        .paths
+        .push(r"D:\Projects".to_string());
+    state.cancel_settings();
+
+    assert!(state.settings_window.is_none());
+    assert_eq!(
+        state.settings.bookmarks.paths,
+        vec![r"D:\Projects".to_string()],
+        "Cancel must not revert a change already made to the live settings"
+    );
+    assert!(
+        !loc.file().exists(),
+        "Cancel must not write the settings file"
+    );
+}
+
 // ---- T28 (F9): theme.active written on OK (F9.13) ----------------------
 
 /// F9.13: on a fresh state (no settings file yet), opening Settings and

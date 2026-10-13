@@ -2680,6 +2680,10 @@ impl AppState {
             t.name = t.name.trim().to_string();
         }
         new.theme.active = new.theme.name(draft.selected).to_string();
+        // F24.7 "Settings OK": the live bookmark list (kept up to date by the
+        // popup itself, not shown anywhere in the Settings window) replaces
+        // the draft's stale copy, so the draft can never undo a popup change.
+        new.bookmarks = self.settings.bookmarks.clone();
 
         // Step 3 (F6.15): a changed settings folder moves the file.
         // `.clone()`s `self.settings_location` so the borrow doesn't outlive

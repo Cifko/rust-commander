@@ -110,6 +110,73 @@ impl Default for ProgramSettings {
     }
 }
 
+/// The `[bookmarks]` section of the settings file (F24.7): the saved folders
+/// of the F24 bookmark popup, in list order, stored as shown paths (F23.6)
+/// rather than `PathBuf`s so the file stays readable and portable (5.10,
+/// Q103). `#[serde(default)]` means a file missing this section entirely, or
+/// missing `paths` within it, loads with an empty list (5.10: "older files
+/// load with an empty list").
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookmarkSettings {
+    pub paths: Vec<String>,
+}
+
+impl BookmarkSettings {
+    /// The index of the first entry that is `same_folder` (F6.14) with
+    /// `path` (F24.2, F24.5): case-insensitive, and ignoring one trailing `\`
+    /// on either side - so `d:\x\` finds `D:\X`, and `\\SRV\share\` finds
+    /// `\\srv\share`.
+    pub fn position(&self, path: &str) -> Option<usize> {
+        self.paths
+            .iter()
+            .position(|p| same_folder(Path::new(p), Path::new(path)))
+    }
+
+    /// F24.5: appends `path` unless `position(path)` already finds it in the
+    /// list. Returns `(index, added)`: `(self.paths.len() - 1, true)` for a
+    /// fresh append, or the existing entry's index and `false`, with the list
+    /// left unchanged, for a duplicate.
+    pub fn add(&mut self, path: &str) -> (usize, bool) {
+        if let Some(i) = self.position(path) {
+            return (i, false);
+        }
+        self.paths.push(path.to_string());
+        (self.paths.len() - 1, true)
+    }
+
+    /// F24.6: removes the entry at `index`. Returns `false`, changing
+    /// nothing, when `index` is out of range.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.paths.len() {
+            return false;
+        }
+        self.paths.remove(index);
+        true
+    }
+
+    /// F24.6: swaps the entry at `index` with its neighbour above (`up ==
+    /// true`) or below (`up == false`), returning the new index. Returns
+    /// `None`, changing nothing, when `index` is out of range or already at
+    /// that edge (the first entry for `up`, the last for down).
+    pub fn move_entry(&mut self, index: usize, up: bool) -> Option<usize> {
+        if index >= self.paths.len() {
+            return None;
+        }
+        let other = if up {
+            index.checked_sub(1)?
+        } else {
+            let other = index + 1;
+            if other >= self.paths.len() {
+                return None;
+            }
+            other
+        };
+        self.paths.swap(index, other);
+        Some(other)
+    }
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -119,8 +186,9 @@ impl Default for ProgramSettings {
 ///
 /// `theme` (F9, `ThemeSettings`) holds the `[theme]` section: the active
 /// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
-/// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds, and
-/// `programs` (F21.8, F22.7) holds `[programs]`.
+/// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds,
+/// `programs` (F21.8, F22.7) holds `[programs]`, and `bookmarks` (F24.7) holds
+/// `[bookmarks]`.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -129,6 +197,7 @@ pub struct Settings {
     pub general: GeneralSettings,
     pub panels: PanelSettings,
     pub programs: ProgramSettings,
+    pub bookmarks: BookmarkSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).
@@ -652,5 +721,216 @@ mod tests {
     fn tmp_path_for_appends_tmp_suffix() {
         let path = Path::new(r"C:\a\settings.toml");
         assert_eq!(tmp_path_for(path), PathBuf::from(r"C:\a\settings.toml.tmp"));
+    }
+
+    // ---- T76 (F24): BookmarkSettings's list operations -------------------
+
+    /// F24.7: the default bookmark list is empty.
+    #[test]
+    fn default_bookmark_settings_is_empty() {
+        assert_eq!(BookmarkSettings::default().paths, Vec::<String>::new());
+        assert_eq!(Settings::default().bookmarks.paths, Vec::<String>::new());
+    }
+
+    /// 5.10/Q101: `position` ignores case and one trailing `\`, for a local
+    /// path (`d:\x\` finds `D:\X`).
+    #[test]
+    fn position_ignores_case_and_one_trailing_backslash_for_local_path() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string()],
+        };
+        assert_eq!(bookmarks.position(r"d:\x\"), Some(0));
+    }
+
+    /// The same rule for a UNC path (`\\SRV\share\` finds `\\srv\share`).
+    #[test]
+    fn position_ignores_case_and_one_trailing_backslash_for_unc_path() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![r"\\srv\share".to_string()],
+        };
+        assert_eq!(bookmarks.position(r"\\SRV\share\"), Some(0));
+    }
+
+    /// `position` finds nothing when no entry matches.
+    #[test]
+    fn position_is_none_when_nothing_matches() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string()],
+        };
+        assert_eq!(bookmarks.position(r"D:\Y"), None);
+    }
+
+    /// F24.5: a fresh append returns `(len - 1, true)` and the path is added
+    /// at the end.
+    #[test]
+    fn add_appends_a_new_path() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string()],
+        };
+        assert_eq!(bookmarks.add(r"D:\Y"), (1, true));
+        assert_eq!(
+            bookmarks.paths,
+            vec![r"D:\X".to_string(), r"D:\Y".to_string()]
+        );
+    }
+
+    /// F24.5/Q101: adding a path that is already in the list (compared as
+    /// `position` does) returns the existing index and `false`, and the list
+    /// is left unchanged.
+    #[test]
+    fn add_a_duplicate_returns_existing_index_unchanged() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string()],
+        };
+        assert_eq!(bookmarks.add(r"d:\x\"), (0, false));
+        assert_eq!(bookmarks.paths, vec![r"D:\X".to_string()]);
+    }
+
+    /// F24.6: `remove` removes the entry in range.
+    #[test]
+    fn remove_in_range_removes_the_entry() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string(), r"D:\Y".to_string()],
+        };
+        assert!(bookmarks.remove(0));
+        assert_eq!(bookmarks.paths, vec![r"D:\Y".to_string()]);
+    }
+
+    /// F24.6: `remove` out of range changes nothing and returns `false`.
+    #[test]
+    fn remove_out_of_range_changes_nothing() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec![r"D:\X".to_string()],
+        };
+        assert!(!bookmarks.remove(1));
+        assert_eq!(bookmarks.paths, vec![r"D:\X".to_string()]);
+
+        let mut empty = BookmarkSettings::default();
+        assert!(!empty.remove(0));
+        assert_eq!(empty.paths, Vec::<String>::new());
+    }
+
+    /// F24.6: `move_entry` swaps an entry with its neighbour above.
+    #[test]
+    fn move_entry_up_swaps_with_the_previous_entry() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        };
+        assert_eq!(bookmarks.move_entry(1, true), Some(0));
+        assert_eq!(bookmarks.paths, vec!["b", "a", "c"]);
+    }
+
+    /// F24.6: `move_entry` swaps an entry with its neighbour below.
+    #[test]
+    fn move_entry_down_swaps_with_the_next_entry() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        };
+        assert_eq!(bookmarks.move_entry(1, false), Some(2));
+        assert_eq!(bookmarks.paths, vec!["a", "c", "b"]);
+    }
+
+    /// F24.6: `move_entry` does nothing at the top edge (`up`) or the bottom
+    /// edge (down).
+    #[test]
+    fn move_entry_at_the_edges_changes_nothing() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["a".to_string(), "b".to_string()],
+        };
+        assert_eq!(bookmarks.move_entry(0, true), None);
+        assert_eq!(bookmarks.paths, vec!["a", "b"]);
+        assert_eq!(bookmarks.move_entry(1, false), None);
+        assert_eq!(bookmarks.paths, vec!["a", "b"]);
+    }
+
+    /// F24.6: `move_entry` out of range changes nothing and returns `None`.
+    #[test]
+    fn move_entry_out_of_range_changes_nothing() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["a".to_string()],
+        };
+        assert_eq!(bookmarks.move_entry(5, true), None);
+        assert_eq!(bookmarks.move_entry(5, false), None);
+        assert_eq!(bookmarks.paths, vec!["a"]);
+    }
+
+    /// `move_entry` on an empty list changes nothing and returns `None`,
+    /// regardless of direction.
+    #[test]
+    fn move_entry_on_an_empty_list_changes_nothing() {
+        let mut bookmarks = BookmarkSettings::default();
+        assert_eq!(bookmarks.move_entry(0, true), None);
+        assert_eq!(bookmarks.move_entry(0, false), None);
+        assert_eq!(bookmarks.paths, Vec::<String>::new());
+    }
+
+    /// `same_folder` (and so `position`/`add`) drops at most one trailing
+    /// `\`, so a drive root written as `C:\` and the same root written
+    /// without the backslash, `C:`, compare equal - consistent with F24.5's
+    /// own example (`D:\x` locally, `D:\` at a drive root).
+    #[test]
+    fn position_treats_drive_root_with_and_without_trailing_backslash_as_same() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![r"C:\".to_string()],
+        };
+        assert_eq!(bookmarks.position("C:"), Some(0));
+
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["C:".to_string()],
+        };
+        assert_eq!(bookmarks.add(r"C:\"), (0, false));
+        assert_eq!(bookmarks.paths, vec!["C:".to_string()]);
+    }
+
+    /// An empty path and a whitespace-only path both normalise to the empty
+    /// string (`normalize_folder_for_compare` trims first), so `position`
+    /// treats them as the same folder as each other and as a literal empty
+    /// entry already in the list.
+    #[test]
+    fn position_and_add_treat_empty_and_whitespace_only_paths_as_the_same_folder() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![String::new()],
+        };
+        assert_eq!(bookmarks.position(""), Some(0));
+        assert_eq!(bookmarks.position("   "), Some(0));
+
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["   ".to_string()],
+        };
+        assert_eq!(bookmarks.add(""), (0, false));
+        assert_eq!(bookmarks.paths, vec!["   ".to_string()]);
+    }
+
+    /// `position` on a completely empty list is `None` for an empty-string
+    /// path too (there is nothing to match, not even itself).
+    #[test]
+    fn position_of_empty_path_on_empty_list_is_none() {
+        let bookmarks = BookmarkSettings::default();
+        assert_eq!(bookmarks.position(""), None);
+    }
+
+    /// F24.5/Q101: when several differently-cased/trailing-slash variants of
+    /// the same folder are added in turn, the list keeps only the FIRST
+    /// one's original spelling - later "duplicate" calls never rewrite the
+    /// stored entry's casing or trailing slash.
+    #[test]
+    fn repeated_adds_of_case_and_slash_variants_keep_the_first_entrys_spelling() {
+        let mut bookmarks = BookmarkSettings::default();
+        assert_eq!(bookmarks.add(r"D:\Projects"), (0, true));
+        assert_eq!(bookmarks.add(r"d:\projects"), (0, false));
+        assert_eq!(bookmarks.add(r"D:\PROJECTS\"), (0, false));
+        assert_eq!(bookmarks.add(r"D:\Projects\"), (0, false));
+        assert_eq!(bookmarks.paths, vec![r"D:\Projects".to_string()]);
+    }
+
+    /// The same, for a UNC path: repeated case/trailing-slash variants never
+    /// replace the originally stored spelling.
+    #[test]
+    fn repeated_adds_of_unc_case_and_slash_variants_keep_the_first_entrys_spelling() {
+        let mut bookmarks = BookmarkSettings::default();
+        assert_eq!(bookmarks.add(r"\\srv\share\docs"), (0, true));
+        assert_eq!(bookmarks.add(r"\\SRV\share\docs"), (0, false));
+        assert_eq!(bookmarks.add(r"\\srv\share\docs\"), (0, false));
+        assert_eq!(bookmarks.paths, vec![r"\\srv\share\docs".to_string()]);
     }
 }
