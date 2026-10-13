@@ -6223,7 +6223,7 @@ pass.
       - the same with a changed settings folder (F6.16 style): the moved file holds the bookmark;
       - Cancel leaves the list unchanged.
   - Deps: T62.
-- [ ] T77 (F24): Bookmark popup model, commands and keys (the egui-free part).
+- [x] T77 (F24): Bookmark popup model, commands and keys (the egui-free part).
   - `command.rs` gets the `Bookmark*` commands.
   - `app.rs` gets `BookmarkMenu` and `bookmark_menu`, `jump_to_bookmark`, `close_bookmark_menu`,
     the private `save_bookmarks`, the 5.10 "Dispatch" rules, the dispatch-order rule, and
