@@ -6322,7 +6322,7 @@ macOS and Linux pass (Q81).
 Each one goes ahead on the assumptions in section 15 (Q108-Q114) and section 17 (Q115-Q122).
 Every existing test must still pass, except the cases these tasks say to change.
 
-- [ ] T79 (F23): The share list's pure parts and its worker job.
+- [x] T79 (F23): The share list's pure parts and its worker job.
   - `net/mod.rs`: `UncTarget`, `parse_unc_target`, `parse_unc` on top of it with the shortened
     `SHARE_MISSING`, `server_of_path`, `join_server`, `ShareList`, `share_entries`,
     `share_list_error_message`, `no_shares_message`, and `NetBackend::list_shares` with its
