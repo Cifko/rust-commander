@@ -35,7 +35,7 @@ use crate::app::{
     confirm_exit_message, credentials_message, credentials_ok_enabled, mkdir_ok_enabled,
     transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
 };
-use crate::net::UncPath;
+use crate::net::UncTarget;
 use crate::ops::OpKind;
 use crate::ui::palette::{set_text_field_selection, Palette};
 
@@ -144,14 +144,14 @@ pub fn show(
             dont_ask,
         } => show_confirm_exit(ctx, *in_progress, dont_ask, just_opened),
         Dialog::Credentials {
-            unc,
+            target,
             user,
             password,
             error,
             ..
         } => show_credentials(
             ctx,
-            unc,
+            target,
             user,
             password,
             error.as_deref(),
@@ -739,14 +739,14 @@ pub(crate) fn show_confirm_exit_with_ids(
 ///   pair.
 fn show_credentials(
     ctx: &egui::Context,
-    unc: &UncPath,
+    target: &UncTarget,
     user: &mut String,
     password: &mut String,
     error: Option<&str>,
     just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
-    credentials_with_focus_snapshot(ctx, unc, user, password, error, just_opened, palette).0
+    credentials_with_focus_snapshot(ctx, target, user, password, error, just_opened, palette).0
 }
 
 /// Same as [`show_credentials`], but also returns whether the User name and
@@ -764,7 +764,7 @@ fn show_credentials(
 /// itself just discards both.
 pub(crate) fn credentials_with_focus_snapshot(
     ctx: &egui::Context,
-    unc: &UncPath,
+    target: &UncTarget,
     user: &mut String,
     password: &mut String,
     error: Option<&str>,
@@ -772,7 +772,7 @@ pub(crate) fn credentials_with_focus_snapshot(
     palette: &Palette,
 ) -> (Option<DialogOutcome>, bool, bool) {
     let ok_enabled = credentials_ok_enabled(user);
-    let message = credentials_message(unc);
+    let message = credentials_message(target);
     let user_field_id = egui::Id::new("credentials_dialog").with("user");
     let password_field_id = egui::Id::new("credentials_dialog").with("password");
     // F23.5: "Focus starts in `User name:` when it is empty, and otherwise
@@ -1590,8 +1590,8 @@ mod credentials_screen_tests {
         }
     }
 
-    fn srv_share_unc() -> UncPath {
-        parse_unc(r"\\srv\share").expect(r"\\srv\share should parse")
+    fn srv_share_target() -> UncTarget {
+        UncTarget::Path(parse_unc(r"\\srv\share").expect(r"\\srv\share should parse"))
     }
 
     /// A fresh, never-yet-shown `Dialog::Credentials`: `user`/`password`
@@ -1600,7 +1600,7 @@ mod credentials_screen_tests {
     fn fresh_dialog() -> Dialog {
         Dialog::Credentials {
             side: Side::Left,
-            unc: srv_share_unc(),
+            target: srv_share_target(),
             user: String::new(),
             password: String::new(),
             error: None,
@@ -1714,7 +1714,7 @@ mod credentials_screen_tests {
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
             let (_, u, p) = credentials_with_focus_snapshot(
                 &ctx,
-                &srv_share_unc(),
+                &srv_share_target(),
                 &mut user,
                 &mut password,
                 Some(&error),
@@ -1770,7 +1770,7 @@ mod credentials_screen_tests {
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_unc(),
+                    &srv_share_target(),
                     &mut user,
                     &mut password,
                     None,
@@ -1783,7 +1783,7 @@ mod credentials_screen_tests {
             let mut visible = ctx.run_ui(windowed_input(), |_ui| {
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_unc(),
+                    &srv_share_target(),
                     &mut user,
                     &mut password,
                     None,
@@ -1809,7 +1809,7 @@ mod credentials_screen_tests {
             let mut output = ctx.run_ui(settled_input, |_ui| {
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_unc(),
+                    &srv_share_target(),
                     &mut user,
                     &mut password,
                     None,

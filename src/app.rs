@@ -22,8 +22,9 @@ use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun,
 use crate::launch::{self, LaunchRequest, Launcher};
 use crate::net::worker::{self, NetFailure, NetJob, NetResult};
 use crate::net::{
-    looks_like_unc, net_error_message, parse_unc, timeout_message, Credentials, Mounts, NetBackend,
-    NetError, NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
+    join_server, looks_like_unc, net_error_message, no_shares_message, parse_unc, parse_unc_target,
+    server_of_path, share_list_error_message, timeout_message, Credentials, Mounts, NetBackend,
+    NetError, NoNetBackend, ShareName, UncPath, UncTarget, NET_TIMEOUT,
 };
 use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
@@ -126,18 +127,21 @@ pub enum Dialog {
     },
     /// F23.5's "Connect to server" dialog, opened by `poll_net` when a share
     /// *being opened* (an `Open` job, not a `List` inside one already open,
-    /// Q86) refuses access: `side`/`unc` are the panel and the share the
-    /// retry (`confirm_dialog`) reopens via `AppState::start_open`. `user` is
-    /// live-bound to the `User name:` field the same way `Dialog::MkDir`'s
-    /// `text` is - prefilled with the user name just tried, or this
-    /// session's user for that server, or empty (5.9 "Credentials"). `password`
-    /// is likewise live-bound to `Password:`, never prefilled. `error` is
-    /// `Some` only after a retry that used credentials was refused again
-    /// (F23.5's "The user name or password was not accepted..." line) -
-    /// `None` the first time the dialog opens for a share.
+    /// Q86) refuses access, or (F23.14) when a server refuses to list its
+    /// shares: `side`/`target` are the panel and what the retry
+    /// (`confirm_dialog`) reopens - `AppState::start_open` for
+    /// `UncTarget::Path`, `AppState::start_share_list` for
+    /// `UncTarget::Server`. `user` is live-bound to the `User name:` field
+    /// the same way `Dialog::MkDir`'s `text` is - prefilled with the user
+    /// name just tried, or this session's user for that server, or empty
+    /// (5.9 "Credentials"). `password` is likewise live-bound to
+    /// `Password:`, never prefilled. `error` is `Some` only after a retry
+    /// that used credentials was refused again (F23.5's "The user name or
+    /// password was not accepted..." line) - `None` the first time the
+    /// dialog opens for a share/server.
     Credentials {
         side: Side,
-        unc: UncPath,
+        target: UncTarget,
         user: String,
         password: String,
         error: Option<String>,
@@ -185,14 +189,14 @@ impl std::fmt::Debug for Dialog {
                 .finish(),
             Dialog::Credentials {
                 side,
-                unc,
+                target,
                 user,
                 password: _,
                 error,
             } => f
                 .debug_struct("Credentials")
                 .field("side", side)
-                .field("unc", unc)
+                .field("target", target)
                 .field("user", user)
                 .field("password", &"***")
                 .field("error", error)
@@ -606,6 +610,38 @@ pub struct AppState {
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// What kind of background read a [`PendingNav`] is for (F23.9, F23.14):
+/// plain reading inside an already-open share (`List`), connecting to a
+/// share that is not open yet (`Open`), or listing a server's shares
+/// (`Shares`). `poll_net`'s Credentials-dialog guard keys off `Open`/
+/// `Shares`; `List` never opens that dialog (F23.5's "only for a share being
+/// opened").
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingKind {
+    /// Reading a folder inside an already-open share. The share, for the
+    /// F23.8 texts ([`folder_error_message`]).
+    List(ShareName),
+    /// Connecting to a share that is not open yet, then reading `unc`'s
+    /// folder (F23.3). Also what the Credentials dialog's OK retries the
+    /// connection with (`AppState::confirm_dialog`).
+    Open(UncPath),
+    /// Listing this server's shares (F23.14). Also what the Credentials
+    /// dialog's OK retries the listing with.
+    Shares(String),
+}
+
+impl PendingKind {
+    /// The server name, for the F23.8/F23.14 timeout text and
+    /// `session_credentials` (5.11 "start_share_list").
+    fn server(&self) -> &str {
+        match self {
+            PendingKind::List(share) => &share.server,
+            PendingKind::Open(unc) => &unc.share.server,
+            PendingKind::Shares(server) => server,
+        }
+    }
+}
+
 /// A background read of one panel's folder that has not been applied yet
 /// (F23.9). A request with landing `Keep` is a silent refresh (F1.16, F2.7):
 /// it shows no status and reports no failure.
@@ -614,8 +650,8 @@ struct PendingNav {
     id: u64,
     /// When the request started, for the F23.9 timeout.
     started: Instant,
-    /// The share the folder is in, for the F23.8 texts.
-    share: ShareName,
+    /// What this request is for (5.11).
+    kind: PendingKind,
     /// The folder as the user sees it (F23.6), for the F23.8 texts.
     shown: String,
     /// Where the cursor goes when the listing is applied.
@@ -624,33 +660,23 @@ struct PendingNav {
     focus: Option<String>,
     /// The F23.3 status line text while the read is pending.
     status: String,
-    /// `Some` exactly for an `Open` job (connecting to a share that was not
-    /// open yet) - `poll_net` uses this, together with whether that result's
-    /// `mount` actually connected, to tell an `Open`'s `AccessDenied` that
-    /// never reached the share (F23.5: show `Dialog::Credentials`) apart
-    /// from the same error from a `List` inside an already-open share, or
-    /// from an `Open` whose connect *did* succeed but a later step still
-    /// failed (F23.5's last rule: the ordinary F1.11/F12.8 error, no
-    /// dialog, Q86). Also what the Credentials dialog's OK retries the
-    /// connection with (`AppState::confirm_dialog`).
-    unc: Option<UncPath>,
-    /// The credentials this specific attempt connected with, if any - `None`
-    /// for a `List` job, and for an `Open` job's very first try. `poll_net`
-    /// reads this to decide the Credentials dialog's prefilled user name and
-    /// error line (5.9 "Credentials": "`error` is set only when credentials
-    /// were tried"), and to remember accepted credentials in
-    /// `session_credentials` on success.
+    /// The credentials this specific attempt connected/listed with, if
+    /// any - `None` for a `List` job, and for an `Open`/`Shares` job's very
+    /// first try. `poll_net` reads this to decide the Credentials dialog's
+    /// prefilled user name and error line (5.9 "Credentials": "`error` is
+    /// set only when credentials were tried"), and to remember accepted
+    /// credentials in `session_credentials` on success.
     creds: Option<Credentials>,
 }
 
 impl PendingNav {
-    /// A request that starts now, with a placeholder id and start time, no
-    /// `unc` and no `creds` (a `List` job, F23.9's ordinary read/refresh).
-    /// `start_open` sets `unc`/`creds` afterwards for an `Open` job, and
-    /// `start_read` sets the real `id` and `started` once it knows which slot
-    /// (and so which background read) this request becomes.
+    /// A request that starts now, with a placeholder id and start time, and
+    /// no `creds`. `start_open`/`start_share_list` set `creds` afterwards
+    /// when there are any, and `start_read` sets the real `id` and `started`
+    /// once it knows which slot (and so which background read) this request
+    /// becomes.
     fn new(
-        share: ShareName,
+        kind: PendingKind,
         shown: String,
         landing: Landing,
         focus: Option<String>,
@@ -659,12 +685,11 @@ impl PendingNav {
         Self {
             id: 0,
             started: Instant::now(),
-            share,
+            kind,
             shown,
             landing,
             focus,
             status,
-            unc: None,
             creds: None,
         }
     }
@@ -721,6 +746,20 @@ fn cd_landing(current: &Path, target: &Path) -> Landing {
         Some(name) if is_parent => Landing::Focus(name.to_string_lossy().into_owned()),
         _ => Landing::Top,
     }
+}
+
+/// `Dialog::Credentials`'s error line (5.9/5.11 "Credentials"): `Some` only
+/// once credentials were actually tried and refused again
+/// (`creds.is_some()`, the `AppState::poll_net` call's own `pending.creds`),
+/// `None` the first time the dialog opens for a share/server.
+fn credentials_retry_error(creds: Option<&Credentials>, reason: &str) -> Option<String> {
+    creds.map(|_| {
+        if reason.is_empty() {
+            "The user name or password was not accepted".to_string()
+        } else {
+            format!("The user name or password was not accepted: {reason}")
+        }
+    })
 }
 
 /// The safe default `Launcher` behind `AppState::launcher` (see that field's
@@ -1512,7 +1551,7 @@ impl AppState {
         let has_parent = self.has_parent_row(&target);
         let shown = self.mounts.display_path(&target);
         let status = format!("Reading {shown}...");
-        let pending = PendingNav::new(share, shown, landing, None, status);
+        let pending = PendingNav::new(PendingKind::List(share), shown, landing, None, status);
         self.start_read(
             side,
             NetJob::List {
@@ -1552,10 +1591,39 @@ impl AppState {
         let share = unc.share.clone();
         let status = format!("Connecting to \\\\{}\\{}...", share.server, share.share);
         let shown = unc.display();
-        let mut pending = PendingNav::new(share.clone(), shown, landing, None, status);
-        pending.unc = Some(unc.clone());
+        let mut pending =
+            PendingNav::new(PendingKind::Open(unc.clone()), shown, landing, None, status);
         pending.creds = creds.clone();
         let job = NetJob::Open { share, unc, creds };
+        self.start_read(side, job, pending);
+    }
+
+    /// Starts listing `server`'s shares (F23.14), with `creds` when the user
+    /// gave any - this session's credentials for the server (F23.5/F23.10),
+    /// or the Credentials dialog's retry (`confirm_dialog`). `side`'s panel
+    /// keeps its folder and shows `Connecting to \\server...` until the
+    /// result is applied by `poll_net`. `landing` is `open_typed_path`'s own
+    /// F23.14 "Opening" rule: `Focus(<share>)` when the panel is leaving a
+    /// share of this same server, `Top` otherwise.
+    pub fn start_share_list(
+        &mut self,
+        side: Side,
+        server: String,
+        creds: Option<Credentials>,
+        landing: Landing,
+    ) {
+        self.net_pending[net_slot(side)] = None;
+        let status = format!("Connecting to \\\\{server}...");
+        let shown = format!(r"\\{server}");
+        let mut pending = PendingNav::new(
+            PendingKind::Shares(server.clone()),
+            shown,
+            landing,
+            None,
+            status,
+        );
+        pending.creds = creds.clone();
+        let job = NetJob::Shares { server, creds };
         self.start_read(side, job, pending);
     }
 
@@ -1632,7 +1700,13 @@ impl AppState {
         let share = self.share_of(&path)?;
         let has_parent = self.has_parent_row(&path);
         let shown = self.mounts.display_path(&path);
-        let pending = PendingNav::new(share, shown, Landing::Keep, focus, String::new());
+        let pending = PendingNav::new(
+            PendingKind::List(share),
+            shown,
+            Landing::Keep,
+            focus,
+            String::new(),
+        );
         self.start_read(side, NetJob::List { path, has_parent }, pending);
         Ok(())
     }
@@ -1657,10 +1731,10 @@ impl AppState {
             };
             // Captured before `result.mount` is moved into `mounts.add`
             // below (review fix-up, finding 1): whether *this* result's
-            // `Open` actually connected, independently of whether the
-            // request was an `Open` at all (`pending.unc.is_some()`, taken
-            // below). The two differ once a share connects but a later
-            // step still fails (see the `connected` check further down).
+            // `Open`/`Shares` actually connected, independently of whether
+            // the request was one of those at all (`pending.kind`, matched
+            // below). The two differ once a share connects but a later step
+            // still fails (see the `connected` check further down).
             let connected = result.mount.is_some();
             if let Some(mount) = result.mount {
                 self.mounts.add(mount);
@@ -1677,77 +1751,117 @@ impl AppState {
             };
             match result.outcome {
                 Ok((path, entries)) => {
-                    // F23.5/Q86: an `Open` that connected with credentials
-                    // keeps them for the rest of the session, for this
-                    // server's other shares too.
+                    // F23.5/F23.14/Q86: an `Open`/`Shares` that connected/
+                    // listed with credentials keeps them for the rest of the
+                    // session, for this server's other shares too.
                     if let Some(creds) = &pending.creds {
                         self.session_credentials
-                            .insert(pending.share.server.to_ascii_lowercase(), creds.clone());
+                            .insert(pending.kind.server().to_ascii_lowercase(), creds.clone());
                     }
-                    let floor = self.mounts.share_root_of(&path);
-                    let panel = self.panel_mut(result.side);
-                    panel.floor = floor;
-                    panel.apply_listing(path, entries, pending.landing);
-                    if let Some(name) = &pending.focus {
-                        panel.focus_name(name);
+                    match &pending.kind {
+                        // F23.14 "poll_net": an empty share list is a dead
+                        // end, shown as an Error dialog with the panel
+                        // unchanged - never `apply_listing`.
+                        PendingKind::Shares(server) if entries.is_empty() => {
+                            self.show_error(no_shares_message(server));
+                        }
+                        PendingKind::Shares(_) => {
+                            let panel = self.panel_mut(result.side);
+                            panel.floor = Some(path.clone());
+                            panel.apply_listing(path, entries, pending.landing);
+                        }
+                        PendingKind::List(_) | PendingKind::Open(_) => {
+                            let floor = self.mounts.share_root_of(&path);
+                            let panel = self.panel_mut(result.side);
+                            panel.floor = floor;
+                            panel.apply_listing(path, entries, pending.landing);
+                            if let Some(name) = &pending.focus {
+                                panel.focus_name(name);
+                            }
+                        }
                     }
                 }
                 Err(failure) => {
                     if pending.silent() {
                         continue;
                     }
-                    // F23.5/Q86: a refusal on an `Open` (`pending.unc` is
-                    // `Some`) prompts for credentials instead of the plain
-                    // error, but only when the share itself never actually
-                    // connected (`!connected`) - F23.5's dialog "is only for
-                    // a share being opened"; once it *has* connected
-                    // (`connected`, from `result.mount.is_some()` above),
-                    // any further failure is a folder-level one inside an
-                    // already-open share, same as a `List`'s (`pending.unc`
-                    // is `None`), and falls through to the ordinary
-                    // F1.11/F12.8 error below, with no dialog. This guard is
-                    // reachable now that `net::worker::run`'s `list()` runs a
-                    // real OS read on Windows (T72): `classify_windows_error`
-                    // can turn a folder-level error inside an already-open
-                    // share (for example an ACL-denied subfolder) into
-                    // `NetFailure::Net(NetError::AccessDenied(..))` too, and
-                    // that case must *not* reopen the Credentials dialog -
-                    // only an `Open`'s own connect failing does.
-                    if let (Some(unc), NetFailure::Net(NetError::AccessDenied(reason)), false) =
-                        (&pending.unc, &failure, connected)
-                    {
-                        let server_key = pending.share.server.to_ascii_lowercase();
-                        let user = pending
-                            .creds
-                            .as_ref()
-                            .map(|creds| creds.user.clone())
-                            .or_else(|| {
-                                self.session_credentials
-                                    .get(&server_key)
-                                    .map(|creds| creds.user.clone())
-                            })
-                            .unwrap_or_default();
-                        // "error is set only when credentials were tried"
-                        // (5.9 "Credentials"): the first time the dialog
-                        // opens for a share, nothing was tried yet.
-                        let error = pending.creds.as_ref().map(|_| {
-                            if reason.is_empty() {
-                                "The user name or password was not accepted".to_string()
+                    match &pending.kind {
+                        PendingKind::List(share) => {
+                            let message = folder_error_message(&failure, &pending.shown, share);
+                            self.show_error(message);
+                        }
+                        // F23.5/Q86: a refusal on an `Open` prompts for
+                        // credentials instead of the plain error, but only
+                        // when the share itself never actually connected
+                        // (`!connected`) - F23.5's dialog "is only for a
+                        // share being opened"; once it *has* connected
+                        // (`connected`, from `result.mount.is_some()` above),
+                        // any further failure is a folder-level one inside
+                        // an already-open share, and falls through to the
+                        // ordinary F1.11/F12.8 error below, with no dialog.
+                        // This guard is reachable now that
+                        // `net::worker::run`'s `list()` runs a real OS read
+                        // on Windows (T72): `classify_windows_error` can turn
+                        // a folder-level error inside an already-open share
+                        // (for example an ACL-denied subfolder) into
+                        // `NetFailure::Net(NetError::AccessDenied(..))` too,
+                        // and that case must *not* reopen the Credentials
+                        // dialog - only an `Open`'s own connect failing does.
+                        PendingKind::Open(unc) => {
+                            if let (NetFailure::Net(NetError::AccessDenied(reason)), false) =
+                                (&failure, connected)
+                            {
+                                let server_key = unc.share.server.to_ascii_lowercase();
+                                let user = self
+                                    .credentials_user_prefill(pending.creds.as_ref(), &server_key);
+                                let error = credentials_retry_error(pending.creds.as_ref(), reason);
+                                self.dialog = Some(Dialog::Credentials {
+                                    side: result.side,
+                                    target: UncTarget::Path(unc.clone()),
+                                    user,
+                                    password: String::new(),
+                                    error,
+                                });
                             } else {
-                                format!("The user name or password was not accepted: {reason}")
+                                let message =
+                                    folder_error_message(&failure, &pending.shown, &unc.share);
+                                self.show_error(message);
                             }
-                        });
-                        self.dialog = Some(Dialog::Credentials {
-                            side: result.side,
-                            unc: unc.clone(),
-                            user,
-                            password: String::new(),
-                            error,
-                        });
-                    } else {
-                        let message =
-                            folder_error_message(&failure, &pending.shown, &pending.share);
-                        self.show_error(message);
+                        }
+                        // F23.14 "poll_net": a share list has no partial
+                        // success, so there is no `connected` check here -
+                        // every `AccessDenied` reopens the Credentials
+                        // dialog.
+                        PendingKind::Shares(server) => {
+                            let NetFailure::Net(err) = &failure else {
+                                // A `Shares` job's `run` only ever produces
+                                // `NetFailure::Net` (net/worker.rs) - kept
+                                // exhaustive defensively, the same way
+                                // `classify_read_error`'s own not-yet-
+                                // reachable branches are.
+                                self.show_error(share_list_error_message(
+                                    &NetError::Other(String::new()),
+                                    server,
+                                ));
+                                continue;
+                            };
+                            if let NetError::AccessDenied(reason) = err {
+                                let server_key = server.to_ascii_lowercase();
+                                let user = self
+                                    .credentials_user_prefill(pending.creds.as_ref(), &server_key);
+                                let error = credentials_retry_error(pending.creds.as_ref(), reason);
+                                self.dialog = Some(Dialog::Credentials {
+                                    side: result.side,
+                                    target: UncTarget::Server(server.clone()),
+                                    user,
+                                    password: String::new(),
+                                    error,
+                                });
+                            } else {
+                                let message = share_list_error_message(err, server);
+                                self.show_error(message);
+                            }
+                        }
                     }
                 }
             }
@@ -1763,10 +1877,25 @@ impl AppState {
             }
             if let Some(pending) = self.net_pending[slot].take() {
                 if !pending.silent() {
-                    self.show_error(timeout_message(&pending.share.server));
+                    self.show_error(timeout_message(pending.kind.server()));
                 }
             }
         }
+    }
+
+    /// `Dialog::Credentials`'s prefilled `User name:` field (5.9/5.11
+    /// "Credentials"): the user name just tried, or this session's user for
+    /// that server, or empty. `server_key` is already lowercased
+    /// (`session_credentials`'s own key, F23.5/F23.10).
+    fn credentials_user_prefill(&self, creds: Option<&Credentials>, server_key: &str) -> String {
+        creds
+            .map(|creds| creds.user.clone())
+            .or_else(|| {
+                self.session_credentials
+                    .get(server_key)
+                    .map(|creds| creds.user.clone())
+            })
+            .unwrap_or_default()
     }
 
     /// The time until the nearest pending read times out (F23.9), so `ui/mod.rs`
@@ -1928,16 +2057,18 @@ impl AppState {
     /// each remove their own one pair of quotes, so passing them the
     /// already-stripped text would remove a second pair on top of that.
     ///
-    /// - a UNC path (`net::looks_like_unc`/`net::parse_unc`, F23.1) whose
-    ///   share is already open (`mounts.by_share`) navigates straight there
-    ///   via [`AppState::navigate`], landing on the folder just left
-    ///   ([`cd_landing`]) or row 0;
-    /// - a UNC path whose share is not open yet starts a background `Open`
-    ///   job via [`AppState::start_open`] (F23.3), reusing this session's
-    ///   credentials for that server if there are any (`session_credentials`,
-    ///   F23.5/F23.10), and `None` otherwise - a fresh connect always lands
-    ///   on row 0 (its `current` and its eventual folder are never in the
-    ///   same tree, so [`cd_landing`] would pick `Top` anyway);
+    /// - a UNC path for a share (`net::looks_like_unc`/`net::parse_unc_target`,
+    ///   F23.1) goes to the private [`AppState::open_unc`];
+    /// - a UNC path for a bare server (F23.14's "Opening") starts listing its
+    ///   shares via [`AppState::start_share_list`], with this session's
+    ///   credentials for that server if there are any, landing
+    ///   `Focus(<share>)` when `side`'s panel is currently inside a share of
+    ///   that same server, `Top` otherwise;
+    /// - inside a share list (`share_list_server`), text with no drive prefix
+    ///   (F23.14 "Working in the share list") is resolved relative to the
+    ///   server (`net::join_server`) and handed back to this same method, now
+    ///   as UNC text - `None` (nothing left after folding `.`/`..`) does
+    ///   nothing;
     /// - otherwise the text is resolved like `cd`'s argument
     ///   (`cmdline::resolve_cd_target`). When `side`'s panel has a `floor`
     ///   (F23.4, i.e. it is inside a share) and `text` is relative
@@ -1963,9 +2094,10 @@ impl AppState {
     /// dialog; the panel itself never changes.
     pub fn open_typed_path(&mut self, side: Side, text: &str) -> Result<(), String> {
         // `trimmed` (one pair of quotes removed) is only for the emptiness
-        // check and `is_relative_cd_arg`'s classification, which needs
-        // exactly that once-stripped text (its own doc comment). The
-        // original, unstripped `text` goes to `looks_like_unc`/`parse_unc`/
+        // check, `is_relative_cd_arg`'s classification and the share-list
+        // relative-text step below, each of which needs exactly that
+        // once-stripped text (their own doc comments). The original,
+        // unstripped `text` goes to `looks_like_unc`/`parse_unc_target`/
         // `resolve_cd_target` below: each of those already removes one pair
         // of quotes itself, so handing them `trimmed` here would strip a
         // second pair on top of that (review fix-up, finding 3).
@@ -1977,18 +2109,27 @@ impl AppState {
         let current = self.side_panel(side).path.clone();
 
         if looks_like_unc(text) {
-            let unc = parse_unc(text)?;
-            if let Some(mount) = self.mounts.by_share(&unc.share) {
-                let target = mount.local_path(&unc);
-                let landing = cd_landing(&current, &target);
-                return self.navigate(side, target, landing);
+            return match parse_unc_target(text)? {
+                UncTarget::Path(unc) => self.open_unc(side, unc),
+                UncTarget::Server(server) => {
+                    let landing = self.share_list_landing(&current, &server);
+                    let creds = self
+                        .session_credentials
+                        .get(&server.to_ascii_lowercase())
+                        .cloned();
+                    self.start_share_list(side, server, creds, landing);
+                    Ok(())
+                }
+            };
+        }
+
+        if let Some(server) = self.share_list_server(side) {
+            if drive_letter(Path::new(trimmed)).is_none() {
+                return match join_server(&server, trimmed) {
+                    Some(joined) => self.open_typed_path(side, &joined),
+                    None => Ok(()),
+                };
             }
-            let creds = self
-                .session_credentials
-                .get(&unc.share.server.to_ascii_lowercase())
-                .cloned();
-            self.start_open(side, unc, creds, Landing::Top);
-            return Ok(());
         }
 
         let mut target = cmdline::resolve_cd_target(&current, text)?;
@@ -2016,6 +2157,60 @@ impl AppState {
 
         let landing = cd_landing(&current, &target);
         self.navigate(side, target, landing)
+    }
+
+    /// The UNC-path branch of [`AppState::open_typed_path`] (F23.1-F23.5):
+    /// a share that is already open (`mounts.by_share`) navigates straight
+    /// there via [`AppState::navigate`], landing on the folder just left
+    /// ([`cd_landing`]) or row 0; a share that is not open yet starts a
+    /// background `Open` job via [`AppState::start_open`] (F23.3), reusing
+    /// this session's credentials for that server if there are any
+    /// (`session_credentials`, F23.5/F23.10), and `None` otherwise - a fresh
+    /// connect always lands on row 0 (its `current` and its eventual folder
+    /// are never in the same tree, so [`cd_landing`] would pick `Top`
+    /// anyway). `enter_row` (T81) also calls this, for a share picked from a
+    /// share list.
+    fn open_unc(&mut self, side: Side, unc: UncPath) -> Result<(), String> {
+        let current = self.side_panel(side).path.clone();
+        if let Some(mount) = self.mounts.by_share(&unc.share) {
+            let target = mount.local_path(&unc);
+            let landing = cd_landing(&current, &target);
+            return self.navigate(side, target, landing);
+        }
+        let creds = self
+            .session_credentials
+            .get(&unc.share.server.to_ascii_lowercase())
+            .cloned();
+        self.start_open(side, unc, creds, Landing::Top);
+        Ok(())
+    }
+
+    /// `side`'s panel shows a share list (F23.14) exactly when
+    /// `net::server_of_path` names its path *and* it is at its own `floor`
+    /// (5.11 "Share-list panels") - both conditions are required, so no
+    /// local path, which has no `floor`, can count.
+    fn share_list_server(&self, side: Side) -> Option<String> {
+        let panel = self.side_panel(side);
+        let server = server_of_path(&panel.path)?;
+        if panel.floor.as_deref() == Some(panel.path.as_path()) {
+            Some(server)
+        } else {
+            None
+        }
+    }
+
+    /// F23.14 "Opening"'s landing rule for `start_share_list`: `Focus(<share>)`
+    /// when `current` is inside an open share (`mounts.is_network`) of
+    /// `server` (compared ignoring ASCII case), `Top` otherwise.
+    fn share_list_landing(&self, current: &Path, server: &str) -> Landing {
+        if self.mounts.is_network(current) {
+            if let Ok(share) = self.share_of(current) {
+                if share.server.eq_ignore_ascii_case(server) {
+                    return Landing::Focus(share.share);
+                }
+            }
+        }
+        Landing::Top
     }
 
     /// Runs the text currently in `command_line` (F12.4-F12.8), the same
@@ -2279,23 +2474,24 @@ impl AppState {
                 self.dialog = None;
                 return;
             }
-            // F23.5: OK is disabled while the user name is blank - the same
-            // "no-op while OK is disabled" rule `Dialog::MkDir` enforces
-            // above (`mkdir_ok_enabled`). The dialog is taken either way (so
-            // its fields can be moved, not cloned, Q87) and put back
-            // unchanged when that's the case, same as leaving it alone.
+            // F23.5/F23.14: OK is disabled while the user name is blank -
+            // the same "no-op while OK is disabled" rule `Dialog::MkDir`
+            // enforces above (`mkdir_ok_enabled`). The dialog is taken
+            // either way (so its fields can be moved, not cloned, Q87) and
+            // put back unchanged when that's the case, same as leaving it
+            // alone.
             //
             // Otherwise the user (trimmed) and password go into a fresh
-            // `Credentials`, and a new `Open` job retries the connect with
-            // them (F23.3's status line again). `poll_net` applies the
-            // result: success keeps them in `session_credentials` for the
-            // rest of this session; a second refusal reopens this same
-            // dialog with the user name kept, an empty password, and the
-            // F23.5 error line.
+            // `Credentials`, and a new `Open`/`Shares` job retries the
+            // connect/listing with them (F23.3/F23.14's status line again).
+            // `poll_net` applies the result: success keeps them in
+            // `session_credentials` for the rest of this session; a second
+            // refusal reopens this same dialog with the user name kept, an
+            // empty password, and the F23.5 error line.
             Some(Dialog::Credentials { .. }) => {
                 let Some(Dialog::Credentials {
                     side,
-                    unc,
+                    target,
                     user,
                     password,
                     error,
@@ -2306,7 +2502,7 @@ impl AppState {
                 if !credentials_ok_enabled(&user) {
                     self.dialog = Some(Dialog::Credentials {
                         side,
-                        unc,
+                        target,
                         user,
                         password,
                         error,
@@ -2317,7 +2513,12 @@ impl AppState {
                     user: user.trim().to_string(),
                     password,
                 };
-                self.start_open(side, unc, Some(creds), Landing::Top);
+                match target {
+                    UncTarget::Path(unc) => self.start_open(side, unc, Some(creds), Landing::Top),
+                    UncTarget::Server(server) => {
+                        self.start_share_list(side, server, Some(creds), Landing::Top)
+                    }
+                }
             }
             None => {}
         }
@@ -2821,13 +3022,21 @@ pub fn credentials_ok_enabled(user: &str) -> bool {
     !user.trim().is_empty()
 }
 
-/// `Dialog::Credentials`'s prompt line (F23.5): `The share "\\srv\share"
-/// refused access. Enter a user name and password for the server "srv".`
-pub fn credentials_message(unc: &UncPath) -> String {
-    format!(
-        "The share \"\\\\{}\\{}\" refused access. Enter a user name and password for the server \"{}\".",
-        unc.share.server, unc.share.share, unc.share.server,
-    )
+/// `Dialog::Credentials`'s prompt line: F23.5's `The share "\\srv\share"
+/// refused access. Enter a user name and password for the server "srv".` for
+/// `UncTarget::Path`, or F23.14's
+/// `The server "\\srv" refused to list its shares. Enter a user name and
+/// password for the server "srv".` for `UncTarget::Server`.
+pub fn credentials_message(target: &UncTarget) -> String {
+    match target {
+        UncTarget::Path(unc) => format!(
+            "The share \"\\\\{}\\{}\" refused access. Enter a user name and password for the server \"{}\".",
+            unc.share.server, unc.share.share, unc.share.server,
+        ),
+        UncTarget::Server(server) => format!(
+            "The server \"\\\\{server}\" refused to list its shares. Enter a user name and password for the server \"{server}\".",
+        ),
+    }
 }
 
 /// The `EntryKind` of `sources`' one item, read from `panel`'s already-known
@@ -4066,16 +4275,19 @@ mod tests {
             .as_ref()
             .map(|u| u.display())
             .unwrap_or_else(|| share.root_text());
-        let mut pending = PendingNav::new(share, shown, Landing::Top, None, String::new());
+        let kind = match unc {
+            Some(unc) => PendingKind::Open(unc),
+            None => PendingKind::List(share),
+        };
+        let mut pending = PendingNav::new(kind, shown, Landing::Top, None, String::new());
         pending.id = id;
-        pending.unc = unc;
         pending
     }
 
     /// Finding 1 (MAJOR): `poll_net`'s Credentials branch must require both
-    /// "this was an `Open`" (`pending.unc.is_some()`) *and* "the share never
-    /// actually connected" (`!connected`, i.e. `result.mount.is_none()`) -
-    /// not `pending.unc.is_some()` alone.
+    /// "this was an `Open`" (`matches!(pending.kind, PendingKind::Open(_))`)
+    /// *and* "the share never actually connected" (`!connected`, i.e.
+    /// `result.mount.is_none()`) - not the `Open` match alone.
     ///
     /// `net::worker::run`'s `list()` only ever produces
     /// `NetFailure::NotFound`/`NotDir`/`Read` today (never
@@ -4147,11 +4359,11 @@ mod tests {
         }
     }
 
-    /// Finding 2 (MAJOR): a bare `AccessDenied` on a `List` (`pending.unc`
-    /// is `None`, as it always is for a folder inside an already-open
-    /// share) must give the ordinary F1.11/F12.8 error, never
+    /// Finding 2 (MAJOR): a bare `AccessDenied` on a `List` (`pending.kind`
+    /// is `PendingKind::List`, as it always is for a folder inside an
+    /// already-open share) must give the ordinary F1.11/F12.8 error, never
     /// `Dialog::Credentials` - exhaustively proving `poll_net`'s Credentials
-    /// branch really is keyed on `pending.unc`/`connected`, not merely on
+    /// branch really is keyed on `pending.kind`/`connected`, not merely on
     /// which `NetFailure` came back. `tests/app.rs`'s own
     /// `a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_error_not_a_dialog`
     /// is a real-filesystem integration-level complement to this - it shows
@@ -4190,8 +4402,8 @@ mod tests {
         assert_eq!(
             state.dialog,
             Some(Dialog::Error { message: expected }),
-            "a `List`'s AccessDenied (pending.unc is None) must never open \
-             Dialog::Credentials"
+            "a `List`'s AccessDenied (pending.kind is PendingKind::List) must \
+             never open Dialog::Credentials"
         );
     }
 

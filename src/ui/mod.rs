@@ -6482,7 +6482,7 @@ mod front_elision_tests {
 mod f23_screens_tests {
     use super::*;
     use crate::app::{AppState, Dialog, Side};
-    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName};
+    use crate::net::{Credentials, Mount, NetBackend, NetError, ShareName, UncTarget};
     use crate::panel::PanelState;
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
@@ -6853,7 +6853,7 @@ mod f23_screens_tests {
         let (_share_dir, _local_dir, mut app) = app_rig();
         app.state.dialog = Some(Dialog::Credentials {
             side: Side::Left,
-            unc: crate::net::parse_unc(r"\\srv\share").unwrap(),
+            target: UncTarget::Path(crate::net::parse_unc(r"\\srv\share").unwrap()),
             user: String::new(),
             password: String::new(),
             error: None,
@@ -6893,7 +6893,7 @@ mod f23_screens_tests {
         let (_share_dir, _local_dir, mut app) = app_rig();
         app.state.dialog = Some(Dialog::Credentials {
             side: Side::Left,
-            unc: crate::net::parse_unc(r"\\srv\share").unwrap(),
+            target: UncTarget::Path(crate::net::parse_unc(r"\\srv\share").unwrap()),
             user: String::new(),
             password: String::new(),
             error: None,

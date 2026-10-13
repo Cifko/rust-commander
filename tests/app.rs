@@ -19,17 +19,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
-    folder_error_message, mkdir_ok_enabled, settings_load_error_message, transfer_ok_enabled,
-    transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta, PathEdit,
-    QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
+    credentials_message, folder_error_message, mkdir_ok_enabled, settings_load_error_message,
+    transfer_ok_enabled, transfer_prompt, transfer_title, AppState, CloseDecision, Dialog, JobMeta,
+    PathEdit, QuickSearch, SearchStatus, SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
+use commander::format::format_status;
 use commander::fs::EntryKind;
 use commander::jobs::{JobEvent, JobId, JobOutcome, JobRun};
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::net::worker::NetFailure;
 use commander::net::{
-    parse_unc, timeout_message, Credentials, Mount, NetBackend, NetError, ShareName,
+    no_shares_message, parse_unc, share_list_error_message, timeout_message, Credentials, Mount,
+    NetBackend, NetError, ShareList, ShareName, UncTarget,
 };
 use commander::ops::delete::Trasher;
 use commander::ops::OpKind;
@@ -7933,16 +7935,30 @@ fn unc(text: &str) -> commander::net::UncPath {
 /// The fake backend (Q95): `\\srv\share` maps to `root` unconditionally;
 /// `\\srv\private` and `\\srv\other` map to it too, but only for `bob`/`pw`
 /// (F23.13, T68) - any other share (and any other attempt at those two) is
-/// refused. `owned` is what the mounts it hands out say (F23.10). `calls`
-/// records every `connect`, in order, as `(share name, credentials tried)`,
-/// so a test can check exactly which credentials the fake saw and when
-/// (T68: "the fake records `None` credentials for the first attempt, and
-/// the typed ones after OK").
+/// refused. `\\locked\data` maps to `locked_root`, also only for `bob`/`pw`
+/// (F23.14, T80). `owned` is what the mounts it hands out say (F23.10).
+/// `calls` records every `connect`, in order, as `(share name, credentials
+/// tried)`, so a test can check exactly which credentials the fake saw and
+/// when (T68: "the fake records `None` credentials for the first attempt,
+/// and the typed ones after OK"). `share_calls` does the same for
+/// `list_shares` (F23.14, 5.11 "Test seam"), by server name.
+///
+/// `list_shares` (F23.14) is scripted per server, ignoring case: `srv` lists
+/// `share`, `private`, `Music`, `ADMIN$`, `C$` and `IPC$` with no
+/// credentials; `locked` lists `data` and `Music`, but only for `bob`/`pw`,
+/// and its `Ok` carries an owned `\\locked\IPC$` session mount; `nosrv`
+/// reports `Unreachable`; `empty` lists only `IPC$`; `conflict` reports
+/// `CredentialConflict` (F23.8's Windows error 1219 text); any other server
+/// reports `NoShare`. `gate` (shared with `connect`'s own use of it) blocks
+/// `list_shares` the same way it blocks `connect`.
 struct FakeNet {
     root: PathBuf,
+    /// `\\locked\data`'s folder (F23.14).
+    locked_root: PathBuf,
     owned: bool,
     gate: Option<Mutex<Receiver<()>>>,
     calls: ConnectCalls,
+    share_calls: ShareCalls,
     /// Every `disconnect` call the fake has seen, by share name, in order
     /// (F23.10/T72: `disconnect_all`'s "only owned mounts" rule).
     disconnects: DisconnectCalls,
@@ -7955,6 +7971,10 @@ struct FakeNet {
 /// One `connect` call the fake backend recorded: the share name, and the
 /// credentials it was given (if any).
 type ConnectCalls = Arc<Mutex<Vec<(String, Option<Credentials>)>>>;
+
+/// One `list_shares` call the fake backend recorded: the server name, and
+/// the credentials it was given (if any).
+type ShareCalls = Arc<Mutex<Vec<(String, Option<Credentials>)>>>;
 
 /// The share names `FakeNet::disconnect` has been called with, in order.
 type DisconnectCalls = Arc<Mutex<Vec<String>>>;
@@ -7986,6 +8006,16 @@ impl NetBackend for FakeNet {
                 _ => Err(NetError::AccessDenied(String::new())),
             };
         }
+        if share.server.eq_ignore_ascii_case("locked") && share.share.eq_ignore_ascii_case("data") {
+            return match creds {
+                Some(creds) if *creds == bob_pw() => Ok(Mount {
+                    share: share.clone(),
+                    local_root: self.locked_root.clone(),
+                    owned: self.owned,
+                }),
+                _ => Err(NetError::AccessDenied(String::new())),
+            };
+        }
         Err(NetError::NoShare)
     }
 
@@ -7998,18 +8028,67 @@ impl NetBackend for FakeNet {
             .expect("disconnects")
             .push(mount.share.share.clone());
     }
+
+    fn list_shares(
+        &self,
+        server: &str,
+        creds: Option<&Credentials>,
+    ) -> Result<ShareList, NetError> {
+        self.share_calls
+            .lock()
+            .expect("share_calls")
+            .push((server.to_string(), creds.cloned()));
+        if let Some(gate) = &self.gate {
+            let _ = gate.lock().expect("gate").recv();
+        }
+        match server.to_ascii_lowercase().as_str() {
+            "srv" => Ok(ShareList {
+                names: ["share", "private", "Music", "ADMIN$", "C$", "IPC$"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                session: None,
+            }),
+            "locked" => match creds {
+                Some(creds) if *creds == bob_pw() => Ok(ShareList {
+                    names: vec!["data".to_string(), "Music".to_string()],
+                    session: Some(Mount {
+                        share: ShareName {
+                            server: "locked".to_string(),
+                            share: "IPC$".to_string(),
+                        },
+                        local_root: PathBuf::from(r"\\locked\IPC$\"),
+                        owned: true,
+                    }),
+                }),
+                _ => Err(NetError::AccessDenied(String::new())),
+            },
+            "nosrv" => Err(NetError::Unreachable(
+                "The network path was not found.".to_string(),
+            )),
+            "empty" => Ok(ShareList {
+                names: vec!["IPC$".to_string()],
+                session: None,
+            }),
+            "conflict" => Err(NetError::CredentialConflict),
+            _ => Err(NetError::NoShare),
+        }
+    }
 }
 
-/// An `AppState` with the fake backend, a share tree in `share`, the left
-/// panel in `local` (holding `b.txt`), a count of every repaint request,
-/// every `connect` the fake has seen so far (T68), and every `disconnect`
-/// (T72).
+/// An `AppState` with the fake backend, a share tree in `share`, a `\\locked\
+/// data` tree in `locked` (F23.14, holding `x.txt`), the left panel in
+/// `local` (holding `b.txt`), a count of every repaint request, every
+/// `connect` the fake has seen so far (T68), every `list_shares` call
+/// (T80), and every `disconnect` (T72).
 struct Net {
     share: tempfile::TempDir,
+    locked: tempfile::TempDir,
     local: tempfile::TempDir,
     state: AppState,
     repaints: Arc<AtomicUsize>,
     calls: ConnectCalls,
+    share_calls: ShareCalls,
     disconnects: DisconnectCalls,
 }
 
@@ -8017,10 +8096,13 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
     let share = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(share.path().join("docs").join("2026")).expect("mkdir -p");
     std::fs::write(share.path().join("a.txt"), b"hello").expect("write a.txt");
+    let locked = tempfile::tempdir().expect("tempdir");
+    std::fs::write(locked.path().join("x.txt"), b"z").expect("write x.txt");
     let local = tempfile::tempdir().expect("tempdir");
     std::fs::write(local.path().join("b.txt"), b"x").expect("write b.txt");
 
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let share_calls = Arc::new(Mutex::new(Vec::new()));
     let disconnects = Arc::new(Mutex::new(Vec::new()));
     let repaints = Arc::new(AtomicUsize::new(0));
     let counter = repaints.clone();
@@ -8035,18 +8117,22 @@ fn net_rig(gate: Option<Receiver<()>>, owned: bool) -> Net {
     );
     state.net_backend = Arc::new(FakeNet {
         root: share.path().to_path_buf(),
+        locked_root: locked.path().to_path_buf(),
         owned,
         gate: gate.map(Mutex::new),
         calls: calls.clone(),
+        share_calls: share_calls.clone(),
         disconnects: disconnects.clone(),
         disconnect_delay: None,
     });
     Net {
         share,
+        locked,
         local,
         state,
         repaints,
         calls,
+        share_calls,
         disconnects,
     }
 }
@@ -8806,29 +8892,16 @@ fn cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root()
     assert_eq!(net.state.dialog, None);
 }
 
-/// `cd \\srv` (no share) gives the F23.1 share-missing error - unchanged by
-/// F23.14/T79 here, since `app.rs` still calls `net::parse_unc` as it did
-/// before T80 gives `\\srv` its own share-list handling; only the message
-/// text shortens (T79). `cd \\?\C:\x` gives the not-supported error. Neither
-/// ever calls the fake backend (`net::parse_unc` rejects both before any
-/// `navigate`/`start_open` call).
+/// `cd \\?\C:\x` gives the F23.1 not-supported error - unchanged by F23.14 -
+/// and never calls the fake backend (`net::parse_unc_target` rejects it
+/// before any `navigate`/`start_open`/`start_share_list` call). `cd \\srv`
+/// (a bare server, no share) no longer errors since F23.14/T80: see the
+/// share-list tests below, which replace this test's old `\\srv` case.
 #[test]
-fn cd_rejected_unc_forms_never_call_the_fake() {
+fn cd_to_an_unsupported_unc_form_never_calls_the_fake() {
     let mut net = net_rig(None, false);
     let local = net.local.path().to_path_buf();
 
-    net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
-    assert_eq!(
-        net.state.dialog,
-        Some(Dialog::Error {
-            message: "Type a share name after the server, for example \\\\srv\\share.".to_string(),
-        })
-    );
-    assert_eq!(net.state.left.path, local);
-    assert_eq!(net.state.command_line, r"cd \\srv", "F12.8: the text stays");
-
-    net.state.dialog = None;
     net.state.command_line = r"cd \\?\C:\x".to_string();
     net.state.run_command_line();
     assert_eq!(
@@ -8842,6 +8915,463 @@ fn cd_rejected_unc_forms_never_call_the_fake() {
     assert!(
         net.calls.lock().expect("calls").is_empty(),
         "the fake must never be contacted for a rejected UNC form"
+    );
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "list_shares must never be contacted for a rejected UNC form"
+    );
+}
+
+/// F23.14's `srv` share-list example in full (F23.13's own `cd \\srv`
+/// walkthrough, now that it lists shares instead of erroring): the status
+/// line while connecting, the header/drive-combo path, the rows (sorted,
+/// `$`/`IPC$` shares dropped), the cursor on row 0, `floor` and the F1.14
+/// status line. `cd \\SRV\` (another panel, upper-case and trailing `\`)
+/// gives the same list, proving the server name is matched ignoring case
+/// and the trailing separator is accepted.
+#[test]
+fn cd_to_a_bare_server_lists_its_shares() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+    assert_eq!(
+        net.state.left.path, local,
+        "the old folder stays while connecting"
+    );
+
+    await_result(&mut net, 1);
+
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(net.state.left.cursor, 0);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").as_slice(),
+        [("srv".to_string(), None)]
+    );
+    assert_eq!(
+        format_status(&net.state.left.summary()),
+        "0 k / 0 k in 0 / 0 file(s), 0 / 3 dir(s)"
+    );
+    assert_eq!(net.state.left.summary().marked_files, 0);
+    assert_eq!(
+        net.state.left.summary().marked_dirs,
+        0,
+        "nothing is marked after the share list loads"
+    );
+
+    // `cd \\SRV\`, on the right panel: the server name is matched ignoring
+    // case, and the trailing `\` is accepted - same three rows.
+    net.state.active = Side::Right;
+    net.state.command_line = r"cd \\SRV\".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.right.path, PathBuf::from(r"\\SRV"));
+    assert_eq!(
+        names_of(&net.state, Side::Right),
+        ["Music", "private", "share"]
+    );
+}
+
+/// F23.14's `\\locked` example: the Credentials dialog's own text, a wrong
+/// password reopening it with the F23.5 error line, and the accepted
+/// credentials both showing the share list and being reused (with no
+/// dialog) when `\\locked\data` is opened afterwards.
+#[test]
+fn locked_server_share_list_asks_for_credentials_and_reuses_them_for_its_shares() {
+    let mut net = net_rig(None, false);
+
+    net.state.command_line = r"cd \\locked".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+
+    let Some(Dialog::Credentials {
+        side,
+        target,
+        user,
+        password,
+        error,
+    }) = &net.state.dialog
+    else {
+        panic!("expected Dialog::Credentials, got {:?}", net.state.dialog);
+    };
+    assert_eq!(*side, Side::Left);
+    assert_eq!(target, &UncTarget::Server("locked".to_string()));
+    assert_eq!(user.as_str(), "");
+    assert!(error.is_none());
+    assert_eq!(
+        credentials_message(target),
+        "The server \"\\\\locked\" refused to list its shares. Enter a user \
+         name and password for the server \"locked\"."
+    );
+    let _ = password;
+
+    // Wrong password: OK retries, the fake refuses again, and the dialog
+    // reopens with the user name kept, an empty password, and the F23.5
+    // error line.
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "bad".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    let Some(Dialog::Credentials {
+        user,
+        password,
+        error,
+        ..
+    }) = &net.state.dialog
+    else {
+        panic!(
+            "expected Dialog::Credentials again, got {:?}",
+            net.state.dialog
+        );
+    };
+    assert_eq!(user.as_str(), "bob");
+    assert_eq!(password.as_str(), "");
+    assert_eq!(
+        error.as_deref(),
+        Some("The user name or password was not accepted")
+    );
+
+    // The right password: OK retries again and the share list is shown.
+    if let Some(Dialog::Credentials { password, .. }) = &mut net.state.dialog {
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 3);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\locked"));
+    assert_eq!(names_of(&net.state, Side::Left), ["data", "Music"]);
+    let mount = net
+        .state
+        .mounts
+        .by_share(&ShareName {
+            server: "locked".to_string(),
+            share: "IPC$".to_string(),
+        })
+        .expect("the listing's session mount is recorded");
+    assert!(
+        mount.owned,
+        "a listing's credentialed session mount is owned"
+    );
+
+    // `\\locked\data` then opens with no dialog at all: the session
+    // credentials accepted for the share list are reused (F23.5/F23.10).
+    net.state.command_line = r"cd \\locked\data".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 4);
+    assert_eq!(
+        net.state.dialog, None,
+        "no dialog: the session credentials are reused"
+    );
+    assert_eq!(net.state.left.path, net.locked.path());
+    assert_eq!(names_of(&net.state, Side::Left), ["x.txt"]);
+
+    let calls = net.calls.lock().expect("calls").clone();
+    assert_eq!(
+        calls,
+        vec![("data".to_string(), Some(bob_pw()))],
+        "the fake's connect received bob/pw for \\\\locked\\data"
+    );
+}
+
+/// F23.14's error examples: `nosrv` (unreachable), `empty` (no shares to
+/// show), and a scripted `CredentialConflict` (the F23.8 Windows error 1219
+/// text, reached through `share_list_error_message` exactly as a share
+/// connect's own 1219 case is). Each leaves the panel where it was.
+#[test]
+fn share_list_errors_leave_the_panel_unchanged() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\nosrv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"Cannot reach the server "nosrv": The network path was not found."#
+                .to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+
+    net.state.dialog = None;
+    net.state.command_line = r"cd \\empty".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: no_shares_message("empty"),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+
+    net.state.dialog = None;
+    net.state.command_line = r"cd \\conflict".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 3);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: share_list_error_message(&NetError::CredentialConflict, "conflict"),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+}
+
+/// F23.14's blocked-listing example: while `Connecting to \\srv...` is
+/// shown, the panel stays usable (Tab/Down/F7 all still work), and after
+/// the (shortened, in tests) timeout the F23.8 timeout error is shown and
+/// the late result is ignored.
+#[test]
+fn a_blocked_share_list_keeps_the_panel_usable_then_times_out() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    net.state.net_timeout = Duration::from_millis(50);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    net.state.dispatch(Command::CursorDown);
+    assert_eq!(
+        net.state.left.cursor, 1,
+        "the panel is still usable while blocked"
+    );
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right);
+    net.state.active = Side::Left;
+    net.state.dispatch(Command::MkDir);
+    assert!(matches!(net.state.dialog, Some(Dialog::MkDir { .. })));
+    net.state.cancel_dialog();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.state.dialog.is_none() {
+        assert!(Instant::now() < deadline, "the timeout never fired");
+        std::thread::sleep(Duration::from_millis(1));
+        net.state.poll_net(Instant::now());
+    }
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: timeout_message("srv"),
+        })
+    );
+    assert_eq!(net.state.left.path, local);
+
+    // The late result, once released, changes nothing.
+    drop(gate_tx);
+    net.state.cancel_dialog();
+    wait_for_results(&net, 1);
+    net.state.poll_net(Instant::now());
+    assert_eq!(net.state.left.path, local);
+    assert_eq!(net.state.dialog, None);
+}
+
+/// F23.14's landing rule: `cd \\srv` from inside one of the server's own
+/// shares - even a subfolder of one, not just its root - lands the cursor on
+/// that share's row (`mounts.containing` resolving the subfolder back to its
+/// share); from a local folder it lands on row 0 (the default).
+#[test]
+fn cd_to_a_bare_server_lands_on_the_share_just_left() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let docs = share_root(&net).join("docs");
+
+    net.state
+        .navigate(Side::Left, docs, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.left.entries[net.state.left.cursor].name, "share",
+        "cd \\\\srv from \\\\srv\\share\\docs lands on [share]"
+    );
+
+    // From the share list, go to a local folder, then back to the server:
+    // a local folder is not any of the server's shares, so this lands on
+    // row 0.
+    let local = net.local.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, local, Landing::Top)
+        .expect("local navigation is synchronous");
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.cursor, 0);
+}
+
+/// F23.14/F23.10: the owned `\\locked\IPC$` session mount a listing with
+/// credentials returns always ends up in `mounts` (so `disconnect_all`
+/// closes it at exit) - including when its result arrives after a newer
+/// navigation has already superseded it (F23.9's "every result's mount is
+/// recorded, also a stale one's").
+#[test]
+fn a_share_lists_session_mount_is_recorded_even_when_the_result_is_stale() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+
+    net.state.command_line = r"cd \\locked".to_string();
+    net.state.run_command_line();
+    // Releases exactly the first (unauthenticated) attempt - the gate stays
+    // up for the credentialed retry started below.
+    gate_tx.send(()).expect("release the first attempt");
+    await_result(&mut net, 1);
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+
+    // A newer navigation on the same panel supersedes the still-blocked
+    // listing before it ever lands.
+    let local = net.local.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, local.clone(), Landing::Top)
+        .expect("local navigation is synchronous");
+
+    drop(gate_tx);
+    await_result(&mut net, 2);
+
+    assert_eq!(
+        net.state.left.path, local,
+        "the stale listing must not move the panel"
+    );
+    let mount = net
+        .state
+        .mounts
+        .by_share(&ShareName {
+            server: "locked".to_string(),
+            share: "IPC$".to_string(),
+        })
+        .expect("the session mount is recorded even though the result was stale");
+    assert!(
+        mount.owned,
+        "a listing's credentialed session mount is owned"
+    );
+}
+
+/// F23.14 "Opening"/"Working in the share list": typed text with a drive
+/// prefix (`D:` or `D:\...`) is *not* resolved relative to the server - it
+/// leaves the share list like any other navigation (5.11 "Typed text"'s new
+/// step only fires when `drive_letter` is `None`). Reusing the local tempdir
+/// (a real drive-letter path) proves this lands there and clears `floor`,
+/// and that `join_server`/`list_shares` are never consulted for it.
+#[test]
+fn typing_a_drive_letter_path_in_a_share_list_leaves_it() {
+    let mut net = net_rig(None, false);
+    let local = net.local.path().to_path_buf();
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+
+    net.state
+        .open_typed_path(Side::Left, &local.to_string_lossy())
+        .expect("a drive-letter path must resolve locally, not via the server");
+
+    assert_eq!(net.state.left.path, local);
+    assert_eq!(
+        net.state.left.floor, None,
+        "leaving the share list for a local folder clears floor"
+    );
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "a drive-letter path must never call list_shares again"
+    );
+}
+
+/// F23.14 "Working in the share list": a full UNC path typed while a share
+/// list is showing is recognized as UNC *before* the share-list relative-text
+/// step ever runs (`open_typed_path`'s `looks_like_unc` check comes first),
+/// so it opens that path directly - it is never folded onto the share list's
+/// own server via `join_server` (which would otherwise read it as the
+/// relative text `\\srv\share`, relative to `srv`, and build nonsense like
+/// `\\srv\srv\share`).
+#[test]
+fn typing_a_full_unc_path_in_a_share_list_opens_it_directly() {
+    let mut net = net_rig(None, false);
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+
+    net.state.command_line = r"cd \\srv\share".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+
+    assert_eq!(net.state.left.path, share_root(&net));
+    assert_eq!(
+        net.state.left.floor,
+        Some(share_root(&net)),
+        "the share's own root is still its floor (F23.4), unlike the server's \
+         share-list path"
+    );
+    assert_eq!(
+        net.calls.lock().expect("calls").as_slice(),
+        [("share".to_string(), None)],
+        "the fake's connect received the share name as typed, not a \
+         server-relative one"
+    );
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "a full UNC path must never call list_shares again"
+    );
+}
+
+/// F23.14 "Opening": empty or whitespace-only typed text does nothing at all
+/// while a share list is showing, exactly as it already does for an ordinary
+/// `cd` (`open_typed_path`'s own `trimmed.is_empty()` guard, which runs
+/// before the share-list relative-text step) - no navigation, no dialog, and
+/// neither `connect` nor `list_shares` is ever consulted.
+#[test]
+fn empty_or_whitespace_text_in_a_share_list_does_nothing() {
+    let mut net = net_rig(None, false);
+
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    let share_calls_before = net.share_calls.lock().expect("share_calls").len();
+
+    for text in ["", "   ", "\t "] {
+        net.state
+            .open_typed_path(Side::Left, text)
+            .expect("empty/whitespace text must do nothing, not error");
+    }
+
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(net.state.dialog, None);
+    assert!(net.calls.lock().expect("calls").is_empty());
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        share_calls_before,
+        "empty/whitespace text must never call list_shares again"
     );
 }
 
@@ -9019,7 +9549,7 @@ fn credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_t
 
     let Some(Dialog::Credentials {
         side,
-        unc,
+        target,
         user,
         password,
         error,
@@ -9028,7 +9558,7 @@ fn credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_t
         panic!("expected Dialog::Credentials, got {:?}", net.state.dialog);
     };
     assert_eq!(*side, Side::Left);
-    assert_eq!(unc.display(), r"\\srv\private\");
+    assert_eq!(target, &UncTarget::Path(unc(r"\\srv\private")));
     assert_eq!(user.as_str(), "");
     assert_eq!(password.as_str(), "");
     assert!(error.is_none());
@@ -9128,7 +9658,7 @@ fn cancel_in_the_credentials_dialog_leaves_the_panel_unchanged_with_no_error() {
 fn debug_of_an_open_credentials_dialog_does_not_contain_the_password() {
     let dialog = Dialog::Credentials {
         side: Side::Left,
-        unc: unc(r"\\srv\private"),
+        target: UncTarget::Path(unc(r"\\srv\private")),
         user: "bob".to_string(),
         password: "super-secret".to_string(),
         error: None,
@@ -9633,9 +10163,11 @@ fn disconnect_all_returns_within_the_budget_even_when_disconnect_blocks() {
 
     net.state.net_backend = Arc::new(FakeNet {
         root: share_root(&net),
+        locked_root: net.locked.path().to_path_buf(),
         owned: true,
         gate: None,
         calls: Arc::new(Mutex::new(Vec::new())),
+        share_calls: Arc::new(Mutex::new(Vec::new())),
         disconnects: Arc::new(Mutex::new(Vec::new())),
         disconnect_delay: Some(Duration::from_secs(2)),
     });
