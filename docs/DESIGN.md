@@ -6377,7 +6377,7 @@ Every existing test must still pass, except the cases these tasks say to change.
       result was stale;
     - the existing test that expected the old `cd \\srv` error is replaced by these.
   - Deps: T79.
-- [ ] T81 (F23): Working in a share list.
+- [x] T81 (F23): Working in a share list.
   - `app.rs`: `enter_row` for Enter, Ctrl+PageDown and the double-click; the dispatch guards; the
     F5/F6 target error and `not_a_folder_target_message`; the early return in `refresh_side`;
     F21's working folder (5.11).
