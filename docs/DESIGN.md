@@ -7,9 +7,10 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-twenty-four things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+twenty-five things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
-F20-F22, item 23 in the sixth pass, see F23, and item 24 in the seventh pass, see F24):
+F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
+plus the server share list of item 23 in the eighth pass, see F25 and F23.14):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -61,11 +62,18 @@ F20-F22, item 23 in the sixth pass, see F23, and item 24 in the seventh pass, se
     memory for the rest of the session and never saves them.
     *(Q81: in this pass shares work on Windows only. On macOS and Linux a UNC path gives an
     error, see F23.12. macOS and Linux support is a later pass, T73-T75.)*
+    Typing just `\\server` lists that server's shares as folders, and choosing one opens it
+    (F23.14, eighth pass, Windows only). Discovering servers on the network is still not part
+    of it.
 24. Ctrl+D opens a bookmark popup over the active panel. It lists saved folder paths, local or
     UNC, and Enter or a click goes to one. Inside the popup, Insert adds the panel's current
     folder, Delete removes an entry, and Ctrl+Up/Ctrl+Down move an entry. The list is saved in the
     settings file after every change, so it persists across restarts. There is no Settings tab for
     it.
+25. Files and folders in the panels show an icon in the Name column, before the name. On Windows
+    it is the system's own icon for the file type (a folder icon for folders). The icon source is
+    one replaceable component, so a later setting can offer another icon set; no such setting is
+    built now. On macOS and Linux no icons are shown in this pass (F25).
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -156,8 +164,9 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   from the Settings or Queue window.
 
 **Non-goals added with F23:**
-- Browsing the network: no list of servers, no list of a server's shares (`\\server` alone is an
-  error, F23.1), no network-neighbourhood view (SPEC item 23).
+- Browsing the network: no list of servers, no list of domains or workgroups, no
+  network-neighbourhood view (SPEC item 23). *(Changed in the eighth pass: the shares of one
+  server the user names, `\\server` alone, are listed, F23.14. Discovering servers stays out.)*
 - Saving credentials anywhere: not in the settings file, not in any other file, not in the
   Windows Credential Manager, the macOS keychain or a Linux keyring. No "remember password"
   option (F23.5, Q87).
@@ -187,6 +196,17 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   between openings.
 - Removing or marking bookmarks whose folder no longer exists (Q100).
 - Reading or writing the reference app's own hotlist (its configuration files stay a non-goal).
+
+**Non-goals added with F25 (icons) and the share list (F23.14):**
+- A setting or UI to choose the icon source, a bundled icon set, and icons on macOS and Linux
+  (SPEC item 25: "does not need to be built now"; F25.9 names the extension point).
+- Per-file icons (an `.exe`'s own icon, a shortcut's target icon, a picture's thumbnail),
+  per-folder icons (`desktop.ini`), overlay icons (shortcut arrow, sync state) and dimmed icons
+  for hidden items. Icons are looked up by file type only (Q116, Q118).
+- Icons anywhere but the panel rows: not in the path header, the drive selector or menu, the
+  bookmark popup, dialogs, Settings or the Queue window (Q52 still stands).
+- In the share list: share comments or descriptions, hidden (`$`) shares, printers, and any
+  file operation on the shares themselves (F23.14, Q110, Q111).
 
 ## 2. Reference analysis
 
@@ -710,6 +730,73 @@ Not observed: the wording for several items or for directories, a permanent-dele
   - **Interplay of the two popups.** At most one of them is open. Each popup's own key closes it,
     and the other popup's key does nothing while one is open (Q106).
 
+### 2.24 A server's share list (F23.14). Source: SPEC item 23's new sentence and the user's request only
+
+- SPEC item 23 gained: "Typing just `\\server` (a known server, no share name) lists that
+  server's available shares, shown like folders, so the user can pick one. Browsing the network
+  to discover what servers exist is not part of this item - only listing the shares of a server
+  the user already named." The quote in 2.22 predates this sentence.
+- This reverses F23.1's old rule, which rejected `\\srv` with "Browsing a server's shares is not
+  supported." (T66-T72 built that rule; T79-T82 change it.)
+- **No artifact.** `reference/` is unchanged and still has no `notes.md`. Nothing shows how the
+  reference lists a server's shares. Everything in F23.14 is our own design, recorded in
+  Q108-Q114.
+- Settled by the user (in the request for this design):
+  - Windows only in this pass (the Q81 pattern);
+  - the shares are enumerated with `WNetOpenEnumW`/`WNetEnumResourceW` (`RESOURCE_GLOBALNET`,
+    `RESOURCETYPE_DISK`) on a container resource for the one named server, not a network-wide
+    scope;
+  - the shares are shown like folders.
+- **Found in the code (commit 9f73ad4):**
+  - `net::parse_unc` rejects `\\srv` and `\\srv\` with `SHARE_MISSING`. `open_typed_path`
+    shows that text as an Error dialog, and `map_transfer_target` (the Copy/Move target field)
+    shows the same text inside its dialog;
+  - a panel is always a `path` plus `entries`. `floor` makes `plan_up` and `plan_root` return
+    `None`. `ui/panel_view.rs` already shows `\\` in the drive combo and highlights no drive
+    whenever `floor` is `Some` (`in_share`);
+  - `PanelState::plan_enter` on a directory row joins the name onto `path`. For a share list
+    that would read `\\srv\share` without F23.3's connect and F23.5's credentials, so Enter has
+    to go through the typed-UNC code instead (5.11);
+  - the share list cannot rely on `Path::parent()` of `\\srv`: `std` only treats `\\server\share`
+    as a UNC prefix, so `\\srv` is not a root to it. The share list relies on `floor` instead;
+  - `NetBackend` has only `connect` and `disconnect`. The test files that define a fake backend
+    implement just those two, so a new method gets a default body (5.11) to keep them compiling;
+  - `launch.rs` starts every program with `current_dir(<panel folder>)`. `\\srv` is not a
+    folder, so the start would fail there; F21 needs another working folder (F23.14).
+- Not copied from the reference: nothing; the wording is our own.
+
+### 2.25 File icons (F25). Source: f1-screenshot.png and SPEC item 25
+
+- SPEC item 25: "Files and folders in the panel listing show an icon in the Name column, using
+  the OS's own icons (matching the system's real file-type associations, e.g. a folder icon, the
+  app icon registered for `.mp4`, etc.), on Windows for this pass. The design should leave room
+  for a later settings option to choose a different icon source (e.g. a bundled icon set) instead
+  of today's OS-native icons, but that choice does not need to be built now."
+- Observed in `reference/f1-screenshot.png` (2.1 already noted the `[..]` "up" icon and the
+  dimmed `.git` icon):
+  - every row has a small icon, about one text line high, at the very left of the Name column,
+    then a small gap, then the name text (`[..]`, `[.claude]`, `CLAUDE`). The rows are no
+    taller than text-only rows, and the Ext, Size and Date columns are unaffected;
+  - directories show a yellow folder icon, and the two `.md` files show a document icon (the
+    type's icon). `[..]` shows the reference's own "up" icon, and the hidden `[.git]` shows a
+    dimmed folder icon;
+  - the cursor row (`SPEC`) draws its icon unchanged on the cursor fill.
+- Not copied: the reference's own `[..]` "up" icon and its other bundled artwork (branding rule,
+  section 1). Windows' own icons are used instead (F25.2). The dimming of hidden items is not
+  adopted in this pass (Q118).
+- No artifact shows icons for network files, unknown types or files with no extension. F25.2 and
+  F25.3 are our own design (Q115-Q122).
+- **Found in the code (commit 9f73ad4):**
+  - the Name cell is one `cell_label` in a `left_to_right(Align::Center)` cell layout, in a
+    `Column::remainder().clip(true)` column. The row height is the body text height plus
+    `ROW_PADDING` (4 px), about 20 px with the default font;
+  - `AppState` is egui-free and holds the other OS seams (`launcher`, `net_backend`,
+    `trasher_factory`). Each has a refusing default, and only `main.rs` installs the real one.
+    Textures are egui objects, so the icon *cache* belongs to the UI layer (`CommanderApp`). The
+    icon *provider* is egui-free (5.12);
+  - the crate uses no `windows-sys`. Every Win32 call goes through a small local
+    `extern "system"` block (`ops/copy.rs`, `ops/mv.rs`, `net/windows.rs`; decided in Q83).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -856,6 +943,29 @@ them, and nothing in this pass depends on them.
   from `HOME` and `XDG_CONFIG_HOME` through `std::env::var_os`. Files open with `open` (macOS) or
   `xdg-open` (Linux) through `std::process::Command`. The executable bit comes from
   `std::os::unix::fs::PermissionsExt`.
+
+**The share list (F23.14) adds no crates.** It adds four `mpr.dll` functions to the existing local
+`#[link(name = "mpr")]` block in `net/windows.rs` (the Q83 pattern): `WNetOpenEnumW`,
+`WNetEnumResourceW`, `WNetCloseEnum` and `WNetGetLastErrorW`. Credentials for listing reuse
+`WNetAddConnection2W` and `WNetCancelConnection2W`, on `\\server\IPC$`. Details are in 5.11
+"Windows backend".
+
+**F25 adds no crates (Q119).**
+- **Windows icons:** `SHGetFileInfoW` (`shell32`) with `SHGFI_ICON | SHGFI_SMALLICON |
+  SHGFI_USEFILEATTRIBUTES` gives the small icon Windows shows for a file *type*, without touching
+  any file. `GetIconInfo`, `GetObjectW` and `GetDIBits` (`user32`, `gdi32`) turn that `HICON`
+  into 32-bit pixels. `DestroyIcon`, `DeleteObject` and `ReleaseDC` free everything.
+  `CoInitializeEx` and `CoUninitialize` (`ole32`) set up COM on the icon thread, which
+  `SHGetFileInfoW` requires. All of them are declared in local `extern "system"` blocks in
+  `icons/windows.rs`, behind `#[cfg(windows)]`, as `net/windows.rs` does (no `windows-sys`).
+  Details are in 5.12 "Windows provider".
+- **Textures:** `egui::Context::load_texture` with `egui::ColorImage::from_rgba_unmultiplied`,
+  drawn with `egui::Painter::image`. All are in the pinned egui 0.36.2.
+- **Background lookups:** one `std::thread` per icon cache, with `std::sync::mpsc`, as `net` and
+  `jobs` do. Microsoft documents `SHGetFileInfoW` as needing an initialised COM apartment and
+  recommends calling it from a background thread.
+- A bundled icon set (a later pass) would probably need an image-decoding crate, for example
+  `png`. Nothing is added now.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -2135,9 +2245,12 @@ Acceptance criteria:
     at the share root.
   - The share root is written `\\srv\share\`, with a trailing `\`. A trailing `\` is dropped
     everywhere else. The letter case is kept as typed (F12.6).
+  - `\\srv` or `\\srv\`, with no share, names a server (changed in the eighth pass):
+    - in `cd`, in the path field (F23.2) and as a bookmark (F24.4), it lists the server's shares
+      (F23.14);
+    - in the Copy/Move target field it is rejected inside the dialog, which stays open:
+      `Type a share name after the server, for example \\srv\share.`
   - These are rejected with an Error dialog, and nothing is contacted:
-    - `\\srv` or `\\srv\`, with no share:
-      `Type a share name after the server, for example \\srv\share. Browsing a server's shares is not supported.`
     - `\\` alone, an empty server (`\\\x`), `\\?\...`, `\\.\...`, or a share named `.` or `..`:
       `"<text>" is not a supported network path.`
   - Where UNC text is accepted: `cd` (every F12.5 form, for example `cd /d \\srv\share` and
@@ -2289,6 +2402,9 @@ Acceptance criteria:
     it was. The error is F23.8's `Cannot open "<UNC path>": <reason>` line with `NoNetBackend`'s
     reason (5.9). For example, `cd \\srv\share` gives:
     `Cannot open "\\srv\share\": Network shares are disabled in this build (no network backend configured).`
+    A bare server, `cd \\srv`, gives
+    `Cannot list the shares of "\\srv": Network shares are disabled in this build (no network backend configured).`
+    (F23.14).
     No server is contacted. This is covered by T66's `NoNetBackend` test and T72's
     `AppState::new` test (the default backend refuses).
   - **In the later pass (Q81, T73-T75), not in this pass:** the app builds and runs there,
@@ -2330,8 +2446,19 @@ Acceptance criteria:
   - From `\\srv\share\docs\2026`, Ctrl+\ shows `\\srv\share\`.
   - Clicking the header path opens the field with `\\srv\share\` selected. Typing `docs`, Enter:
     `\\srv\share\docs`.
-  - `cd \\srv`: the F23.1 share-missing error. `cd \\?\C:\x`: the not-supported error. The fake
-    is never called.
+  - `cd \\srv` (changed in the eighth pass, F23.14). The fake lists `share`, `private`, `Music`,
+    `ADMIN$`, `C$` and `IPC$` for `srv`, and needs no credentials for that.
+    - The status line shows `Connecting to \\srv...`, and the field is empty.
+    - After the result: the header shows `\\srv`, and the drive combo shows `\\`. The rows are
+      `[Music]`, `[private]` and `[share]`, each with `<DIR>` and an empty date, and there is
+      no `[..]`. The cursor is on `[Music]`. The status line reads
+      `0 k / 0 k in 0 / 0 file(s), 0 / 3 dir(s)`.
+    - Down, Down, Enter: `Connecting to \\srv\share...`, then `\\srv\share\` with `[docs]` and
+      `a.txt`.
+    - `cd \\srv` from there: the share list again, with the cursor on `[share]`.
+    - Enter on `[private]`: `Connect to server` for `\\srv\private` (F23.5).
+    More cases are in F23.14.
+  - `cd \\?\C:\x`: the not-supported error. The fake is never called.
   - The fake reports no share for `\\srv\nosuch`: `cd \\srv\nosuch` gives
     `The share "\\srv\nosuch" does not exist.`
   - `cd \\srv\share\nosuch`: `The directory "\\srv\share\nosuch" does not exist.`
@@ -2356,6 +2483,120 @@ Acceptance criteria:
   - F3 on `a.txt` in the share: the recording launcher gets the file's real path.
   - Approving the close: the fake's `disconnect` is called once for each share the fake reported
     as owned, and never for the others.
+
+- F23.14 **A server's share list** (eighth pass; Windows only, like the rest of F23, Q81).
+  Typing a server alone lists its shares, so the user can pick one. Source: 2.24. The mechanism
+  is in 5.11, and the details are assumptions (Q108-Q114). In the examples, `srv` is a server.
+  - **Opening.** `\\srv` or `\\srv\` asks the server for its shares when it is typed in `cd` or
+    in the path field (F23.2), or when it is a bookmark (F24.4). F23.1's rules apply: trimmed,
+    one pair of quotes removed, `/` counts as `\` on Windows, repeated separators count as one,
+    and the letter case is kept.
+    - It runs in the background exactly like opening a share (F23.3, F23.9). The panel keeps
+      its folder and shows `Connecting to \\srv...` in its status line, and the `cd` text is
+      cleared at once. A new navigation of that panel replaces the request. After 20 seconds,
+      `The server "srv" did not respond within 20 seconds.` is shown.
+    - It uses the session credentials for `srv` when there are any (F23.5), and none otherwise.
+  - **Credentials.** When the server refuses to list its shares, the `Connect to server` dialog
+    opens. It has F23.5's fields, buttons, keys and focus rules, and this text:
+    `The server "\\srv" refused to list its shares. Enter a user name and password for the server "srv".`
+    - OK lists the shares again with these credentials.
+      - Accepted: the list is shown. The credentials are kept for `srv` for the session, so
+        opening any share of `srv` afterwards uses them without asking.
+      - Refused again: the dialog opens again, with F23.5's error line.
+    - Cancel: nothing changes, and no error is shown.
+    - The connection the app made for this is closed at exit (F23.10).
+  - **The share list.** On success the panel shows the server's shares:
+    - the path header, the command-line prompt and the path field's prefill show `\\srv`, as
+      typed, with no trailing `\`. The drive combo shows `\\`, and no drive is highlighted
+      (F23.6);
+    - there is one row per disk share, shown like a directory: `[name]`, an empty Ext, `<DIR>`
+      and an empty Date. There is no `[..]` row. The rows are sorted as F1.2 sorts directories,
+      by name and ignoring case. With F25, each row has the folder icon;
+    - shares whose name ends with `$` (`C$`, `ADMIN$`, `IPC$`, `print$`) are not listed, and
+      neither are printers or other non-disk resources. A hidden share still opens when its UNC
+      path is typed, for example `cd \\srv\C$` (F23.1);
+    - the cursor is on row 0, and nothing is marked. If the panel was in a share of the same
+      server (compared ignoring case), the cursor is on that share instead (F12.7: "on the
+      folder just left");
+    - the status line is F1.14's, with the shares counted as directories. For three shares it
+      is `0 k / 0 k in 0 / 0 file(s), 0 / 3 dir(s)`.
+  - **Working in the share list.**
+    - Up, Down, PageUp, PageDown, Home, End, Tab, a click and quick search (F8) work as in a
+      folder.
+    - Enter, a double-click or Ctrl+PageDown on a share opens `\\srv\<share>` exactly as typing
+      that UNC path would (F23.3-F23.5). A share that is already open is shown at once (F23.4).
+    - Backspace, Ctrl+PageUp and Ctrl+\ do nothing, because the share list is a root (F1.3,
+      F11).
+    - `cd` text and path-field text that is neither UNC nor starts with a drive letter is taken
+      relative to `\\srv\`:
+      - `cd share` is `cd \\srv\share`, `cd share\docs` is `cd \\srv\share\docs`, and
+        `cd \share` is `cd \\srv\share`;
+      - `.` and `..` are folded, and `..` stops at the server. So `cd ..`, `cd .` and
+        `cd x\..` do nothing.
+    - Drive-letter text, another UNC path, a drive choice (F1.15, F18, F20) and a bookmark leave
+      the share list like any other navigation.
+    - Insert, Space, Ctrl+click and Shift+Up/Down/PageUp/PageDown mark nothing and do nothing
+      else. F3, F4, F5, F6, F7, F8 and Delete do nothing: no dialog and no error.
+    - F5 or F6 in the *other* panel, with marks or a cursor item, while this panel shows a
+      share list: no Copy/Move dialog opens. The Error dialog shows
+      `"\\srv" lists the shares of a server and is not a folder. Open one of its shares first.`
+    - A command typed in the command line (F21) starts in the Windows folder: the `SystemRoot`
+      environment variable, or `C:\Windows` when it is not set. A share list is not a folder
+      (compare Q93 for shares).
+    - After a file operation (F1.16), a share list is not read again.
+    - Ctrl+D, Insert bookmarks `\\srv` (F24.5). Going to that bookmark lists the shares again.
+  - **Errors.** These open an Error dialog in the main window, and the panel stays where it was.
+    F23.8's rules apply, including waiting while another dialog is open.
+    - The server cannot be found or reached: `Cannot reach the server "srv": <reason>`.
+    - Windows error 1219: F23.8's
+      `Windows is already connected to the server "srv" with a different user name. Close that connection first, or use the same user name.`
+    - No share is left to show (the server has none, or only `$` shares):
+      `The server "srv" has no shared folders to show.`
+    - Any other failure, including a server that cannot list its shares:
+      `Cannot list the shares of "\\srv": <reason>`, without `: <reason>` when there is none.
+    - No result within 20 seconds: F23.8's timeout text.
+    - On macOS and Linux, in this pass:
+      `Cannot list the shares of "\\srv": Network shares are disabled in this build (no network backend configured).`
+  - **Still not part of it:** listing servers (`\\` alone keeps F23.1's not-supported error),
+    domains or workgroups, and share comments.
+  - **Examples.** The fake backend of F23.13 also answers share lists (5.11 "Test seam"):
+    - for `srv` it lists `share`, `private`, `Music`, `ADMIN$`, `C$` and `IPC$`, with no
+      credentials;
+    - for `locked` it lists `data` and `Music`, but only with `bob`/`pw`. It maps
+      `\\locked\data` to a tempdir that holds `x.txt`;
+    - for `nosrv` it returns `Unreachable("The network path was not found.")`;
+    - for `empty` it lists only `IPC$`.
+    The left panel is at the local tempdir `L` (with `b.txt`) and is active.
+    - `cd \\srv`: as in F23.13. Then Backspace, Ctrl+PageUp, Ctrl+\, `cd ..` and `cd .`: nothing
+      changes. F5, F7, F8, Space and Insert: no dialog opens, and nothing is marked.
+    - `cd \\SRV\`: the header shows `\\SRV`, with the same three rows.
+    - In `\\srv`, `cd share\docs`: `\\srv\share\docs` with `[..]` and `[2026]`.
+    - In `\\srv`, a double-click on `[share]`: `\\srv\share\`.
+    - In `\\srv`, Alt+P (a quick search for `p`): the cursor moves to `[private]`.
+    - `cd \\locked`: `Connect to server` opens with an empty user name and the text
+      `The server "\\locked" refused to list its shares. Enter a user name and password for the server "locked".`
+      - OK with `bob`/`bad`: the dialog again, with `bob`, an empty password and the error line.
+      - OK with `bob`/`pw`: the rows `[data]` and `[Music]`.
+      - Enter on `[data]`: `\\locked\data\` with `x.txt`, and no dialog. The fake's `connect`
+        receives `bob`/`pw`.
+    - `cd \\nosrv`: `Cannot reach the server "nosrv": The network path was not found.`, and the
+      panel is at `L`.
+    - `cd \\empty`: `The server "empty" has no shared folders to show.`, and the panel is at
+      `L`.
+    - The fake blocks the list for `srv`. While `Connecting to \\srv...` is shown, Tab, Down and
+      F7 work. After the timeout (shortened in tests), the timeout error is shown, and the late
+      result is ignored.
+    - The right panel is in `\\srv`, and the left panel's cursor is on `b.txt`. F5 shows
+      `"\\srv" lists the shares of a server and is not a folder. Open one of its shares first.`
+      and no Copy dialog.
+    - The right panel is in `\\srv\share\`. F5 on `b.txt`, with the target text changed to
+      `\\srv`: the dialog stays open with
+      `Type a share name after the server, for example \\srv\share.`
+    - In `\\srv`, the command `dir`: the recording launcher gets the Windows folder as the
+      working folder.
+    - Approving the close after the `\\locked` example: the fake's `disconnect` is called for
+      the listing's session mount (`\\locked\IPC$`), as for every other owned mount, and for
+      nothing that was not owned.
 
 ### F24 - Ctrl+D bookmark popup
 Ctrl+D opens a popup over the active panel that lists bookmarked folders. It goes to one, and it
@@ -2508,6 +2749,81 @@ Acceptance criteria:
     bookmark is still in the list and in the file.
   - With no settings location, Insert adds `L` for this session, and the popup shows
     `Bookmarks could not be saved: no settings file location is configured`.
+
+### F25 - File-type icons in the Name column
+Each panel row shows a small icon before its name. On Windows the icon is the one Windows shows
+for that file type. Source: 2.25. The mechanism is in 5.12, and the details are assumptions
+(Q115-Q122).
+
+Acceptance criteria:
+- F25.1 **Place and size.** In every row, including `[..]`, the Name cell starts with a square
+  icon slot, followed by the name text (`[name]` or the file name, F1.4).
+  - The slot is `ICON_SIZE` = 16 points wide and high, or the row height if that is smaller. It
+    sits at the left edge of the Name cell and is centred vertically in the row.
+  - The gap between the slot and the text is the cell's existing horizontal item spacing.
+  - The row height, the column header, the column widths, the Ext, Size and Date cells, and
+    every rect F19.7 lists are unchanged. Only the content of the Name cell changes: the text
+    starts after the slot, so a long name is cut off with its ellipsis (F1.7) a little earlier.
+  - When icons are off (F25.7), there is no slot, and the Name cell is exactly as before F25.
+- F25.2 **Which icon (Windows).**
+  - Every directory row, including hidden and system directories and the share rows of F23.14:
+    Windows' generic folder icon. All directories share it; no folder is looked up by itself.
+  - `[..]`: the same folder icon (Q117).
+  - A file: the small icon Windows shows for its extension, as Explorer does for that type. For
+    example, `.txt` gives the text-document icon, and `.mp4` the icon of the program registered
+    for it. The file itself is never read.
+  - The extension, for icons, is the text after the last `.`, lowercased. Unlike F1.4's Ext
+    column, a leading dot counts, which is Windows' own rule. Examples: `clip.MP4` -> `mp4`,
+    `archive.tar.gz` -> `gz`, `.gitignore` -> `gitignore`, `README` -> none, `x.` -> none.
+  - A file with no extension gets Windows' icon for a file with no type. An extension with no
+    association gets what Windows gives an unknown type (its generic file icon).
+  - Types whose icon Windows normally takes from each file (`.exe`, `.ico`, `.lnk`, `.url`,
+    `.cur`, `.ani`) show the type's generic icon, the same for every file of that type (Q116).
+- F25.3 **Network files.** Rows in a share (F23) get their icons exactly as local rows do, by
+  extension. Getting an icon never contacts a share or a server.
+- F25.4 **Caching and responsiveness.**
+  - The OS is asked once per distinct key per run: one key for directories, one for `[..]`, one
+    per extension, and one for "no extension". Rows, frames, both panels, other folders and theme
+    changes reuse the answer. Nothing is evicted during the run.
+  - The OS is asked on a background thread. The UI thread never calls an OS icon function and
+    never waits for one.
+  - While a key's icon is pending, its slot is empty, and the row is otherwise drawn normally.
+    When the icon arrives, the panel repaints without any input.
+  - Only the keys of rows that are drawn are asked for (the table is virtualised, F1.7).
+- F25.5 **Failure.** When Windows gives no icon for a key, or one that cannot be converted, the
+  slot stays empty for that key for the rest of the run. The key is not asked again. No error is
+  shown, and nothing is logged.
+- F25.6 **Look.** The icon is drawn in its own colours, unchanged, on every row: normal, striped,
+  the cursor row and marked rows, in every theme. Hidden items are not dimmed (Q118). The slot
+  is part of its row: a click, double-click or Ctrl+click on the icon acts as on the row (Q3).
+  The icon has no tooltip.
+- F25.7 **Platforms.** Windows shows icons. On macOS and Linux, in this pass, icons are off:
+  there is no slot and no OS call, and the Name cell is exactly as before F25. Tests use icons
+  off or a fake provider, and never the OS's icon functions.
+- F25.8 **Only in the panel rows.** There are no icons in the column header, the path header,
+  the drive combo, the drive buttons, the drive menu, the bookmark popup, dialogs, Settings or
+  the Queue window.
+- F25.9 **One place to change the icon source.** Where the icons come from is one replaceable
+  component, the icon provider (5.12). `main.rs` picks Windows' icons on Windows and none
+  elsewhere. A later settings option for another source, for example a bundled icon set, plugs
+  in there and needs no change to the panels or the cache. That option is not built in this
+  pass, and the settings file and the Settings window do not change.
+- F25.10 **Examples** (headless tests with a fake provider that returns a different solid-colour
+  16x16 image per key and records every call). Both panels are at a non-root tempdir `L` with
+  `[sub]`, `a.TXT`, `b.txt`, `.gitignore`, `README` and `clip.mp4`.
+  - After the icons have arrived, each row's slot shows its key's colour: `[..]` the parent
+    colour, `[sub]` the folder colour, `a.TXT` and `b.txt` the `txt` colour, `.gitignore` the
+    `gitignore` colour, `README` the no-extension colour, and `clip.mp4` the `mp4` colour.
+  - The provider was called exactly six times, once per key. It has still been called six times
+    after 50 more frames, a cursor move to the last row, and Tab.
+  - With a provider that returns nothing for `mp4`, the slot of `clip.mp4` is empty, its text
+    starts at the same x as the text of `b.txt`, and `mp4` was asked once.
+  - With icons off, no image is painted, and each name's text starts at the Name cell's left
+    edge, as before F25. The rects of both table areas, both path headers, the combo or the
+    buttons, the column header cells and the Ext, Size and Date cells of row 0 are identical
+    with icons on and off.
+  - With a provider that blocks until it is released, the rows are drawn with empty slots and
+    the cursor moves. After the release, the icons appear without further input events.
 
 ## 5. Architecture
 
@@ -3980,6 +4296,7 @@ impl Mount { pub fn local_path(&self, unc: &UncPath) -> PathBuf; }   // UNC root
 pub trait NetBackend: Send + Sync + 'static {
     fn connect(&self, share: &ShareName, creds: Option<&Credentials>) -> Result<Mount, NetError>;
     fn disconnect(&self, mount: &Mount);                             // owned mounts only; best effort
+    fn list_shares(&self, server: &str, creds: Option<&Credentials>) -> Result<ShareList, NetError>; // F23.14 (T79); default body, 5.11
 }
 pub struct NoNetBackend;   // connect: Err(Other("Network shares are disabled in this build (no network backend configured)."))
 pub struct SystemNetBackend;                                         // per OS ("Backends"); main.rs only. This pass: Windows only (T72, Q81)
@@ -4042,7 +4359,7 @@ pub struct PermanentDelete;                     // impl Trasher: removes for goo
 
 // app.rs additions
 pub enum Dialog { /* ...existing... */
-    Credentials { side: Side, unc: UncPath, user: String, password: String, error: Option<String> }, // F23.5
+    Credentials { side: Side, target: UncTarget, user: String, password: String, error: Option<String> }, // F23.5, F23.14 (T80 replaced `unc: UncPath`, 5.11)
 }
 // Dialog::ConfirmDelete gains `permanent: bool` (F23.7).
 // Dialog keeps `derive(Debug)`: the Credentials variant's Debug output must not show `password`
@@ -4088,8 +4405,10 @@ impl AppState {
   - `//srv/share/docs` is UNC on Windows only (`#[cfg(windows)]` test). Off Windows,
     `looks_like_unc` is false for it;
   - `\\srv\share/docs` gives `[docs]` on every OS;
-  - `\\srv` and `\\srv\` give the share-missing message; `\\`, `\\\x`, `\\?\C:\x`, `\\.\pipe\x`
-    and `\\srv\..` give the not-supported message.
+  - `\\srv` and `\\srv\` give the share-missing message. Since T79 that message is the shorter
+    `Type a share name after the server, for example \\srv\share.`, and `parse_unc_target`
+    returns `UncTarget::Server` for these two instead (5.11). `\\`, `\\\x`, `\\?\C:\x`,
+    `\\.\pipe\x` and `\\srv\..` give the not-supported message.
 - **Typed paths (F23.1, F23.2, F12).** `open_typed_path(side, text)`:
   1. Trim, and remove one pair of quotes. Empty text: return `Ok` and do nothing.
   2. `looks_like_unc`: `unc = parse_unc(..)?`.
@@ -4502,6 +4821,369 @@ pub fn map_bookmark_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Co
   panel, column or row size, or window size. The popup is an overlay `Area`, so no rect in the
   main window moves. Its own content uses the default spacing. `Frame::popup` gives it the
   container radius, and its labels use the widget radius.
+
+### 5.11 Additions and rules for the share list (F23.14)
+
+No new crates and no new files. Changed files (everything above stays in place):
+
+```
+src/
+  net/mod.rs        # + UncTarget, parse_unc_target(), server_of_path(), join_server(),
+                    #   ShareList, share_entries(), share_list_error_message(),
+                    #   no_shares_message(), NetBackend::list_shares (default body);
+                    #   SHARE_MISSING shortened
+  net/worker.rs     # + NetJob::Shares
+  net/windows.rs    # + share_name_from_remote() (pure); SystemNetBackend::list_shares (mpr FFI)
+  app.rs            # + the Server branch of open_typed_path, open_unc(), start_share_list(),
+                    #   poll_net's Shares handling, Dialog::Credentials.target,
+                    #   credentials_message(&UncTarget), not_a_folder_target_message(),
+                    #   share_list_server(), enter_row(), the share-list guards, F21's folder
+  ui/dialogs.rs     # passes &target to credentials_message (one call)
+tests/
+  net.rs  app.rs    # F23.14 cases
+```
+
+Key interfaces added or changed (signatures; programmers may add private helpers):
+
+```rust
+// net/mod.rs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UncTarget { Server(String), Path(UncPath) }
+/// F23.1 and F23.14: `Server` for `\\srv` and `\\srv\` (F23.1's server rules), `Path` for what
+/// `parse_unc` accepts. Err = F23.1's not-supported message.
+pub fn parse_unc_target(text: &str) -> Result<UncTarget, String>;
+// parse_unc(text) is parse_unc_target(text) with Server(_) mapped to Err(SHARE_MISSING).
+// SHARE_MISSING becomes "Type a share name after the server, for example \\srv\share."
+/// `Some(server)` when the path's whole text is `\\server`: two backslashes, then one non-empty
+/// name with no `\` or `/` that is not `?`, `.` or `..`. This is a share list's path (F23.14).
+pub fn server_of_path(path: &Path) -> Option<String>;
+/// F23.14's relative text in a share list: `/` counts as `\` on Windows, the text is split on
+/// separators, `.` is dropped, and `..` pops and stops at the server. `None` when nothing is
+/// left; otherwise `\\server\a\b`.
+pub fn join_server(server: &str, text: &str) -> Option<String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareList {
+    pub names: Vec<String>,      // share names as the server reports them, in any order
+    pub session: Option<Mount>,  // the owned `\\server\IPC$` connection made with credentials
+}
+/// `Dir` entries for the shares to show: empty names, names ending in `$` and case-insensitive
+/// duplicates (the first one wins) are dropped, then `sort_entries` sorts them. No `Parent` row.
+pub fn share_entries(names: &[String]) -> Vec<Entry>;
+pub fn share_list_error_message(err: &NetError, server: &str) -> String; // F23.14 "Errors"
+pub fn no_shares_message(server: &str) -> String; // `The server "srv" has no shared folders to show.`
+pub trait NetBackend: Send + Sync + 'static {
+    /* connect and disconnect are unchanged */
+    /// F23.14. The default body returns `Err(NetError::Other(<NoNetBackend's disabled text>))`,
+    /// so `NoNetBackend` and every existing test fake compile unchanged.
+    fn list_shares(&self, server: &str, creds: Option<&Credentials>) -> Result<ShareList, NetError>;
+}
+
+// net/worker.rs
+pub enum NetJob { /* Open and List are unchanged */
+    Shares { server: String, creds: Option<Credentials> },     // F23.14
+}
+// Shares: `backend.list_shares(..)`. Ok(list): mount = list.session, outcome =
+// Ok((PathBuf::from(format!(r"\\{server}")), share_entries(&list.names))).
+// Err(e): mount = None, outcome = Err(NetFailure::Net(e)).
+
+// net/windows.rs (pure, built on every OS)
+pub fn share_name_from_remote(remote: &str) -> Option<String>; // `\\srv\share` -> "share"; else None
+
+// app.rs
+pub enum Dialog { /* ... */
+    Credentials { side: Side, target: UncTarget, user: String, password: String, error: Option<String> },
+}
+pub fn credentials_message(target: &UncTarget) -> String;       // F23.5's text, or F23.14's for Server
+pub fn not_a_folder_target_message(shown: &str) -> String;      // F23.14's F5/F6 text
+impl AppState {
+    pub fn start_share_list(&mut self, side: Side, server: String, creds: Option<Credentials>,
+                            landing: Landing);
+}
+```
+
+`share_list_error_message(err, server)`:
+- `Unreachable(r)`: `Cannot reach the server "srv": r` (no `: r` when `r` is empty);
+- `CredentialConflict`: F23.8's 1219 text;
+- `ToolMissing(t)`: `t`;
+- `AccessDenied(r)`, `Other(r)` and `NoShare` (no reason):
+  `Cannot list the shares of "\\srv": r` (no `: r` when there is no reason).
+
+Rules:
+- **Share-list panels.** A panel shows a share list when `server_of_path(&panel.path)` is
+  `Some` *and* `panel.floor` equals `panel.path`. A private `share_list_server(side)` returns
+  that server. Both conditions are required, so no local path can count. The share list never
+  depends on `mounts.is_network`, which differs per OS for `\\srv`. Every other use of
+  `panel.path` (the header, the prompt, `display_path`, the path field, the bookmark Insert)
+  works unchanged and shows `\\srv`.
+- **Typed text (F23.14 "Opening" and "Working in the share list").** `open_typed_path`:
+  - step 2 becomes: if `looks_like_unc(text)`, `parse_unc_target(text)?`:
+    - `Path(unc)`: unchanged. This branch moves into a private `open_unc(side, unc)`, which
+      Enter also uses;
+    - `Server(server)`: `start_share_list(side, server, <session credentials for the server>,
+      landing)`, then `Ok(())`. `landing` is `Focus(<share>)` when `share_of(current)` is `Ok`,
+      the current path is in a share (`mounts.is_network`), and that share's server equals
+      `server` ignoring ASCII case. Otherwise it is `Top`.
+  - a new step before step 3: if `share_list_server(side)` is `Some(server)` and the
+    (once-unquoted, trimmed) text has no drive prefix (`D:` or `D:\...`), then
+    `join_server(server, text)`: `None` returns `Ok(())` and does nothing; `Some(t)` returns
+    `open_typed_path(side, &t)` (now UNC text).
+- **start_share_list.** Drops the side's pending request. The status is
+  `Connecting to \\<server>...`. It starts `NetJob::Shares { server, creds }` with
+  `start_read`. `PendingNav` is private: the programmer replaces its `share`/`unc` fields with a
+  request kind (`List`, `Open(UncPath)`, `Shares(String)`) plus the server name, which the
+  timeout text and `session_credentials` need.
+- **poll_net (F23.14).** For a current `Shares` result:
+  - `result.mount` (the session) goes into `mounts` first, as for every result, also a stale
+    one, so an owned session is always closed at exit;
+  - `Ok((path, entries))` with entries: if the request used credentials, store them in
+    `session_credentials`. Then `panel.floor = Some(path.clone())` and
+    `apply_listing(path, entries, landing)`;
+  - `Ok` with no entries: store used credentials as above, then
+    `show_error(no_shares_message(server))`. The panel is unchanged;
+  - `Err(Net(AccessDenied(reason)))`: open `Dialog::Credentials` with
+    `target: UncTarget::Server(server)`. The user name and error line follow 5.9
+    "Credentials" (`error` only when credentials were tried). There is no "connected" check, as
+    a share list has no partial success;
+  - any other `Err`: `show_error(share_list_error_message(..))`;
+  - the timeout uses `timeout_message(server)`.
+- **Credentials.** `confirm_dialog` on `Credentials` builds `Credentials` as before (moved, not
+  cloned), then `Path(unc)` calls `start_open(side, unc, Some(creds), Top)`, and `Server(s)`
+  calls `start_share_list(side, s, Some(creds), Top)`. `credentials_message(&target)` gives
+  F23.5's text for `Path` and
+  `The server "\\srv" refused to list its shares. Enter a user name and password for the server "srv".`
+  for `Server`.
+- **Enter.** A private `enter_row(side)` replaces the direct `navigate_plan(side, plan_enter())`
+  in `Command::Enter` (which Ctrl+PageDown also sends) and in `double_click_row`. In a share
+  list, with the cursor on a `Dir` entry, it calls
+  `open_unc(side, UncPath { share: ShareName { server, share: entry.name }, rest: vec![] })`,
+  and an `Err` goes to `show_error`. Otherwise it does what the call sites did before.
+- **Guards.** In `dispatch`, while the active panel shows a share list, `ToggleMark`,
+  `ToggleMarkAndDown`, `SelectUp`, `SelectDown`, `SelectPageUp`, `SelectPageDown`, `MkDir`,
+  `Copy`, `Move`, `Delete`, `View` and `Edit` do nothing. `ctrl_click_row` on a share-list side
+  does nothing either. `GoUp` and `GoRoot` already do nothing through `floor`.
+- **F5/F6 into a share list.** In `Command::Copy` and `Command::Move`, when `sources` is not
+  empty and the inactive panel shows a share list, call
+  `show_error(not_a_folder_target_message(&display_path(&inactive.path)))` instead of opening
+  `Dialog::Transfer`.
+- **Refresh.** `refresh_side` returns `Ok(())` at once for a share-list side, before its
+  `is_network` check (F1.16, F2.7).
+- **F21's working folder.** In `run_command_line`'s `Run` branch, when the active panel shows a
+  share list, the folder passed to `launch::terminal_request` is
+  `std::env::var_os("SystemRoot")` as a path, or `C:\Windows` when that is not set.
+- **Windows backend (T82).** `SystemNetBackend::list_shares(server, creds)`:
+  1. With credentials: `WNetAddConnection2W` with
+     `NETRESOURCEW { dwType: RESOURCETYPE_ANY (0), lpRemoteName: "\\server\IPC$" }`, the
+     password, the user name as typed, and `CONNECT_TEMPORARY`. `win::add_connection` gains a
+     resource-type parameter; the share connect keeps `RESOURCETYPE_DISK`. A non-zero result is
+     classified as `connect` does today.
+  2. Enumerate:
+     - the container is `NETRESOURCEW { dwScope: RESOURCE_GLOBALNET (2), dwType:
+       RESOURCETYPE_DISK (1), dwDisplayType: RESOURCEDISPLAYTYPE_SERVER (2), dwUsage:
+       RESOURCEUSAGE_CONTAINER (2), lpRemoteName: "\\server" }`, with the other fields null;
+     - `WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_DISK, 0, &container, &mut handle)`;
+     - loop with a 16 KiB buffer (a `Vec<u64>`, for alignment), `count = 0xFFFF_FFFF` and
+       `size` = the buffer's byte length, calling
+       `WNetEnumResourceW(handle, &mut count, buffer, &mut size)`:
+       - `0` (NO_ERROR): read `count` `NETRESOURCEW` records from the buffer's start. For each
+         one, read `lpRemoteName` as NUL-terminated UTF-16, but only when the pointer lies
+         inside the buffer, and stop at the buffer's end. Keep `share_name_from_remote(..)`.
+         Reset `count` and `size`, and call again;
+       - `259` (ERROR_NO_MORE_ITEMS): done;
+       - `234` (ERROR_MORE_DATA): grow the buffer to `size` bytes (rounded up to 8) and call
+         again;
+       - anything else: an error;
+     - `WNetCloseEnum(handle)` on every path, through a small guard.
+     - The error code of `WNetOpenEnumW` or `WNetEnumResourceW`: `1208` (ERROR_EXTENDED_ERROR)
+       is replaced by the provider's code and text from
+       `WNetGetLastErrorW(&mut code, text, 256, provider, 256)` (two 256-`u16` buffers). Then
+       `classify_windows_error(code)` gives the `NetError`. When it gives `None`, the result is
+       `Other(<the provider's text, or the OS text for the code>)`.
+  3. If step 2 fails after step 1 connected: `WNetCancelConnection2W("\\server\IPC$", 0,
+     FALSE)` before the error is returned. No owned connection is ever left unreported.
+  4. Success: `ShareList { names, session }`. `session` is
+     `Some(Mount { share: ShareName { server, share: "IPC$" }, local_root: "\\server\IPC$\",
+     owned: true })` after step 1, and `None` otherwise. The existing `disconnect` closes it at
+     exit.
+  - Every string goes through the T72 embedded-NUL check before any OS call. Each `unsafe`
+    block has a `// SAFETY:` comment. The record walk is a pure helper over a byte slice and its
+    base address, so it can be unit-tested without the network.
+- **Test seam.** The test fakes get a `list_shares` that is scripted per server (ignoring case):
+  a list of names, a `NetError`, or `AccessDenied` until the expected credentials arrive. With
+  credentials it returns `session: Some(Mount { .. "IPC$" .., local_root: "\\server\IPC$\",
+  owned: true })`. It records each call (server and credentials) and can block on a channel. The
+  share list is synthetic (its path is `\\srv`, with no tempdir), so these tests run on every
+  OS.
+- **Spacing invariant (F19.7).** No rect changes. A share list is drawn with the ordinary rows,
+  and the server variant of the Credentials dialog only has a different text.
+
+### 5.12 Additions and rules for F25 (icons)
+
+New and changed files (everything above stays in place):
+
+```
+src/
+  icons/
+    mod.rs          # (F25) egui-free: IconKey, IconImage, IconProvider, NoIconProvider,
+                    #   icon_key(), icon_ext()
+    windows.rs      # pure helpers (every OS): shell_query(), bgra_to_rgba(), attribute constants;
+                    #   #[cfg(windows)] SystemIconProvider (shell32, user32, gdi32, ole32 FFI)
+  lib.rs            # + pub mod icons
+  ui/
+    icons.rs        # (F25) IconCache: the icon thread, the textures, ICON_SIZE
+    mod.rs          # + CommanderApp.icons, set_icon_provider(), icons.poll() every frame
+    panel_view.rs   # + PanelChrome.icons, the Name cell's icon slot
+  main.rs           # + set_icon_provider(SystemIconProvider) on Windows
+```
+
+Key interfaces (signatures; programmers may add private helpers):
+
+```rust
+// icons/mod.rs (egui-free)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IconKey {
+    Folder,          // every directory row, and F23.14's share rows
+    Parent,          // the `[..]` row (on Windows also the folder icon, Q117)
+    File(String),    // icon_ext(name): the lowercased extension, "" for none
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> } // top-down rows, straight alpha
+impl IconImage { pub fn is_valid(&self) -> bool; }  // each side 1..=256, rgba.len() == w * h * 4
+pub trait IconProvider: Send + 'static {
+    /// One lookup. Called only on the icon thread, at most once per key per cache.
+    fn icon(&mut self, key: &IconKey) -> Option<IconImage>;
+    /// `false`: icons are off (no slot, no thread). The default is `true`.
+    fn shows_icons(&self) -> bool { true }
+}
+pub struct NoIconProvider;                     // icon: None; shows_icons: false
+pub fn icon_ext(file_name: &str) -> String;    // F25.2's rule and examples
+pub fn icon_key(entry: &Entry) -> IconKey;     // Parent -> Parent, Dir -> Folder, File -> File(icon_ext)
+
+// icons/windows.rs
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+/// The made-up name and attributes `SHGetFileInfoW` is asked about. It never touches a file:
+/// Folder and Parent -> ("folder", DIRECTORY); File("") -> ("file", NORMAL);
+/// File(ext) -> ("file.<ext>", NORMAL), or ("file", NORMAL) when ext holds \ / : * ? " < > | or NUL.
+pub fn shell_query(key: &IconKey) -> (String, u32);
+/// BGRA rows (as `GetDIBits` returns them) -> RGBA. When every alpha byte is 0 (an icon with no
+/// alpha channel), alpha comes from `mask`, the AND mask as 32-bit BGRA rows of the same size: a
+/// black mask pixel gives 255 (opaque), any other gives 0. With no usable mask, alpha is 255.
+pub fn bgra_to_rgba(bgra: &[u8], mask: Option<&[u8]>) -> Vec<u8>;
+#[cfg(windows)]
+#[derive(Default)]
+pub struct SystemIconProvider { /* com_initialized: bool */ }
+
+// ui/icons.rs
+pub const ICON_SIZE: f32 = 16.0;
+pub struct IconCache { /* enabled, textures: HashMap<IconKey, Option<egui::TextureHandle>>,
+                          requested: HashSet<IconKey>, Sender<IconKey>, Receiver<(IconKey, Option<IconImage>)> */ }
+impl IconCache {
+    pub fn disabled() -> Self;                                        // icons off, no thread
+    pub fn new(provider: Box<dyn IconProvider>, ctx: &egui::Context) -> Self; // disabled() when !shows_icons()
+    pub fn shows_icons(&self) -> bool;
+    pub fn poll(&mut self, ctx: &egui::Context);                      // every frame, before the panels
+    pub fn get(&mut self, key: &IconKey) -> Option<egui::TextureId>;  // never blocks; asks once per key
+    pub fn waiting(&self) -> bool;                                    // a request is unanswered (for tests)
+}
+
+// ui/mod.rs
+pub struct CommanderApp { /* ...existing... */ pub icons: IconCache }  // new(): IconCache::disabled()
+impl CommanderApp {
+    pub fn set_icon_provider(&mut self, provider: Box<dyn IconProvider>, ctx: &egui::Context);
+}
+
+// ui/panel_view.rs
+// PanelChrome gains `icons: Option<&'a mut IconCache>`. `None` means no icons; existing tests pass it.
+```
+
+Rules:
+- **Cache and thread (F25.4, F25.5).**
+  - `IconCache::new` spawns one thread that owns the provider. It loops on its
+    `Receiver<IconKey>`. For each key it calls `provider.icon(&key)`, keeps the image only if
+    `is_valid()`, sends `(key, Option<IconImage>)`, and calls `ctx.request_repaint()`. The loop
+    ends when the cache, and so its `Sender`, is dropped. The provider is then dropped on that
+    thread.
+  - `get(key)`: a known key returns its texture id, or `None` when it has no icon. An unknown
+    key is added to `requested`, sent to the thread, and `None` is returned. A key is never sent
+    twice.
+  - `poll(ctx)`: takes every result with `try_recv`. `Some(img)` becomes
+    `ctx.load_texture(format!("icon:{key:?}"), ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+    TextureOptions::LINEAR)`, stored as `Some(handle)`. `None` is stored as `None`. Either way
+    the key leaves `requested`.
+  - The map is never cleared during a run. If the send fails (the thread is gone), the key stays
+    in `requested`, and its slot stays empty.
+- **Name cell (F25.1, F25.6).** In `panel_view::show`'s row closure, the Name column's cell
+  becomes:
+  - if `icons` is `Some(c)` and `c.shows_icons()`:
+    - `let side = ICON_SIZE.min(row_height);`
+    - `let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());`
+    - if `c.get(&icon_key(entry))` is `Some(id)`:
+      `ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);`
+  - then `cell_label(..)` as today.
+  `Sense::hover()` takes no clicks, so the row's `Sense::CLICK` still gets them (F25.6). The
+  cell layout's `Align::Center` centres the slot vertically. Nothing else in the row, the header
+  or the chrome changes, and no `Style::spacing` field changes.
+- **Wiring (F25.7, F25.9).**
+  - `CommanderApp::new` sets `icons = IconCache::disabled()`, so every test and every non-Windows
+    build has icons off.
+  - `set_icon_provider` replaces `icons` with `IconCache::new(provider, ctx)`. The old textures
+    and thread are dropped.
+  - `frame` calls `self.icons.poll(&ctx)` once per frame, before the panels, and passes
+    `Some(&mut self.icons)` to both `panel_view::show` calls, one after the other.
+  - `main.rs`, in the creation closure, after `CommanderApp::new(state)`:
+    `#[cfg(windows)] app.set_icon_provider(Box::new(SystemIconProvider::default()), &cc.egui_ctx);`.
+    Nothing is installed on other platforms (F25.7).
+  - **Extension point (F25.9).** A later icon-source setting would add a settings value, for
+    example `[panels] icon_source = "system" | "bundled"`. `main.rs` would read it to pick the
+    provider, and `ui/mod.rs` would call `set_icon_provider` again when Settings OK changes it.
+    A bundled set is another `IconProvider` that maps each `IconKey` to an embedded image (for
+    example `Parent` to an up arrow). `IconKey` is the vocabulary every source maps. The cache
+    and the panels do not change.
+- **Windows provider (T85).** `SystemIconProvider::icon(key)` runs on the icon thread:
+  1. On the first call only: `CoInitializeEx(null, COINIT_APARTMENTTHREADED (0x2) |
+     COINIT_DISABLE_OLE1DDE (0x4))`. `S_OK` (0) or `S_FALSE` (1): remember to call
+     `CoUninitialize` in `Drop`, which runs on the same thread when the cache's loop ends.
+     `RPC_E_CHANGED_MODE` (`0x8001_0106`): go on without it.
+  2. `(name, attrs) = shell_query(key)`, as a NUL-terminated wide string.
+  3. `SHGetFileInfoW(name, attrs, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON (0x100) |
+     SHGFI_SMALLICON (0x1) | SHGFI_USEFILEATTRIBUTES (0x10))`. A zero result or a null `hIcon`
+     gives `None`.
+  4. `GetIconInfo(hIcon, &mut ii)`. On failure, or when `ii.hbmColor` is null (a monochrome
+     icon), the result is `None`.
+  5. `GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm)`. `w = bm.bmWidth` and
+     `h = bm.bmHeight.abs()`. Outside 1..=256 gives `None`.
+  6. `hdc = GetDC(null)`. The `BITMAPINFO` is the header
+     `{ biSize: 40, biWidth: w, biHeight: -h (top-down), biPlanes: 1, biBitCount: 32,
+     biCompression: BI_RGB (0) }` followed by a 256-entry `u32` colour table that is never read.
+     The table is there so `GetDIBits` cannot write past the struct.
+     `GetDIBits(hdc, ii.hbmColor, 0, h, color.as_mut_ptr(), &mut bmi, DIB_RGB_COLORS (0))` into
+     `w * h * 4` bytes must return `h`, or the result is `None`. The same call reads
+     `ii.hbmMask` into a second buffer; if that fails, the mask is `None`.
+  7. `IconImage { width: w, height: h, rgba: bgra_to_rgba(&color, mask) }`.
+  8. On every path, everything obtained is freed: `ReleaseDC(null, hdc)`,
+     `DeleteObject(hbmColor)`, `DeleteObject(hbmMask)` and `DestroyIcon(hIcon)`. A small guard
+     struct does it in `Drop`.
+  - FFI types, declared locally with `#[repr(C)]`:
+    - `SHFILEINFOW { hIcon: *mut c_void, iIcon: i32, dwAttributes: u32, szDisplayName:
+      [u16; 260], szTypeName: [u16; 80] }`;
+    - `ICONINFO { fIcon: i32, xHotspot: u32, yHotspot: u32, hbmMask: *mut c_void, hbmColor:
+      *mut c_void }`;
+    - `BITMAP { bmType: i32, bmWidth: i32, bmHeight: i32, bmWidthBytes: i32, bmPlanes: u16,
+      bmBitsPixel: u16, bmBits: *mut c_void }`;
+    - `BITMAPINFOHEADER`, the 11 standard fields (40 bytes).
+  - Functions: `shell32`: `SHGetFileInfoW`. `user32`: `GetIconInfo`, `DestroyIcon`, `GetDC`,
+    `ReleaseDC`. `gdi32`: `GetObjectW`, `GetDIBits`, `DeleteObject`. `ole32`: `CoInitializeEx`,
+    `CoUninitialize`. Each `unsafe` block has a `// SAFETY:` comment.
+  - The icon is Windows' small icon for the current DPI (16 px at 100 % scaling, 24 px at 150 %).
+    It is drawn at `ICON_SIZE` points, so it is sharp when the two match and scaled linearly
+    otherwise (Q121).
+- **Test seam.** No test constructs `SystemIconProvider` or calls its FFI (F25.7). The pure
+  helpers are tested on every OS. UI tests use a fake provider that is `Send`, returns scripted
+  images, records its calls in an `Arc<Mutex<Vec<IconKey>>>`, and can block on a channel. They
+  run frames until `!icons.waiting()`, with a deadline, and never sleep a fixed time.
+- **Spacing invariant (F19.7).** F25 changes no `Style::spacing` field, margin, panel, column,
+  row or window size. The slot is allocated inside the Name cell only. With icons off, the Name
+  cell is built exactly as before.
 
 ## 6. Tasks
 
@@ -5626,6 +6308,161 @@ pass.
     - a bookmark on a real share (needs T72): it connects, and asks for credentials when needed.
   - Deps: T77, T61, T70, T71.
 
+### Tasks for the share list (T79-T82) and F25 (T83-T85)
+
+T78 is the highest existing task, and T52, T53 and T55-T59 stay reserved by
+`docs/UX_REVIEW.md`, so these tasks start at T79. They are listed after T78, but none of them
+depends on T73-T78:
+- T79-T82 extend F23 (F23.14) and build only on T66-T72, which are done;
+- T83-T85 are F25 and build only on the done F1 and F19 tasks.
+The orchestrator may run them before T76-T78 without changing any ID. T73-T75 stay the later
+macOS and Linux pass (Q81).
+- T80, T81 and T84 touch `src/ui/**` (T80 only one call in `ui/dialogs.rs` and the test
+  constructions of `Dialog::Credentials`), so they also need the ux-reviewer's approval.
+Each one goes ahead on the assumptions in section 15 (Q108-Q114) and section 17 (Q115-Q122).
+Every existing test must still pass, except the cases these tasks say to change.
+
+- [ ] T79 (F23): The share list's pure parts and its worker job.
+  - `net/mod.rs`: `UncTarget`, `parse_unc_target`, `parse_unc` on top of it with the shortened
+    `SHARE_MISSING`, `server_of_path`, `join_server`, `ShareList`, `share_entries`,
+    `share_list_error_message`, `no_shares_message`, and `NetBackend::list_shares` with its
+    default body (5.11).
+  - `net/worker.rs`: `NetJob::Shares`.
+  - `net/windows.rs`: the pure `share_name_from_remote`.
+  - Tests:
+    - `tests/net.rs`:
+      - `parse_unc_target`: `\\srv`, `\\srv\`, `\\srv\\`, `"\\srv"` and ` \\SRV ` give
+        `Server`, with the letter case kept. `//srv` gives `Server` on Windows only
+        (`#[cfg(windows)]`). `\\srv\share\x` gives `Path`. `\\`, `\\\x`, `\\?`, `\\.`, `\\..`
+        and `\\?\C:\x` give the not-supported message;
+      - `parse_unc(r"\\srv")` gives exactly
+        `Type a share name after the server, for example \\srv\share.` (the existing assertion
+        of the old text changes);
+      - `server_of_path`: `\\srv` gives `srv`. `\\srv\share\`, `\\srv\share`, `C:\x`, `\\`,
+        `\\?`, `\\.` and `srv` give `None`;
+      - `join_server("srv", ..)`: `share` gives `\\srv\share`; `share\docs` gives
+        `\\srv\share\docs` (and `share/docs` too, on Windows only); `\share` gives
+        `\\srv\share`; `a\.\b\..\c` gives `\\srv\a\c`; `..`, `.`, `x\..` and the empty text give
+        `None`;
+      - `share_entries` of `share`, `C$`, `ADMIN$`, `Music`, `private`, `IPC$`, `SHARE` and the
+        empty name is `[Music]`, `[private]`, `[share]`, all `Dir`, with no `Parent`;
+      - every F23.14 error text from `share_list_error_message` and `no_shares_message`;
+      - `NoNetBackend.list_shares("srv", None)` is the disabled `Other` error, and a fake that
+        implements only `connect` and `disconnect` gets the same default;
+      - `share_name_from_remote`: `\\srv\share` gives `share`, `\\srv\my share` gives
+        `my share`, and `\\srv` and `share` give `None`;
+    - a `net/worker.rs` unit test with a fake backend: a `Shares` job's result has the path
+      `\\srv`, the sorted entries and the session mount; an error result has no mount.
+  - Deps: T72.
+- [ ] T80 (F23): Opening a share list (the model).
+  - `app.rs`:
+    - `open_typed_path`: the `Server` branch, its landing, and the share-list relative-text step
+      (5.11 "Typed text"). The UNC `Path` branch moves into the private `open_unc`;
+    - `start_share_list`, `PendingNav`'s private request kinds, and `poll_net`'s `Shares`
+      handling (5.11 "poll_net");
+    - `Dialog::Credentials.target`, `credentials_message(&UncTarget)`, and the `Server` retry
+      in `confirm_dialog`;
+    - the private `share_list_server`.
+  - `ui/dialogs.rs` passes `&target` to `credentials_message`. Existing tests that build
+    `Dialog::Credentials` use `target: UncTarget::Path(..)`.
+  - Tests, in `tests/app.rs` with the F23.14 fake:
+    - F23.13's `cd \\srv` example up to the share list (the status, the header path, the rows,
+      the cursor, `floor` and the status line), and `cd \\SRV\`;
+    - the `\\locked` example: the dialog text, the error line after a wrong password, and the
+      session credentials reused when `\\locked\data` opens;
+    - `nosrv`, `empty`, the blocked fake with the shortened timeout, and Windows error 1219 (a
+      scripted `CredentialConflict`);
+    - `cd \\srv` from `\\srv\share\docs` lands on `[share]`, and from a local folder on row 0;
+    - the session mount of a listing with credentials is in `mounts` and owned, also when its
+      result was stale;
+    - the existing test that expected the old `cd \\srv` error is replaced by these.
+  - Deps: T79.
+- [ ] T81 (F23): Working in a share list.
+  - `app.rs`: `enter_row` for Enter, Ctrl+PageDown and the double-click; the dispatch guards; the
+    F5/F6 target error and `not_a_folder_target_message`; the early return in `refresh_side`;
+    F21's working folder (5.11).
+  - Tests:
+    - `tests/app.rs`, with the fake: every F23.14 example that T80 does not cover and that
+      needs no window. That is: Enter and double-click open a share; the keys that do nothing;
+      `cd share\docs`; `cd ..`; the quick search; F5 toward a share list; the Copy target
+      `\\srv`; F21's working folder with a recording launcher; no re-read after a job; and a
+      direct `open_typed_path(side, r"\\srv")` standing in for a bookmark (F24.4 uses the same
+      call);
+    - headless tests:
+      - in a share list the header reads `\\srv`, the combo label is `\\`, and in buttons mode
+        no drive button is selected;
+      - the rows read `[Music]`, `[private]` and `[share]`, with `<DIR>`;
+      - the `Connect to server` dialog shows the server text;
+      - F19.7: the T51 layout helper's rects are identical in a share list and in a local
+        folder.
+  - Deps: T80.
+- [ ] T82 (F23): The Windows share-list backend.
+  - `net/windows.rs`: `SystemNetBackend::list_shares` with the `WNetOpenEnumW`,
+    `WNetEnumResourceW`, `WNetCloseEnum` and `WNetGetLastErrorW` FFI, the `IPC$` session with
+    `RESOURCETYPE_ANY` (`add_connection` gains the resource type), and the clean-up rules (5.11
+    "Windows backend"). A `// SAFETY:` comment on each call.
+  - Tests, `#[cfg(windows)]` and with no network: a server name with an embedded NUL is refused
+    before any OS call (the T72 pattern); the record-walk helper reads names from a byte buffer
+    and ignores a pointer outside it.
+  - Manual checks on Windows, recorded in the task report:
+    - `cd \\<server>` for a Windows PC and for a NAS: the shares match `net view \\<server>`
+      without the `$` ones, and Enter opens one;
+    - a server that needs other credentials: the dialog, a wrong and then the right password,
+      then one of its shares opens without asking. After exit, `net use` lists no `IPC$`
+      connection, and Credential Manager has no new entry;
+    - a name that does not exist, and an unreachable IP (the UI stays responsive, and the
+      timeout error appears after 20 s);
+    - if available, a server with more shares than fit in 16 KiB (`ERROR_MORE_DATA`). Record
+      the error codes a NAS returns for a refusal (Q113).
+  - Deps: T81.
+- [ ] T83 (F25): The egui-free icon parts.
+  - `icons/mod.rs`: `IconKey`, `IconImage` with `is_valid`, `IconProvider`, `NoIconProvider`,
+    `icon_ext` and `icon_key`. `icons/windows.rs`: `shell_query`, `bgra_to_rgba` and the two
+    attribute constants (no FFI yet). `lib.rs` declares `pub mod icons`.
+  - Tests (unit tests next to the code, on every OS):
+    - `icon_ext`: `clip.MP4` gives `mp4`, `archive.tar.gz` gives `gz`, `.gitignore` gives
+      `gitignore`, `README` and `x.` give the empty text, and `a.TXT` gives `txt`;
+    - `icon_key` for a `Parent`, a `Dir` (also a hidden one) and files;
+    - `NoIconProvider`: `shows_icons()` is `false`, and `icon` gives `None`;
+    - `is_valid`: 16x16 with 1,024 bytes is valid; 0x0, 257x1 and a wrong length are not;
+    - `shell_query` for each key form, and for an extension with `\` or `:`;
+    - `bgra_to_rgba`: the channel swap; all-zero alpha with a mask (black gives 255, white
+      gives 0); all-zero alpha with no mask gives 255; non-zero alpha ignores the mask.
+  - Deps: none beyond the done F1 tasks.
+- [ ] T84 (F25): The icon cache and the Name-column slot.
+  - `ui/icons.rs`: `IconCache` and `ICON_SIZE` (5.12 "Cache and thread").
+  - `ui/mod.rs`: `CommanderApp.icons` (`disabled()` in `new`), `set_icon_provider`, `poll` every
+    frame, and `Some(&mut self.icons)` for both panels.
+  - `ui/panel_view.rs`: `PanelChrome.icons` and the Name cell (5.12 "Name cell"). Existing tests
+    pass `icons: None`.
+  - Tests (headless, with the fake provider of 5.12 "Test seam"):
+    - every F25.10 example;
+    - a key is sent once, even when it is asked for on many frames before its answer;
+    - `disabled()` never spawns a thread or calls a provider;
+    - an invalid image counts as no icon;
+    - the slot lies inside its row's rect, is at most the row height, and is left of the name
+      text;
+    - a click on the slot moves the cursor, and a double-click on a directory's slot opens it.
+  - Manual check: icons in all three built-in themes, on the cursor row and on marked rows.
+  - Deps: T83, T51.
+- [ ] T85 (F25): The Windows icon provider.
+  - `icons/windows.rs`: the `#[cfg(windows)]` `SystemIconProvider` with its FFI (5.12 "Windows
+    provider"), its `Drop` with `CoUninitialize`, and the guard that frees the handles.
+  - `main.rs`: `set_icon_provider(SystemIconProvider)` on Windows only.
+  - Tests: none touch the OS (F25.7). `cargo build` and clippy on Windows check the FFI
+    declarations.
+  - Manual checks on Windows, recorded in the task report:
+    - a folder with `.txt`, `.mp4` (with a player installed), `.pdf`, `.md`, an unknown
+      extension, a file with no extension, and `.exe`: the icons match Explorer's type icons,
+      and folders and `[..]` show the folder icon;
+    - at 100 % and 150 % display scaling: the icons are sharp, the rows are not taller, and
+      nothing moved;
+    - a share folder (F23): the icons appear, and the first listing of a share with many files
+      is not slower than before;
+    - a folder of 10,000 files with 30 extensions scrolls smoothly, and the app's GDI and USER
+      object counts in Task Manager do not grow while scrolling (no leaked icons or bitmaps).
+  - Deps: T84.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -6569,6 +7406,53 @@ that later pass.
   - every parser and classifier is a pure function tested on every OS;
   - the process and FFI parts are checked by hand on each OS (T72, T74, T75).
 
+*Update (eighth pass):* SPEC item 23 gained the server share list. Q108-Q114 record the
+assumptions behind F23.14 and T79-T82. Nothing below has been raised with the user yet. The user
+did settle three things in the request for this design: Windows only, enumeration with
+`WNetOpenEnumW`/`WNetEnumResourceW` on a container for the one named server, and shares shown
+like folders. Q108 is a fact, not a choice.
+
+- **Q108 - No artifacts for the share list, and what changes.** `reference/` has nothing for it.
+  SPEC reverses F23.1's old rejection of `\\srv` ("Browsing a server's shares is not
+  supported."). The share-missing text stays only for the Copy/Move target field, shortened to
+  `Type a share name after the server, for example \\srv\share.`
+- **Q109 - How shares are shown.** *Assumption:* exactly like directory rows: `[name]`, `<DIR>`,
+  an empty Date, no `[..]`, F1.2's order, F1.14's status line counting them as directories, and
+  the path `\\srv`. "Shown like folders" is read literally, so no new row kind is added.
+  *Alternatives:* an empty Size column instead of `<DIR>`; a `[..]` row that does nothing; a
+  status line such as `3 share(s)`; each share's comment in the Ext or Date column.
+- **Q110 - Hidden and non-disk shares.** *Assumption:* names ending in `$` are never listed
+  (`C$`, `ADMIN$`, `IPC$`, `print$`). Only disk resources are asked for, so printers are not
+  listed. Both can still be opened by typing the UNC path. Windows itself leaves `$` shares out
+  of enumerations, so the filter is mostly a safeguard.
+  *Alternatives:* list them; a setting to show them.
+- **Q111 - What the share list allows.** *Assumption:* it is a picker. Moving, quick search,
+  Enter and `cd` work. Marking, F3-F8 and Delete do nothing, silently. F5/F6 *into* it from the
+  other panel give an Error dialog (F23.14's text). F21 commands start in the Windows folder.
+  *Alternatives:* a short Error dialog for F5-F8 inside the list too; refusing F21 commands
+  there with an error; a Copy/Move into the list that asks which share.
+- **Q112 - Credentials for listing.** *Assumption:* the same `Connect to server` dialog as
+  F23.5, with its own sentence. Listing first tries no credentials (the logged-on user, as
+  F23.5). On Windows, typed credentials connect `\\server\IPC$` with `CONNECT_TEMPORARY`, the
+  usual way to log on to a server without naming a share. That connection is closed at exit,
+  and the credentials are reused for the server's shares in this session.
+  *Alternatives:* never ask, and show the error; ask once with no retry.
+- **Q113 - Errors and an empty list.** *Assumption:* F23.8's style.
+  - An empty list (or one with only `$` shares) is an Error dialog, and the panel stays where it
+    was. An empty share list would be a dead end, with no row and no `[..]`.
+  - Any failure that is not "unreachable", "refused" or 1219 is
+    `Cannot list the shares of "\\srv": <reason>` with the OS text. That covers a server that
+    cannot list its shares, for example `ERROR_NOT_SUPPORTED` (50), or a provider error reported
+    through `ERROR_EXTENDED_ERROR` (1208).
+  - The codes a NAS really returns are recorded during T82.
+  *Alternative:* show the empty list, with a `No shares` status line.
+- **Q114 - Going up from a share.** *Assumption:* unchanged. A share root is still a root
+  (F23.4), so Backspace there does nothing, and the share list is reached only by typing `\\srv`
+  or through a bookmark. `cd \\srv` from inside a share lands on that share. SPEC only asks for
+  typing.
+  *Alternative:* Backspace or Ctrl+PageUp at a share root goes to the server's share list, with
+  the cursor on the share just left, as the reference's network view does.
+
 ## 16. Open questions - F24 (bookmarks)
 
 These came up while turning SPEC item 24 into F24. The user settled three things: Ctrl+D opens a
@@ -6677,3 +7561,49 @@ and the code, not a choice (like Q69 and Q80).
   easy to add again (go to the folder, Ctrl+D, Insert), and a confirmation dialog would close the
   popup (F24.8).
   *Alternatives:* a Yes/No confirmation; an undo key inside the popup.
+
+## 17. Open questions - F25 (icons)
+
+These came up while turning SPEC item 25 into F25. SPEC settled three things: the OS's own icons
+on Windows, icons in the Name column, and room for a later icon-source setting that is not built
+now. Nothing below has been raised with the user yet. T83-T85 go ahead on these assumptions.
+Q115 is a fact found while analysing `reference/` and the code (like Q69 and Q80).
+
+- **Q115 - The artifact and the layout.** `reference/f1-screenshot.png` shows a small icon at the
+  left of every Name cell, then the name, with rows no taller than text-only rows. Nothing else
+  documents icons. *Assumption:* a 16-point slot inside the Name cell (F25.1), so no column, row
+  or other rect changes. The name starts later inside its own cell. That is the visible change
+  SPEC asks for, not a spacing change in F19.7's sense.
+  *Alternative:* a separate fixed icon column before Name, which changes F1.7's columns.
+- **Q116 - Icons by type, not by file.** *Assumption:* one lookup per extension, with
+  `SHGFI_USEFILEATTRIBUTES`, so no file or share is touched, and a folder of thousands of files
+  costs a handful of lookups. The price: `.exe`, `.ico`, `.lnk`, `.url`, `.cur` and `.ani` files
+  show their type's generic icon instead of their own, and pictures show no thumbnails.
+  *Alternative:* look up those few extensions per file (by path, on the icon thread, cached by
+  path), and never in network folders.
+- **Q117 - The `[..]` icon.** Windows has no "up" icon for file types, and the reference's own
+  up icon must not be copied. *Assumption:* `[..]` shows the folder icon, under its own key
+  (`IconKey::Parent`), so a later icon source can give it an up arrow.
+  *Alternatives:* an empty slot; an up arrow drawn by the app with egui shapes.
+- **Q118 - Hidden items.** The reference dims the icon of a hidden item (`.git`). The app does
+  not dim hidden items' text either. *Assumption:* no dimming in this pass.
+  *Alternative:* draw a hidden item's icon at about 50 % opacity (a tint in `Painter::image`).
+- **Q119 - How Win32 is reached.** *Assumption:* local `extern "system"` blocks, as decided for
+  `mpr` in Q83: ten functions in four DLLs and four small structs, each call with a
+  `// SAFETY:` comment.
+  *Alternative:* the `windows-sys` crate (generated bindings, maintained by Microsoft). It removes
+  the hand-written declarations, at the cost of a large dependency.
+- **Q120 - Where the lookups run.** *Assumption:* one background thread per icon cache, with COM
+  initialised there as a single-threaded apartment. Microsoft documents `SHGetFileInfoW` as
+  needing COM and recommends a background thread. The slots are empty for the few milliseconds
+  until the icons arrive.
+  *Alternative:* look up on the UI thread: simpler and no empty slots, but the first lookup can
+  take tens of milliseconds while shell extensions load.
+- **Q121 - Icon size and DPI.** *Assumption:* Windows' small icon (16 px at 100 % scaling, larger
+  at higher scaling), drawn at 16 points, or at the row height if that is smaller.
+  *Alternative:* ask the system image list for an exact pixel size per DPI (`SHGetImageList`),
+  which needs COM interfaces.
+- **Q122 - File associations that change while the app runs.** *Assumption:* icons are cached for
+  the whole run, so a new association shows its icon after a restart.
+  *Alternative:* clear the cache when the main window regains focus (F18.5's drive-list
+  trigger).
