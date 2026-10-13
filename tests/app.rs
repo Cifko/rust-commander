@@ -8806,10 +8806,12 @@ fn cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root()
     assert_eq!(net.state.dialog, None);
 }
 
-/// F23.13: `cd \\srv` (no share) gives the F23.1 share-missing error, and
-/// `cd \\?\C:\x` gives the not-supported error - neither ever calls the
-/// fake backend (`net::parse_unc` rejects both before any `navigate`/
-/// `start_open` call).
+/// `cd \\srv` (no share) gives the F23.1 share-missing error - unchanged by
+/// F23.14/T79 here, since `app.rs` still calls `net::parse_unc` as it did
+/// before T80 gives `\\srv` its own share-list handling; only the message
+/// text shortens (T79). `cd \\?\C:\x` gives the not-supported error. Neither
+/// ever calls the fake backend (`net::parse_unc` rejects both before any
+/// `navigate`/`start_open` call).
 #[test]
 fn cd_rejected_unc_forms_never_call_the_fake() {
     let mut net = net_rig(None, false);
@@ -8820,9 +8822,7 @@ fn cd_rejected_unc_forms_never_call_the_fake() {
     assert_eq!(
         net.state.dialog,
         Some(Dialog::Error {
-            message: "Type a share name after the server, for example \\\\srv\\share. \
-Browsing a server's shares is not supported."
-                .to_string(),
+            message: "Type a share name after the server, for example \\\\srv\\share.".to_string(),
         })
     );
     assert_eq!(net.state.left.path, local);

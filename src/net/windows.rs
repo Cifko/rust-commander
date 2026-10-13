@@ -55,6 +55,20 @@ fn os_message(code: i32) -> String {
     super::os_text(&io::Error::from_raw_os_error(code))
 }
 
+/// The share name out of a `NETRESOURCEW.lpRemoteName` string (F23.14,
+/// 5.11): `Some("share")` for `\\srv\share` (a server and a share, with
+/// nothing after), `None` otherwise - no prefix, no share, or anything past
+/// the share. Pure, so it is built and tested on every OS; only the
+/// enumeration that produces these strings (T82) is Windows-only.
+pub fn share_name_from_remote(remote: &str) -> Option<String> {
+    let rest = remote.strip_prefix(r"\\")?;
+    let (server, share) = rest.split_once('\\')?;
+    if server.is_empty() || share.is_empty() || share.contains('\\') {
+        return None;
+    }
+    Some(share.to_string())
+}
+
 /// The real backend: Windows' own network-drive connections (5.9
 /// "Backends", Windows). Only `main.rs` installs this; every test uses a
 /// fake instead (5.9 "Test seam").

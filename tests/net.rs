@@ -7,10 +7,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use commander::net::windows::classify_windows_error;
+use commander::net::windows::{classify_windows_error, share_name_from_remote};
 use commander::net::{
-    looks_like_unc, net_error_message, parse_unc, split_user, timeout_message, Credentials, Mount,
-    Mounts, NetBackend, NetError, NoNetBackend, ShareName, UncPath, NET_TIMEOUT,
+    join_server, looks_like_unc, net_error_message, no_shares_message, parse_unc, parse_unc_target,
+    server_of_path, share_entries, share_list_error_message, split_user, timeout_message,
+    Credentials, Mount, Mounts, NetBackend, NetError, NoNetBackend, ShareName, UncPath, UncTarget,
+    NET_TIMEOUT,
 };
 
 fn share(server: &str, name: &str) -> ShareName {
@@ -104,8 +106,11 @@ fn letter_case_is_kept_as_typed() {
 
 #[test]
 fn server_without_share_gives_share_missing_message() {
-    let expected = "Type a share name after the server, for example \\\\srv\\share. \
-Browsing a server's shares is not supported.";
+    // Shortened since T79 (F23.14): a bare server now lists shares rather
+    // than always being rejected, so `parse_unc`'s text (reached only when a
+    // caller still wants a share specifically) drops the old "browsing is
+    // not supported" sentence.
+    let expected = "Type a share name after the server, for example \\\\srv\\share.";
     assert_eq!(parse_unc(r"\\srv").unwrap_err(), expected);
     assert_eq!(parse_unc(r"\\srv\").unwrap_err(), expected);
 }
@@ -178,6 +183,315 @@ fn mixed_separators_are_not_unc_off_windows() {
 #[test]
 fn forward_slashes_are_not_unc_off_windows() {
     assert!(!looks_like_unc("//srv/share/docs"));
+}
+
+// ---- F23.14: parse_unc_target, server_of_path, join_server ----------------
+
+#[test]
+fn parse_unc_target_gives_server_for_a_bare_server() {
+    for text in [r"\\srv", r"\\srv\", r"\\srv\\", r#""\\srv""#] {
+        assert_eq!(
+            parse_unc_target(text),
+            Ok(UncTarget::Server("srv".to_string())),
+            "{text}"
+        );
+    }
+    // The letter case is kept as typed.
+    assert_eq!(
+        parse_unc_target(r" \\SRV "),
+        Ok(UncTarget::Server("SRV".to_string()))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn parse_unc_target_gives_server_for_double_forward_slash_on_windows() {
+    assert_eq!(
+        parse_unc_target("//srv"),
+        Ok(UncTarget::Server("srv".to_string()))
+    );
+}
+
+#[test]
+fn parse_unc_target_gives_path_for_a_full_unc_path() {
+    assert_eq!(
+        parse_unc_target(r"\\srv\share\x"),
+        Ok(UncTarget::Path(ok(r"\\srv\share\x")))
+    );
+}
+
+#[test]
+fn parse_unc_target_rejects_not_supported_forms() {
+    for text in [r"\\", r"\\\x", r"\\?", r"\\.", r"\\..", r"\\?\C:\x"] {
+        let err = parse_unc_target(text).unwrap_err();
+        assert_eq!(
+            err,
+            format!("\"{text}\" is not a supported network path."),
+            "{text}"
+        );
+    }
+}
+
+// An empty, or merely whitespace, text has no UNC prefix at all, so it must
+// be rejected rather than treated as a (nonsensical) empty-name server.
+#[test]
+fn parse_unc_target_rejects_empty_and_non_unc_text() {
+    for text in ["", "   ", "srv", r"C:\x"] {
+        assert!(parse_unc_target(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn server_of_path_matches_a_bare_server_only() {
+    assert_eq!(server_of_path(Path::new(r"\\srv")), Some("srv".to_string()));
+    for text in [
+        r"\\srv\share\",
+        r"\\srv\share",
+        r"C:\x",
+        r"\\",
+        r"\\?",
+        r"\\.",
+        r"\\..",
+        "srv",
+        "",
+    ] {
+        assert_eq!(server_of_path(Path::new(text)), None, "{text}");
+    }
+}
+
+#[test]
+fn join_server_folds_relative_text_under_the_server() {
+    assert_eq!(
+        join_server("srv", "share"),
+        Some(r"\\srv\share".to_string())
+    );
+    assert_eq!(
+        join_server("srv", r"share\docs"),
+        Some(r"\\srv\share\docs".to_string())
+    );
+    assert_eq!(
+        join_server("srv", r"\share"),
+        Some(r"\\srv\share".to_string())
+    );
+    assert_eq!(
+        join_server("srv", r"a\.\b\..\c"),
+        Some(r"\\srv\a\c".to_string())
+    );
+    for text in ["..", ".", r"x\..", ""] {
+        assert_eq!(join_server("srv", text), None, "{text}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn join_server_treats_forward_slash_as_backslash_on_windows() {
+    assert_eq!(
+        join_server("srv", "share/docs"),
+        Some(r"\\srv\share\docs".to_string())
+    );
+}
+
+// `/` is a plain character off Windows (5.11 "`/` counts as `\` on Windows" is
+// Windows-only), so `share/docs` is one folder name, not two.
+#[cfg(not(windows))]
+#[test]
+fn join_server_keeps_forward_slash_as_a_plain_character_off_windows() {
+    assert_eq!(
+        join_server("srv", "share/docs"),
+        Some(r"\\srv\share/docs".to_string())
+    );
+}
+
+// A `join_server` result is exactly the UNC text `open_typed_path` (T80) will
+// feed straight back into `parse_unc_target`, so the two pure functions must
+// agree: the share and the folders beneath it must come out exactly as
+// `join_server` folded them, for both a bare share and a nested one.
+#[test]
+fn join_server_result_reparses_as_the_expected_unc_target() {
+    let text = join_server("srv", r"a\..\b\c").expect("some");
+    assert_eq!(text, r"\\srv\b\c");
+    assert_eq!(
+        parse_unc_target(&text),
+        Ok(UncTarget::Path(ok(r"\\srv\b\c")))
+    );
+
+    let root_only = join_server("srv", "share").expect("some");
+    assert_eq!(
+        parse_unc_target(&root_only),
+        Ok(UncTarget::Path(ok(r"\\srv\share")))
+    );
+}
+
+// ---- F23.14: share_entries, share_list_error_message, no_shares_message ---
+
+#[test]
+fn share_entries_drops_dollar_shares_and_duplicates_then_sorts() {
+    let names = [
+        "share", "C$", "ADMIN$", "Music", "private", "IPC$", "SHARE", "",
+    ]
+    .map(str::to_string);
+    let entries = share_entries(&names);
+    let shown: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+    assert_eq!(shown, ["Music", "private", "share"]);
+    assert!(entries
+        .iter()
+        .all(|e| e.kind == commander::fs::EntryKind::Dir));
+}
+
+// Dedup must fold full Unicode case, like `sort_entries` does, not just ASCII
+// (`eq_ignore_ascii_case` would miss this pair).
+#[test]
+fn share_entries_drops_non_ascii_case_insensitive_duplicates() {
+    let names = ["Ärger", "ärger"].map(str::to_string);
+    let entries = share_entries(&names);
+    let shown: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+    assert_eq!(shown, ["Ärger"]);
+}
+
+// A share name that is *only* `$` still ends with `$` and must be dropped
+// like any other `$`-suffixed name (Q110) - not just names with a prefix
+// before the `$`.
+#[test]
+fn share_entries_drops_a_share_named_only_dollar() {
+    let names = ["$".to_string(), "share".to_string()];
+    let entries = share_entries(&names);
+    let shown: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+    assert_eq!(shown, ["share"]);
+}
+
+// `$` has no upper/lower case, but a lowercase admin-style share name ending
+// in `$` must be filtered exactly like the uppercase `ADMIN$`/`C$` examples
+// already covered above - the filter must not be accidentally case-sensitive
+// on the rest of the name.
+#[test]
+fn share_entries_drops_dollar_shares_regardless_of_the_names_case() {
+    let names = ["admin$".to_string(), "c$".to_string(), "Docs".to_string()];
+    let entries = share_entries(&names);
+    let shown: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+    assert_eq!(shown, ["Docs"]);
+}
+
+// A very long share list (e.g. a large NAS) must still filter, dedup and
+// sort correctly with no panic - `share_entries`'s dedup scan is O(n^2), so
+// this also guards against that becoming a correctness trap, not just a
+// performance one, for a realistic-sized list.
+#[test]
+fn share_entries_handles_a_very_long_list() {
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..500 {
+        names.push(format!("share{i:04}"));
+    }
+    // A duplicate (different case) and a `$` share thrown in among the rest.
+    names.push("SHARE0001".to_string());
+    names.push("admin$".to_string());
+
+    let entries = share_entries(&names);
+    assert_eq!(entries.len(), 500);
+    let shown: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+    let mut expected: Vec<String> = (0..500).map(|i| format!("share{i:04}")).collect();
+    expected.sort_by_key(|n| n.to_lowercase());
+    assert_eq!(shown, expected);
+    assert!(entries
+        .iter()
+        .all(|e| e.kind == commander::fs::EntryKind::Dir));
+}
+
+#[test]
+fn share_list_error_message_matches_f23_14() {
+    assert_eq!(
+        share_list_error_message(&NetError::Unreachable("no route".into()), "srv"),
+        r#"Cannot reach the server "srv": no route"#
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::Unreachable(String::new()), "srv"),
+        r#"Cannot reach the server "srv""#
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::CredentialConflict, "srv"),
+        "Windows is already connected to the server \"srv\" with a different user name. \
+Close that connection first, or use the same user name."
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::ToolMissing("full text".into()), "srv"),
+        "full text"
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::AccessDenied("denied".into()), "srv"),
+        r#"Cannot list the shares of "\\srv": denied"#
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::AccessDenied(String::new()), "srv"),
+        r#"Cannot list the shares of "\\srv""#
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::Other("boom".into()), "srv"),
+        r#"Cannot list the shares of "\\srv": boom"#
+    );
+    assert_eq!(
+        share_list_error_message(&NetError::NoShare, "srv"),
+        r#"Cannot list the shares of "\\srv""#
+    );
+}
+
+#[test]
+fn no_shares_message_matches_f23_14() {
+    assert_eq!(
+        no_shares_message("srv"),
+        r#"The server "srv" has no shared folders to show."#
+    );
+}
+
+// ---- F23.14: NetBackend::list_shares's default body ------------------------
+
+/// A fake that implements only `connect` and `disconnect` (as every existing
+/// F23 test fake does), to show the default `list_shares` body keeps it
+/// compiling and behaving like `NoNetBackend`'s.
+struct ConnectOnlyFake;
+
+impl NetBackend for ConnectOnlyFake {
+    fn connect(&self, share: &ShareName, _creds: Option<&Credentials>) -> Result<Mount, NetError> {
+        Ok(mount(share.clone(), Path::new("."), false))
+    }
+
+    fn disconnect(&self, _mount: &Mount) {}
+}
+
+#[test]
+fn no_net_backend_list_shares_is_disabled() {
+    assert_eq!(
+        NoNetBackend.list_shares("srv", None),
+        Err(NetError::Other(
+            "Network shares are disabled in this build (no network backend configured)."
+                .to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_fake_with_only_connect_and_disconnect_gets_the_same_default_list_shares() {
+    assert_eq!(
+        ConnectOnlyFake.list_shares("srv", None),
+        Err(NetError::Other(
+            "Network shares are disabled in this build (no network backend configured)."
+                .to_string()
+        ))
+    );
+}
+
+// ---- F23.14: share_name_from_remote (pure, net/windows.rs) -----------------
+
+#[test]
+fn share_name_from_remote_examples() {
+    assert_eq!(
+        share_name_from_remote(r"\\srv\share"),
+        Some("share".to_string())
+    );
+    assert_eq!(
+        share_name_from_remote(r"\\srv\my share"),
+        Some("my share".to_string())
+    );
+    assert_eq!(share_name_from_remote(r"\\srv"), None);
+    assert_eq!(share_name_from_remote("share"), None);
 }
 
 // ---- F23.1: looks_like_unc -------------------------------------------------
