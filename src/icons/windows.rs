@@ -20,6 +20,16 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// A plain file, for the same made-up query.
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
+/// `SHGetFileInfoW`'s "fetch an icon" flag (5.13), moved out of the private
+/// `win` module so [`shell_flags`] can use it on every OS.
+pub const SHGFI_ICON: u32 = 0x100;
+/// `SHGetFileInfoW`'s "the small icon" flag.
+pub const SHGFI_SMALLICON: u32 = 0x1;
+/// `SHGetFileInfoW`'s "use the given attributes, not the real file" flag
+/// (F25.3): included for every key except a drive root, whose real root is
+/// looked at instead (F26.2).
+pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+
 /// Characters a real Windows file name can never contain (plus NUL),
 /// checked by [`shell_query`] before it builds a `File(ext)` name: an
 /// extension smuggling one of these could otherwise turn into a path
@@ -42,6 +52,33 @@ pub fn shell_query(key: &IconKey) -> (String, u32) {
             } else {
                 (format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
             }
+        }
+        // The attributes are irrelevant: `shell_flags` never includes
+        // `SHGFI_USEFILEATTRIBUTES` for a `Drive` key, so the real root is
+        // resolved instead of a made-up name (F26.2, 5.13).
+        IconKey::Drive(root) => (root.clone(), 0),
+    }
+}
+
+/// Exactly three characters: an ASCII letter (either case), then `:`, then
+/// `\` specifically - stricter than [`drive_icon_key`](super::drive_icon_key)'s
+/// own case/separator flexibility, since this checks the literal text
+/// `shell_query` would send to `SHGetFileInfoW` for a `Drive` key.
+pub fn is_drive_root(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+/// The `SHGetFileInfoW` flags for `key` (5.13, F26.2): a drive root needs
+/// only `SHGFI_ICON | SHGFI_SMALLICON`, so the shell resolves the real root
+/// and asks the drive for its icon; every other key keeps today's
+/// `SHGFI_USEFILEATTRIBUTES` too, so the made-up name is never resolved
+/// against anything real (F25.3).
+pub fn shell_flags(key: &IconKey) -> u32 {
+    match key {
+        IconKey::Drive(_) => SHGFI_ICON | SHGFI_SMALLICON,
+        IconKey::Folder | IconKey::Parent | IconKey::File(_) => {
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES
         }
     }
 }
@@ -146,16 +183,15 @@ mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
-    use super::{bgra_to_rgba, shell_query, IconImage, IconKey};
+    use super::{
+        bgra_to_rgba, shell_query, IconImage, IconKey, SHGFI_ICON, SHGFI_SMALLICON,
+        SHGFI_USEFILEATTRIBUTES,
+    };
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
-
-    const SHGFI_ICON: u32 = 0x100;
-    const SHGFI_SMALLICON: u32 = 0x1;
-    const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
 
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
@@ -614,6 +650,103 @@ mod tests {
             shell_query(&IconKey::File(ext)),
             ("file".to_string(), FILE_ATTRIBUTE_NORMAL)
         );
+    }
+
+    // 5.13: a drive key's own root is used verbatim, attributes 0 (ignored
+    // without SHGFI_USEFILEATTRIBUTES).
+    #[test]
+    fn shell_query_drive_uses_the_root_verbatim() {
+        assert_eq!(
+            shell_query(&IconKey::Drive("D:\\".to_string())),
+            ("D:\\".to_string(), 0)
+        );
+    }
+
+    // T90's exact is_drive_root examples: only a bare three-character
+    // "letter:backslash" root is true.
+    #[test]
+    fn is_drive_root_examples() {
+        assert!(is_drive_root("C:\\"));
+        assert!(is_drive_root("z:\\"));
+
+        assert!(!is_drive_root("C:"));
+        assert!(!is_drive_root("C:\\x"));
+        assert!(!is_drive_root("\\\\s\\"));
+        assert!(!is_drive_root("C:/"));
+        assert!(!is_drive_root("C:\\\\"));
+        assert!(!is_drive_root("\u{c4}:\\"));
+    }
+
+    // T90's exact shell_flags examples: 0x101 for a drive, 0x111 for
+    // everything else.
+    #[test]
+    fn shell_flags_examples() {
+        assert_eq!(shell_flags(&IconKey::Drive("D:\\".to_string())), 0x101);
+        assert_eq!(shell_flags(&IconKey::Folder), 0x111);
+        assert_eq!(shell_flags(&IconKey::Parent), 0x111);
+        assert_eq!(shell_flags(&IconKey::File(String::new())), 0x111);
+        assert_eq!(shell_flags(&IconKey::File("txt".to_string())), 0x111);
+    }
+
+    // Beyond is_drive_root's own listed cases: an empty string, and a
+    // string with an embedded NUL byte in each of the three positions, are
+    // all false.
+    #[test]
+    fn is_drive_root_rejects_empty_and_embedded_nul() {
+        assert!(!is_drive_root(""));
+        assert!(!is_drive_root("\0:\\"));
+        assert!(!is_drive_root("C\0\\"));
+        assert!(!is_drive_root("C:\0"));
+    }
+
+    // 5.13's design pairing: for every `IconKey` shape, `shell_flags`
+    // includes `SHGFI_USEFILEATTRIBUTES` exactly when `shell_query` built a
+    // made-up name/attributes pair, and excludes it exactly when
+    // `shell_query` instead returned a real path to resolve (today, only a
+    // `Drive` key). A mismatch here would mean a made-up name gets resolved
+    // against the real filesystem, or a real root's attributes get
+    // overridden - either way a bug T93 would otherwise only surface once
+    // `lookup_icon` wires the two together.
+    #[test]
+    fn shell_flags_and_shell_query_agree_on_use_file_attributes_for_every_key() {
+        let keys = [
+            IconKey::Folder,
+            IconKey::Parent,
+            IconKey::File(String::new()),
+            IconKey::File("txt".to_string()),
+            IconKey::Drive("C:\\".to_string()),
+        ];
+        for key in keys {
+            let (name, attrs) = shell_query(&key);
+            let flags = shell_flags(&key);
+            let uses_attrs = flags & SHGFI_USEFILEATTRIBUTES != 0;
+            match &key {
+                IconKey::Drive(root) => {
+                    // The real root is resolved: attrs are ignored, and the
+                    // name sent is exactly the key's own root, unchanged.
+                    assert!(
+                        !uses_attrs,
+                        "a Drive key must not set SHGFI_USEFILEATTRIBUTES"
+                    );
+                    assert_eq!(attrs, 0);
+                    assert_eq!(&name, root);
+                }
+                _ => {
+                    // A made-up name/attrs pair is only meaningful together
+                    // with SHGFI_USEFILEATTRIBUTES; without it, Windows
+                    // would instead try to resolve `name` as a real path.
+                    assert!(
+                        uses_attrs,
+                        "a non-Drive key must set SHGFI_USEFILEATTRIBUTES"
+                    );
+                    assert_ne!(attrs, 0);
+                    assert!(name == "folder" || name == "file" || name.starts_with("file."));
+                }
+            }
+            // Every key always asks for an icon, and the small one.
+            assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
+            assert_eq!(flags & SHGFI_SMALLICON, SHGFI_SMALLICON);
+        }
     }
 
     #[test]

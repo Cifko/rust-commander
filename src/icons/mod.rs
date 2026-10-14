@@ -11,6 +11,8 @@
 
 pub mod windows;
 
+use std::path::Path;
+
 use crate::fs::{Entry, EntryKind};
 
 /// What an icon is looked up by (F25.2, F25.4): one key per distinct OS
@@ -25,6 +27,40 @@ pub enum IconKey {
     /// A file, keyed by `icon_ext(name)`: the lowercased icon extension, or
     /// `""` for a file with none.
     File(String),
+    /// A drive root (F26.3): always the normalized form `"X:\\"`, with `X`
+    /// an uppercase ASCII letter, so `c:\`, `C:\` and `C:` share one key and
+    /// Windows is asked once per drive.
+    Drive(String),
+}
+
+/// Builds a fresh [`IconProvider`] (F26.4, Q125): a drive lookup calls this
+/// once per lookup, on that lookup's own background thread, so e.g. COM
+/// init/teardown happens per-thread rather than being shared with the one
+/// FIFO file-icon thread (2.26).
+pub type IconProviderFactory = std::sync::Arc<dyn Fn() -> Box<dyn IconProvider> + Send + Sync>;
+
+/// The icon key for a drive root (F26.3): `Some(Drive("C:\\"))` for `C:\`,
+/// `c:\`, `C:` and `c:/` - case-insensitive, with or without a trailing
+/// separator (`/` or `\`) - and `None` for anything else: a UNC root (never a
+/// drive key), a path that names more than just the root, a relative path,
+/// an empty path, a non-letter drive, or a multi-character "drive".
+pub fn drive_icon_key(root: &Path) -> Option<IconKey> {
+    let text = root.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() != 2 && bytes.len() != 3 {
+        return None;
+    }
+    let letter = bytes[0];
+    if !letter.is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    if bytes.len() == 3 && bytes[2] != b'\\' && bytes[2] != b'/' {
+        return None;
+    }
+    Some(IconKey::Drive(format!(
+        "{}:\\",
+        (letter.to_ascii_uppercase()) as char
+    )))
 }
 
 /// A decoded icon, ready to become a texture: top-down rows, straight
@@ -299,5 +335,90 @@ mod tests {
             rgba: vec![0u8; 256 * 257 * 4],
         };
         assert!(!too_tall.is_valid());
+    }
+
+    // F26.3's exact examples: case and separator variants of the same drive
+    // all normalize to one key.
+    #[test]
+    fn drive_icon_key_normalizes_case_and_separator() {
+        for text in ["C:\\", "c:\\", "C:", "c:/"] {
+            assert_eq!(
+                drive_icon_key(Path::new(text)),
+                Some(IconKey::Drive("C:\\".to_string())),
+                "{text:?} should normalize to Drive(\"C:\\\\\")"
+            );
+        }
+    }
+
+    // F26.3: a UNC root, a path naming more than just the drive root, a bare
+    // relative path, an empty path, a non-letter "drive" and a
+    // multi-character "drive" are all rejected.
+    #[test]
+    fn drive_icon_key_rejects_non_drive_paths() {
+        for text in ["\\\\srv\\share\\", "C:\\x", "x", "", "1:\\", "CC:\\"] {
+            assert_eq!(
+                drive_icon_key(Path::new(text)),
+                None,
+                "{text:?} should not be a drive key"
+            );
+        }
+    }
+
+    // Beyond T90's own list: a lowercase letter with *no* separator at all
+    // (the two-byte form, lowercased) still normalizes like its uppercase
+    // and separated siblings.
+    #[test]
+    fn drive_icon_key_lowercase_with_no_separator_normalizes() {
+        assert_eq!(
+            drive_icon_key(Path::new("c:")),
+            Some(IconKey::Drive("C:\\".to_string()))
+        );
+    }
+
+    // Further rejected shapes not in T90's own list: a trailing separator
+    // with something after it, a single character, leading/trailing
+    // whitespace, a non-ASCII look-alike letter (beyond the `is_drive_root`
+    // `Ä:\` case), and a non-ASCII look-alike that is itself two bytes wide
+    // in UTF-8 (so the byte-length check alone, not just the character
+    // check, must reject it).
+    #[test]
+    fn drive_icon_key_rejects_further_edge_shapes() {
+        for text in [
+            "C:\\x\\",    // trailing separator *and* something after it
+            "C",          // exactly one character
+            " C:\\",      // leading space
+            "C:\\ ",      // trailing space after the separator
+            "C: ",        // space where the separator would be
+            "\u{c4}:\\",  // Ä: non-ASCII letter, same shape as is_drive_root's case
+            "\u{421}:\\", // Cyrillic Es (U+0421), a Latin-C look-alike
+        ] {
+            assert_eq!(
+                drive_icon_key(Path::new(text)),
+                None,
+                "{text:?} should not be a drive key"
+            );
+        }
+    }
+
+    // Non-UTF-8 text (`Path::to_str` returns `None`) is rejected before any
+    // byte-shape check runs, on both platform encodings.
+    #[test]
+    #[cfg(unix)]
+    fn drive_icon_key_rejects_non_utf8_unix_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = OsStr::from_bytes(&[b'C', b':', 0xFF]);
+        assert_eq!(drive_icon_key(Path::new(invalid)), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn drive_icon_key_rejects_non_utf8_windows_path() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        // An unpaired surrogate: valid as a Windows wide-string path
+        // component, but not valid UTF-16/UTF-8.
+        let invalid = OsString::from_wide(&[b'C' as u16, b':' as u16, 0xD800]);
+        assert_eq!(drive_icon_key(Path::new(&invalid)), None);
     }
 }
