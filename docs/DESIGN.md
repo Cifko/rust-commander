@@ -6448,7 +6448,7 @@ Every existing test must still pass, except the cases these tasks say to change.
     - a click on the slot moves the cursor, and a double-click on a directory's slot opens it.
   - Manual check: icons in all three built-in themes, on the cursor row and on marked rows.
   - Deps: T83, T51.
-- [ ] T85 (F25): The Windows icon provider.
+- [x] T85 (F25): The Windows icon provider.
   - `icons/windows.rs`: the `#[cfg(windows)]` `SystemIconProvider` with its FFI (5.12 "Windows
     provider"), its `Drop` with `CoUninitialize`, and the guard that frees the handles.
   - `main.rs`: `set_icon_provider(SystemIconProvider)` on Windows only.
