@@ -22,8 +22,10 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
+use crate::icons::icon_key;
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
+use crate::ui::icons::{IconCache, ICON_SIZE};
 use crate::ui::palette::{
     blend_towards, set_list_selection, set_text_field_selection, Palette, CONTAINER_RADIUS,
     CONTROL_RADIUS,
@@ -156,6 +158,15 @@ pub struct PanelChrome<'a> {
     /// clones it in before `show` runs, and writes back whatever the field's
     /// own in-place typing left it with afterwards.
     pub path_edit: Option<PathEditChrome<'a>>,
+    /// F25 (T84): the icon cache, shared by both panels - `ui/mod.rs` passes
+    /// `Some(&mut self.icons)` to this side's `show` call, then the other
+    /// side's, one after the other (never both at once). `None` means no
+    /// icons at all: no slot is drawn and the Name cell is exactly as before
+    /// F25 (F25.1's "when icons are off"); existing tests pass `None`. A
+    /// `Some` cache with `shows_icons() == false` (icons off at the provider
+    /// level, F25.7) draws no slot either - see the Name cell's own code in
+    /// [`show`].
+    pub icons: Option<&'a mut IconCache>,
 }
 
 /// [`PanelChrome::path_edit`]'s payload (F23.2): the field's current text
@@ -222,6 +233,7 @@ pub fn show(
         pending,
         shown_path,
         path_edit,
+        mut icons,
     } = chrome;
     let header = path_header_shown(
         ui,
@@ -518,6 +530,52 @@ pub fn show(
                         row.set_selected(is_cursor_row);
 
                         row.col(|ui| {
+                            // F25.1/F25.6 (5.12 "Name cell"): a small icon
+                            // slot to the left of the name text, inside the
+                            // row's own height - only when icons are on and
+                            // this row's key has an answer. `Sense::hover()`
+                            // takes no clicks, so the row's own
+                            // `Sense::CLICK` (set on the whole `TableBuilder`
+                            // above) still gets a click, double-click or
+                            // Ctrl+click anywhere on the slot, same as the
+                            // rest of the row.
+                            if let Some(cache) = icons.as_mut() {
+                                if cache.shows_icons() {
+                                    let side = ICON_SIZE.min(row_height);
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(side, side),
+                                        egui::Sense::hover(),
+                                    );
+                                    if let Some(id) = cache.get(&icon_key(entry)) {
+                                        // `rect` (the `allocate_exact_size`d
+                                        // slot, centred by the cell's own
+                                        // `Align::Center` layout) routinely
+                                        // lands on a fractional pixel y - a
+                                        // crisp 16x16 image painted there
+                                        // gets smeared across two pixel rows
+                                        // under `TextureOptions::LINEAR`
+                                        // filtering. Snap just the painted
+                                        // rect's top-left corner to the
+                                        // pixel grid (`rect` itself is left
+                                        // alone, since hit-testing/layout
+                                        // still use it).
+                                        use egui::emath::GuiRounding as _;
+                                        let img_rect = egui::Rect::from_min_size(
+                                            rect.min.round_to_pixels(ui.pixels_per_point()),
+                                            rect.size(),
+                                        );
+                                        ui.painter().image(
+                                            id,
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                }
+                            }
                             cell_label(ui, &row_name_text(entry), marked, is_cursor_row, palette)
                         });
                         row.col(|ui| {
@@ -1673,7 +1731,8 @@ pub fn click_outcome(
 mod tests {
     use super::*;
     use crate::theme::{BUILTIN_THEMES, DARK, LIGHT};
-    use std::time::{Duration, SystemTime};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant, SystemTime};
 
     /// A fixed `Palette` (built from the `LIGHT` built-in) for tests below
     /// that drive `show`/`path_header` through a real `egui::Context` but
@@ -2501,6 +2560,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &test_palette(),
+                        icons: None,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -2572,6 +2632,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &palette,
+                        icons: None,
                     },
                 );
             });
@@ -2768,6 +2829,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette,
+                            icons: None,
                         },
                     );
                 });
@@ -2847,6 +2909,7 @@ mod tests {
                             shown_path,
                             path_edit: None,
                             palette,
+                            icons: None,
                         },
                     );
                 });
@@ -2924,6 +2987,7 @@ mod tests {
                                 focus_pending: false,
                             }),
                             palette,
+                            icons: None,
                         },
                     );
                 });
@@ -3439,6 +3503,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &test_palette(),
+                        icons: None,
                     },
                 );
             });
@@ -3510,6 +3575,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &palette,
+                        icons: None,
                     },
                 );
             });
@@ -3593,6 +3659,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette: &test_palette(),
+                            icons: None,
                         },
                     );
                     page_rows = out.page_rows;
@@ -3649,6 +3716,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette: &test_palette(),
+                            icons: None,
                         },
                     );
                     consumed_height = ui.min_rect().height();
@@ -3715,6 +3783,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette: &palette,
+                            icons: None,
                         },
                     );
                 });
@@ -4259,6 +4328,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &palette,
+                        icons: None,
                     },
                 );
                 calling_ui_color = Some(ui.visuals().selection.stroke.color);
@@ -4589,6 +4659,7 @@ mod tests {
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
                         palette: &test_palette(),
+                        icons: None,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -4730,6 +4801,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette,
+                            icons: None,
                         },
                     );
                 });
@@ -5242,6 +5314,7 @@ mod tests {
                                 shown_path: &panel.path.display().to_string(),
                                 path_edit: None,
                                 palette: &palette,
+                                icons: None,
                             },
                         );
                     });
@@ -5350,6 +5423,7 @@ mod tests {
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
                             palette: &palette,
+                            icons: None,
                         },
                     );
                     calling_ui_visuals = Some(ui.visuals().clone());
@@ -5444,6 +5518,7 @@ mod tests {
                 shown_path: &shown_path,
                 path_edit: None,
                 palette: &palette,
+                icons: None,
             };
 
             let mut input = windowed_input();
@@ -5578,6 +5653,7 @@ mod tests {
                                 shown_path: &panel.path.display().to_string(),
                                 path_edit: None,
                                 palette: &palette,
+                                icons: None,
                             },
                         );
                     });
@@ -5654,5 +5730,383 @@ mod tests {
                  painted while row 5 is hovered, for {theme:?}"
             );
         }
+    }
+
+    // F25 (T84): the icon slot's geometry and its "part of the row, not a
+    // widget of its own" click behaviour (5.12 "Name cell", "Test seam").
+
+    use crate::icons::IconKey;
+    use crate::ui::icons::test_support::FakeIconProvider;
+
+    fn click_input_at(pos: egui::Pos2, time: f64) -> egui::RawInput {
+        let mut input = click_input(pos);
+        input.time = Some(time);
+        input
+    }
+
+    /// Runs `show` (with `cache` wired in) through one pass of `ctx`,
+    /// returning the painted shapes and the [`PanelOutput`]. `textures_delta`
+    /// is cleared, as every other test in this module does.
+    fn show_with_icons(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        panel: &PanelState,
+        side: Side,
+        active: bool,
+        cache: &mut IconCache,
+        palette: &Palette,
+    ) -> (Vec<egui::epaint::ClippedShape>, PanelOutput) {
+        let mut out = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                out = Some(show(
+                    ui,
+                    panel,
+                    side,
+                    active,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette,
+                        icons: Some(cache),
+                    },
+                ));
+            });
+        });
+        output.textures_delta.clear();
+        (
+            output.shapes,
+            out.expect("show must always return an output"),
+        )
+    }
+
+    /// Renders `panel` with `cache` repeatedly until every request `show`
+    /// made has been answered (5.12 "Test seam": "run frames until
+    /// `!icons.waiting()`, with a deadline"), returning the final pass's
+    /// shapes.
+    fn render_until_icons_ready(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        cache: &mut IconCache,
+        palette: &Palette,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let start = Instant::now();
+        loop {
+            let (_shapes, _out) = show_with_icons(
+                ctx,
+                windowed_input(),
+                panel,
+                Side::Left,
+                true,
+                cache,
+                palette,
+            );
+            cache.poll(ctx);
+            if !cache.waiting() {
+                // `show` just above already asked for every key this pass
+                // needs, but it asked *before* the `poll` right above it
+                // could have turned this pass's own answers into textures -
+                // so `shapes` here can still be one pass stale (textureless)
+                // for a key that arrived exactly now. One more pass, with
+                // nothing left to wait for, is guaranteed fully painted.
+                let (final_shapes, _out) = show_with_icons(
+                    ctx,
+                    windowed_input(),
+                    panel,
+                    Side::Left,
+                    true,
+                    cache,
+                    palette,
+                );
+                return final_shapes;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("icon cache did not answer within 5s");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Every `Shape::Mesh` among `shapes` (walking into `Shape::Vec`
+    /// nesting) - what `ui.painter().image(..)` paints the icon slot with
+    /// (`egui::Shape::image` builds a textured quad `Mesh`, 5.12 "Name
+    /// cell") - as its bounds, which for a single-quad mesh built from
+    /// `add_rect_with_uv(rect, ..)` are exactly `rect` itself.
+    fn mesh_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Mesh(_) => out.push(shape.visual_bounding_rect()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The only painted icon mesh among `shapes` - for scenes with exactly
+    /// one answered icon.
+    fn only_mesh_rect(shapes: &[egui::epaint::ClippedShape]) -> egui::Rect {
+        let rects = mesh_rects(shapes);
+        assert_eq!(
+            rects.len(),
+            1,
+            "expected exactly one painted icon mesh, got {rects:?}"
+        );
+        rects[0]
+    }
+
+    /// The one painted icon mesh whose vertical centre falls inside `row`
+    /// (for scenes with more than one row's icon painted, e.g. every file
+    /// sharing the same extension key) - the same "find the shape near this
+    /// row's own rect" approach the cell-text lookup in
+    /// `table_row_text_is_vertically_centered_in_its_row` already uses.
+    fn mesh_rect_in_row(shapes: &[egui::epaint::ClippedShape], row: egui::Rect) -> egui::Rect {
+        let matches: Vec<egui::Rect> = mesh_rects(shapes)
+            .into_iter()
+            .filter(|r| row.top() <= r.center().y && r.center().y <= row.bottom())
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one painted icon mesh inside row {row:?}, got {matches:?}"
+        );
+        matches[0]
+    }
+
+    /// F25.1/F25.6: the icon slot's painted rect lies inside its own row's
+    /// rect, is at most the row height tall, and sits to the left of the
+    /// name text with the cell's own item spacing between them - checked
+    /// from the actual painted geometry (the row's stripe fill, the name
+    /// text and the icon's mesh), not just the code that builds them.
+    #[test]
+    fn icon_slot_is_inside_its_row_left_of_the_name_text_and_at_most_row_height() {
+        let (_dir, mut panel) = panel_with_files(3);
+        panel.cursor = 0; // keep the cursor off row 2 (`f001`), as the
+                          // similarly-shaped `table_row_text_is_vertically_centered_in_its_row`
+                          // test above does, so the striped fill (not the cursor fill) finds
+                          // the row.
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| e.display_name() == "f001")
+            .expect("f001 present")
+            .clone();
+
+        let mut images = HashMap::new();
+        images.insert(
+            crate::icons::icon_key(&entry),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let stripe = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+        ctx.global_style_mut(|style| style.visuals.faint_bg_color = stripe);
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        let palette = Palette::from(&LIGHT);
+
+        let shapes = render_until_icons_ready(&ctx, &panel, &mut cache, &palette);
+
+        let name_rect = text_rect(&shapes, "f001").expect("name text painted");
+        let row = flat_shapes(&shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Rect(r) if r.fill == stripe && r.rect.contains(name_rect.center()) => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("the striped row's rect around the name text");
+
+        let icon_rect = mesh_rect_in_row(&shapes, row);
+
+        let row_height = ui_text_style_height(&ctx) + ROW_PADDING;
+        assert!(
+            icon_rect.height() <= row_height + 0.5,
+            "icon slot {icon_rect:?} must be at most the row height \
+             ({row_height}) tall"
+        );
+        assert!(
+            (icon_rect.width() - icon_rect.height()).abs() <= 0.5,
+            "icon slot {icon_rect:?} must be square"
+        );
+        assert!(
+            row.top() - 0.5 <= icon_rect.top() && icon_rect.bottom() <= row.bottom() + 0.5,
+            "icon slot {icon_rect:?} must lie inside its row's own rect {row:?}"
+        );
+        assert!(
+            icon_rect.right() <= name_rect.left() + 0.5,
+            "icon slot {icon_rect:?} must sit to the left of the name text \
+             {name_rect:?}"
+        );
+    }
+
+    /// The `TextStyle::Body` line height, measured the same way `show`
+    /// itself measures `row_height` (minus `ROW_PADDING`, added by the
+    /// caller) - a real `Ui` is needed for font metrics, so this opens one
+    /// headless, throwaway pass just to read it.
+    fn ui_text_style_height(ctx: &egui::Context) -> f32 {
+        let mut height = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            height = ui.text_style_height(&TextStyle::Body);
+        });
+        output.textures_delta.clear();
+        height
+    }
+
+    /// F25.6/Q3: the icon slot has no click behaviour of its own - it is
+    /// just part of the row's existing clickable area. A first click on the
+    /// slot moves the cursor there (same as a plain click anywhere else on
+    /// the row), and a quick second click on the same spot (a real
+    /// double-click, via `egui`'s own click-timing - not a synthetic
+    /// `PanelClick`) on a *directory* row's slot opens it, same as a
+    /// double-click anywhere else on that row.
+    #[test]
+    fn click_and_double_click_on_the_icon_slot_act_like_the_rest_of_the_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let sub_idx = panel
+            .entries
+            .iter()
+            .position(|e| e.name == "sub")
+            .expect("sub is in the listing");
+
+        // Only `Folder` (the `sub` row) has a scripted answer - `..` is
+        // `Parent`, left unanswered, so it paints no icon and so no stray
+        // mesh - which makes the "only one mesh" lookup below unambiguous.
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([9, 9, 9]));
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        let palette = Palette::from(&LIGHT);
+
+        let shapes = render_until_icons_ready(&ctx, &panel, &mut cache, &palette);
+        let icon_rect = only_mesh_rect(&shapes);
+        let pos = icon_rect.center();
+
+        let start_time = ctx.input(|i| i.time);
+        let (_shapes, out1) = show_with_icons(
+            &ctx,
+            click_input_at(pos, start_time),
+            &panel,
+            Side::Left,
+            true,
+            &mut cache,
+            &palette,
+        );
+        assert_eq!(
+            out1.click,
+            Some(PanelClick::Cursor(sub_idx)),
+            "a (first) click on the icon slot should move the cursor there, \
+             exactly as a click anywhere else on the row would"
+        );
+
+        // Well inside `max_double_click_delay` (0.3s, egui's default).
+        let (_shapes, out2) = show_with_icons(
+            &ctx,
+            click_input_at(pos, start_time + 0.1),
+            &panel,
+            Side::Left,
+            true,
+            &mut cache,
+            &palette,
+        );
+        assert_eq!(
+            out2.click,
+            Some(PanelClick::Open(sub_idx)),
+            "a quick second click on the same spot (a real double-click) on \
+             a directory row's icon slot should open it, exactly as a \
+             double-click anywhere else on the row would"
+        );
+    }
+
+    /// F25.1: "When icons are off, there is no slot, and the Name cell is
+    /// exactly as before F25", and (genuinely on) "the text starts after the
+    /// slot". Checked by comparing a real icons-*off* pass (`icons: None`)
+    /// against a real icons-*on* pass (a real `IconCache` backed by a
+    /// [`FakeIconProvider`] that actually answers `f000.txt`'s key, settled
+    /// with `render_until_icons_ready` until the icon has actually arrived
+    /// and been painted, and proven genuinely on by asserting a mesh IS
+    /// painted): with icons off, no mesh is painted and the name text starts
+    /// exactly where the slot's own left edge sits when icons are on (i.e.
+    /// at the Name cell's own left edge, F25.1's "exactly as before F25");
+    /// with icons genuinely on, the slot is painted there instead and the
+    /// name text is pushed right to just after it.
+    ///
+    /// This test used to compare `icons: None` against `Some(IconCache::
+    /// disabled())` - both "off" states (`IconCache::new` turns a provider
+    /// whose `shows_icons()` is `false` into exactly `disabled()` again,
+    /// 5.12 "Cache and thread"), so it compared one icons-off state against
+    /// another and could never fail no matter what the real icons-on code
+    /// did (the same bug `icons_off_paints_no_image_and_leaves_every_f19_7_
+    /// rect_unchanged` in `src/ui/mod.rs` had, and was fixed the same way
+    /// there). Asserting the name text's x is *identical* between a
+    /// genuinely-off and a genuinely-on pass would be the wrong fix: F25.1
+    /// is explicit that, on, "the text starts after the slot", so the name
+    /// text is supposed to move right by the slot's width plus the cell's
+    /// item spacing - which this test now asserts directly, instead of
+    /// asserting the two are equal.
+    #[test]
+    fn icons_off_paints_no_image_and_on_shifts_the_name_text_after_the_slot() {
+        let (_dir, panel) = panel_with_files(1);
+        let palette = Palette::from(&LIGHT);
+
+        let ctx_off = egui::Context::default();
+        let shapes_off = show_until_scroll_settles(&ctx_off, &panel, &palette);
+        let has_mesh_off = flat_shapes(&shapes_off)
+            .iter()
+            .any(|(_, s)| matches!(s, egui::Shape::Mesh(_)));
+        assert!(!has_mesh_off, "icons: None: no icon mesh must be painted");
+        let name_off = text_rect(&shapes_off, "f000").expect("name painted (icons off)");
+
+        let mut images = HashMap::new();
+        images.insert(
+            IconKey::File("txt".to_string()),
+            FakeIconProvider::solid_color([9, 9, 9]),
+        );
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx_on = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx_on);
+        let shapes_on = render_until_icons_ready(&ctx_on, &panel, &mut cache, &palette);
+        let icon_rect = only_mesh_rect(&shapes_on);
+        let name_on = text_rect(&shapes_on, "f000").expect("name painted (icons on)");
+
+        assert!(
+            (icon_rect.left() - name_off.left()).abs() <= 0.5,
+            "the slot's own left edge ({}), with icons genuinely on, should \
+             sit exactly where the name text starts with icons off ({}) - \
+             the Name cell's own left edge is unchanged by F25.1",
+            icon_rect.left(),
+            name_off.left()
+        );
+        assert!(
+            icon_rect.right() <= name_on.left() + 0.5,
+            "the slot {icon_rect:?} must sit to the left of the name text \
+             {name_on:?}"
+        );
+        assert!(
+            name_on.left() > name_off.left() + icon_rect.width() - 0.5,
+            "with icons genuinely on, the name text ({}) must start after \
+             the slot, strictly to the right of where it starts with icons \
+             off ({}) by at least the slot's own width ({})",
+            name_on.left(),
+            name_off.left(),
+            icon_rect.width()
+        );
     }
 }

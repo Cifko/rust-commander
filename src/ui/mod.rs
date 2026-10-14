@@ -5,6 +5,7 @@
 
 pub mod command_line;
 pub mod dialogs;
+pub mod icons;
 pub mod keys;
 pub mod ops_strip;
 pub mod palette;
@@ -19,6 +20,8 @@ use eframe::egui;
 
 use crate::app::{AppState, CloseDecision, Dialog, Side};
 use crate::command::Command;
+use crate::icons::IconProvider;
+use icons::IconCache;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
 /// every frame.
@@ -81,6 +84,11 @@ pub struct CommanderApp {
     /// so `frame` can spot the frame the bookmark popup opens and call
     /// `Popup::close_all` then too (5.10 "A dialog closes the popup").
     bookmark_menu_was_open: bool,
+    /// F25 (T84): the icon cache - `IconCache::disabled()` until
+    /// `set_icon_provider` installs a real one (`main.rs`, Windows only,
+    /// T85), so every test and every non-Windows build has icons off
+    /// (F25.7).
+    pub icons: IconCache,
 }
 
 impl CommanderApp {
@@ -100,7 +108,17 @@ impl CommanderApp {
             viewport_was_focused: None,
             drive_menu_was_open: false,
             bookmark_menu_was_open: false,
+            icons: IconCache::disabled(),
         }
+    }
+
+    /// Replaces `icons` with a cache backed by `provider` (5.12 "Wiring"):
+    /// the old textures and background thread (if any) are dropped. `main.rs`
+    /// calls this with `SystemIconProvider` on Windows only (T85); nothing
+    /// else in this crate installs a real provider, so every test keeps
+    /// icons off unless it calls this itself with a fake one.
+    pub fn set_icon_provider(&mut self, provider: Box<dyn IconProvider>, ctx: &egui::Context) {
+        self.icons = IconCache::new(provider, ctx);
     }
 
     /// The body of `eframe::App::ui`, minus the `eframe::Frame` parameter
@@ -370,6 +388,12 @@ impl CommanderApp {
             );
         });
 
+        // F25.4 (5.12 "Wiring"): drains whatever the icon thread has
+        // answered since the last frame, before either panel is drawn -
+        // the same "drain background results, then render" ordering the job
+        // queue and net reads above already use.
+        self.icons.poll(&ctx);
+
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;
 
@@ -476,6 +500,11 @@ impl CommanderApp {
                                 text,
                                 focus_pending: edit_focus_pending,
                             }),
+                            // F25 (T84): both calls take the *same* cache,
+                            // one after the other - never at once, so this is
+                            // just a plain, sequential reborrow of
+                            // `self.icons`, not two live mutable references.
+                            icons: Some(&mut self.icons),
                         },
                     );
                     let right_out = panel_view::show(
@@ -507,6 +536,7 @@ impl CommanderApp {
                                 text,
                                 focus_pending: edit_focus_pending,
                             }),
+                            icons: Some(&mut self.icons),
                         },
                     );
                     (left_out, right_out)
@@ -10773,6 +10803,759 @@ mod path_edit_tests {
             right_table_before, right_table_after,
             "the right panel's own table area must not move when the left \
              panel's path field opens"
+        );
+    }
+}
+
+/// F25.10's own worked examples, driven through a real, headless
+/// `CommanderApp` (both panels, the menu bar, the command line and the
+/// operations strip all render every pass, same as a real frame) - the
+/// icon cache and the Name cell wiring this module/`ui/panel_view.rs` add
+/// (T84), with the 5.12 "Test seam" fake provider (never the OS, F25.7).
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use crate::icons::{IconImage, IconKey};
+    use crate::panel::PanelState;
+    use crate::ui::icons::test_support::FakeIconProvider;
+    use crate::ui::icons::ICON_SIZE;
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// F25.10's own listing: both panels at a non-root tempdir `L` with
+    /// `[sub]`, `a.TXT`, `b.txt`, `.gitignore`, `README` and `clip.mp4`.
+    fn app_with_f25_10_listing() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        for name in ["a.TXT", "b.txt", ".gitignore", "README", "clip.mp4"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let left = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let right = PanelState::open(dir.path().to_path_buf()).expect("open");
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// F25.10's six keys (`[..]`, `[sub]`, the shared `txt` key for both
+    /// `a.TXT` and `b.txt`, `gitignore`, the no-extension key for `README`
+    /// and `mp4`), each given its own distinct solid colour.
+    fn f25_10_images() -> HashMap<IconKey, IconImage> {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Parent, FakeIconProvider::solid_color([10, 10, 10]));
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([20, 20, 20]));
+        images.insert(
+            IconKey::File("txt".to_string()),
+            FakeIconProvider::solid_color([30, 30, 30]),
+        );
+        images.insert(
+            IconKey::File("gitignore".to_string()),
+            FakeIconProvider::solid_color([40, 40, 40]),
+        );
+        images.insert(
+            IconKey::File(String::new()),
+            FakeIconProvider::solid_color([50, 50, 50]),
+        );
+        images.insert(
+            IconKey::File("mp4".to_string()),
+            FakeIconProvider::solid_color([60, 60, 60]),
+        );
+        images
+    }
+
+    /// The colour of an [`IconImage`]'s first pixel, converted exactly as
+    /// `IconCache::poll` converts it for `ColorImage::from_rgba_unmultiplied`.
+    /// Every test image here is one solid colour at full alpha, so this is
+    /// the colour the whole image (and so the painted texture) actually is.
+    fn image_color(image: &IconImage) -> egui::Color32 {
+        egui::Color32::from_rgba_unmultiplied(
+            image.rgba[0],
+            image.rgba[1],
+            image.rgba[2],
+            image.rgba[3],
+        )
+    }
+
+    /// Every painted icon mesh (`Shape::Mesh`, walking into `Shape::Vec`
+    /// nesting - what `ui.painter().image(..)` paints the icon slot with,
+    /// 5.12 "Name cell") as `(vertical centre, texture id)` pairs.
+    fn mesh_centers(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, egui::TextureId)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(f32, egui::TextureId)>) {
+            match shape {
+                egui::Shape::Mesh(mesh) => {
+                    out.push((mesh.calc_bounds().center().y, mesh.texture_id));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The texture id of the icon mesh whose vertical centre is closest to
+    /// `y` (a row's name text's own vertical centre - the icon slot and the
+    /// name text share the same row, both centred the same way, F25.1), as
+    /// long as it is within `max_dist` of it (so a row with no icon at all
+    /// doesn't wrongly "borrow" a neighbouring row's mesh).
+    fn nearest_mesh_texture_id(
+        shapes: &[egui::epaint::ClippedShape],
+        y: f32,
+        max_dist: f32,
+    ) -> Option<egui::TextureId> {
+        mesh_centers(shapes)
+            .into_iter()
+            .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))
+            .filter(|(center_y, _)| (center_y - y).abs() <= max_dist)
+            .map(|(_, id)| id)
+    }
+
+    /// Like [`mesh_centers`], but every icon mesh's full painted bounds
+    /// (`Mesh::calc_bounds`, which for `ui.painter().image(..)`'s own mesh -
+    /// `Shape::image`'s `add_rect_with_uv` - is exactly the rect `image` was
+    /// called with) instead of just its vertical centre. What the pixel-
+    /// snapping regression test below reads to check the painted rect's
+    /// `min.y` landed on the pixel grid.
+    fn mesh_bounds(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Mesh(mesh) => out.push(mesh.calc_bounds()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The painted rect of the first `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting) whose text is exactly `text`.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Runs whole `app.frame` passes (5.12 "Wiring": `poll` runs inside
+    /// `frame` itself, once per frame, before the panels) until the icon
+    /// cache has nothing left pending, or `deadline` elapses (5.12 "Test
+    /// seam": "never sleep a fixed time") - collecting, along the way, the
+    /// first pixel colour of every texture uploaded in any pass
+    /// (`FullOutput::textures_delta.set`, which `egui::Context::
+    /// load_texture` - called from `IconCache::poll` - feeds into exactly
+    /// the pass it runs in). Returns the final (fully painted) pass's
+    /// output and that colour map.
+    fn settle_icons(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        deadline: Duration,
+    ) -> (egui::FullOutput, HashMap<egui::TextureId, egui::Color32>) {
+        let start = Instant::now();
+        let mut colors = HashMap::new();
+        let mut record = |out: &egui::FullOutput| {
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::epaint::ImageData::Color(image) = &delta.image;
+                    if let Some(&pixel) = image.pixels.first() {
+                        colors.insert(*id, pixel);
+                    }
+                }
+            }
+        };
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            record(&out);
+            out.textures_delta.clear();
+            if !app.icons.waiting() {
+                // `frame` above already asked for every key this pass
+                // needed, but `poll` (inside that same `frame` call) only
+                // turns an *already-arrived* answer into a texture - a key
+                // that arrived during this very pass's own wait is picked
+                // up by the *next* `poll`, one pass later. One more empty
+                // pass (no input events at all, matching F25.10's "without
+                // further input events") guarantees it is fully painted.
+                let mut final_out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+                record(&final_out);
+                final_out.textures_delta.clear();
+                return (final_out, colors);
+            }
+            if start.elapsed() > deadline {
+                panic!("icon cache did not answer within {deadline:?}");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// F25.10, first and second bullets: once every key has an answer, each
+    /// row's slot shows its own key's colour (`[..]` the parent colour,
+    /// `[sub]` the folder colour, `a.TXT`/`b.txt` the shared `txt` colour,
+    /// `.gitignore` its own, `README` the no-extension colour and
+    /// `clip.mp4` the `mp4` colour) - and the provider is called exactly
+    /// six times, once per distinct key, still six after 50 more frames, a
+    /// cursor move to the last row, and Tab.
+    #[test]
+    fn every_row_shows_its_keys_colour_and_the_provider_is_asked_once_per_key() {
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let images = f25_10_images();
+        let (provider, calls) = FakeIconProvider::with_images(images.clone());
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        let (final_out, colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+
+        let rows: [(&str, IconKey); 7] = [
+            ("[..]", IconKey::Parent),
+            ("[sub]", IconKey::Folder),
+            ("a", IconKey::File("txt".to_string())),
+            ("b", IconKey::File("txt".to_string())),
+            (".gitignore", IconKey::File("gitignore".to_string())),
+            ("README", IconKey::File(String::new())),
+            ("clip", IconKey::File("mp4".to_string())),
+        ];
+        for (text, key) in rows {
+            let text_rect = text_rect(&final_out.shapes, text)
+                .unwrap_or_else(|| panic!("{text:?}'s name text should be painted"));
+            let texture_id = nearest_mesh_texture_id(&final_out.shapes, text_rect.center().y, 8.0)
+                .unwrap_or_else(|| panic!("{text:?}'s row should have a painted icon"));
+            let actual = colors
+                .get(&texture_id)
+                .unwrap_or_else(|| panic!("{text:?}'s icon texture's colour was never recorded"));
+            let expected = image_color(&images[&key]);
+            assert_eq!(
+                *actual, expected,
+                "{text:?}'s icon should be {key:?}'s colour"
+            );
+        }
+
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            6,
+            "the provider should be asked exactly once per distinct key"
+        );
+        let distinct: HashSet<IconKey> = calls.lock().expect("calls").iter().cloned().collect();
+        assert_eq!(
+            distinct.len(),
+            6,
+            "every call should be for a different key"
+        );
+
+        for _ in 0..50 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        // A real "End" key event, through a real `app.frame` pass - not
+        // `app.state.left.cursor_end()` called directly - so this actually
+        // exercises the same keyboard path a user's End key would.
+        let cursor_before_end = app.state.left.cursor;
+        let mut end_input = windowed_input();
+        end_input.events.push(key_event(egui::Key::End));
+        let mut out = ctx.run_ui(end_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_ne!(
+            app.state.left.cursor, cursor_before_end,
+            "sanity: End should have actually moved the cursor"
+        );
+        let mut tab_input = windowed_input();
+        tab_input.events.push(key_event(egui::Key::Tab));
+        let mut out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            6,
+            "50 more frames, a cursor move and Tab must not ask again"
+        );
+    }
+
+    /// F25.10, third bullet: with a provider that has no answer for `mp4`,
+    /// `clip.mp4`'s slot is empty, its name text starts at the same x as
+    /// `b.txt`'s (the slot is still allocated, just never painted into,
+    /// F25.5), and `mp4` was asked exactly once.
+    #[test]
+    fn a_missing_icon_leaves_an_empty_aligned_slot_and_is_asked_once() {
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let mut images = f25_10_images();
+        images.remove(&IconKey::File("mp4".to_string()));
+        let (provider, calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        let (final_out, _colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+
+        let clip_text = text_rect(&final_out.shapes, "clip").expect("clip's text painted");
+        let b_text = text_rect(&final_out.shapes, "b").expect("b's text painted");
+        assert!(
+            (clip_text.left() - b_text.left()).abs() <= 0.5,
+            "clip.mp4's name text ({}) should start at the same x as \
+             b.txt's ({}), icon or none",
+            clip_text.left(),
+            b_text.left()
+        );
+        assert!(
+            nearest_mesh_texture_id(&final_out.shapes, clip_text.center().y, 8.0).is_none(),
+            "clip.mp4's slot should be empty"
+        );
+
+        let mp4_calls = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|k| **k == IconKey::File("mp4".to_string()))
+            .count();
+        assert_eq!(
+            mp4_calls, 1,
+            "mp4 should be asked exactly once, answer or not"
+        );
+    }
+
+    /// Every painted rect other than the Name column's own text (walking
+    /// into `Shape::Vec` nesting, as `mesh_centers`/`text_rect` above
+    /// already do): each `Shape::Rect`'s rect, and each `Shape::Text`'s
+    /// painted rect unless its text is one of `excluded_names` (the known
+    /// Name-column text of every row in this fixture's listing, F25.1's
+    /// "only the content of the Name cell changes"). This is what
+    /// [`icons_off_paints_no_image_and_leaves_every_f19_7_rect_unchanged`]
+    /// compares between icons off and icons genuinely on: a strict superset
+    /// of F25.10's own list (both table areas, both path headers, the drive
+    /// combo or buttons, the column header cells, and the Ext/Size/Date
+    /// cells of row 0) - every row's Ext/Size/Date cells, not just row 0's.
+    fn painted_rects_excluding(
+        shapes: &[egui::epaint::ClippedShape],
+        excluded_names: &HashSet<&str>,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, excluded_names: &HashSet<&str>, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.rect),
+                egui::Shape::Text(text_shape) => {
+                    if !excluded_names.contains(text_shape.galley.job.text.as_str()) {
+                        out.push(egui::Rect::from_min_size(
+                            text_shape.pos,
+                            text_shape.galley.size(),
+                        ));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|s| walk(s, excluded_names, out))
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, excluded_names, &mut out);
+        }
+        out
+    }
+
+    /// F25.10, fourth bullet: with icons off (`CommanderApp::new`'s
+    /// default, F25.7), no icon mesh is ever painted, each name's text
+    /// starts at the Name cell's own left edge, and every rect F19.7 cares
+    /// about (both table areas, both path headers, the drive combo or
+    /// buttons, the column header cells and the Ext/Size/Date cells of row
+    /// 0 - `painted_rects_excluding` above actually checks every row's,
+    /// a strict superset) is identical between icons off and icons
+    /// *genuinely* on.
+    ///
+    /// "Genuinely on" is the point this test used to get wrong: the old
+    /// "after" pass installed a provider whose own `shows_icons()` is
+    /// `false`, which `IconCache::new` turns into exactly `disabled()` again
+    /// (5.12 "Cache and thread") - so it compared one icons-off state
+    /// against another, and could never fail no matter what the real
+    /// Name-cell code did. Here the second pass installs a real
+    /// [`FakeIconProvider`] with a valid image for every key in this
+    /// listing and runs it through [`settle_icons`] until the icons have
+    /// actually arrived and been painted, so a regression that, say, moved
+    /// the table area when icons are on would actually be caught.
+    #[test]
+    fn icons_off_paints_no_image_and_leaves_every_f19_7_rect_unchanged() {
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let ctx = egui::Context::default();
+
+        // Pass 1: icons off, `CommanderApp::new`'s own default.
+        let (off_out, _off_colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+        assert!(
+            mesh_centers(&off_out.shapes).is_empty(),
+            "no icon mesh should be painted with icons off"
+        );
+
+        // F25.10's "each name's text starts at the Name cell's left edge,
+        // as before F25": the column header's own "Name" label shares the
+        // exact same `Layout::left_to_right` cell layout as every row's
+        // name text, with nothing else in front of it either - so its own
+        // left edge, in painted-shape terms, *is* "the Name cell's left
+        // edge".
+        let name_cell_left = text_rect(&off_out.shapes, "Name")
+            .expect("the Name column header should be painted")
+            .left();
+        let parent_name_left = text_rect(&off_out.shapes, "[..]")
+            .expect("[..]'s name text should be painted")
+            .left();
+        assert!(
+            (parent_name_left - name_cell_left).abs() <= 0.5,
+            "with icons off, the name text ({parent_name_left}) should start \
+             at the Name cell's own left edge ({name_cell_left})"
+        );
+
+        // Pass 2: icons genuinely on - a real fake provider that actually
+        // answers every key in this listing, settled until every icon has
+        // arrived and been painted.
+        let images = f25_10_images();
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        app.set_icon_provider(Box::new(provider), &ctx);
+        let (on_out, _on_colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+        assert!(
+            !mesh_centers(&on_out.shapes).is_empty(),
+            "icons should actually be painted once a real provider has \
+             answered every key - otherwise this test could never fail"
+        );
+
+        // The invariant itself: nothing but the Name column's own text may
+        // differ between the two passes.
+        let excluded_names: HashSet<&str> =
+            ["[..]", "[sub]", "a", "b", ".gitignore", "README", "clip"]
+                .into_iter()
+                .collect();
+        let off_rects = painted_rects_excluding(&off_out.shapes, &excluded_names);
+        let on_rects = painted_rects_excluding(&on_out.shapes, &excluded_names);
+        assert_eq!(
+            off_rects, on_rects,
+            "every rect other than the Name column's own text (both table \
+             areas, both path headers, the drive combo or buttons, the \
+             column header cells and the Ext/Size/Date cells of every row, \
+             including row 0) must be identical with icons off and \
+             genuinely on"
+        );
+    }
+
+    /// F25.10, fifth bullet: while a provider is blocked, the rows are
+    /// still drawn (with empty slots) and the cursor still moves; once
+    /// released, the icons appear with no further input events (just more
+    /// `frame` passes, `settle_icons`'s own loop).
+    #[test]
+    fn a_blocking_provider_keeps_the_ui_responsive_and_icons_appear_once_released() {
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let images = f25_10_images();
+        let (provider, _calls, release) = FakeIconProvider::blocking(images);
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.icons.waiting(),
+            "requests should be pending while the provider is blocked"
+        );
+        assert!(
+            mesh_centers(&out.shapes).is_empty(),
+            "no icon should be painted while every answer is still blocked"
+        );
+        assert!(
+            text_rect(&out.shapes, "b").is_some(),
+            "F25.4's \"the row is otherwise drawn normally\": b.txt's own \
+             name text should still be painted while its icon is blocked"
+        );
+
+        // The row still responds normally while icons are pending - a real
+        // "ArrowDown" key event, through a real `app.frame` pass, not
+        // `app.state.left.move_cursor(1)` called directly, so this actually
+        // demonstrates the UI stays responsive to real input while the icon
+        // provider is still blocked.
+        let before_cursor = app.state.left.cursor;
+        let mut down_input = windowed_input();
+        down_input.events.push(key_event(egui::Key::ArrowDown));
+        let mut out2 = ctx.run_ui(down_input, |ui| app.frame(ui));
+        out2.textures_delta.clear();
+        assert_ne!(
+            app.state.left.cursor, before_cursor,
+            "sanity: ArrowDown should have actually moved the cursor while \
+             the provider was still blocked"
+        );
+        assert!(
+            mesh_centers(&out2.shapes).is_empty(),
+            "still no icon painted while blocked, even after the cursor moved"
+        );
+
+        release.send(()).expect("release");
+        let (final_out, _colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+        assert!(
+            !mesh_centers(&final_out.shapes).is_empty(),
+            "icons should appear once the provider is released, with no \
+             further input events (`settle_icons` only ever sends an empty \
+             `windowed_input`)"
+        );
+    }
+
+    /// ux-review (T84 follow-up): the icon slot's rect comes from
+    /// `allocate_exact_size`, which the Name cell's `Align::Center` layout
+    /// centres vertically inside `row_height` - a value derived from the
+    /// font's own metrics (`ui.text_style_height(&TextStyle::Body) +
+    /// ROW_PADDING`) that is essentially never an integer number of pixels,
+    /// so across F25.10's seven rows the slot's top edge lands on a
+    /// different fractional pixel `y` row to row. Painted straight into
+    /// that rect under `TextureOptions::LINEAR` filtering, a crisp 16x16
+    /// icon gets smeared across two pixel rows - confirmed on screen as a
+    /// 50% black/colour blend where a solid-black icon border should be.
+    /// `panel_view.rs`'s Name-cell icon painting snaps just the painted
+    /// rect's top-left corner with `GuiRounding::round_to_pixels` before
+    /// calling `ui.painter().image(..)`; this checks every painted icon
+    /// mesh's bounds (`mesh_bounds`, exactly the rect `image` was called
+    /// with, since `Shape::image`'s mesh vertices are that rect's corners)
+    /// actually landed on the pixel grid, for every row in the listing (not
+    /// just one, since the whole point is that the fractional offset
+    /// differs row to row).
+    #[test]
+    fn icon_image_rect_is_snapped_to_the_pixel_grid() {
+        use egui::emath::GuiRounding as _;
+
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let images = f25_10_images();
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        let (final_out, _colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+
+        let pixels_per_point = ctx.pixels_per_point();
+        let bounds = mesh_bounds(&final_out.shapes);
+        assert!(
+            bounds.len() >= 6,
+            "sanity: every one of F25.10's six distinct keys should have a \
+             painted icon mesh to check ({} found)",
+            bounds.len()
+        );
+        for rect in bounds {
+            let snapped_y = rect.min.y.round_to_pixels(pixels_per_point);
+            assert!(
+                (rect.min.y - snapped_y).abs() <= 1e-3,
+                "icon rect's top-left y ({}) should already be snapped to \
+                 the pixel grid ({snapped_y}, pixels_per_point = \
+                 {pixels_per_point}) - otherwise `TextureOptions::LINEAR` \
+                 smears it across two pixel rows",
+                rect.min.y
+            );
+            assert!(
+                (rect.height() - ICON_SIZE).abs() <= 0.01,
+                "snapping the painted rect's position must not change the \
+                 icon's own size away from {ICON_SIZE} ({})",
+                rect.height()
+            );
+        }
+    }
+
+    /// Same regression as [`icon_image_rect_is_snapped_to_the_pixel_grid`],
+    /// but at a fractional `pixels_per_point` (125%, one of the UX
+    /// reviewer's own manually-checked DPI scales, 5.12's "Windows
+    /// provider" / Q121) rather than the default `1.0`. At `1.0`,
+    /// `round_to_pixels` snaps to whole logical points, which almost every
+    /// layout value already lands on anyway (egui's own spacing defaults are
+    /// integers) - so that test alone could stay green even if the snap
+    /// were silently dropped. At `1.25`, the physical pixel size is `0.8`
+    /// logical points, so an *unsnapped* centred rect (row heights derived
+    /// from font metrics are essentially never a whole number of those 0.8
+    /// units) would almost certainly land off-grid, making this a
+    /// meaningfully stronger check that the fix in `panel_view.rs`'s Name
+    /// cell (`rect.min.round_to_pixels(ui.pixels_per_point())`) actually
+    /// runs, and runs with the right `pixels_per_point`, rather than
+    /// happening to pass at `1.0` by coincidence.
+    #[test]
+    fn icon_image_rect_is_snapped_to_the_pixel_grid_at_a_fractional_dpi_scale() {
+        use egui::emath::GuiRounding as _;
+
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let images = f25_10_images();
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        // `set_pixels_per_point` only "becomes active at the start of the
+        // next pass" (egui's own doc comment) - spend one throwaway pass
+        // before relying on it, so every pass `settle_icons` itself runs
+        // already sees `pixels_per_point() == 1.25`.
+        ctx.set_pixels_per_point(1.25);
+        let mut warmup = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        warmup.textures_delta.clear();
+        assert_eq!(
+            ctx.pixels_per_point(),
+            1.25,
+            "sanity: the fractional scale should actually be in effect \
+             before the real passes below run"
+        );
+
+        let (final_out, _colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+
+        let pixels_per_point = ctx.pixels_per_point();
+        assert_eq!(pixels_per_point, 1.25, "sanity: scale held across passes");
+        let bounds = mesh_bounds(&final_out.shapes);
+        assert!(
+            bounds.len() >= 6,
+            "sanity: every one of F25.10's six distinct keys should have a \
+             painted icon mesh to check ({} found)",
+            bounds.len()
+        );
+        for rect in bounds {
+            let snapped_y = rect.min.y.round_to_pixels(pixels_per_point);
+            assert!(
+                (rect.min.y - snapped_y).abs() <= 1e-3,
+                "at pixels_per_point = {pixels_per_point}, icon rect's \
+                 top-left y ({}) should already be snapped to the physical \
+                 pixel grid ({snapped_y}) - otherwise \
+                 `TextureOptions::LINEAR` smears it across two pixel rows",
+                rect.min.y
+            );
+            assert!(
+                (rect.height() - ICON_SIZE).abs() <= 0.01,
+                "snapping the painted rect's position must not change the \
+                 icon's own size away from {ICON_SIZE} ({})",
+                rect.height()
+            );
+        }
+    }
+
+    /// ux-review follow-up (not part of T84's own test list, but exercising
+    /// a concern raised while re-reviewing it): opening and closing the
+    /// Settings window, and resizing the main window, must not reset
+    /// `CommanderApp.icons` - its populated textures or its still-pending
+    /// requests - since `AppState::settings_window` is a field on
+    /// `AppState`, entirely separate from `CommanderApp.icons`, and nothing
+    /// in `frame` ever replaces `self.icons` outside `set_icon_provider`
+    /// (5.12 "Wiring": "the old textures and thread are dropped" only on an
+    /// explicit, later call to that method, which neither Settings nor a
+    /// resize ever makes).
+    ///
+    /// Uses `FakeIconProvider::blocking` (every one of F25.10's six keys
+    /// scripted, but the whole single-threaded worker blocks on its very
+    /// first request) so a request is still genuinely pending - not just
+    /// "answered so fast nothing is left to observe" - across the whole
+    /// Settings-open, Settings-close and resize sequence below; only after
+    /// that sequence is the provider released and let settle, to prove the
+    /// cache's background thread is still the very same, live one (not a
+    /// freshly spawned replacement that happened to reach the same count).
+    #[test]
+    fn opening_settings_and_resizing_the_window_does_not_disturb_the_icon_cache() {
+        let (_dir, mut app) = app_with_f25_10_listing();
+        let images = f25_10_images();
+        let (provider, calls, release) = FakeIconProvider::blocking(images);
+        let ctx = egui::Context::default();
+        app.set_icon_provider(Box::new(provider), &ctx);
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.icons.waiting(),
+            "sanity: every request should still be pending, the provider \
+             being blocked"
+        );
+        assert!(
+            mesh_centers(&out.shapes).is_empty(),
+            "sanity: nothing should be painted yet, the provider being \
+             blocked"
+        );
+
+        // Open Settings through the real dispatch path (F6.1/F10.1), then
+        // run a frame with it open.
+        app.state.dispatch(Command::OpenSettings);
+        assert!(app.state.settings_window.is_some(), "Settings should open");
+        let mut out_settings_open = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out_settings_open.textures_delta.clear();
+        assert!(
+            app.icons.waiting(),
+            "the still-blocked requests must still be pending while \
+             Settings is open - opening it must not drop them"
+        );
+
+        // Close it again (directly, the same way `cancel_settings`/Esc's own
+        // target would leave it - driving the real Esc key through
+        // `handle_keyboard` is already covered by the Settings-window tests
+        // elsewhere in this module; this test is only about the icon
+        // cache's own survival).
+        app.state.settings_window = None;
+        let mut out_settings_closed = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out_settings_closed.textures_delta.clear();
+        assert!(
+            app.icons.waiting(),
+            "the still-blocked requests must still be pending after \
+             Settings closes"
+        );
+
+        // A window resize: a later pass with a different `screen_rect`.
+        let mut resized_input = windowed_input();
+        resized_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(500.0, 350.0),
+        ));
+        let mut out_resized = ctx.run_ui(resized_input, |ui| app.frame(ui));
+        out_resized.textures_delta.clear();
+        assert!(
+            app.icons.waiting(),
+            "the still-blocked requests must still be pending after a \
+             resize"
+        );
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "the provider must still never have been asked anything - still \
+             blocked on its very first call - after Settings and a resize"
+        );
+
+        // Release the very same provider/thread installed before any of the
+        // above, and let it settle: if Settings or the resize had silently
+        // replaced `self.icons` (e.g. reset to `IconCache::disabled()`),
+        // `waiting()` would already be stuck `false` with nothing painted,
+        // or this release would reach a now-disconnected channel and the
+        // icons would never appear.
+        release.send(()).expect("release");
+        let (final_out, _colors) = settle_icons(&ctx, &mut app, Duration::from_secs(5));
+        assert!(
+            !app.icons.waiting(),
+            "every request should be answered once released"
+        );
+        assert_eq!(
+            mesh_centers(&final_out.shapes).len(),
+            14,
+            "both panels (`frame` draws both, both pointed at the same \
+             listing) should now each paint all seven of F25.10's rows' \
+             icons (`[..]`, `[sub]`, `a`, `b`, `.gitignore`, `README`, \
+             `clip`) - proving the cache that opening Settings and \
+             resizing left alone is the same one that, once released, \
+             actually delivers icons"
+        );
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            6,
+            "exactly one call per key, despite every frame run above \
+             (including while Settings was open and after the resize) - \
+             Settings/resize must not have caused any extra, duplicate \
+             requests either"
         );
     }
 }
