@@ -340,3 +340,46 @@ a plain click (F1.9), before applying the mark toggle.
 
 - [ ] T87 (F1): Make Ctrl+click switch the active panel to the one clicked, then toggle its mark,
   instead of marking a row in a panel that stays inactive.
+
+### 15. Icons blur when the window is shown on a display with a different scale than the one the app started on (Low-Medium, pre-existing in F25)
+
+**What's wrong:** Found during T85's manual DPI checks on a real multi-monitor machine (one
+display at 100%, another at 150%). Windows hands `SystemIconProvider` an icon sized for whatever
+DPI scale was in effect at that lookup, and the result is cached by `IconKey` for the rest of the
+run (F25.4's caching rule). If the app starts at 100% and the window is later dragged to, or the
+display's scale is changed to, 150% - or the reverse - every already-cached icon is then drawn
+scaled (stretched or shrunk) with linear filtering instead of at its native resolution, and looks
+visibly soft or patchy. Measured: a crisp icon border's colour (255, 119, 250) became (232, 142,
+185) after the fix-ratio mismatch. Starting the app fresh at a given scale and leaving it there
+(F25.10/Q121's assumption) still produces pixel-sharp icons - this only shows up on a scale
+change after the icons are already cached.
+
+**Why it matters:** Multi-monitor setups with mixed DPI scales are common; moving the window
+between monitors is routine, not an edge case, and the icons noticeably degrade when it happens.
+
+**Proposed fix:** Key the icon cache by `(IconKey, requested_pixel_size)` instead of by `IconKey`
+alone, and re-request an icon when `ctx.pixels_per_point()` changes for a key already cached at a
+different size - or ask Windows for the icon via a DPI-aware path (e.g. the system image list)
+instead of a single small-icon request at whatever DPI happened to be current on first use.
+
+- [ ] T88 (F25): Make the icon cache aware of display-scale changes, re-fetching (or storing per
+  scale) instead of stretching an icon that was cached at a different DPI.
+
+### 16. In a narrow window, the icon slot leaves very little room for the file name (Low, pre-existing in F25)
+
+**What's wrong:** Found during T85's manual checks, comparing a ~785px-wide window before and
+after F25. The Name column's minimum width (already narrow before F25) is unchanged, but the new
+24px icon slot (16px icon + spacing) now eats a large fraction of it, so at that width almost
+every name collapses to a lone `…` where the pre-icon build still showed a few readable
+characters (`clip`, `notes`, `LICE…`). The icon slot itself behaves exactly as F25.1 specifies;
+the column was simply already tight before icons existed.
+
+**Why it matters:** At narrow window sizes (already a known rough spot, see Finding 11/T58 for
+the Date column), file names become unreadable sooner than they did before this feature.
+
+**Proposed fix:** Give the Name column a larger minimum width when icons are on, so there's
+always room for a few characters of name alongside the icon - the exact minimum is a design
+decision, not spelled out here.
+
+- [ ] T89 (F1/F25): Increase the Name column's minimum width when icons are shown, so narrow
+  windows keep some of the name visible instead of only the icon and an ellipsis.
