@@ -11147,6 +11147,57 @@ fn open_typed_path_for_a_bare_server_works_directly_like_a_bookmark() {
     );
 }
 
+/// T78 gap check: a bookmark pointing at a share list's own root (`\\srv`,
+/// no share name, F23.14) round-trips through Insert and Enter exactly as
+/// an ordinary folder bookmark does. `display_path` falls back to
+/// `path.display()` for `\\srv` (no mount's `local_root` contains it, since
+/// the IPC$ session mount's own root is `\\srv\IPC$`), so Insert stores the
+/// bare server text, and Jump (`open_typed_path`) takes the same
+/// `UncTarget::Server` branch `open_typed_path_for_a_bare_server_works_
+/// directly_like_a_bookmark` above exercises directly - this test drives it
+/// through the actual `BookmarkAdd`/`BookmarkJump` commands instead.
+#[test]
+fn bookmark_on_a_share_list_root_round_trips_through_insert_and_jump() {
+    let mut net = net_rig(None, false);
+    net.state
+        .open_typed_path(Side::Left, r"\\srv")
+        .expect("a bare server name must be accepted");
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "sanity");
+
+    net.state.dispatch(Command::BookmarkMenu);
+    net.state.dispatch(Command::BookmarkAdd);
+    assert_eq!(
+        net.state.settings.bookmarks.paths,
+        vec![r"\\srv".to_string()],
+        "Insert stores the bare server text, not the IPC$ session's local root"
+    );
+    net.state.dispatch(Command::BookmarkClose);
+
+    // Move away, then jump back via the bookmark.
+    let local = net.local.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, local, Landing::Top)
+        .expect("navigate away");
+    assert_ne!(net.state.left.path, PathBuf::from(r"\\srv"), "sanity");
+
+    net.state.dispatch(Command::BookmarkMenu);
+    net.state.dispatch(Command::BookmarkJump);
+    assert!(
+        net.state.bookmark_menu.is_none(),
+        "the popup closes on jump"
+    );
+    await_result(&mut net, 2);
+
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"],
+        "the share list is listed again, exactly as typing \\\\srv would"
+    );
+}
+
 // ---- T69 (F23): copy, move, delete and view in shares --------------------
 //
 // The engines themselves (ops::copy, ops::mv, ops::delete) are not rebuilt

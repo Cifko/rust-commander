@@ -76,6 +76,11 @@ pub struct CommanderApp {
     /// (`Popup::close_all` then closes any open drive combo list, the same
     /// way `close_stray_popups_on_dialog_open` does for dialogs).
     drive_menu_was_open: bool,
+    /// F24.1/T78: `state.bookmark_menu`'s own version of `drive_menu_was_open`
+    /// just above - whether it was `Some` at the end of the previous frame,
+    /// so `frame` can spot the frame the bookmark popup opens and call
+    /// `Popup::close_all` then too (5.10 "A dialog closes the popup").
+    bookmark_menu_was_open: bool,
 }
 
 impl CommanderApp {
@@ -94,6 +99,7 @@ impl CommanderApp {
             drive_buttons_was_active: false,
             viewport_was_focused: None,
             drive_menu_was_open: false,
+            bookmark_menu_was_open: false,
         }
     }
 
@@ -244,10 +250,20 @@ impl CommanderApp {
         if self.state.dialog.is_some() {
             self.state.path_edit = None;
         }
+        // 5.10 "A dialog closes the popup" (F24.8, T78): the bookmark popup's
+        // own version of the drive-menu rule just above - a dialog closes it
+        // too, with no other change, before the panels are drawn below.
+        if self.state.dialog.is_some() {
+            self.state.bookmark_menu = None;
+        }
         // F20.2 (T61): the frame a drive menu opens, close any open popup
         // (the drive combo list), as `close_stray_popups_on_dialog_open`
         // does for dialogs.
         if self.state.drive_menu.is_some() && !self.drive_menu_was_open {
+            egui::Popup::close_all(&ctx);
+        }
+        // 5.10: the frame the bookmark popup opens, same as just above.
+        if self.state.bookmark_menu.is_some() && !self.bookmark_menu_was_open {
             egui::Popup::close_all(&ctx);
         }
 
@@ -448,6 +464,12 @@ impl CommanderApp {
                                 .drive_menu
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Left),
+                            bookmark_menu: self
+                                .state
+                                .bookmark_menu
+                                .as_ref()
+                                .filter(|menu| menu.side == Side::Left),
+                            bookmarks: &self.state.settings.bookmarks.paths,
                             pending: self.state.pending_status(Side::Left),
                             shown_path: &left_shown,
                             path_edit: left_edit_text.map(|text| panel_view::PathEditChrome {
@@ -473,6 +495,12 @@ impl CommanderApp {
                                 .drive_menu
                                 .as_ref()
                                 .filter(|menu| menu.side == Side::Right),
+                            bookmark_menu: self
+                                .state
+                                .bookmark_menu
+                                .as_ref()
+                                .filter(|menu| menu.side == Side::Right),
+                            bookmarks: &self.state.settings.bookmarks.paths,
                             pending: self.state.pending_status(Side::Right),
                             shown_path: &right_shown,
                             path_edit: right_edit_text.map(|text| panel_view::PathEditChrome {
@@ -521,6 +549,20 @@ impl CommanderApp {
             &mut self.state,
             right_out.drive_menu_choice,
             right_out.drive_menu_dismissed,
+        );
+        // F24.4/F24.8 (T78): the bookmark popup's own clicks, the same
+        // "applied before the row clicks below" ordering as the drive menu's
+        // just above, so a click on a row outside the popup closes it and
+        // then still does what it normally does.
+        apply_bookmark_menu_outcome(
+            &mut self.state,
+            left_out.bookmark_choice,
+            left_out.bookmark_dismissed,
+        );
+        apply_bookmark_menu_outcome(
+            &mut self.state,
+            right_out.bookmark_choice,
+            right_out.bookmark_dismissed,
         );
         apply_click(&mut self.state, Side::Left, left_out.click);
         apply_click(&mut self.state, Side::Right, right_out.click);
@@ -604,6 +646,7 @@ impl CommanderApp {
         // the very next frame would wrongly skip its focus/select-all.
         self.dialog_was_open = self.state.dialog.is_some();
         self.drive_menu_was_open = self.state.drive_menu.is_some();
+        self.bookmark_menu_was_open = self.state.bookmark_menu.is_some();
 
         // F10/T35: Settings gets a real (or, on a backend/headless test
         // without multi-window support, egui's own `ViewportClass::
@@ -769,11 +812,16 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // F20.3/5.8 "Keyboard (F20-F22)" step 3 (T61): an open drive menu
         // takes every key and every typed character, whichever part of the
         // window had focus, so it is checked before the command-line branch.
+        // 5.10 "Keyboard (F24)" step 4 (T78): a new step right after it - an
+        // open bookmark popup takes every key the same way (and `Ctrl+D` is
+        // not in `map_drive_menu_key`, so the two never both claim a frame).
         // F23.2 (T71, 5.9 "Path field"): a new step before the command-line
         // branch - a path edit's own field, once it actually has focus,
         // takes Enter/Esc/Tab the same way the command line does below.
         if state.drive_menu.is_some() {
             handle_drive_menu_keyboard(ctx, state);
+        } else if state.bookmark_menu.is_some() {
+            handle_bookmark_menu_keyboard(ctx, state);
         } else if state
             .path_edit
             .as_ref()
@@ -891,6 +939,12 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
             if state.drive_menu.is_some() {
                 return drive_menu_event(event, state);
             }
+            // 5.10 "Keyboard (F24)" step 8 (T78): the bookmark popup's own
+            // version of the rule just above - opened mid-batch, it takes
+            // the rest of the batch too.
+            if state.bookmark_menu.is_some() {
+                return bookmark_menu_event(event, state);
+            }
             match event {
                 egui::Event::Key {
                     key,
@@ -986,10 +1040,12 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
         });
     });
 
-    // T61 (5.8 "Keyboard (F20-F22)" step 5): a key armed earlier in this batch
-    // is dropped when a drive menu opened after it (F20.3 - the menu takes
-    // every key), instead of starting a quick search on the way out.
-    if let Some(key) = armed.filter(|_| state.drive_menu.is_none()) {
+    // T61/T78 (5.8 "Keyboard (F20-F22)" step 5, 5.10 "Keyboard (F24)" step 8):
+    // a key armed earlier in this batch is dropped when either popup opened
+    // after it (each takes every key), instead of starting a quick search on
+    // the way out.
+    if let Some(key) = armed.filter(|_| state.drive_menu.is_none() && state.bookmark_menu.is_none())
+    {
         if let Some(c) = keys::alt_fallback_char(key) {
             state.dispatch(Command::QuickSearchType(c));
         }
@@ -1011,15 +1067,38 @@ fn handle_drive_menu_keyboard(ctx: &egui::Context, state: &mut AppState) {
     ctx.input_mut(|input| input.events.retain(|event| drive_menu_event(event, state)));
 }
 
-/// One event while a drive menu is open (F20.3, 5.8 "Keyboard (F20-F22)"
-/// step 3): returns whether the event stays in the queue. A key press that
-/// `keys::map_drive_menu_key` maps is dispatched; every other `Key` event
-/// (releases included), every `Text` event, and the clipboard and IME events
+/// `handle_keyboard`'s bookmark-popup step (DESIGN.md 5.10 "Keyboard (F24)"
+/// step 4, T78): no dialog is open and the bookmark popup is open. The same
+/// shape as [`handle_drive_menu_keyboard`] just above, through
+/// [`bookmark_menu_event`] in place of [`drive_menu_event`] - each key press
+/// may dispatch a popup command, and every `Key`/`Text`/`Paste`/`Cut`/`Copy`/
+/// `Ime` event is consumed, so nothing reaches the panels, the quick search
+/// or the command line (F24.3). Egui focus is not touched, so a focused
+/// command line keeps its focus and text (F24.1).
+fn handle_bookmark_menu_keyboard(ctx: &egui::Context, state: &mut AppState) {
+    state.end_shift_sweep();
+    ctx.input_mut(|input| {
+        input
+            .events
+            .retain(|event| bookmark_menu_event(event, state))
+    });
+}
+
+/// Shared by [`drive_menu_event`] and [`bookmark_menu_event`] (5.10
+/// "Keyboard (F24)" step 4: "The programmer may share one helper between the
+/// two popups."): one event while a popup that takes every key is open
+/// (F20.3/F24.3). Returns whether the event stays in the queue. A key press
+/// that `map` maps is dispatched; every other `Key` event (releases
+/// included), every `Text` event, and the clipboard and IME events
 /// egui-winit derives from Ctrl+V/Shift+Insert, Ctrl+X and Ctrl+C (`Paste`,
 /// `Cut`, `Copy`) and from IME input (`Ime`) are consumed, so none of them
 /// reaches the focused command-line field. Any other event (pointer movement
 /// and so on) is left alone.
-fn drive_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
+fn popup_key_event(
+    event: &egui::Event,
+    state: &mut AppState,
+    map: impl Fn(egui::Key, egui::Modifiers) -> Option<Command>,
+) -> bool {
     match event {
         egui::Event::Key {
             key,
@@ -1027,7 +1106,7 @@ fn drive_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
             modifiers,
             ..
         } => {
-            if let Some(cmd) = keys::map_drive_menu_key(*key, *modifiers) {
+            if let Some(cmd) = map(*key, *modifiers) {
                 state.dispatch(cmd);
             }
             false
@@ -1042,6 +1121,18 @@ fn drive_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
     }
 }
 
+/// One event while a drive menu is open (F20.3, 5.8 "Keyboard (F20-F22)"
+/// step 3): [`popup_key_event`] with `keys::map_drive_menu_key`.
+fn drive_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
+    popup_key_event(event, state, keys::map_drive_menu_key)
+}
+
+/// One event while the bookmark popup is open (F24.3, 5.10 "Keyboard (F24)"
+/// step 4): [`popup_key_event`] with `keys::map_bookmark_menu_key`.
+fn bookmark_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
+    popup_key_event(event, state, keys::map_bookmark_menu_key)
+}
+
 /// Applies one panel's drive-menu outcome (T61, F20.4/F20.5): a clicked entry
 /// chooses that drive (which also closes the menu), otherwise a click outside
 /// the menu closes it. Both are no-ops when no menu is open.
@@ -1050,6 +1141,18 @@ fn apply_drive_menu_outcome(state: &mut AppState, choice: Option<usize>, dismiss
         state.choose_drive(index);
     } else if dismissed {
         state.close_drive_menu();
+    }
+}
+
+/// Applies one panel's bookmark-popup outcome (T78, F24.4/F24.8): a clicked
+/// row goes to that bookmark (which also closes the popup, F24.4), otherwise
+/// a click outside the popup closes it (F24.8). Both are no-ops when no
+/// popup is open.
+fn apply_bookmark_menu_outcome(state: &mut AppState, choice: Option<usize>, dismissed: bool) {
+    if let Some(index) = choice {
+        state.jump_to_bookmark(index);
+    } else if dismissed {
+        state.close_bookmark_menu();
     }
 }
 
@@ -1082,6 +1185,13 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
             // rest of the batch is the menu's, as in `handle_panel_keyboard`.
             if state.drive_menu.is_some() {
                 return drive_menu_event(event, state);
+            }
+            // 5.10 "Keyboard (F24)" step 8 (T78): Ctrl+D may have opened the
+            // bookmark popup earlier in this same batch (`map_command_line_
+            // key` maps it too, F24.1), and then the rest of the batch is the
+            // popup's, the same way as just above.
+            if state.bookmark_menu.is_some() {
+                return bookmark_menu_event(event, state);
             }
             match event {
                 egui::Event::Key {
@@ -8813,6 +8923,1365 @@ mod drive_menu_tests {
     #[test]
     fn buttons_mode_no_rect_moves_when_the_menu_opens() {
         assert_rects_unchanged_by_the_menu(DriveSelector::Buttons);
+    }
+}
+
+/// T78 (F24): the bookmark popup's rendering and keyboard/mouse routing,
+/// driven through the real `CommanderApp::frame` - the same "real frames,
+/// real input events" approach `drive_menu_tests` above uses for its own
+/// popup. Every app built here has `settings_location` already pointing at a
+/// fresh tempdir (the task's own "settings_location in a tempdir" test-list
+/// instruction), even in tests that never save, so a change that *does*
+/// save never silently fails for the wrong reason.
+#[cfg(test)]
+mod bookmark_menu_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, Side};
+    use crate::panel::PanelState;
+    use crate::settings::{DriveSelector, SettingsLocation};
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    /// [`BOOKMARK_HINT`](panel_view)/[`NO_BOOKMARKS_TEXT`](panel_view)'s own
+    /// literals (`ui/panel_view.rs`'s private constants), duplicated here the
+    /// same way other test modules duplicate exact expected strings.
+    const HINT: &str =
+        "Enter: go to folder · Insert: add current folder · Delete: remove · Ctrl+Up/Down: move · Esc: close";
+    const NO_BOOKMARKS: &str = "No bookmarks yet.";
+
+    /// A `CommanderApp` with the left panel in `l_dir`, the right panel in
+    /// `r_dir`, left active, a fixed `[C:\, D:\]` drive list (so buttons mode
+    /// has something to draw) and `settings_location` already pointing at a
+    /// fresh tempdir - no bookmarks yet. Returns the settings tempdir (kept
+    /// alive) and its location alongside the app.
+    fn app_in(
+        l_dir: &std::path::Path,
+        r_dir: &std::path::Path,
+        mode: DriveSelector,
+    ) -> (tempfile::TempDir, SettingsLocation, CommanderApp) {
+        let settings_dir = tempfile::tempdir().unwrap();
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+        let left = PanelState::open(l_dir.to_path_buf()).unwrap();
+        let right = PanelState::open(r_dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings_location = Some(loc.clone());
+        state.settings.panels.drive_selector = mode;
+        state.active = Side::Left;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        (settings_dir, loc, CommanderApp::new(state))
+    }
+
+    /// [`app_in`] plus `l_dir`/`r_dir` already bookmarked, in that order (the
+    /// common setup most tests below build on).
+    fn app_with_bookmarks(
+        l_dir: &std::path::Path,
+        r_dir: &std::path::Path,
+        mode: DriveSelector,
+    ) -> (tempfile::TempDir, SettingsLocation, CommanderApp) {
+        let (settings_dir, loc, mut app) = app_in(l_dir, r_dir, mode);
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(l_dir.display().to_string());
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(r_dir.display().to_string());
+        (settings_dir, loc, app)
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A primary-button press and release at `pos`, as one frame's events.
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// One whole frame of `app` with `events`, at `size`.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output.
+    fn settle(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+        passes: usize,
+    ) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(frame(ctx, app, Vec::new(), size));
+        }
+        last.expect("at least one pass")
+    }
+
+    /// Ctrl+D as one frame's events.
+    fn open_popup(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        frame(
+            ctx,
+            app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            size,
+        )
+    }
+
+    fn popup_open(app: &CommanderApp) -> bool {
+        app.state.bookmark_menu.is_some()
+    }
+
+    fn highlighted(app: &CommanderApp) -> usize {
+        app.state
+            .bookmark_menu
+            .as_ref()
+            .expect("the bookmark popup should be open")
+            .highlighted
+    }
+
+    /// Gives the command-line field focus: settles one frame so the field
+    /// exists, then requests focus and runs a frame that holds it.
+    fn focus_command_line(ctx: &egui::Context, app: &mut CommanderApp) {
+        settle(ctx, app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        settle(ctx, app, SIZE, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command-line field should have focus"
+        );
+    }
+
+    fn collect_text_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::Shape::Text(text_shape) => out.push(text_shape),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text_shapes(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Every painted text shape, in paint order.
+    fn text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::TextShape> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            collect_text_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The painted rect of a text shape.
+    fn painted_rect(text: &egui::epaint::TextShape) -> egui::Rect {
+        egui::Rect::from_min_size(text.pos, text.galley.size())
+    }
+
+    /// The painted text shapes whose text is exactly `name`, in paint order.
+    fn texts_named<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        name: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        text_shapes(shapes)
+            .into_iter()
+            .filter(|t| t.galley.job.text == name)
+            .collect()
+    }
+
+    /// The smallest painted `Shape::Rect` containing `inner`, with its fill.
+    fn tightest_rect_containing(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner)
+                        && best.is_none_or(|(b, _)| candidate.area() < b.area())
+                    {
+                        *best = Some((candidate, rect_shape.fill));
+                    }
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, inner, best)),
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// Every painted rect: each `Shape::Rect`'s rect and each text's painted
+    /// rect.
+    fn painted_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut rects: Vec<egui::Rect> =
+            text_shapes(shapes).into_iter().map(painted_rect).collect();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut rects);
+        }
+        rects
+    }
+
+    fn assert_close(actual: egui::Pos2, expected: egui::Pos2, what: &str) {
+        assert!(
+            (actual.x - expected.x).abs() <= 1.0 && (actual.y - expected.y).abs() <= 1.0,
+            "{what}: expected about {expected:?} (within 1px), got {actual:?}"
+        );
+    }
+
+    /// The painted popup `Area` rect for `side`.
+    fn popup_area(ctx: &egui::Context, side: Side) -> egui::Rect {
+        let id = egui::Id::new(match side {
+            Side::Left => "bookmark_menu_left",
+            Side::Right => "bookmark_menu_right",
+        });
+        ctx.memory(|m| m.area_rect(id))
+            .expect("the popup should have been drawn")
+    }
+
+    /// The painted text shapes named `name` that lie inside `side`'s popup.
+    fn popup_texts_named<'a>(
+        ctx: &egui::Context,
+        shapes: &'a [egui::epaint::ClippedShape],
+        side: Side,
+        name: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        let area = popup_area(ctx, side);
+        texts_named(shapes, name)
+            .into_iter()
+            .filter(|t| area.contains_rect(painted_rect(t)))
+            .collect()
+    }
+
+    /// Every rect filled with exactly `fill` (walking into `Shape::Vec`
+    /// nesting) - used to find each panel's own table area (F19.5/F9.1's
+    /// `list_background` fill, painted once per side).
+    fn rects_filled_with(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
+    /// `side`'s own table area rect (sorted left to right, since the left
+    /// panel's table area is always to the left of the right panel's).
+    fn table_area_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        list_background: egui::Color32,
+        side: Side,
+    ) -> egui::Rect {
+        let mut rects = rects_filled_with(shapes, list_background);
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            rects.len(),
+            2,
+            "both panels' table areas should be painted, got {rects:?}"
+        );
+        match side {
+            Side::Left => rects[0],
+            Side::Right => rects[1],
+        }
+    }
+
+    // ---- keys ----
+
+    #[test]
+    fn ctrl_d_opens_the_popup_and_leaves_search_none() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        open_popup(&ctx, &mut app, SIZE);
+
+        assert!(popup_open(&app), "Ctrl+D should open the bookmark popup");
+        assert!(
+            app.state.search.is_none(),
+            "Ctrl+D must never start a quick search"
+        );
+    }
+
+    #[test]
+    fn ctrl_d_with_a_search_open_closes_the_search_and_opens_the_popup() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.dispatch(Command::QuickSearchType('a'));
+        assert!(app.state.search.is_some(), "sanity: the search is open");
+
+        open_popup(&ctx, &mut app, SIZE);
+
+        assert!(
+            app.state.search.is_none(),
+            "the popup's command closes the search (F8.11)"
+        );
+        assert!(popup_open(&app));
+    }
+
+    #[test]
+    fn ctrl_d_does_nothing_with_the_drive_menu_open_and_alt_f1_does_nothing_with_the_popup_open() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+            SIZE,
+        );
+        assert!(
+            app.state.drive_menu.is_some(),
+            "sanity: the drive menu is open"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            SIZE,
+        );
+        assert!(
+            app.state.bookmark_menu.is_none(),
+            "Ctrl+D must do nothing while the drive menu is open (F20.3)"
+        );
+        assert!(app.state.drive_menu.is_some(), "the drive menu stays open");
+
+        // Close the drive menu (Alt+F1 again), then open the popup for real.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+            SIZE,
+        );
+        assert!(
+            app.state.drive_menu.is_none(),
+            "sanity: the drive menu closed"
+        );
+        open_popup(&ctx, &mut app, SIZE);
+        assert!(popup_open(&app), "sanity: the popup is now open");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+            SIZE,
+        );
+        assert!(
+            popup_open(&app),
+            "Alt+F1 must do nothing while the popup is open (F24.3)"
+        );
+        assert!(
+            app.state.drive_menu.is_none(),
+            "and must not open the drive menu"
+        );
+    }
+
+    #[test]
+    fn ctrl_d_does_not_open_the_popup_while_the_path_field_has_focus() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let shown = app.state.display_path(&app.state.left.path);
+
+        let out = settle(&ctx, &mut app, SIZE, 1);
+        let label_rect = texts_named(&out.shapes, &shown)
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("the path label should be painted");
+        frame(&ctx, &mut app, click_events(label_rect.center()), SIZE);
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+            "sanity: the path field should have focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            SIZE,
+        );
+
+        assert!(
+            app.state.bookmark_menu.is_none(),
+            "Ctrl+D must go to the path field and do nothing else (F24.1)"
+        );
+    }
+
+    // ---- command line ----
+
+    #[test]
+    fn command_line_focused_ctrl_d_opens_the_popup() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+
+        open_popup(&ctx, &mut app, SIZE);
+
+        assert!(popup_open(&app));
+        assert_eq!(app.state.command_line, "dir", "the field keeps its text");
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "the field keeps its focus (F24.1)"
+        );
+    }
+
+    #[test]
+    fn command_line_focused_arrow_down_moves_the_highlight_only() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+        open_popup(&ctx, &mut app, SIZE);
+        let cursor_before = app.state.left.cursor;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(highlighted(&app), 1, "ArrowDown moves the popup highlight");
+        assert_eq!(
+            app.state.command_line, "dir",
+            "the field's text is unchanged"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "the panel cursor is unchanged"
+        );
+    }
+
+    #[test]
+    fn command_line_focused_escape_closes_the_popup_and_keeps_the_field() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        focus_command_line(&ctx, &mut app);
+        open_popup(&ctx, &mut app, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.bookmark_menu.is_none(), "Esc closes the popup");
+        assert!(ctx.memory(|m| m.has_focus(command_line::command_line_id())));
+        assert_eq!(app.state.command_line, "dir");
+    }
+
+    // ---- while the popup is open ----
+
+    #[test]
+    fn a_text_event_does_not_reach_the_command_line() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("x".to_string())],
+            SIZE,
+        );
+
+        assert!(
+            app.state.command_line.is_empty(),
+            "typed text must not start the field"
+        );
+        assert!(popup_open(&app));
+    }
+
+    #[test]
+    fn space_does_not_mark_and_f7_opens_no_dialog() {
+        let l_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Space, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        let marked = (0..app.state.left.entries.len()).any(|i| app.state.left.is_marked(i));
+        assert!(
+            !marked,
+            "Space must not mark anything while the popup is open"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F7, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "F7 must not open the mkdir dialog while the popup is open"
+        );
+    }
+
+    #[test]
+    fn insert_adds_the_current_folder_and_ctrl_up_moves_it() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let sub = l_dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.left = PanelState::open(sub.clone()).unwrap();
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        assert_eq!(app.state.settings.bookmarks.paths.len(), 2, "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Insert, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(
+            highlighted(&app),
+            2,
+            "the new bookmark is appended and highlighted"
+        );
+        assert_eq!(
+            app.state.settings.bookmarks.paths,
+            vec![
+                l_dir.path().display().to_string(),
+                r_dir.path().display().to_string(),
+                sub.display().to_string(),
+            ]
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::CTRL)],
+            SIZE,
+        );
+        assert_eq!(highlighted(&app), 1, "Ctrl+Up moves it up one place");
+        assert_eq!(
+            app.state.settings.bookmarks.paths,
+            vec![
+                l_dir.path().display().to_string(),
+                sub.display().to_string(),
+                r_dir.path().display().to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn down_then_enter_jumps_to_the_highlighted_bookmark() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        assert_eq!(highlighted(&app), 0, "sanity: l_dir itself is highlighted");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.bookmark_menu.is_none());
+        assert_eq!(app.state.left.path, r_dir.path().to_path_buf());
+    }
+
+    // ---- rendering ----
+
+    fn popup_top_left_and_width_match_the_table_area(mode: DriveSelector, side: Side) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_with_bookmarks(l_dir.path(), r_dir.path(), mode);
+        app.state.active = side;
+        let ctx = egui::Context::default();
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        let table = table_area_rect(&closed.shapes, palette.list_background, side);
+
+        open_popup(&ctx, &mut app, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+
+        let area = popup_area(&ctx, side);
+        assert_close(area.left_top(), table.left_top(), "popup top-left corner");
+        assert!(
+            (area.width() - table.width()).abs() <= 1.0,
+            "popup width {} vs table area width {}",
+            area.width(),
+            table.width()
+        );
+    }
+
+    #[test]
+    fn combo_mode_left_popup_matches_the_table_area() {
+        popup_top_left_and_width_match_the_table_area(DriveSelector::Combo, Side::Left);
+    }
+
+    #[test]
+    fn combo_mode_right_popup_matches_the_table_area() {
+        popup_top_left_and_width_match_the_table_area(DriveSelector::Combo, Side::Right);
+    }
+
+    #[test]
+    fn buttons_mode_left_popup_matches_the_table_area() {
+        popup_top_left_and_width_match_the_table_area(DriveSelector::Buttons, Side::Left);
+    }
+
+    #[test]
+    fn buttons_mode_right_popup_matches_the_table_area() {
+        popup_top_left_and_width_match_the_table_area(DriveSelector::Buttons, Side::Right);
+    }
+
+    fn the_popup_lists_the_bookmarks_in_order(mode: DriveSelector, side: Side) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_with_bookmarks(l_dir.path(), r_dir.path(), mode);
+        app.state.active = side;
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        let l_text = l_dir.path().display().to_string();
+        let r_text = r_dir.path().display().to_string();
+        let l_rect = popup_texts_named(&ctx, &out.shapes, side, &l_text)
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("l_dir's bookmark should be painted");
+        let r_rect = popup_texts_named(&ctx, &out.shapes, side, &r_text)
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("r_dir's bookmark should be painted");
+        assert!(
+            l_rect.top() < r_rect.top(),
+            "bookmarks should be listed in their saved order"
+        );
+    }
+
+    #[test]
+    fn combo_mode_left_the_popup_lists_the_bookmarks_in_order() {
+        the_popup_lists_the_bookmarks_in_order(DriveSelector::Combo, Side::Left);
+    }
+
+    #[test]
+    fn combo_mode_right_the_popup_lists_the_bookmarks_in_order() {
+        the_popup_lists_the_bookmarks_in_order(DriveSelector::Combo, Side::Right);
+    }
+
+    #[test]
+    fn buttons_mode_left_the_popup_lists_the_bookmarks_in_order() {
+        the_popup_lists_the_bookmarks_in_order(DriveSelector::Buttons, Side::Left);
+    }
+
+    #[test]
+    fn buttons_mode_right_the_popup_lists_the_bookmarks_in_order() {
+        the_popup_lists_the_bookmarks_in_order(DriveSelector::Buttons, Side::Right);
+    }
+
+    fn the_highlighted_entry_is_on_accent_over_accent(mode: DriveSelector, side: Side) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_with_bookmarks(l_dir.path(), r_dir.path(), mode);
+        app.state.active = side;
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        // Down highlights r_dir's entry (l_dir's own is highlighted first).
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let r_text = r_dir.path().display().to_string();
+        let text = popup_texts_named(&ctx, &out.shapes, side, &r_text)
+            .into_iter()
+            .next()
+            .expect("the highlighted entry should be painted");
+
+        let color = text.override_text_color.unwrap_or(text.fallback_color);
+        assert_eq!(
+            color, palette.on_accent,
+            "the highlighted label is on_accent"
+        );
+        let (_, fill) = tightest_rect_containing(&out.shapes, painted_rect(text))
+            .expect("the highlighted entry's fill should be painted");
+        assert_eq!(fill, palette.accent, "over accent");
+    }
+
+    #[test]
+    fn combo_mode_left_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Combo, Side::Left);
+    }
+
+    #[test]
+    fn combo_mode_right_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Combo, Side::Right);
+    }
+
+    #[test]
+    fn buttons_mode_left_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Buttons, Side::Left);
+    }
+
+    #[test]
+    fn buttons_mode_right_the_highlighted_entry_is_on_accent_over_accent() {
+        the_highlighted_entry_is_on_accent_over_accent(DriveSelector::Buttons, Side::Right);
+    }
+
+    fn the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(
+        mode: DriveSelector,
+        side: Side,
+    ) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path(), mode);
+        app.state.active = side;
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, side, HINT).is_empty(),
+            "the hint line should be visible"
+        );
+        assert!(
+            !popup_texts_named(&ctx, &out.shapes, side, NO_BOOKMARKS).is_empty(),
+            "'No bookmarks yet.' should be visible with no bookmarks"
+        );
+    }
+
+    #[test]
+    fn combo_mode_left_the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text() {
+        the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(
+            DriveSelector::Combo,
+            Side::Left,
+        );
+    }
+
+    #[test]
+    fn combo_mode_right_the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text() {
+        the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(
+            DriveSelector::Combo,
+            Side::Right,
+        );
+    }
+
+    #[test]
+    fn buttons_mode_left_the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text() {
+        the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(
+            DriveSelector::Buttons,
+            Side::Left,
+        );
+    }
+
+    #[test]
+    fn buttons_mode_right_the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text() {
+        the_hint_line_is_visible_and_with_no_bookmarks_so_is_the_empty_text(
+            DriveSelector::Buttons,
+            Side::Right,
+        );
+    }
+
+    fn after_a_failed_save_the_error_line_is_visible(mode: DriveSelector, side: Side) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(l_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(r_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings_location = None; // F6.9: no settings location configured
+        state.settings.panels.drive_selector = mode;
+        state.active = side;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Insert, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        let expected = "Bookmarks could not be saved: no settings file location is configured";
+        let text = popup_texts_named(&ctx, &out.shapes, side, expected)
+            .into_iter()
+            .next()
+            .expect("the error line should be visible");
+        let palette = palette::Palette::from(&app.state.current_theme());
+        // An ordinary `Label` (unlike a `selectable_label`) bakes its real
+        // colour straight into the galley's own section format at layout
+        // time, rather than relying on `TextShape::override_text_color`/
+        // `fallback_color` (`ui/dialogs.rs`'s own `painted_text_color`, and
+        // its doc comment on why `ui::bookmark_menu_tests`' sibling
+        // `..._on_accent_over_accent` tests must read the *other* way for a
+        // `selectable_label`).
+        let color = text
+            .galley
+            .job
+            .sections
+            .first()
+            .map(|s| s.format.color)
+            .expect("the error line should have at least one formatted section");
+        assert_eq!(color, palette.error_text);
+    }
+
+    #[test]
+    fn combo_mode_left_after_a_failed_save_the_error_line_is_visible() {
+        after_a_failed_save_the_error_line_is_visible(DriveSelector::Combo, Side::Left);
+    }
+
+    #[test]
+    fn combo_mode_right_after_a_failed_save_the_error_line_is_visible() {
+        after_a_failed_save_the_error_line_is_visible(DriveSelector::Combo, Side::Right);
+    }
+
+    #[test]
+    fn buttons_mode_left_after_a_failed_save_the_error_line_is_visible() {
+        after_a_failed_save_the_error_line_is_visible(DriveSelector::Buttons, Side::Left);
+    }
+
+    #[test]
+    fn buttons_mode_right_after_a_failed_save_the_error_line_is_visible() {
+        after_a_failed_save_the_error_line_is_visible(DriveSelector::Buttons, Side::Right);
+    }
+
+    fn a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name(
+        mode: DriveSelector,
+        side: Side,
+    ) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path(), mode);
+        app.state.active = side;
+        let long_path =
+            r"C:\aaaaaaaaaa\bbbbbbbbbb\cccccccccc\dddddddddd\eeeeeeeeee\lastfolder".to_string();
+        app.state.settings.bookmarks.paths.push(long_path);
+        let ctx = egui::Context::default();
+        // A narrow window, so the popup's own width cannot fit the long path.
+        let size = egui::vec2(500.0, 400.0);
+        open_popup(&ctx, &mut app, size);
+        let out = settle(&ctx, &mut app, size, 3);
+
+        let area = popup_area(&ctx, side);
+        let candidates: Vec<String> = text_shapes(&out.shapes)
+            .into_iter()
+            .filter(|t| area.contains_rect(painted_rect(t)))
+            .map(|t| t.galley.job.text.clone())
+            .collect();
+        assert!(
+            candidates
+                .iter()
+                .any(|t| t.starts_with('…') && t.ends_with("lastfolder")),
+            "expected a row starting with … and ending with lastfolder, got {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn combo_mode_left_a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name() {
+        a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name(
+            DriveSelector::Combo,
+            Side::Left,
+        );
+    }
+
+    #[test]
+    fn combo_mode_right_a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name() {
+        a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name(
+            DriveSelector::Combo,
+            Side::Right,
+        );
+    }
+
+    #[test]
+    fn buttons_mode_left_a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name() {
+        a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name(
+            DriveSelector::Buttons,
+            Side::Left,
+        );
+    }
+
+    #[test]
+    fn buttons_mode_right_a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name() {
+        a_long_path_is_elided_with_a_leading_ellipsis_and_its_last_folder_name(
+            DriveSelector::Buttons,
+            Side::Right,
+        );
+    }
+
+    /// Review finding (T78, MAJOR): a path whose unwrapped width lands in the
+    /// "near miss" band between the row's bare `available_width` and the
+    /// narrower width a `selectable_label`'s `Button` actually wraps text at
+    /// (`available_width - 2 * button_padding.x`, 5.10's own "Bookmark
+    /// popup") must still be front-elided, not left to wrap onto a second
+    /// line inside the row. Built by growing a probe path one (deliberately
+    /// narrower-than-the-band) character at a time and measuring it with the
+    /// same `Fonts` metrics the popup itself lays text out with, rather than
+    /// guessing a fixed string that might stop being a near miss if the
+    /// default font or spacing ever changes.
+    #[test]
+    fn a_near_miss_path_elides_instead_of_wrapping_onto_two_lines() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        // The table area's width, measured with the popup closed - the same
+        // width `bookmark_menu_popup` sets its frame's content to
+        // (`list_rect.width() - margin.x`, 5.10's "Bookmark popup").
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        let table = table_area_rect(&closed.shapes, palette.list_background, Side::Left);
+        let style = ctx.style_of(ctx.theme());
+        let frame_margin = egui::Frame::popup(&style).total_margin().sum();
+        let content_width = (table.width() - frame_margin.x).max(0.0);
+        let button_padding = style.spacing.button_padding;
+        // `row_width`: the fixed width (post-padding), which is what the
+        // `fits` check must be measured against; `content_width`: the bare
+        // width the bug used instead. The gap between them is the "near
+        // miss" band this test targets.
+        let row_width = (content_width - 2.0 * button_padding.x).max(0.0);
+        let font_id = egui::TextStyle::Body.resolve(&style);
+        let measure = |ctx: &egui::Context, text: &str| {
+            ctx.fonts_mut(|f| {
+                f.layout_no_wrap(text.to_string(), font_id.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            })
+        };
+
+        let dot_width = measure(&ctx, ".");
+        assert!(
+            dot_width < 2.0 * button_padding.x,
+            "sanity: a period ({dot_width}) must be narrower than the padding \
+             band itself ({})",
+            2.0 * button_padding.x
+        );
+
+        // Grow a probe path one period at a time until it first exceeds
+        // `row_width`. Since each step is narrower than the band
+        // (`content_width - row_width`), the first string that exceeds
+        // `row_width` is still at or under `content_width` - exactly the
+        // near-miss band the bug mishandled.
+        let mut probe = r"C:\".to_string();
+        loop {
+            probe.push('.');
+            assert!(
+                probe.len() < 4096,
+                "could not find a near-miss width below {content_width}"
+            );
+            if measure(&ctx, &probe) > row_width {
+                break;
+            }
+        }
+        assert!(
+            measure(&ctx, &probe) <= content_width,
+            "sanity: the probe path should still land inside the near-miss band"
+        );
+
+        app.state.settings.bookmarks.paths.push(probe);
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 3);
+
+        let area = popup_area(&ctx, Side::Left);
+        let elided = text_shapes(&out.shapes)
+            .into_iter()
+            .filter(|t| area.contains_rect(painted_rect(t)))
+            .find(|t| t.galley.job.text.starts_with('…'))
+            .expect("the near-miss path should be elided, not left to wrap");
+        assert_eq!(
+            elided.galley.rows.len(),
+            1,
+            "an elided row must still render on a single line, got {:?}",
+            elided.galley.job.text
+        );
+    }
+
+    fn after_end_the_last_of_40_bookmarks_and_the_hint_are_inside_a_short_window(
+        mode: DriveSelector,
+    ) {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path(), mode);
+        app.state.settings.bookmarks.paths = (0..40).map(|i| format!(r"C:\bm{i:02}")).collect();
+        let ctx = egui::Context::default();
+        let size = egui::vec2(900.0, 300.0);
+        open_popup(&ctx, &mut app, size);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+            size,
+        );
+        let out = settle(&ctx, &mut app, size, 120);
+
+        assert_eq!(highlighted(&app), 39, "End highlights the last bookmark");
+        let last = popup_texts_named(&ctx, &out.shapes, Side::Left, r"C:\bm39")
+            .into_iter()
+            .next()
+            .expect("the last bookmark should be listed");
+        let rect = painted_rect(last);
+        assert!(
+            rect.top() >= 0.0 && rect.bottom() <= size.y,
+            "the highlighted last entry must be scrolled into the window, got {rect:?}"
+        );
+        let hint = popup_texts_named(&ctx, &out.shapes, Side::Left, HINT)
+            .into_iter()
+            .next()
+            .expect("the hint line should be visible");
+        let hint_rect = painted_rect(hint);
+        assert!(
+            hint_rect.top() >= 0.0 && hint_rect.bottom() <= size.y,
+            "the hint line must stay inside the window, got {hint_rect:?}"
+        );
+    }
+
+    #[test]
+    fn combo_mode_after_end_the_last_of_40_bookmarks_and_the_hint_are_inside_a_short_window() {
+        after_end_the_last_of_40_bookmarks_and_the_hint_are_inside_a_short_window(
+            DriveSelector::Combo,
+        );
+    }
+
+    #[test]
+    fn buttons_mode_after_end_the_last_of_40_bookmarks_and_the_hint_are_inside_a_short_window() {
+        after_end_the_last_of_40_bookmarks_and_the_hint_are_inside_a_short_window(
+            DriveSelector::Buttons,
+        );
+    }
+
+    // ---- mouse ----
+
+    #[test]
+    fn a_click_on_a_row_jumps_to_that_bookmark() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let r_text = r_dir.path().display().to_string();
+        let rect = popup_texts_named(&ctx, &out.shapes, Side::Left, &r_text)
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("r_dir's row should be painted");
+
+        frame(&ctx, &mut app, click_events(rect.center()), SIZE);
+
+        assert!(app.state.bookmark_menu.is_none());
+        assert_eq!(app.state.left.path, r_dir.path().to_path_buf());
+    }
+
+    #[test]
+    fn a_click_on_a_panel_row_outside_the_popup_closes_it_and_moves_the_cursor() {
+        let l_dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::File::create(l_dir.path().join(format!("f{i:02}.txt"))).unwrap();
+        }
+        std::fs::File::create(l_dir.path().join("target.txt")).unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let row = texts_named(&out.shapes, "target")
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("target.txt should be painted");
+        let popup_bottom = popup_area(&ctx, Side::Left).bottom();
+        assert!(
+            row.top() > popup_bottom,
+            "sanity: the clicked row ({row:?}) should be below the popup (bottom {popup_bottom})"
+        );
+        let row_index = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "target.txt")
+            .expect("target.txt is in the listing");
+
+        // Click well clear of the row's own label text: with no `main.rs`
+        // ever having run here to apply the app-wide `selectable_labels =
+        // false` style override (`CommanderApp::style_initialized`'s own doc
+        // comment), a label built in a headless test context is still
+        // click-selectable, and can steal a click aimed at its own text from
+        // the row's `Sense::CLICK` region underneath it - the same reason
+        // `drive_menu_tests`'s own near-identical test clicks well right of
+        // its row's label instead of the label itself.
+        frame(
+            &ctx,
+            &mut app,
+            click_events(row.center() + egui::vec2(200.0, 0.0)),
+            SIZE,
+        );
+
+        assert!(
+            app.state.bookmark_menu.is_none(),
+            "a click outside the popup closes it (F24.8)"
+        );
+        assert_eq!(
+            app.state.left.cursor, row_index,
+            "and the click still moves the cursor"
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_hint_line_keeps_the_popup_open() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let hint_rect = popup_texts_named(&ctx, &out.shapes, Side::Left, HINT)
+            .into_iter()
+            .next()
+            .map(painted_rect)
+            .expect("the hint line should be painted");
+
+        frame(&ctx, &mut app, click_events(hint_rect.center()), SIZE);
+
+        assert!(
+            popup_open(&app),
+            "a click on the hint line must not close the popup"
+        );
+    }
+
+    // ---- closing ----
+
+    #[test]
+    fn a_close_request_with_the_popup_open_opens_the_confirmation_and_clears_it() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup(&ctx, &mut app, SIZE);
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::ConfirmExit { .. })),
+            "the close request opens the F17.3 confirmation"
+        );
+        assert!(app.state.bookmark_menu.is_none(), "and the popup is closed");
+    }
+
+    // ---- F19.7 ----
+
+    /// With the popup open, every rect painted with it closed is still
+    /// painted at the same place (the popup only adds rects), and the
+    /// command-line field is where it was.
+    fn assert_rects_unchanged_by_the_popup(mode: DriveSelector) {
+        let l_dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) = app_with_bookmarks(l_dir.path(), r_dir.path(), mode);
+        let ctx = egui::Context::default();
+
+        let closed = settle(&ctx, &mut app, SIZE, 3);
+        let field_closed = ctx
+            .read_response(command_line::command_line_id())
+            .expect("the command-line field should be laid out")
+            .rect;
+
+        open_popup(&ctx, &mut app, SIZE);
+        let open = settle(&ctx, &mut app, SIZE, 3);
+        let field_open = ctx
+            .read_response(command_line::command_line_id())
+            .expect("the command-line field should be laid out")
+            .rect;
+        assert_eq!(
+            field_closed, field_open,
+            "the command-line field does not move"
+        );
+
+        let mut open_rects = painted_rects(&open.shapes);
+        for rect in painted_rects(&closed.shapes) {
+            let at = open_rects
+                .iter()
+                .position(|r| *r == rect)
+                .unwrap_or_else(|| panic!("{rect:?} moved or vanished with the popup open"));
+            open_rects.swap_remove(at);
+        }
+    }
+
+    #[test]
+    fn combo_mode_no_rect_moves_when_the_popup_opens() {
+        assert_rects_unchanged_by_the_popup(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_no_rect_moves_when_the_popup_opens() {
+        assert_rects_unchanged_by_the_popup(DriveSelector::Buttons);
+    }
+
+    // ---- gap check: resizing the main window while the popup is open ----
+
+    /// T78 gap check: `bookmark_menu_popup` is called afresh every frame
+    /// with that frame's own `list_rect` (computed inside the same
+    /// `StripBuilder` pass, just like the table itself), so the popup's
+    /// anchor/width must track a window resize on the very next frame
+    /// rather than staying stuck at the size/position from when it opened.
+    #[test]
+    fn resizing_the_window_while_open_updates_the_popups_rect_not_just_on_reopen() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_with_bookmarks(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        open_popup(&ctx, &mut app, SIZE);
+        settle(&ctx, &mut app, SIZE, 2);
+        let area_before = popup_area(&ctx, Side::Left);
+
+        let bigger = egui::vec2(SIZE.x + 400.0, SIZE.y + 300.0);
+        let resized = settle(&ctx, &mut app, bigger, 3);
+        assert!(
+            popup_open(&app),
+            "resizing the window must not close the popup"
+        );
+
+        let table = table_area_rect(&resized.shapes, palette.list_background, Side::Left);
+        let area_after = popup_area(&ctx, Side::Left);
+        assert_close(
+            area_after.left_top(),
+            table.left_top(),
+            "popup top-left corner after resize",
+        );
+        assert!(
+            (area_after.width() - table.width()).abs() <= 1.0,
+            "popup width {} vs table area width {} after resize",
+            area_after.width(),
+            table.width()
+        );
+        assert_ne!(
+            area_after, area_before,
+            "sanity: the resize should actually have moved/resized the popup"
+        );
     }
 }
 

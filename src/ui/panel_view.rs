@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
-use crate::app::{DriveMenu, QuickSearch, SearchStatus, Side};
+use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
 use crate::panel::PanelState;
@@ -84,6 +84,15 @@ pub struct PanelOutput {
     /// frame (not on the frame the menu opened). `ui/mod.rs` applies it with
     /// `AppState::close_drive_menu`.
     pub drive_menu_dismissed: bool,
+    /// F24.8 (T78): the index (into `chrome.bookmarks`) of the row the user
+    /// clicked in this panel's bookmark popup this frame, if any. `ui/mod.rs`
+    /// applies it with `AppState::jump_to_bookmark`.
+    pub bookmark_choice: Option<usize>,
+    /// F24.8 (T78): the user clicked somewhere outside this panel's bookmark
+    /// popup this frame (not on the frame the popup opened, and not on the
+    /// hint/empty-list/error lines, which are inside the popup's own `Area`).
+    /// `ui/mod.rs` applies it with `AppState::close_bookmark_menu`.
+    pub bookmark_dismissed: bool,
     /// F23.2: the user clicked this panel's path label this frame (only ever
     /// `true` while this panel is *not* already in edit mode - the label
     /// isn't even drawn once it is, see [`path_header_shown`]). `ui/mod.rs`
@@ -113,6 +122,19 @@ pub struct PanelChrome<'a> {
     pub drive_selector: DriveSelector,
     pub drives: &'a [PathBuf],
     pub drive_menu: Option<&'a DriveMenu>,
+    /// F24.2/T78: `Some` only on the side whose bookmark popup is open
+    /// (`ui/mod.rs` filters it per side, the same way `drive_menu` above is) -
+    /// `show` draws the popup over the panel's table area when it is. Unlike
+    /// `DriveMenu` (which carries its own drive list), the bookmark list
+    /// itself lives only in `AppState::settings.bookmarks.paths` - `bookmarks`
+    /// below carries it in.
+    pub bookmark_menu: Option<&'a BookmarkMenu>,
+    /// F24.2/T78: the bookmark list, in saved order - the same list for both
+    /// sides (there is only one list, `AppState::settings.bookmarks.paths`),
+    /// only read while `bookmark_menu` above is `Some` for this side, the
+    /// same "pass the real data, `show` only reads it when relevant" contract
+    /// `drives` already has for buttons mode.
+    pub bookmarks: &'a [String],
     /// F23.3: the status text of this panel's pending network read, shown in
     /// place of F1.14's status text on the same line (`AppState::pending_status`).
     pub pending: Option<&'a str>,
@@ -195,6 +217,8 @@ pub fn show(
         drive_selector,
         drives,
         drive_menu,
+        bookmark_menu,
+        bookmarks,
         pending,
         shown_path,
         path_edit,
@@ -260,6 +284,12 @@ pub fn show(
     let ctrl_held = ui.input(|i| i.modifiers.ctrl);
     let mut click = None;
     let mut page_rows = 1;
+    // F24.2/T78: the table area's rect, set inside the strip cell below (the
+    // only place it is computed) and read again once the whole `StripBuilder`
+    // has returned, so the bookmark popup below can anchor to its top-left
+    // corner (`list_rect.min`) and match its width - "drawn after the table",
+    // per 5.10's "Bookmark popup".
+    let mut list_rect = egui::Rect::NOTHING;
 
     // Pin the status line to the very bottom of the panel's remaining
     // height (below the path header), with the table filling everything
@@ -294,7 +324,7 @@ pub fn show(
                 // container radius), so its bottom corners are masked after
                 // the body is painted - see the `corner mask` block below
                 // `table.body`.
-                let list_rect = ui.available_rect_before_wrap();
+                list_rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(
                     list_rect,
                     egui::CornerRadius::same(CONTAINER_RADIUS),
@@ -569,12 +599,40 @@ pub fn show(
             });
         });
 
+    // F24.2/T78: the bookmark popup, drawn after the table (5.10 "Bookmark
+    // popup": "panel_view::show draws it, after the table..."), if this
+    // side's popup is open. `menu_was_open`/`just_opened` mirror the drive
+    // menu's own tracking just above, with its own, distinct temp-data key -
+    // only this function sees every frame of this side's popup.
+    let bookmark_was_open_key = egui::Id::new(match side {
+        Side::Left => "panel_left_bookmark_menu_was_open",
+        Side::Right => "panel_right_bookmark_menu_was_open",
+    });
+    let bookmark_menu_was_open = ui
+        .data(|d| d.get_temp::<bool>(bookmark_was_open_key))
+        .unwrap_or(false);
+    ui.data_mut(|d| d.insert_temp(bookmark_was_open_key, bookmark_menu.is_some()));
+    let (bookmark_choice, bookmark_dismissed) = match bookmark_menu {
+        Some(menu) => bookmark_menu_popup(
+            ui.ctx(),
+            menu,
+            bookmarks,
+            side,
+            list_rect,
+            !bookmark_menu_was_open,
+            palette,
+        ),
+        None => (None, false),
+    };
+
     PanelOutput {
         page_rows,
         click,
         drive_selected,
         drive_menu_choice,
         drive_menu_dismissed,
+        bookmark_choice,
+        bookmark_dismissed,
         path_clicked: header.path_clicked,
     }
 }
@@ -655,6 +713,165 @@ fn drive_menu_popup(
                             }
                         });
                     });
+            });
+        });
+    let dismissed = !just_opened && response.response.clicked_elsewhere();
+    (choice, dismissed)
+}
+
+/// F24.2/F24.3's hint line (5.10 "Bookmark popup"), wrapped to the popup's
+/// width.
+const BOOKMARK_HINT: &str =
+    "Enter: go to folder · Insert: add current folder · Delete: remove · Ctrl+Up/Down: move · Esc: close";
+
+/// F24.2's empty-list text, in `muted_text`, shown instead of any rows while
+/// the bookmark list is empty (and nothing is highlighted then).
+const NO_BOOKMARKS_TEXT: &str = "No bookmarks yet.";
+
+/// The height `text` would occupy wrapped to `wrap_width` in `font_id`, via
+/// the same per-context font metrics [`measure_text`] uses for its own
+/// (unwrapped) width measurement - used by [`bookmark_menu_popup`] to reserve
+/// room for the hint/error lines before the scroll area above them is built
+/// (both are laid out below it, so their height must be known first).
+fn wrapped_text_height(ui: &Ui, text: &str, font_id: FontId, wrap_width: f32) -> f32 {
+    ui.fonts_mut(|f| {
+        f.layout(text.to_string(), font_id, Color32::WHITE, wrap_width)
+            .size()
+            .y
+    })
+}
+
+/// F24.2 (T78, 5.10 "Bookmark popup"): draws one panel's bookmark popup as an
+/// `egui::Area` over its table area, anchored at `list_rect`'s top-left
+/// corner (`list_rect.min`, directly below the path header in both
+/// drive-selector modes) and exactly as wide as `list_rect` - unlike
+/// [`drive_menu_popup`]'s combo-only `set_min_width`, this is an *exact*
+/// width (`ui.set_width`) in every mode, so the popup never covers the other
+/// panel. Returns `(choice, dismissed)`, the same shape `drive_menu_popup`
+/// returns: a click on a row chooses it, and a click anywhere else in the
+/// window (except on the hint/empty-list/error lines, which are inside the
+/// popup's own `Area` and so never count as "elsewhere") dismisses it -
+/// except on `just_opened`, the frame the popup first appeared, when the
+/// popup's own `clicked_elsewhere` has no meaningful rect yet.
+///
+/// Inside, top to bottom: the scrollable list (`set_list_selection` as the
+/// first statement of the list's own `Ui` - the `ScrollArea`'s, not the
+/// `Area`'s, since unlike [`drive_menu_popup`] this popup also has the
+/// hint/error lines outside the list, which must stay in the default
+/// selection colours - then one `selectable_label` per bookmark, front-elided
+/// to the row's own width with a hover tooltip when elided, or
+/// [`NO_BOOKMARKS_TEXT`] in `muted_text` with an empty list - nothing
+/// highlighted then), [`BOOKMARK_HINT`] in `muted_text`, and - only when
+/// `menu.error` is `Some` - the F24.7 error line in `error_text`, both
+/// wrapped to the popup's width. The scroll area's `max_height` leaves room
+/// below it for the hint/error lines (measured with [`wrapped_text_height`]
+/// before the scroll area is built, since both are drawn below it) so they
+/// always stay visible, per 5.10's "so those always stay visible".
+fn bookmark_menu_popup(
+    ctx: &egui::Context,
+    menu: &BookmarkMenu,
+    bookmarks: &[String],
+    side: Side,
+    list_rect: egui::Rect,
+    just_opened: bool,
+    palette: &Palette,
+) -> (Option<usize>, bool) {
+    let id = egui::Id::new(match side {
+        Side::Left => "bookmark_menu_left",
+        Side::Right => "bookmark_menu_right",
+    });
+    let scroll_id = egui::Id::new(match side {
+        Side::Left => "bookmark_menu_left_scroll",
+        Side::Right => "bookmark_menu_right_scroll",
+    });
+    let content_bottom = ctx.content_rect().bottom();
+    let mut choice = None;
+    let response = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(list_rect.min)
+        // See `drive_menu_popup`'s own comment: re-measure on the frame the
+        // popup opens, so it is never stuck at a stale size from before (e.g.
+        // a path longer than any bookmark shown since).
+        .sizing_pass(just_opened)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::popup(ui.style());
+            let margin = frame.total_margin().sum();
+            frame.show(ui, |ui| {
+                // F24.2/5.10: "The frame's outer width is list_rect.width()" -
+                // always exact, unlike the drive menu's combo-only minimum.
+                ui.set_width((list_rect.width() - margin.x).max(0.0));
+
+                let font_id = TextStyle::Body.resolve(ui.style());
+                let gap = ui.spacing().item_spacing.y;
+                let wrap_width = ui.available_width();
+                let hint_height =
+                    wrapped_text_height(ui, BOOKMARK_HINT, font_id.clone(), wrap_width);
+                let error_height = menu
+                    .error
+                    .as_deref()
+                    .map(|error| wrapped_text_height(ui, error, font_id.clone(), wrap_width));
+                let below_list = gap + hint_height + error_height.map_or(0.0, |h| gap + h);
+                let room = (content_bottom - list_rect.top() - margin.y - below_list).max(0.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        // 5.10: "set_list_selection(...) as the first
+                        // statement of the list's own Ui" - scoped to this
+                        // `ScrollArea`'s `Ui` only, unlike the Area-level call
+                        // `drive_menu_popup` makes (which has no hint/error
+                        // lines outside its own list to leave untouched).
+                        set_list_selection(ui.visuals_mut(), palette);
+                        // Justified, as the drive menu's own list is, so each
+                        // row's highlight and click area fill the popup's
+                        // width rather than hugging its label.
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                            if bookmarks.is_empty() {
+                                ui.label(
+                                    RichText::new(NO_BOOKMARKS_TEXT).color(palette.muted_text),
+                                );
+                            } else {
+                                for (index, path) in bookmarks.iter().enumerate() {
+                                    let is_highlighted = index == menu.highlighted;
+                                    // A `selectable_label` is a `Button`,
+                                    // which wraps its text at
+                                    // `available_width - 2 * button_padding.x`
+                                    // (`egui::widgets::button`), not at the
+                                    // bare `available_width` - subtract the
+                                    // padding here too, or a path whose text
+                                    // is up to that much narrower than the
+                                    // row can pass this "does it fit" check
+                                    // and still wrap onto a second line
+                                    // inside the button instead of getting
+                                    // front-elided (review finding, T78).
+                                    let row_width = (ui.available_width()
+                                        - 2.0 * ui.spacing().button_padding.x)
+                                        .max(0.0);
+                                    let text = elide_path_front(path, |candidate| {
+                                        measure_text(ui, candidate, font_id.clone()) <= row_width
+                                    });
+                                    let was_elided = text != *path;
+                                    let entry = ui.selectable_label(is_highlighted, text);
+                                    let entry = if was_elided {
+                                        entry.on_hover_text(path)
+                                    } else {
+                                        entry
+                                    };
+                                    if is_highlighted {
+                                        entry.scroll_to_me(None);
+                                    }
+                                    if entry.clicked() {
+                                        choice = Some(index);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.label(RichText::new(BOOKMARK_HINT).color(palette.muted_text));
+                if let Some(error) = &menu.error {
+                    ui.label(RichText::new(error.as_str()).color(palette.error_text));
+                }
             });
         });
     let dismissed = !just_opened && response.response.clicked_elsewhere();
@@ -2278,6 +2495,8 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -2347,6 +2566,8 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -2541,6 +2762,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -2618,6 +2841,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path,
                             path_edit: None,
@@ -2690,6 +2915,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: editing.then_some(PathEditChrome {
@@ -3206,6 +3433,8 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -3275,6 +3504,8 @@ mod tests {
                         drive_selector: DriveSelector::Combo,
                         drives: &[],
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -3356,6 +3587,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -3410,6 +3643,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -3474,6 +3709,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -4016,6 +4253,8 @@ mod tests {
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -4344,6 +4583,8 @@ mod tests {
                         drive_selector: DriveSelector::Buttons,
                         drives: &drives,
                         drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
                         pending: None,
                         shown_path: &panel.path.display().to_string(),
                         path_edit: None,
@@ -4483,6 +4724,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -4993,6 +5236,8 @@ mod tests {
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
                                 drive_menu: None,
+                                bookmark_menu: None,
+                                bookmarks: &[],
                                 pending: None,
                                 shown_path: &panel.path.display().to_string(),
                                 path_edit: None,
@@ -5099,6 +5344,8 @@ mod tests {
                             drive_selector: DriveSelector::Combo,
                             drives: &[],
                             drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
                             pending: None,
                             shown_path: &panel.path.display().to_string(),
                             path_edit: None,
@@ -5191,6 +5438,8 @@ mod tests {
                 drive_selector: DriveSelector::Combo,
                 drives: &[],
                 drive_menu: None,
+                bookmark_menu: None,
+                bookmarks: &[],
                 pending: None,
                 shown_path: &shown_path,
                 path_edit: None,
@@ -5323,6 +5572,8 @@ mod tests {
                                 drive_selector: DriveSelector::Combo,
                                 drives: &[],
                                 drive_menu: None,
+                                bookmark_menu: None,
+                                bookmarks: &[],
                                 pending: None,
                                 shown_path: &panel.path.display().to_string(),
                                 path_edit: None,
