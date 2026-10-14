@@ -20,7 +20,7 @@ use eframe::egui;
 
 use crate::app::{AppState, CloseDecision, Dialog, Side};
 use crate::command::Command;
-use crate::icons::IconProvider;
+use crate::icons::{IconProvider, IconProviderFactory};
 use icons::IconCache;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
@@ -89,6 +89,13 @@ pub struct CommanderApp {
     /// T85), so every test and every non-Windows build has icons off
     /// (F25.7).
     pub icons: IconCache,
+    /// F26.5/T91: `state.drives` as of the last time `frame` called
+    /// `self.icons.retain_drives` - "retain trigger 2" of 5.13's "Retain
+    /// triggers": whenever `state.drives` no longer equals this, a freshly
+    /// read drive list has arrived, so `frame` forgets any answered `Drive`
+    /// key that fell out of it. Empty in `new`, so the very first frame's
+    /// list (if any) counts as "freshly read" too.
+    drives_seen: Vec<PathBuf>,
 }
 
 impl CommanderApp {
@@ -109,6 +116,7 @@ impl CommanderApp {
             drive_menu_was_open: false,
             bookmark_menu_was_open: false,
             icons: IconCache::disabled(),
+            drives_seen: Vec::new(),
         }
     }
 
@@ -119,6 +127,14 @@ impl CommanderApp {
     /// icons off unless it calls this itself with a fake one.
     pub fn set_icon_provider(&mut self, provider: Box<dyn IconProvider>, ctx: &egui::Context) {
         self.icons = IconCache::new(provider, ctx);
+    }
+
+    /// F26.9/T91: `self.icons.set_drive_provider(make)`. Must be called
+    /// *after* `set_icon_provider`, which replaces the whole cache (and so
+    /// drops a drive provider set before it) - `main.rs` (T93) installs both,
+    /// in that order, on Windows.
+    pub fn set_drive_icon_provider(&mut self, make: IconProviderFactory) {
+        self.icons.set_drive_provider(make);
     }
 
     /// The body of `eframe::App::ui`, minus the `eframe::Frame` parameter
@@ -393,6 +409,18 @@ impl CommanderApp {
         // the same "drain background results, then render" ordering the job
         // queue and net reads above already use.
         self.icons.poll(&ctx);
+
+        // F26.5/T91 (5.13 "Retain triggers", 2): a changed `state.drives`
+        // means a freshly read drive list has arrived (buttons mode at
+        // start/on focus regain, a drive menu opening, or a failed
+        // `select_drive` - every `refresh_drives` path), so any answered
+        // `Drive` key that fell out of it is forgotten here. "Retain trigger
+        // 1" (the combo's own fresh `list_drives` inside `path_header_shown`)
+        // is T92's, not this one.
+        if self.state.drives != self.drives_seen {
+            self.icons.retain_drives(&self.state.drives);
+            self.drives_seen = self.state.drives.clone();
+        }
 
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;
@@ -11557,5 +11585,383 @@ mod icon_tests {
              Settings/resize must not have caused any extra, duplicate \
              requests either"
         );
+    }
+}
+
+/// T91 (F26.5): `CommanderApp::frame`'s "retain trigger 2" (5.13 "Retain
+/// triggers", 2) - right after `self.icons.poll(&ctx)`, a changed
+/// `state.drives` forgets any answered `Drive` key that fell out of it, and
+/// an unchanged list forgets nothing. T92 hasn't wired any rendering that
+/// would call `icons.get` for a `Drive` key yet, so this module calls
+/// `app.icons.get` directly - the same seam a future `panel_view.rs` would
+/// use - after driving the drive-list refresh and the retain trigger through
+/// real `frame` passes. Uses the same thread-local fake `list_drives_fn`
+/// approach as `drive_menu_tests` (F18/F20's existing test infrastructure).
+#[cfg(test)]
+mod drive_icon_retain_tests {
+    use super::*;
+    use crate::icons::{IconImage, IconKey};
+    use crate::panel::PanelState;
+    use crate::ui::icons::test_support::{FakeDriveFactory, FakeIconProvider};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static FAKE_DRIVES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn fake_list_drives() -> Vec<PathBuf> {
+        FAKE_DRIVES.with(|drives| drives.borrow().clone())
+    }
+
+    fn set_fake_drives(list: Vec<PathBuf>) {
+        FAKE_DRIVES.with(|drives| *drives.borrow_mut() = list);
+    }
+
+    fn drive(letter: char) -> PathBuf {
+        PathBuf::from(format!("{letter}:\\"))
+    }
+
+    fn drive_key(letter: char) -> IconKey {
+        IconKey::Drive(format!("{letter}:\\"))
+    }
+
+    /// One distinct solid-colour image per letter in `letters`, so a test
+    /// can tell which drive's icon it got back (not that any test here
+    /// actually needs to - only whether the factory was asked again).
+    fn drive_images(letters: &[char]) -> HashMap<IconKey, IconImage> {
+        let mut images = HashMap::new();
+        for (i, &letter) in letters.iter().enumerate() {
+            let shade = 50 + (i as u8) * 50;
+            images.insert(
+                drive_key(letter),
+                FakeIconProvider::solid_color([shade, shade, shade]),
+            );
+        }
+        images
+    }
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// One whole frame with no input, discarding its texture delta (as
+    /// every other `frame`-driven test in this file does).
+    fn run_frame(ctx: &egui::Context, app: &mut CommanderApp) {
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+    }
+
+    fn wait_until_ready(app: &mut CommanderApp, ctx: &egui::Context, deadline: Duration) {
+        let start = Instant::now();
+        while app.icons.waiting() {
+            if start.elapsed() > deadline {
+                panic!("icon cache did not answer within {deadline:?}");
+            }
+            app.icons.poll(ctx);
+            std::thread::yield_now();
+        }
+    }
+
+    /// `drive_menu_tests`' own `key_press` helper, copied here so this module
+    /// can drive Alt+F1/Esc through the very same real key events, rather
+    /// than mutating `state` directly.
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// One whole frame of `app` with `events`, discarding its texture delta
+    /// (as `run_frame` does) - `drive_menu_tests`' own `frame` helper, copied
+    /// here for the same reason as `key_press` above.
+    fn frame_with_events(ctx: &egui::Context, app: &mut CommanderApp, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            events,
+            ..windowed_input()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+    }
+
+    /// An app with the fake `list_drives_fn` wired in, and file icons on
+    /// (a `FakeIconProvider` with no scripted images - this module never
+    /// looks up a file key, only drive keys).
+    fn app_with_fake_drives() -> (tempfile::TempDir, CommanderApp, egui::Context) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let right = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let mut state = AppState::new(left, right);
+        state.list_drives_fn = fake_list_drives;
+        let ctx = egui::Context::default();
+        let mut app = CommanderApp::new(state);
+
+        let (file_provider, _file_calls) = FakeIconProvider::empty();
+        app.set_icon_provider(Box::new(file_provider), &ctx);
+
+        (dir, app, ctx)
+    }
+
+    #[test]
+    fn a_drive_list_change_forgets_a_now_missing_drive_and_leaves_the_rest() {
+        let (_dir, mut app, ctx) = app_with_fake_drives();
+
+        let (make, _calls, factory_calls, _gate) =
+            FakeDriveFactory::build(drive_images(&['C', 'D', 'E']), None);
+        app.set_drive_icon_provider(make);
+        assert!(app.icons.shows_drive_icons(), "sanity: drive icons are on");
+        // `set_drive_provider` itself already made one (one-off probe) call.
+        let after_probe = factory_calls.load(Ordering::SeqCst);
+
+        // The drive menu opens with C:, D: and E: - "freshly read" trigger 2
+        // fires on the very next frame (`drives_seen` starts empty).
+        set_fake_drives(vec![drive('C'), drive('D'), drive('E')]);
+        app.state.refresh_drives();
+        run_frame(&ctx, &mut app);
+
+        // Ask for, and let answer, all three.
+        for letter in ['C', 'D', 'E'] {
+            assert_eq!(app.icons.get(&drive_key(letter)), None);
+        }
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        for letter in ['C', 'D', 'E'] {
+            assert!(app.icons.get(&drive_key(letter)).is_some());
+        }
+        assert_eq!(factory_calls.load(Ordering::SeqCst), after_probe + 3);
+
+        // The drive menu opens again, this time without D: (unplugged).
+        set_fake_drives(vec![drive('C'), drive('E')]);
+        app.state.refresh_drives();
+        run_frame(&ctx, &mut app);
+
+        // D: was forgotten: asking again starts a fresh lookup.
+        assert_eq!(app.icons.get(&drive_key('D')), None);
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        assert!(app.icons.get(&drive_key('D')).is_some());
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 4,
+            "D: should have been asked again, once, after being forgotten"
+        );
+
+        // C: and E: were never forgotten - no further calls for them.
+        assert!(app.icons.get(&drive_key('C')).is_some());
+        assert!(app.icons.get(&drive_key('E')).is_some());
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 4,
+            "C: and E: must still be cached, not re-asked"
+        );
+    }
+
+    #[test]
+    fn a_real_alt_f1_drive_menu_refresh_forgets_a_now_missing_drive() {
+        // Unlike the test above (which calls `state.refresh_drives()`
+        // directly), this drives the whole chain through the real UI path:
+        // Alt+F1 opens the drive menu (`open_drive_menu` ->
+        // `refresh_drives()`), Esc closes it, and the next frame's retain
+        // step (`CommanderApp::frame`, "retain trigger 2" of 5.13) is what
+        // must notice `state.drives` changed and forget the missing drive -
+        // proving the end-to-end chain, not just the retain step in
+        // isolation.
+        let (_dir, mut app, ctx) = app_with_fake_drives();
+
+        let (make, _calls, factory_calls, _gate) =
+            FakeDriveFactory::build(drive_images(&['C', 'D', 'E']), None);
+        app.set_drive_icon_provider(make);
+        assert!(app.icons.shows_drive_icons(), "sanity: drive icons are on");
+        // `set_drive_provider` itself already made one (one-off probe) call.
+        let after_probe = factory_calls.load(Ordering::SeqCst);
+
+        // Alt+F1 opens the menu with C:, D: and E: - a real `refresh_drives`
+        // call, not a direct one - so `state.drives` changes and "freshly
+        // read" trigger 2 fires on this very frame (`drives_seen` starts
+        // empty).
+        set_fake_drives(vec![drive('C'), drive('D'), drive('E')]);
+        frame_with_events(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+        );
+        assert!(app.state.drive_menu.is_some(), "sanity: Alt+F1 opened it");
+
+        // Ask for, and let answer, all three.
+        for letter in ['C', 'D', 'E'] {
+            assert_eq!(app.icons.get(&drive_key(letter)), None);
+        }
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        for letter in ['C', 'D', 'E'] {
+            assert!(app.icons.get(&drive_key(letter)).is_some());
+        }
+        assert_eq!(factory_calls.load(Ordering::SeqCst), after_probe + 3);
+
+        // Esc closes the menu, the real way.
+        frame_with_events(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.state.drive_menu.is_none(), "sanity: Esc closed it");
+
+        // Alt+F1 re-opens the menu, this time without D: (unplugged) - again
+        // a real `refresh_drives` call, through the real key event.
+        set_fake_drives(vec![drive('C'), drive('E')]);
+        frame_with_events(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+        );
+        assert!(app.state.drive_menu.is_some(), "sanity: Alt+F1 reopened it");
+
+        // D: was forgotten: asking again starts a fresh lookup.
+        assert_eq!(app.icons.get(&drive_key('D')), None);
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        assert!(app.icons.get(&drive_key('D')).is_some());
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 4,
+            "D: should have been asked again, once, after being forgotten \
+             via the real Alt+F1 path"
+        );
+
+        // C: and E: were never forgotten - no further calls for them.
+        assert!(app.icons.get(&drive_key('C')).is_some());
+        assert!(app.icons.get(&drive_key('E')).is_some());
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 4,
+            "C: and E: must still be cached, not re-asked"
+        );
+    }
+
+    #[test]
+    fn a_frame_with_an_unchanged_drive_list_forgets_nothing() {
+        let (_dir, mut app, ctx) = app_with_fake_drives();
+
+        let (make, _calls, factory_calls, _gate) =
+            FakeDriveFactory::build(drive_images(&['C', 'D']), None);
+        app.set_drive_icon_provider(make);
+        // `set_drive_provider` itself already made one (one-off probe) call.
+        let after_probe = factory_calls.load(Ordering::SeqCst);
+
+        set_fake_drives(vec![drive('C'), drive('D')]);
+        app.state.refresh_drives();
+        run_frame(&ctx, &mut app);
+
+        for letter in ['C', 'D'] {
+            assert_eq!(app.icons.get(&drive_key(letter)), None);
+        }
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        for letter in ['C', 'D'] {
+            assert!(app.icons.get(&drive_key(letter)).is_some());
+        }
+        assert_eq!(factory_calls.load(Ordering::SeqCst), after_probe + 2);
+
+        // No drive-list change at all: plain frames must not forget
+        // anything.
+        run_frame(&ctx, &mut app);
+        run_frame(&ctx, &mut app);
+        for letter in ['C', 'D'] {
+            assert!(app.icons.get(&drive_key(letter)).is_some());
+        }
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 2,
+            "no change in state.drives must not re-ask anything"
+        );
+    }
+
+    /// Gap found during T91 review: 5.13 notes that `set_drive_icon_provider`
+    /// must be called *after* `set_icon_provider`, "which replaces the whole
+    /// cache (and so drops a drive provider set before it)" - but says
+    /// nothing about a drive lookup that is still in flight under the *old*
+    /// cache at the moment `set_icon_provider` is called again later (not
+    /// just once at startup). That old cache (and so its result channel's
+    /// receiving end) is dropped while the lookup's thread is still running;
+    /// when it finishes, its send fails. This must fail gracefully (no
+    /// panic, no corruption of the brand new cache's own, independent,
+    /// in-flight lookup for the very same drive key) rather than hang or
+    /// crash the app - the hang-safety property this task is about, at the
+    /// `CommanderApp` level rather than bare `IconCache` (see also
+    /// `icons::tests::a_drive_threads_failed_send_after_its_cache_is_dropped_does_not_panic_or_hang`).
+    #[test]
+    fn replacing_the_icon_provider_mid_run_leaves_an_old_in_flight_drive_lookup_harmless() {
+        let (_dir, mut app, ctx) = app_with_fake_drives();
+
+        let key = drive_key('C');
+        let mut old_images = HashMap::new();
+        old_images.insert(key.clone(), FakeIconProvider::solid_color([9, 0, 0]));
+        let (old_make, old_calls, _old_factory_calls, old_gate) =
+            FakeDriveFactory::build(old_images, Some(key.clone()));
+        app.set_drive_icon_provider(old_make);
+        assert!(app.icons.shows_drive_icons());
+
+        // Starts a lookup under the *old* cache; it blocks on `old_gate`, so
+        // it is still in flight when the cache is replaced below.
+        assert_eq!(app.icons.get(&key), None);
+
+        // `set_icon_provider` replaces `self.icons` with a brand new,
+        // disabled-for-drives cache (5.13: drops the old drive provider too)
+        // - the old cache (and its `result_rx`) is dropped right here, with
+        // the gated lookup above still outstanding.
+        let (new_file_provider, _new_file_calls) = FakeIconProvider::empty();
+        app.set_icon_provider(Box::new(new_file_provider), &ctx);
+        assert!(
+            !app.icons.shows_drive_icons(),
+            "a fresh cache has no drive provider until set_drive_icon_provider is called again"
+        );
+
+        // The new cache gets its own, independent drive provider for the
+        // very same key.
+        let mut new_images = HashMap::new();
+        new_images.insert(key.clone(), FakeIconProvider::solid_color([0, 9, 0]));
+        let (new_make, new_calls, _new_factory_calls, _new_gate) =
+            FakeDriveFactory::build(new_images, None);
+        app.set_drive_icon_provider(new_make);
+        assert!(app.icons.shows_drive_icons());
+
+        assert_eq!(app.icons.get(&key), None);
+        wait_until_ready(&mut app, &ctx, Duration::from_secs(5));
+        assert!(
+            app.icons.get(&key).is_some(),
+            "the new cache's own lookup for the same key must still complete normally"
+        );
+        assert_eq!(
+            new_calls.lock().expect("calls").as_slice(),
+            [key.clone()].as_slice(),
+            "the new cache's factory answered its own lookup exactly once"
+        );
+
+        // Only now let the *old* (orphaned) lookup's gate open, well after
+        // the new cache has already answered - if its doomed send were ever
+        // going to panic or corrupt anything, it would have had every chance
+        // to by now.
+        FakeDriveFactory::open_gate(&old_gate);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old_calls.lock().expect("calls").is_empty() {
+            if Instant::now() > deadline {
+                panic!("the orphaned lookup's icon() call never happened");
+            }
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The new cache's answer must still be exactly what its own factory
+        // gave it - the old, orphaned thread's answer (for the same key)
+        // must not have leaked into it.
+        assert!(app.icons.get(&key).is_some());
+        assert_eq!(new_calls.lock().expect("calls").as_slice(), [key]);
     }
 }
