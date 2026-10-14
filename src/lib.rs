@@ -14,6 +14,7 @@ pub mod cmdline;
 pub mod command;
 pub mod format;
 pub mod fs;
+pub mod icons;
 pub mod jobs;
 pub mod launch;
 pub mod net;
