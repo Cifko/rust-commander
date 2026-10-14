@@ -7,10 +7,11 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-twenty-five things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+twenty-six things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
 F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
-plus the server share list of item 23 in the eighth pass, see F25 and F23.14):
+plus the server share list of item 23 in the eighth pass, see F25 and F23.14, and item 26 in
+the ninth pass, see F26):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -74,6 +75,11 @@ plus the server share list of item 23 in the eighth pass, see F25 and F23.14):
     it is the system's own icon for the file type (a folder icon for folders). The icon source is
     one replaceable component, so a later setting can offer another icon set; no such setting is
     built now. On macOS and Linux no icons are shown in this pass (F25).
+26. Drives show their icon before their label, in the drive combo box and its list, on the
+    drive buttons and in the Alt+F1/Alt+F2 drive menu. On Windows it is the icon Windows itself
+    shows for that drive (hard disk, USB stick, DVD, network drive, or a drive's own custom
+    icon). Each drive is looked up on its own background thread, so a slow or unreachable drive
+    never holds anything up. On macOS and Linux there are no drive icons in this pass (F26).
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -160,7 +166,8 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - Viewing or editing several marked files at once, and F3/F4 on directories (Q77).
 - A viewer or editor per file type, the Windows "edit" verb (Q78), environment-variable expansion
   in the program settings, and a Browse button for them (Q76).
-- Volume labels, free space or icons in the drive menu (Q52 still stands), and the drive menu
+- Volume labels, free space or icons in the drive menu (Q52 still stands; *changed by F26: the
+  drive menu now shows each drive's icon, Q124*), and the drive menu
   from the Settings or Queue window.
 
 **Non-goals added with F23:**
@@ -204,9 +211,24 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   per-folder icons (`desktop.ini`), overlay icons (shortcut arrow, sync state) and dimmed icons
   for hidden items. Icons are looked up by file type only (Q116, Q118).
 - Icons anywhere but the panel rows: not in the path header, the drive selector or menu, the
-  bookmark popup, dialogs, Settings or the Queue window (Q52 still stands).
+  bookmark popup, dialogs, Settings or the Queue window (Q52 still stands). *(Changed by F26:
+  the drive combo, its list, the drive buttons and the drive menu now show drive icons. The
+  other places listed still have none.)*
 - In the share list: share comments or descriptions, hidden (`$`) shares, printers, and any
   file operation on the shares themselves (F23.14, Q110, Q111).
+
+**Non-goals added with F26 (drive icons):**
+- Volume labels, free space, and the reference's lowercase letters. Drive labels stay `C:`, `D:`
+  (Q52 stands).
+- Icons for shares: a panel in a share shows `\\` in the combo with an empty icon slot (Q127).
+- Following device or media changes as they happen. There are no shell change notifications and
+  no `WM_DEVICECHANGE`. A drive's icon is asked again only when a fresh drive list no longer
+  contains it and it later comes back (F26.5, Q126).
+- A timeout or a stand-in icon for a drive whose lookup does not return. Its slot stays empty
+  (Q125).
+- Listing drives that `list_drives` does not list today, such as an empty DVD drive or an empty
+  card-reader slot (Q128).
+- Drive icons on macOS and Linux, and a setting for drive icons (F26.9).
 
 ## 2. Reference analysis
 
@@ -483,7 +505,8 @@ Not observed: the wording for several items or for directories, a permanent-dele
   a lowercase letter: `c d e f g h`). The current drive (`d`) is drawn pressed/highlighted. The
   row continues with `\` and `..` buttons, the volume label `[Data]` and the free space.
 - We keep the idea (one button per drive in each panel, current drive highlighted), but not the
-  look (icons, lowercase) and not the extras (`\`, `..`, label, free space). Labels are `C:`,
+  look (lowercase; icons were left out too until F26, see 2.26) and not the extras (`\`, `..`,
+  label, free space). Labels are `C:`,
   `D:` (Q52).
 - Not observed: what happens with many drives in a narrow panel, and when the list is refreshed
   (for example after plugging in a USB drive). Both are our own design, confirmed by the user
@@ -797,6 +820,64 @@ Not observed: the wording for several items or for directories, a permanent-dele
   - the crate uses no `windows-sys`. Every Win32 call goes through a small local
     `extern "system"` block (`ops/copy.rs`, `ops/mv.rs`, `net/windows.rs`; decided in Q83).
 
+### 2.26 Drive icons (F26). Source: f1-screenshot.png's drive bar and SPEC item 26
+
+- SPEC item 26: "Drives also show their OS icon (e.g. a hard disk icon, a removable/USB icon, a
+  CD/DVD icon, a network-drive icon - whatever Windows itself gives that drive), both in the
+  drive combo box and in drive-buttons mode (item 18), on Windows for this pass."
+- Observed in `reference/f1-screenshot.png`, in the drive bar above each panel (2.17):
+  - each drive button is a small icon followed by a lowercase letter. The row is no taller than
+    a text line;
+  - the icons belong to each drive, not to a type. `c` (the system drive) has a different icon
+    from the plain hard-disk icons of `d`, `e` and `f`. `g` shows a cloud-storage app's icon, and
+    `h` shows another custom icon. That is what Explorer shows for those drives. So Windows' icon
+    for each actual drive root is wanted, not one generic icon per drive type (F26.2, Q125);
+  - the current drive (`d`) is drawn pressed, with its icon unchanged on the highlight.
+- Not documented by any artifact:
+  - the combo box with icons (the reference has no combo in f1);
+  - removable, optical, network and empty drives;
+  - what happens when a drive is slow or unreachable.
+  What Windows is expected to give is listed here. T93's manual check records what it actually
+  gives:
+  - a fixed disk: the hard-disk icon. The system drive gets Windows' system-drive variant;
+  - a USB stick or other removable disk: the removable-drive icon, or the medium's own icon if
+    it provides one;
+  - an optical drive with a disc in it: a CD/DVD icon, possibly specific to the disc;
+  - a mapped network drive: the network-drive icon;
+  - a virtual or cloud drive (`subst`, VHD, cloud sync apps like `g` in f1): the icon its
+    software registers;
+  - an empty optical drive, an empty card-reader slot and a disconnected network drive: not
+    listed at all, because `list_drives` keeps only roots where `Path::exists` succeeds (see
+    below). So they are never looked up (Q128).
+- Not copied: the reference's lowercase letters, its own artwork and its extras (Q52 stands).
+  Every icon comes from Windows at run time, never from the reference binary.
+- **Found in the code and in egui 0.36.2 (commit 6a915b0):**
+  - `fs::list_drives` probes `A:\`-`Z:\` with `Path::exists`. A drive that is not ready (no
+    disc, no card) or a mapped drive whose server is gone fails that probe, so it is not listed.
+    A drive can still go offline *after* it was listed;
+  - the drive buttons (`drive_buttons_row`), the combo list items and the drive-menu entries
+    (`drive_menu_popup`) are all `ui.selectable_label`. In 0.36.2 that is
+    `Button::selectable(selected, impl IntoAtoms)`. So an icon can be added as an atom:
+    `egui::Atom::custom(id, size)` reserves a fixed-size empty space whose rect comes back from
+    `Button::atom_ui(ui)` through `AtomLayoutResponse::rect(id)`. The default gap between atoms
+    is `spacing.icon_spacing` (4 points);
+  - the closed combo is `egui::ComboBox::selected_text(impl Into<WidgetText>)`. It takes text
+    only, not an image or atoms. A `WidgetText::LayoutJob` whose one section has a
+    `leading_space` leaves an empty gap before the text. Text in `Color32::PLACEHOLDER` takes the
+    combo's own state colour, because `Painter::galley`'s fallback colour replaces placeholder
+    text;
+  - the combo button's width is `max(text + icon_spacing + icon_width, combo_width -
+    2 * button_padding.x)`, which is `max(text + 18, 92)` at the defaults (`combo_width` 100,
+    `icon_width` 14, `icon_spacing` 4, `button_padding` (4, 1)). Its height is the text height
+    plus 2, at least `interact_size.y` (18). The drive labels are at most two glyphs, so the
+    closed combo has room for a 16-point icon and its gap without changing size (F26.8);
+  - a text-only `selectable_label` is as tall as the `Button` text style's row height plus 2
+    (at least 18). An atom no taller than that text height does not change the height. The
+    width does grow by the atom plus the gap. This is unavoidable for the buttons (Q123);
+  - F25's `IconCache` sends every key to **one** FIFO thread. A drive lookup that is not
+    answered quickly would hold up every file-type icon queued after it. So drive lookups must
+    not go through that thread (Q125).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -966,6 +1047,19 @@ them, and nothing in this pass depends on them.
   recommends calling it from a background thread.
 - A bundled icon set (a later pass) would probably need an image-decoding crate, for example
   `png`. Nothing is added now.
+
+**F26 adds no crates (Q119 stands).**
+- **Windows drive icons:** the same `SHGetFileInfoW` call as F25, with `SHGFI_ICON |
+  SHGFI_SMALLICON`. `SHGFI_USEFILEATTRIBUTES` is left out, so Windows looks at the real drive
+  root (`C:\`). That is what gives each drive its own icon (2.26). The rest of the conversion
+  (`GetIconInfo`, `GetObjectW`, `GetDIBits`, the handle guard, COM per thread) is reused
+  unchanged (5.13 "Windows provider").
+- **Rendering:** egui 0.36.2's `Button::selectable(selected, (Atom::custom(id, size), text))` with
+  `Button::atom_ui`, for buttons and list entries. For the closed combo, an
+  `egui::text::LayoutJob` with `leading_space` passed to `ComboBox::selected_text`. Both are
+  already in the pinned egui. No custom widget is written.
+- **Background lookups:** one short-lived `std::thread` per drive lookup (at most one pending per
+  drive letter), sending through the existing `IconCache` result channel (5.13 "Cache").
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -1875,6 +1969,8 @@ Acceptance criteria:
   (F1.9).
 - F18.7 Storage: `[panels]` with `drive_selector = "buttons"`. Any other value makes the file
   invalid (F6.6). A file without it loads as `"combo"`.
+  *(F26: with drive icons on, each drive's OS icon comes before its label, in the combo box, its
+  list, the drive buttons and the drive menu.)*
 
 ### F19 - Refreshed built-in themes and rounded corners
 `Light` and `Dark` get new colours, and a third built-in theme, `Warm Paper`, is added. The whole
@@ -2000,6 +2096,9 @@ Acceptance criteria:
   before F19. Examples: the two table areas, the path headers, the drive combo or drive buttons,
   the command-line field, the menu bar's `Settings` button, the operations strip's controls, and
   a dialog's text field and buttons. Only corner shapes and colours differ.
+  *(F26 makes one deliberate exception: with drive icons on, each drive button is wider by its
+  icon slot and gap. Its height does not change, and the closed drive combo keeps its rect
+  exactly. See F26.8 and Q123.)*
 - F19.8 The radii are in place from the first painted frame. They are the same before and after
   any theme change, so F13's one-step switching is not affected. A custom theme gets the same
   radii as the built-ins.
@@ -2802,7 +2901,8 @@ Acceptance criteria:
   off or a fake provider, and never the OS's icon functions.
 - F25.8 **Only in the panel rows.** There are no icons in the column header, the path header,
   the drive combo, the drive buttons, the drive menu, the bookmark popup, dialogs, Settings or
-  the Queue window.
+  the Queue window. *(Changed by F26: the drive combo, its list, the drive buttons and the drive
+  menu show drive icons. The rest of this list still has none.)*
 - F25.9 **One place to change the icon source.** Where the icons come from is one replaceable
   component, the icon provider (5.12). `main.rs` picks Windows' icons on Windows and none
   elsewhere. A later settings option for another source, for example a bundled icon set, plugs
@@ -2824,6 +2924,119 @@ Acceptance criteria:
     with icons on and off.
   - With a provider that blocks until it is released, the rows are drawn with empty slots and
     the cursor moves. After the release, the icons appear without further input events.
+
+### F26 - Drive icons in the drive selector
+Each drive shows its OS icon before its label in every drive selector. On Windows this is the
+icon Windows gives that actual drive. Source: 2.26. The mechanism is in 5.13, and the judgment
+calls are Q123-Q129.
+
+Acceptance criteria:
+- F26.1 **Where.** With drive icons on (F26.9), an icon slot comes before the label (`C:`, or
+  the combo's `\\` and `?`) in four places:
+  - each drive button (F18.2);
+  - the closed drive combo (F1.15);
+  - each item of the open drive-combo list;
+  - each entry of the Alt+F1/Alt+F2 drive menu (F20.2, Q124).
+  The slot is square. Its side is `ICON_SIZE` (16 points), or the height of one line of the
+  `Button` text style if that is smaller. It is centred vertically. The gap between the slot and
+  the label is egui's `spacing.icon_spacing` (4 points). No other drive text or widget changes.
+- F26.2 **Which icon (Windows).** The small icon Windows gives the drive's real root (`C:\`), as
+  Explorer shows it. So two drives of the same type can have different icons (the system drive,
+  a drive with its own custom or cloud-app icon, a disc's own icon). Examples are in 2.26.
+  - The closed combo shows the icon of the panel's current drive.
+  - While the panel is in a share (F23.6), the combo shows `\\` with an empty slot. Nothing is
+    looked up for a share (Q127).
+  - A combo label of `?` (no drive root, F1.15) also has an empty slot.
+  - The rows' file and folder icons (F25) do not change.
+- F26.3 **One answer per drive root.** The key is the drive letter in upper case plus `:\`.
+  `c:\`, `C:\` and `C:` are the same drive, so a panel whose path was typed in lower case
+  (F12) still gets `C:`'s icon, and Windows is asked once. A UNC root is never a drive key.
+- F26.4 **Responsiveness.**
+  - The UI thread never calls an OS icon function and never waits for one (as F25.4).
+  - Each drive is looked up on its own background thread. A drive whose lookup takes long or
+    never returns (for example a mapped network drive whose server went away after the list was
+    read) keeps only its own slot empty. Every other drive's icon and every file icon (F25)
+    still arrive. The cursor, the panels and the drive selector keep working, and the app still
+    exits at once.
+  - While a drive's icon is pending, its slot is empty. When the icon arrives, the window
+    repaints without any input.
+  - Only drives whose entry is drawn are looked up. With a closed combo, that is only the
+    current drive.
+- F26.5 **Caching.**
+  - Windows is asked once per drive key. Frames, both panels, both selector modes, theme
+    changes, Tab and focus changes all reuse the answer.
+  - When a freshly read drive list (the combo list's read when it opens, or any change of the
+    buttons/menu list, F18.5, F20.2) no longer contains a drive, that drive's answer is
+    forgotten. If the drive is listed again later, it is asked again. So a USB stick that is
+    removed and another one plugged in under the same letter gets the new stick's icon once the
+    list has been read between the two. A swap with no read in between keeps the old icon
+    (Q126).
+  - A pending lookup is never sent again, and is not cancelled by being forgotten. Its answer is
+    used when it comes.
+  - File-type icons are never forgotten (F25.4 stands).
+- F26.6 **Failure.** When Windows gives no icon for a drive, or one that cannot be converted,
+  the slot stays empty. No error is shown and nothing is logged. The drive is not asked again
+  unless F26.5 forgets it.
+- F26.7 **Look and behaviour.**
+  - The icon is drawn in its own colours, unchanged, on every state of the entry: normal,
+    hovered, the selected drive button's `accent` fill, the highlighted list and menu entries, in
+    every theme. The label's colours (T47, T54) do not change.
+  - The slot is part of its widget. A click on a button's icon is a click on that button (F18.3),
+    a click on the closed combo's icon opens the list, and a click on a list or menu entry's icon
+    chooses that entry (F1.15, F20.4).
+  - The buttons still never take keyboard focus (F18.6). The icon has no tooltip.
+- F26.8 **Layout.**
+  - With drive icons off, every drive widget is exactly as before F26: same rects, same text
+    positions.
+  - With drive icons on:
+    - the closed combo keeps exactly its rect. Its label starts `side + icon_spacing` further
+      right inside it;
+    - the open combo list keeps its width, and each item keeps its height;
+    - each drive button keeps its height and is wider by exactly `side + icon_spacing` (20
+      points with the default fonts). This is a deliberate exception to F19.7 (Q123). The row
+      then wraps by F18.4's rule. Only when the wider buttons need an extra line do the path
+      header and the table move down, as F18.4 already does for any wrap;
+    - drive-menu entries keep their height. In buttons mode the menu, an overlay, is wider by
+      the same amount. In combo mode it keeps the combo's width;
+    - no `Style::spacing` field, margin, panel, column or row size changes, and no rect outside
+      the drive widgets moves.
+- F26.9 **Platforms and the switch.**
+  - Drive icons are on only when file icons are on (F25.7) *and* a drive icon provider is
+    installed. `main.rs` installs both on Windows.
+  - On macOS and Linux, and in every test that does not install a fake, there is no slot and no
+    OS call.
+  - There is no setting.
+- F26.10 **One place to change the source.** Drive icons go through the same `IconProvider` seam
+  (F25.9), under a new key kind `IconKey::Drive`. A later bundled icon set maps drive keys as it
+  maps the other keys, for example all to one disk image. The panels, the selector code and the
+  cache do not change.
+- F26.11 **Examples** (headless tests with a fake drive-provider factory that gives a different
+  solid-colour 16x16 image per drive and records every call). The drives are `C:\ D:\ E:\`, the
+  left panel is in a tempdir on `C:`, and file icons are on with the F25 fake.
+  - Buttons mode, after the icons arrive: the slot of each of `C:`, `D:` and `E:` shows that
+    drive's colour. `C:` is selected (`accent` fill), and its icon is drawn on the fill.
+  - The factory's providers were asked exactly three times, once per drive. After 50 more
+    frames, a cursor move, Tab and a theme switch, it is still three. No drive key ever reaches
+    the F25 file provider, and no file key ever reaches the drive providers.
+  - Each button's height is the same as with drive icons off. Its width is the icons-off width
+    plus `side + icon_spacing`. A click on `D:`'s icon reports `D:\` as the chosen drive.
+  - Combo mode: the closed combo's rect is identical with drive icons on and off. Its slot shows
+    `C:`'s colour, and the text `C:` starts `side + icon_spacing` further right than with icons
+    off. Opened, the list shows three items with their colours and has the same width as with
+    icons off.
+  - Alt+F1: the drive-menu entries show the three colours, and the highlighted `C:` shows its
+    icon on the `accent` fill.
+  - With a factory whose lookup of `D:\` blocks until released: `C:` and `E:` show their colours
+    and the rows show their file icons while `D:` is still empty, and the cursor moves. After the
+    release, `D:`'s icon appears without further input.
+  - After all three have arrived, the drive list becomes `C:\ D:\`, then `C:\ D:\ E:\` again:
+    `E:\` has been asked twice, and `C:\` and `D:\` once each. Setting the same list again asks
+    nothing.
+  - In a share (F23.14's fake): the combo shows `\\` with an empty slot, and no drive key for it
+    is asked.
+  - With drive icons off (no drive provider), the rects of both table areas, both path headers,
+    the combo or each drive button, and the column header are identical to a build without
+    F26's code path (the T51 layout helper). No image is painted in any drive widget.
 
 ## 5. Architecture
 
@@ -5188,6 +5401,210 @@ Rules:
   row or window size. The slot is allocated inside the Name cell only. With icons off, the Name
   cell is built exactly as before.
 
+### 5.13 Additions and rules for F26 (drive icons)
+
+Changed files (everything above stays in place; no new file):
+
+```
+src/
+  icons/
+    mod.rs          # + IconKey::Drive, drive_icon_key(), IconProviderFactory
+    windows.rs      # + is_drive_root(), shell_flags(), pub SHGFI_* constants; shell_query's Drive
+                    #   arm; lookup_icon refuses a bad Drive key and uses shell_flags
+  ui/
+    icons.rs        # + IconCache::set_drive_provider(), shows_drive_icons(), retain_drives();
+                    #   one thread per drive lookup; test_support: FakeDriveFactory
+    mod.rs          # + CommanderApp::set_drive_icon_provider(), drives_seen + retain_drives
+    panel_view.rs   # + drive_entry(), drive_slot_side(), paint_icon(); buttons row, combo (closed
+                    #   and list) and drive menu use them; the combo's fresh list calls retain_drives
+  main.rs           # + set_drive_icon_provider(SystemIconProvider factory) on Windows
+```
+
+Key interfaces (signatures; programmers may add private helpers):
+
+```rust
+// icons/mod.rs
+pub enum IconKey {
+    Folder, Parent, File(String),      // unchanged (F25)
+    Drive(String),                     // F26: a drive root, always "X:\\" with X in 'A'..='Z'
+}
+/// Builds a fresh provider. Drive lookups call it once per lookup, on that lookup's own thread.
+pub type IconProviderFactory = std::sync::Arc<dyn Fn() -> Box<dyn IconProvider> + Send + Sync>;
+/// F26.3: Some(Drive("C:\\")) for `C:\`, `c:\`, `C:` and `c:/`; None for anything else
+/// (a UNC root, a relative path, a longer path, a non-ASCII letter, non-UTF-8 text).
+pub fn drive_icon_key(root: &Path) -> Option<IconKey>;
+
+// icons/windows.rs (pure, every OS)
+pub const SHGFI_ICON: u32 = 0x100;               // moved out of the private `win` module
+pub const SHGFI_SMALLICON: u32 = 0x1;
+pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+/// Exactly three chars: an ASCII letter A-Z (either case), ':' and '\\'.
+pub fn is_drive_root(text: &str) -> bool;
+/// shell_query gains: Drive(root) -> (root.clone(), 0). The attributes are ignored without
+/// SHGFI_USEFILEATTRIBUTES. Folder, Parent and File are unchanged.
+/// Drive(_) -> SHGFI_ICON | SHGFI_SMALLICON (the real root is looked at, F26.2);
+/// every other key -> SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES (F25, unchanged).
+pub fn shell_flags(key: &IconKey) -> u32;
+
+// ui/icons.rs
+impl IconCache {
+    /// F26.9: turns drive icons on for an enabled cache. No-op on a disabled cache. Calls
+    /// `make()` once on the calling thread to read `shows_icons()`, and drops that provider
+    /// without asking it anything; `false` leaves drive icons off.
+    pub fn set_drive_provider(&mut self, make: IconProviderFactory);
+    pub fn shows_drive_icons(&self) -> bool;          // enabled && a drive provider is set
+    /// F26.5: forget the *answered* Drive keys whose drive is not in `drives`. Other keys and
+    /// pending keys are untouched.
+    pub fn retain_drives(&mut self, drives: &[PathBuf]);
+}
+
+// ui/mod.rs
+impl CommanderApp {
+    /// F26.9: self.icons.set_drive_provider(make). Call it after set_icon_provider, which
+    /// replaces the whole cache (and so drops a drive provider set before it).
+    pub fn set_drive_icon_provider(&mut self, make: IconProviderFactory);
+}
+
+// ui/panel_view.rs (private)
+fn drive_slot_side(ui: &Ui) -> f32;                  // ICON_SIZE.min(ui.text_style_height(&TextStyle::Button))
+fn paint_icon(ui: &Ui, id: egui::TextureId, rect: egui::Rect);   // F25's snap-and-paint, factored out
+fn drive_entry(ui: &mut Ui, selected: bool, drive: Option<&Path>, text: String,
+               icons: Option<&mut IconCache>) -> egui::Response;
+// path_header_shown and drive_menu_popup each gain a last parameter `icons: Option<&mut IconCache>`.
+// `show` passes `icons.as_deref_mut()` to both, before the table uses `icons`. The test-only
+// `path_header` wrapper passes None. PanelChrome does not change.
+```
+
+Rules:
+- **Cache (F26.4, F26.5, F26.6).** `IconCache` keeps one result channel for both kinds of key:
+  - new private fields: the `egui::Context` given to `new` (a clone), a clone of the result
+    `Sender`, and `drive_make: Option<IconProviderFactory>`. `disabled()` has none of them;
+  - file keys (`Folder`, `Parent`, `File`) go to the existing single thread, exactly as in 5.12.
+    Drive keys never go there;
+  - `get(Drive(k))`:
+    - drive icons off: `None`, and nothing is asked;
+    - answered: as 5.12;
+    - otherwise, if `requested.insert(key)` is true, spawn one thread
+      (`std::thread::Builder::new().name("drive-icon".into())`). The thread runs
+      `let mut p = make(); let img = p.icon(&key).filter(IconImage::is_valid);`, then
+      `drop(p)` (so COM is uninitialised on that thread), sends `(key, img)` on the result
+      channel and calls `ctx.request_repaint()`. A failed spawn or send leaves the key in
+      `requested`, so its slot stays empty (5.12's rule);
+  - `poll` is unchanged and handles both kinds;
+  - `retain_drives(drives)`: build the set of `drive_icon_key(d)` for `d` in `drives`. Remove from
+    `textures` every `Drive` key not in the set, which drops its texture. `requested` is not
+    touched (F26.5). With the same list it removes nothing;
+  - bound on threads: one pending lookup per drive key, at most 26. A thread that never returns
+    keeps its key pending, so that key is never asked again and no second thread is started for
+    it. Drive threads are not joined. At exit the process ends with them still blocked. Nothing
+    waits for them, so exit is not delayed (F26.4);
+  - T88 (`docs/UX_REVIEW.md`, display scale) applies to drive keys the same way when it lands.
+- **Retain triggers (F26.5).** A drive list counts as "freshly read" in exactly two places:
+  1. `path_header_shown`'s combo branch, right after `let fresh = list_drives();` (the frame the
+     list opens): `if let Some(c) = icons.as_deref_mut() { c.retain_drives(&fresh) }`;
+  2. `CommanderApp::frame`, right after `self.icons.poll(&ctx)`: when
+     `self.state.drives != self.drives_seen` (a new private `Vec<PathBuf>` field, empty in
+     `new`), call `self.icons.retain_drives(&self.state.drives)` and then
+     `self.drives_seen = self.state.drives.clone()`. Every `refresh_drives` path is covered by
+     this: buttons mode at start and on focus regain, the drive menu opening, and a failed
+     `select_drive`. A refresh after the panels were drawn is picked up on the next frame. In
+     combo mode `state.drives` changes only when a drive menu opens, so a stale list there never
+     triggers anything.
+- **Drive entries (F26.1, F26.7, F26.8).** `drive_entry(ui, selected, drive, text, icons)`:
+  - when `icons` is `None` or `!shows_drive_icons()`: `ui.selectable_label(selected, text)`,
+    exactly today's call;
+  - otherwise:
+    ```rust
+    let side = drive_slot_side(ui);
+    let slot = egui::Id::new("drive_icon_slot"); // only needs to be unique within one button
+    let out = egui::Button::selectable(selected, (egui::Atom::custom(slot, egui::Vec2::splat(side)), text))
+        .atom_ui(ui);
+    if let (Some(rect), Some(key)) = (out.rect(slot), drive.and_then(drive_icon_key)) {
+        if let Some(id) = cache.get(&key) { paint_icon(ui, id, rect); }
+    }
+    out.response
+    ```
+    `selectable_label` is `Button::selectable(..).ui(ui)` in 0.36.2, so this is the same widget
+    with the same style reads. T47's `selection.stroke` override on the buttons row and T54's
+    `set_list_selection` in the combo list and the drive menu still apply, unchanged, and the
+    radius is still the control radius (F19.5). The slot is reserved whether or not the icon has
+    arrived, so nothing moves when it arrives;
+  - `paint_icon(ui, id, rect)` is the code the Name cell already has: snap `rect.min` with
+    `GuiRounding::round_to_pixels(ui.pixels_per_point())`, keep the size, and call
+    `ui.painter().image(id, snapped, uv (0,0)-(1,1), Color32::WHITE)`. The Name cell calls it
+    too, so there is one copy. This refactor changes nothing in the Name cell's behaviour;
+  - callers: `drive_buttons_row` (gets an `icons` parameter), the combo's `show_ui` loop, and
+    `drive_menu_popup`'s loop each replace `ui.selectable_label(is_selected, text)` with
+    `drive_entry(ui, is_selected, Some(&drive), text, icons.as_deref_mut())`. The click and
+    selection logic around them does not change.
+- **Closed combo (F26.1, F26.8).** In `path_header_shown`'s combo branch, when drive icons are on:
+  - `let side = drive_slot_side(ui);` and `let gap = ui.spacing().icon_spacing;`;
+  - the label text (`\\`, `C:` or `?`, as today) is passed as a layout job:
+    ```rust
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label, side + gap,
+               egui::TextFormat::simple(egui::TextStyle::Button.resolve(ui.style()), egui::Color32::PLACEHOLDER));
+    ComboBox::from_id_salt(..).selected_text(job)
+    ```
+    `PLACEHOLDER` makes the combo paint the text in its own state colour, exactly as with plain
+    text, and the accessible text value is still the label;
+  - after `show_ui` returns (the closure's borrow of `icons` has ended):
+    ```rust
+    let r = response.response.rect;
+    let pad = ui.spacing().button_padding;
+    let slot = egui::Rect::from_min_size(egui::pos2(r.left() + pad.x, r.center().y - side / 2.0), egui::Vec2::splat(side));
+    ```
+    Paint `paint_icon(ui, id, slot)` when the key (`None` in a share, otherwise
+    `current_drive.and_then(drive_icon_key)`) has a texture. The painter is the `horizontal`
+    `Ui`'s own, so the combo's list (an `Order::Foreground` popup) and dialogs still cover it;
+  - the slot needs no `Sense`. The combo button's own click covers its whole rect, so a click on
+    the icon opens the list (F26.7);
+  - why the rect does not change: the button width is `max(text + 18, 92)` (2.26). The text is
+    now `side + gap + label` wide, at most about 40 points at the defaults, so the minimum (92)
+    still wins. The height is the text row height, which `leading_space` does not change. T92's
+    test asserts the equality, so a future font change that broke it would fail there;
+  - with drive icons off, the combo is built exactly as today (plain `String` text, no painting).
+- **Windows provider (F26.2, T93).** `win::lookup_icon(key)`:
+  1. **New:** for `IconKey::Drive(root)`, if `!is_drive_root(root)`, return `None` before any OS
+     call. A drive key can never name a folder, a file or a UNC path.
+  2. Step 3 of 5.12 passes `shell_flags(key)` instead of the fixed flags. For a drive this is
+     `SHGFI_ICON | SHGFI_SMALLICON` with attributes 0: the shell resolves the real root and asks
+     the drive for its icon. That can read the medium, `autorun.inf` or the network. That is why
+     it only ever runs on a drive thread (F26.4). The `// SAFETY:` comment is updated: the
+     pointer rules are unchanged, and the call may now touch the drive.
+  3. Every other step (COM on first use, `GetIconInfo`, `GetObjectW`, `GetDIBits`, the
+     `HandleGuard`) is unchanged. Each drive thread builds its own `SystemIconProvider`, so COM
+     is initialised and uninitialised on that thread (5.12 step 1).
+  - `main.rs`, after `set_icon_provider(..)`, in the same `#[cfg(windows)]` block:
+    ```rust
+    app.set_drive_icon_provider(std::sync::Arc::new(|| {
+        Box::new(commander::icons::windows::SystemIconProvider::default()) as Box<dyn commander::icons::IconProvider>
+    }));
+    ```
+- **Test seam.** No test builds `SystemIconProvider` or touches a real drive (F26.9):
+  - the pure helpers (`drive_icon_key`, `is_drive_root`, `shell_query`'s new arm, `shell_flags`)
+    are unit-tested on every OS;
+  - **new fixture**, `ui/icons.rs` `test_support::FakeDriveFactory`:
+    - it returns an `IconProviderFactory` whose every call builds a `FakeIconProvider` that
+      shares one image map and one call log (`Arc<Mutex<Vec<IconKey>>>`);
+    - it counts factory calls (`Arc<AtomicUsize>`);
+    - it can block the lookups of one chosen key on a shared gate (`Arc<(Mutex<bool>,
+      Condvar)>`) until the test opens it. Other keys never wait;
+    - `FakeIconProvider` gains a constructor that takes an existing call log, so the factory can
+      share one log;
+  - UI tests use `CommanderApp::set_icon_provider(F25 fake)` and then
+    `set_drive_icon_provider(fake factory)`, with a fake `list_drives_fn` for `state.drives`.
+    They run frames until `!icons.waiting()`, with a deadline, and never sleep a fixed time (5.12);
+  - the combo's own list comes from the real `list_drives`. So tests of the open combo list
+    assert only on entries for drives that the real list contains (`C:\` at least, which the
+    tempdir is on, as T38's tests already assume). Tests of the buttons row and the drive menu use
+    the fake list.
+- **Spacing invariant (F19.7, Q123).** F26 changes no `Style::spacing` field, margin, panel,
+  column, row or window size. With drive icons off, every drive widget is built by exactly
+  today's code. With them on, the only rect that changes is each drive button's width (and, in
+  buttons mode, the overlay drive menu's width). That is the deliberate exception recorded in
+  F26.8 and Q123.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -6466,6 +6883,107 @@ Every existing test must still pass, except the cases these tasks say to change.
       object counts in Task Manager do not grow while scrolling (no leaked icons or bitmaps).
   - Deps: T84.
 
+### Tasks for F26 (T90-T93)
+
+T85 is the highest done task, and T86-T89 are reserved by `docs/UX_REVIEW.md` (findings 13-16),
+so these start at T90. They build only on the done F18, F20 and F25 tasks. T91 and T92 touch
+`src/ui/**`, so they also need the ux-reviewer's approval. They go ahead on the assumptions in
+section 18 (Q123-Q129). Every existing test must still pass unchanged. The only exception is a
+test that matches on `shell_query` or `IconKey` exhaustively, which gains the `Drive` case.
+
+- [ ] T90 (F26): The egui-free drive-icon parts.
+  - `icons/mod.rs`: `IconKey::Drive`, `drive_icon_key` and `IconProviderFactory`.
+  - `icons/windows.rs`:
+    - `is_drive_root` and `shell_flags`;
+    - `shell_query`'s `Drive` arm;
+    - the three `SHGFI_*` constants made `pub` in the pure part. The `win` module uses them from
+      there.
+    `lookup_icon` is not changed yet (T93). No drive key reaches it before T93 installs the
+    drive provider.
+  - Tests (unit, every OS):
+    - `drive_icon_key`: `C:\`, `c:\`, `C:`, `c:/` give `Drive("C:\\")`. `\\srv\share\`, `C:\x`,
+      `x`, the empty path, `1:\` and `CC:\` give `None`;
+    - `is_drive_root`: `C:\` and `z:\` are true. `C:`, `C:\x`, `\\s\`, `C:/`, `C:\\` and `Ä:\`
+      are false;
+    - `shell_query(&Drive("D:\\".into()))` is `("D:\\", 0)`;
+    - `shell_flags`: `0x101` for `Drive`, and `0x111` for `Folder`, `Parent`, `File("")` and
+      `File("txt")`;
+    - the existing `shell_query` tests still pass.
+  - Deps: T85.
+- [ ] T91 (F26): Drive lookups in the icon cache, and the wiring.
+  - `ui/icons.rs`: `set_drive_provider`, `shows_drive_icons`, `retain_drives` and the per-drive
+    threads (5.13 "Cache"). `test_support`: `FakeDriveFactory` and the shared-log constructor of
+    `FakeIconProvider` (5.13 "Test seam").
+  - `ui/mod.rs`: `set_drive_icon_provider`, the `drives_seen` field and the retain step after
+    `icons.poll` (5.13 "Retain triggers", 2).
+  - Tests:
+    - a disabled cache: `set_drive_provider` is a no-op, `shows_drive_icons()` is false,
+      `get(Drive)` is `None`, and the factory was never called;
+    - an enabled cache with a factory whose provider's `shows_icons()` is false: drive icons stay
+      off. The factory was called once (the probe) and `icon` never;
+    - a drive key asked on 50 frames before its answer starts one lookup. After the answer,
+      asking again starts none;
+    - drive keys never reach the file provider, and file keys never reach the factory's
+      providers;
+    - with the gate closed on `D:\`: `C:\`, `E:\` and a `File("txt")` key all arrive, and
+      `D:\` stays pending (`waiting()` is true). After the gate opens, `D:\` arrives;
+    - `retain_drives`:
+      - forgets an answered `E:\` that is not in the list, so it is asked again when requested;
+      - keeps `Folder` and `File` keys;
+      - keeps a pending `D:\` that is not in the list, and its late answer is stored;
+      - with the same list, forgets nothing;
+    - headless `CommanderApp` frames with a fake `list_drives_fn`: a change of `state.drives`
+      (a drive menu opened and closed) forgets the missing drive, and no change forgets nothing.
+  - Deps: T90.
+- [ ] T92 (F26): Drive icons in the drive buttons, the combo and the drive menu.
+  - `ui/panel_view.rs`:
+    - `drive_slot_side`, `paint_icon` (the Name cell switches to it, with no behaviour change)
+      and `drive_entry`;
+    - `drive_buttons_row`, the combo list loop and `drive_menu_popup` use `drive_entry`;
+    - the closed combo's layout job and its slot painting;
+    - the retain after the combo's fresh `list_drives` (5.13 "Drive entries", "Closed combo",
+      "Retain triggers", 1).
+  - Tests (headless, the F26.11 examples except those T91 covers):
+    - buttons mode: each slot's texture is its drive's, `C:` is selected with its icon drawn,
+      each button's height is unchanged, its width grows by exactly `side + icon_spacing`, and a
+      click on `D:`'s icon reports `D:\`;
+    - combo mode: the closed combo's rect is identical with drive icons on and off. The `C:` text
+      starts `side + icon_spacing` further right. The slot shows `C:`'s texture, and a click on
+      the slot opens the list;
+    - the open combo list (real `list_drives`, assert on `C:\` only): its item has the icon, and
+      the list's width is unchanged;
+    - Alt+F1: menu entries with icons, and the highlighted entry's icon drawn on `accent`;
+    - a share: `\\` with an empty slot, and no drive key asked;
+    - drive icons off: every T38/T61/T70 rect assertion and the T51 layout-helper rects are
+      unchanged, and no image is painted in a drive widget;
+    - F25's existing Name-cell tests still pass with the shared `paint_icon`.
+  - Manual check (headless screenshots are enough): all three built-in themes, the selected
+    drive button, the hovered and open combo, and the highlighted menu entry.
+  - Deps: T91.
+- [ ] T93 (F26): The Windows drive provider.
+  - `icons/windows.rs`: `lookup_icon` refuses a `Drive` key that fails `is_drive_root` before any
+    OS call, and passes `shell_flags(key)`. Update the `// SAFETY:` comment (5.13 "Windows
+    provider").
+  - `main.rs`: `set_drive_icon_provider` with the `SystemIconProvider` factory, on Windows only.
+  - Tests: none touch the OS. `cargo build` and clippy on Windows check the change.
+  - Manual checks on Windows, recorded in the task report (they also answer 2.26's expected
+    icons):
+    - the system drive, another fixed disk, a USB stick, an optical drive with a disc, a mapped
+      network drive (`net use Z: \\server\share`), and a `subst` or cloud drive if available:
+      each icon matches Explorer's, in buttons mode, in the combo, in its list and in the drive
+      menu;
+    - unplug the USB stick, switch to another window and back (F18.5), plug in a different
+      stick, switch again: the new stick's icon shows;
+    - a mapped network drive whose server is then made unreachable (unplug the network after
+      the list was read), then open the combo or Alt+F1: the UI stays responsive, the other
+      drives' icons and the file icons still show, and the app closes at once. Record how long
+      the lookup took, or that it never returned;
+    - at 100 % and 150 % scaling: the drive buttons are no taller, and the closed combo has
+      not moved or changed size;
+    - with GDI and USER object counts in Task Manager: no growth after opening the combo list 20
+      times.
+  - Deps: T92.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -7610,3 +8128,63 @@ Q115 is a fact found while analysing `reference/` and the code (like Q69 and Q80
   the whole run, so a new association shows its icon after a restart.
   *Alternative:* clear the cache when the main window regains focus (F18.5's drive-list
   trigger).
+
+## 18. Open questions - F26 (drive icons)
+
+These came up while turning SPEC item 26 into F26. SPEC settled the source (Windows' own icon for
+each drive), the places (the drive combo and the drive buttons) and the platform (Windows). None
+of the points below has been raised with the user yet. T90-T93 go ahead on these assumptions.
+
+- **Q123 - The drive buttons get wider (an exception to F19.7).** The drive button's content is
+  only its label, with egui's 4-point padding on each side. An icon cannot fit without adding
+  width or changing spacing. *Assumption:* each button grows by exactly the slot plus egui's
+  icon gap (about 20 points), and its height does not change. The closed combo already has
+  enough unused width, so it keeps its rect exactly. This is the only deliberate rect change
+  since F19, and it is limited to the drive buttons (plus the overlay drive menu in buttons
+  mode). In a narrow panel the row may wrap one line sooner, by F18.4's existing rule.
+  *Alternatives:*
+  - reduce the buttons' padding to make room, which is a spacing change elsewhere in the row;
+  - icons in the combo only, which drops half of SPEC item 26.
+- **Q124 - Icons in the Alt+F1/Alt+F2 drive menu.** SPEC item 26 names the combo box and buttons
+  mode. SPEC item 20 calls the Alt+F1 menu "the drive selector", and in combo mode the menu
+  stands in for the combo's own list. *Assumption:* the menu shows the same icons as the combo
+  list, so opening the drives by mouse or by keyboard looks the same. It costs one call site.
+  *Alternative:* no icons in the menu (F25.8 as it was for the menu).
+- **Q125 - Real-path lookups, one thread per drive, no timeout.** Windows' icon for an actual
+  drive (the f1 drive bar shows cloud-app and custom icons) needs a lookup of the real root. That
+  can read the medium or the network, and for a network drive that has gone offline it can take
+  a long time. A blocked shell call cannot be cancelled. *Assumption:*
+  - each drive is looked up on its own short-lived thread, so a slow drive delays only its own
+    slot (F26.4), never another drive's or the file icons (F25's single thread);
+  - there is no timeout and no stand-in icon, so the slot just stays empty;
+  - at most one thread per drive letter is ever pending.
+  *Alternatives:*
+  - first ask `GetDriveTypeW`, which is quick and touches no media, and give network drives
+    Windows' stock network-drive icon (`SHGetStockIconInfo(SIID_DRIVENET)`) instead of a real
+    lookup. That gives up their real icon;
+  - show a generic stock drive icon after N seconds without an answer.
+- **Q126 - When a drive's icon is asked again.** *Assumption:* once per drive per run, except that
+  a drive missing from a freshly read drive list is forgotten and asked again when it comes back
+  (F26.5). This catches a stick being removed and another plugged in, or a disc ejected and
+  another inserted. That works because an empty drive is not listed, Q128. Swapping media under
+  the same letter with no list read in between keeps the old icon until the next run. The drive
+  list is still never polled (F18.5).
+  *Alternatives:*
+  - ask every drive again whenever the main window regains focus. That can spin up optical
+    drives each time the user switches back to the app;
+  - follow device changes with `WM_DEVICECHANGE` or `SHChangeNotifyRegister`.
+- **Q127 - Shares in the combo.** While a panel is in a share, the combo shows `\\` (F23.6), which
+  is not a drive. *Assumption:* an empty slot and no lookup, so a server is never contacted for
+  an icon (as F25.3).
+  *Alternative:* Windows' stock network icon for the `\\` label.
+- **Q128 - Empty and disconnected drives are not listed at all.** SPEC's examples include "a
+  CD/DVD icon". `list_drives` (F1.15, Q7) keeps only roots for which `Path::exists` succeeds.
+  An empty DVD drive, an empty card-reader slot and a disconnected mapped drive fail that test,
+  so they have no entry and no icon. A DVD drive shows its icon once a disc is in it.
+  *Assumption:* F26 does not change the drive list.
+  *Alternative:* list every letter in `GetLogicalDrives`' mask, ready or not. That changes F1.15,
+  F18 and F20, and clicking an empty drive then gives the F1.11 error.
+- **Q129 - One "icons on" switch.** *Assumption:* drive icons are on only when the F25 file icons
+  are on and `main.rs` has also installed a drive provider (F26.9). In this pass both happen
+  together on Windows. A later icon-source setting (F25.9) then controls both at once.
+  *Alternative:* a separate drive-icon switch or setting (SPEC asks for none).
