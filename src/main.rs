@@ -130,7 +130,20 @@ fn main() -> anyhow::Result<()> {
             {
                 state.net_backend = Arc::new(commander::net::windows::SystemNetBackend);
             }
-            Ok(Box::new(CommanderApp::new(state)))
+            let mut app = CommanderApp::new(state);
+            // F25.7/F25.9 (5.12 "Wiring", T85): the only place that installs
+            // the real icon provider. `CommanderApp::new` defaults to
+            // `IconCache::disabled()`, so every test and every non-Windows
+            // build keeps icons off; this pass builds the Windows provider
+            // only (T85), same as the network backend above.
+            #[cfg(windows)]
+            {
+                app.set_icon_provider(
+                    Box::new(commander::icons::windows::SystemIconProvider::default()),
+                    &cc.egui_ctx,
+                );
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("failed to run commander: {e}"))

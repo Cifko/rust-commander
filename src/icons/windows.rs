@@ -1,12 +1,18 @@
-//! Windows icon lookups (F25): the pure parts, built on every OS.
+//! Windows icon lookups (F25): the pure parts, built on every OS, plus the
+//! real `#[cfg(windows)]` provider (T85).
 //!
 //! [`shell_query`] and [`bgra_to_rgba`] only compute values - no OS API is
 //! called - so they are built and unit-tested on every platform, the same
-//! split `net::windows` uses for `classify_windows_error`. The real
-//! `SHGetFileInfoW`/`GetIconInfo`/`GetDIBits` FFI (`SystemIconProvider`) is
-//! added in T85, `#[cfg(windows)]`, on top of these helpers.
+//! split `net::windows` uses for `classify_windows_error`. [`SystemIconProvider`]
+//! is the only part that actually calls into the OS
+//! (`SHGetFileInfoW`/`GetIconInfo`/`GetObjectW`/`GetDIBits`, plus COM
+//! init/teardown), so it alone is `#[cfg(windows)]`, the same split
+//! `net::windows`'s `SystemNetBackend` uses. No `windows-sys` crate is used
+//! (Q119): the handful of `shell32`/`user32`/`gdi32`/`ole32` entry points this
+//! needs are declared locally, the same local-`extern`-block pattern
+//! `net::windows`'s `win` module uses for `mpr`.
 
-use super::IconKey;
+use super::{IconImage, IconKey, IconProvider};
 
 /// A directory, for the made-up name `SHGetFileInfoW` is asked about
 /// (`shell_query`'s `Folder`/`Parent` case, T85).
@@ -79,6 +85,463 @@ pub fn bgra_to_rgba(bgra: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
         rgba.extend_from_slice(&[r, g, b, alpha]);
     }
     rgba
+}
+
+/// The real provider: Windows' own per-type icons (5.12 "Windows provider",
+/// T85). Only `main.rs` installs this; every test uses a fake instead (5.12
+/// "Test seam", F25.7).
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct SystemIconProvider {
+    /// Whether `CoInitializeEx` has already been attempted (5.12 step 1: "on
+    /// the first call only") - tried at most once per provider, regardless
+    /// of what it returns, so a `RPC_E_CHANGED_MODE` result on the first
+    /// call is never retried on a later one.
+    com_init_attempted: bool,
+    /// Whether that attempt must be matched with `CoUninitialize` in `Drop`:
+    /// `true` only when it returned `S_OK`/`S_FALSE` (COM is now initialized
+    /// on this thread, by this provider); `false` for `RPC_E_CHANGED_MODE`
+    /// (some other code on this thread already initialized COM with an
+    /// incompatible apartment type, so this provider leaves it alone) or if
+    /// `icon` was never called at all.
+    com_initialized: bool,
+}
+
+#[cfg(windows)]
+impl IconProvider for SystemIconProvider {
+    /// 5.12 "Windows provider": initializes COM on the first call only, then
+    /// looks `key` up through `win::lookup_icon`. Called only on the icon
+    /// thread (`ui::icons::IconCache`), never from the UI thread (Q120).
+    fn icon(&mut self, key: &IconKey) -> Option<IconImage> {
+        if !self.com_init_attempted {
+            self.com_init_attempted = true;
+            self.com_initialized = win::init_com();
+        }
+        win::lookup_icon(key)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SystemIconProvider {
+    /// Matches a successful `CoInitializeEx` with `CoUninitialize`, on the
+    /// same thread, when the cache's loop ends and the provider is dropped
+    /// (5.12 step 1). A no-op when `icon` was never called, or its one COM
+    /// init attempt did not need matching (`RPC_E_CHANGED_MODE`).
+    fn drop(&mut self) {
+        if self.com_initialized {
+            win::uninitialize_com();
+        }
+    }
+}
+
+/// The Win32 FFI itself (5.12 "Windows provider", Q119): `shell32`'s
+/// `SHGetFileInfoW`, `user32`'s `GetIconInfo`/`DestroyIcon`/`GetDC`/
+/// `ReleaseDC`, `gdi32`'s `GetObjectW`/`GetDIBits`/`DeleteObject`, and
+/// `ole32`'s `CoInitializeEx`/`CoUninitialize` - each in its own small
+/// `extern "system"` block, kept private to this module; [`init_com`],
+/// [`uninitialize_com`] and [`lookup_icon`] are the only way the rest of the
+/// crate reaches any of it.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use super::{bgra_to_rgba, shell_query, IconImage, IconKey};
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+
+    const SHGFI_ICON: u32 = 0x100;
+    const SHGFI_SMALLICON: u32 = 0x1;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    /// Win32's `SHFILEINFOW` (5.12's exact field list).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ShFileInfoW {
+        hIcon: *mut c_void,
+        iIcon: i32,
+        dwAttributes: u32,
+        szDisplayName: [u16; 260],
+        szTypeName: [u16; 80],
+    }
+
+    /// Win32's `ICONINFO` (5.12's exact field list).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct IconInfoW {
+        fIcon: i32,
+        xHotspot: u32,
+        yHotspot: u32,
+        hbmMask: *mut c_void,
+        hbmColor: *mut c_void,
+    }
+
+    /// Win32's `BITMAP` (5.12's exact field list).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct Bitmap {
+        bmType: i32,
+        bmWidth: i32,
+        bmHeight: i32,
+        bmWidthBytes: i32,
+        bmPlanes: u16,
+        bmBitsPixel: u16,
+        bmBits: *mut c_void,
+    }
+
+    /// Win32's `BITMAPINFOHEADER`: the 11 standard fields, 40 bytes (5.12).
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct BitmapInfoHeader {
+        biSize: u32,
+        biWidth: i32,
+        biHeight: i32,
+        biPlanes: u16,
+        biBitCount: u16,
+        biCompression: u32,
+        biSizeImage: u32,
+        biXPelsPerMeter: i32,
+        biYPelsPerMeter: i32,
+        biClrUsed: u32,
+        biClrImportant: u32,
+    }
+
+    /// A `BITMAPINFOHEADER` followed by a 256-entry colour table that is
+    /// never read (5.12 step 6): with a 32-bit image there is no palette to
+    /// look up, but the table's room is what keeps `GetDIBits` from writing
+    /// past this struct, the same way a real `BITMAPINFO` sized for 256
+    /// palette entries would.
+    #[repr(C)]
+    struct BitmapInfo256 {
+        header: BitmapInfoHeader,
+        colors: [u32; 256],
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        #[allow(non_snake_case)]
+        fn SHGetFileInfoW(
+            pszPath: *const u16,
+            dwFileAttributes: u32,
+            psfi: *mut ShFileInfoW,
+            cbFileInfo: u32,
+            uFlags: u32,
+        ) -> usize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        #[allow(non_snake_case)]
+        fn GetIconInfo(hicon: *mut c_void, piconinfo: *mut IconInfoW) -> i32;
+        #[allow(non_snake_case)]
+        fn DestroyIcon(hicon: *mut c_void) -> i32;
+        #[allow(non_snake_case)]
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        #[allow(non_snake_case)]
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        #[allow(non_snake_case)]
+        fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
+        #[allow(non_snake_case)]
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbmp: *mut c_void,
+            start: u32,
+            lines: u32,
+            bits: *mut c_void,
+            bmi: *mut BitmapInfo256,
+            usage: u32,
+        ) -> i32;
+        #[allow(non_snake_case)]
+        fn DeleteObject(ho: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        #[allow(non_snake_case)]
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        #[allow(non_snake_case)]
+        fn CoUninitialize();
+    }
+
+    /// `text`, NUL-terminated and widened, for a Win32 wide-string argument.
+    /// Callers only ever pass [`shell_query`]'s own output, which already
+    /// rejects an embedded NUL in the extension (falling back to the
+    /// no-extension name instead), so there is nothing further to check
+    /// here.
+    fn to_wide(text: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// `CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`
+    /// (5.12 step 1), called at most once per `SystemIconProvider` (its own
+    /// `com_init_attempted` field keeps that true). Returns whether
+    /// `CoUninitialize` must be called later to match this call: `true` for
+    /// `S_OK`/`S_FALSE`, `false` for `RPC_E_CHANGED_MODE` (go on without it,
+    /// per 5.12) and `false` for any other, unexpected result too (nothing
+    /// in 5.12 calls for treating those as an error or retrying).
+    pub(super) fn init_com() -> bool {
+        // SAFETY: `null` is a valid "reserved, must be NULL" first argument;
+        // `COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE` is a valid
+        // `COINIT` flag combination. `CoInitializeEx` has no further
+        // preconditions.
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+        };
+        hr == S_OK || hr == S_FALSE
+    }
+
+    /// `CoUninitialize` (5.12 step 1), called from `SystemIconProvider`'s
+    /// `Drop` exactly when [`init_com`] returned `true` for this same
+    /// provider, on the same thread.
+    pub(super) fn uninitialize_com() {
+        // SAFETY: the caller (`SystemIconProvider::drop`) only calls this
+        // once `init_com` returned `true` for this same provider, i.e. after
+        // a successful `CoInitializeEx` on this same thread that has not
+        // been matched yet - `CoUninitialize` has no further preconditions.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    /// Frees whatever has been obtained so far, on every path out of
+    /// [`lookup_icon`] (5.12 step 8): a guard, rather than a copy of the
+    /// cleanup at every early `return None` (and the real success path),
+    /// freeing each handle it holds (a null one is simply skipped) exactly
+    /// once, when it is dropped.
+    #[derive(Default)]
+    struct HandleGuard {
+        hicon: *mut c_void,
+        hbm_color: *mut c_void,
+        hbm_mask: *mut c_void,
+        hdc: *mut c_void,
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                // SAFETY: `self.hdc` is the DC `GetDC(null)` returned in
+                // `lookup_icon` and not yet released; released only here,
+                // once.
+                unsafe {
+                    ReleaseDC(std::ptr::null_mut(), self.hdc);
+                }
+            }
+            if !self.hbm_color.is_null() {
+                // SAFETY: `self.hbm_color` is the colour bitmap handle
+                // `GetIconInfo` returned in `lookup_icon` and not yet
+                // deleted; deleted only here, once.
+                unsafe {
+                    DeleteObject(self.hbm_color);
+                }
+            }
+            if !self.hbm_mask.is_null() {
+                // SAFETY: as above, for the mask bitmap handle.
+                unsafe {
+                    DeleteObject(self.hbm_mask);
+                }
+            }
+            if !self.hicon.is_null() {
+                // SAFETY: `self.hicon` is the icon handle `SHGetFileInfoW`
+                // returned in `lookup_icon` and not yet destroyed; destroyed
+                // only here, once.
+                unsafe {
+                    DestroyIcon(self.hicon);
+                }
+            }
+        }
+    }
+
+    /// One icon lookup (5.12 steps 2-8): `shell_query(key)` as a wide,
+    /// NUL-terminated name, through `SHGetFileInfoW`, `GetIconInfo`,
+    /// `GetObjectW` and `GetDIBits`, built into an `IconImage` with
+    /// `bgra_to_rgba`. `None` on any failure along the way (step 3: a zero
+    /// result or a null `hIcon`; step 4: `GetIconInfo` failing, or a null
+    /// `hbmColor`, i.e. a monochrome icon; step 5: a bitmap outside
+    /// `1..=256` on either side; step 6: `GetDIBits` not returning exactly
+    /// `height` for the colour bitmap - a failing mask read is not a hard
+    /// failure, just a `None` mask, F25.5). Every handle this acquires is
+    /// freed by `guard` regardless of which path is taken (step 8).
+    pub(super) fn lookup_icon(key: &IconKey) -> Option<IconImage> {
+        let (name, attrs) = shell_query(key);
+        let name_w = to_wide(&name);
+
+        let mut info = ShFileInfoW {
+            hIcon: std::ptr::null_mut(),
+            iIcon: 0,
+            dwAttributes: 0,
+            szDisplayName: [0u16; 260],
+            szTypeName: [0u16; 80],
+        };
+        // SAFETY: `name_w` is a valid, NUL-terminated wide string kept alive
+        // for the whole call; `info` is a valid, zeroed, properly sized
+        // `SHFILEINFOW` the call writes through. `SHGFI_USEFILEATTRIBUTES`
+        // means `name_w` is used only as a made-up name alongside `attrs`,
+        // never resolved against a real file or share (F25.3).
+        let result = unsafe {
+            SHGetFileInfoW(
+                name_w.as_ptr(),
+                attrs,
+                &mut info,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        let mut guard = HandleGuard {
+            hicon: info.hIcon,
+            ..Default::default()
+        };
+        if result == 0 || guard.hicon.is_null() {
+            return None;
+        }
+
+        let mut icon_info = IconInfoW {
+            fIcon: 0,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: std::ptr::null_mut(),
+            hbmColor: std::ptr::null_mut(),
+        };
+        // SAFETY: `guard.hicon` is the valid icon handle just obtained
+        // above; `icon_info` is a valid, zeroed, properly sized `ICONINFO`
+        // the call writes through.
+        let ok = unsafe { GetIconInfo(guard.hicon, &mut icon_info) };
+        if ok == 0 {
+            return None;
+        }
+        // Tracked for freeing regardless of what follows (a monochrome
+        // icon's `hbmMask` is still a real handle that must be deleted, even
+        // though its `hbmColor` is null and the lookup gives `None`).
+        guard.hbm_mask = icon_info.hbmMask;
+        guard.hbm_color = icon_info.hbmColor;
+        if guard.hbm_color.is_null() {
+            return None;
+        }
+
+        let mut bitmap = Bitmap {
+            bmType: 0,
+            bmWidth: 0,
+            bmHeight: 0,
+            bmWidthBytes: 0,
+            bmPlanes: 0,
+            bmBitsPixel: 0,
+            bmBits: std::ptr::null_mut(),
+        };
+        // SAFETY: `guard.hbm_color` is the valid colour bitmap handle just
+        // obtained above; `bitmap` is a valid, zeroed, properly sized
+        // `BITMAP` the call writes through.
+        let ok = unsafe {
+            GetObjectW(
+                guard.hbm_color,
+                std::mem::size_of::<Bitmap>() as i32,
+                &mut bitmap as *mut Bitmap as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let (width, height) = (bitmap.bmWidth, bitmap.bmHeight.unsigned_abs());
+        if !(1..=256).contains(&width) || !(1..=256u32).contains(&height) {
+            return None;
+        }
+        let (width, height) = (width as u32, height);
+
+        // SAFETY: `null` is a valid "the whole screen" device context
+        // argument to `GetDC`.
+        let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+        if hdc.is_null() {
+            return None;
+        }
+        guard.hdc = hdc;
+
+        let mut bmi = BitmapInfo256 {
+            header: BitmapInfoHeader {
+                biSize: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            colors: [0u32; 256],
+        };
+
+        let pixel_bytes = width as usize * height as usize * 4;
+        let mut color_buf = vec![0u8; pixel_bytes];
+        // SAFETY: `guard.hdc` is the valid DC just obtained above;
+        // `guard.hbm_color` is the valid colour bitmap from `GetIconInfo`;
+        // `color_buf` has exactly `width * height * 4` bytes, matching
+        // `bmi`'s 32-bit top-down description, and `GetDIBits` never writes
+        // more than that many scanlines' worth of bytes; `bmi` is a valid,
+        // fully initialized `BITMAPINFO` whose trailing 256-entry colour
+        // table (never read for a 32-bit image) is only there so the call
+        // cannot write past `bmi` itself.
+        let copied = unsafe {
+            GetDIBits(
+                guard.hdc,
+                guard.hbm_color,
+                0,
+                height,
+                color_buf.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if copied != height as i32 {
+            return None;
+        }
+
+        let mask = if guard.hbm_mask.is_null() {
+            None
+        } else {
+            let mut mask_buf = vec![0u8; pixel_bytes];
+            // SAFETY: as above, for `guard.hbm_mask` and `mask_buf`. A
+            // failing call here only means no usable mask (step 6, F25.5),
+            // not a hard failure of the whole lookup.
+            let mask_copied = unsafe {
+                GetDIBits(
+                    guard.hdc,
+                    guard.hbm_mask,
+                    0,
+                    height,
+                    mask_buf.as_mut_ptr() as *mut c_void,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mask_copied == height as i32 {
+                Some(mask_buf)
+            } else {
+                None
+            }
+        };
+
+        Some(IconImage {
+            width,
+            height,
+            rgba: bgra_to_rgba(&color_buf, mask.as_deref()),
+        })
+    }
 }
 
 #[cfg(test)]
