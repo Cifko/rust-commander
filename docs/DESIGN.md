@@ -6255,7 +6255,7 @@ pass.
       - with a fake network backend (F23.13): the UNC examples of F24.9, including the
         credentials dialog and the reuse of session credentials.
   - Deps: T76, T60, T68, T71.
-- [ ] T78 (F24): Bookmark popup and keyboard routing.
+- [x] T78 (F24): Bookmark popup and keyboard routing.
   - `panel_view` draws the popup per 5.10 "Bookmark popup", with the `PanelChrome` and
     `PanelOutput` additions.
   - `ui/mod.rs`:
