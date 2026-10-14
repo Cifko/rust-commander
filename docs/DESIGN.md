@@ -5119,6 +5119,9 @@ Rules:
     - `let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());`
     - if `c.get(&icon_key(entry))` is `Some(id)`:
       `ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);`
+      The painted rect's top-left corner is snapped to the pixel grid via
+      `GuiRounding::round_to_pixels(ui.pixels_per_point())` before painting, while the unsnapped
+      `rect` continues to drive layout and hit-testing.
   - then `cell_label(..)` as today.
   `Sense::hover()` takes no clicks, so the row's `Sense::CLICK` still gets them (F25.6). The
   cell layout's `Align::Center` centres the slot vertically. Nothing else in the row, the header
@@ -6429,7 +6432,7 @@ Every existing test must still pass, except the cases these tasks say to change.
     - `bgra_to_rgba`: the channel swap; all-zero alpha with a mask (black gives 255, white
       gives 0); all-zero alpha with no mask gives 255; non-zero alpha ignores the mask.
   - Deps: none beyond the done F1 tasks.
-- [ ] T84 (F25): The icon cache and the Name-column slot.
+- [x] T84 (F25): The icon cache and the Name-column slot.
   - `ui/icons.rs`: `IconCache` and `ICON_SIZE` (5.12 "Cache and thread").
   - `ui/mod.rs`: `CommanderApp.icons` (`disabled()` in `new`), `set_icon_provider`, `poll` every
     frame, and `Some(&mut self.icons)` for both panels.
