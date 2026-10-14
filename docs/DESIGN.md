@@ -6415,7 +6415,7 @@ Every existing test must still pass, except the cases these tasks say to change.
     - if available, a server with more shares than fit in 16 KiB (`ERROR_MORE_DATA`). Record
       the error codes a NAS returns for a refusal (Q113).
   - Deps: T81.
-- [ ] T83 (F25): The egui-free icon parts.
+- [x] T83 (F25): The egui-free icon parts.
   - `icons/mod.rs`: `IconKey`, `IconImage` with `is_valid`, `IconProvider`, `NoIconProvider`,
     `icon_ext` and `icon_key`. `icons/windows.rs`: `shell_query`, `bgra_to_rgba` and the two
     attribute constants (no FFI yet). `lib.rs` declares `pub mod icons`.
