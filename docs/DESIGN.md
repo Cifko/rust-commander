@@ -6891,7 +6891,7 @@ so these start at T90. They build only on the done F18, F20 and F25 tasks. T91 a
 section 18 (Q123-Q129). Every existing test must still pass unchanged. The only exception is a
 test that matches on `shell_query` or `IconKey` exhaustively, which gains the `Drive` case.
 
-- [ ] T90 (F26): The egui-free drive-icon parts.
+- [x] T90 (F26): The egui-free drive-icon parts.
   - `icons/mod.rs`: `IconKey::Drive`, `drive_icon_key` and `IconProviderFactory`.
   - `icons/windows.rs`:
     - `is_drive_root` and `shell_flags`;
