@@ -6910,7 +6910,7 @@ test that matches on `shell_query` or `IconKey` exhaustively, which gains the `D
       `File("txt")`;
     - the existing `shell_query` tests still pass.
   - Deps: T85.
-- [ ] T91 (F26): Drive lookups in the icon cache, and the wiring.
+- [x] T91 (F26): Drive lookups in the icon cache, and the wiring.
   - `ui/icons.rs`: `set_drive_provider`, `shows_drive_icons`, `retain_drives` and the per-drive
     threads (5.13 "Cache"). `test_support`: `FakeDriveFactory` and the shared-log constructor of
     `FakeIconProvider` (5.13 "Test seam").
