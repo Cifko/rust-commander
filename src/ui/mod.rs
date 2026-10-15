@@ -11699,6 +11699,24 @@ mod drive_icon_retain_tests {
     /// An app with the fake `list_drives_fn` wired in, and file icons on
     /// (a `FakeIconProvider` with no scripted images - this module never
     /// looks up a file key, only drive keys).
+    ///
+    /// Runs one throwaway frame before returning (T92 review finding): a
+    /// brand new `ThemeSync::applied` is `None`, so literally *any* app's
+    /// very first `frame` pass differs from its own theme and discards
+    /// itself (`ThemeSync::begin_pass`/`palette.rs`'s own doc comment) -
+    /// `egui`'s multi-pass machinery then re-runs the whole frame closure a
+    /// second time, within that same external `run_frame`/`frame_with_events`
+    /// call, before returning. Since T92 wires real drive-icon lookups into
+    /// rendering (the closed combo's current-drive slot, the drive buttons,
+    /// the drive menu), a lookup started in that first, discarded pass can
+    /// (with this module's fast, ungated fakes) already have answered by the
+    /// time the second pass's own `self.icons.poll` runs moments later - so
+    /// this module's own tests, which assert a key is still unanswered
+    /// immediately after one `run_frame`/`frame_with_events` call, would
+    /// otherwise race against that. Burning through the one-time double pass
+    /// here, before any drive provider is installed (so nothing drive-shaped
+    /// is ever requested by it), keeps every later frame in these tests
+    /// single-pass, exactly as it was before T92.
     fn app_with_fake_drives() -> (tempfile::TempDir, CommanderApp, egui::Context) {
         let dir = tempfile::tempdir().expect("tempdir");
         let left = PanelState::open(dir.path().to_path_buf()).expect("open");
@@ -11710,6 +11728,7 @@ mod drive_icon_retain_tests {
 
         let (file_provider, _file_calls) = FakeIconProvider::empty();
         app.set_icon_provider(Box::new(file_provider), &ctx);
+        run_frame(&ctx, &mut app);
 
         (dir, app, ctx)
     }

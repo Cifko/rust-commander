@@ -22,7 +22,7 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status};
 use crate::fs::{list_drives, Entry, EntryKind};
-use crate::icons::icon_key;
+use crate::icons::{drive_icon_key, icon_key};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
 use crate::ui::icons::{IconCache, ICON_SIZE};
@@ -245,6 +245,7 @@ pub fn show(
         palette,
         shown_path,
         path_edit,
+        icons.as_deref_mut(),
     );
     let drive_selected = header.drive_selected;
 
@@ -269,6 +270,7 @@ pub fn show(
             drive_selector,
             !menu_was_open,
             palette,
+            icons.as_deref_mut(),
         ),
         None => (None, false),
     };
@@ -550,29 +552,17 @@ pub fn show(
                                         // `rect` (the `allocate_exact_size`d
                                         // slot, centred by the cell's own
                                         // `Align::Center` layout) routinely
-                                        // lands on a fractional pixel y - a
-                                        // crisp 16x16 image painted there
-                                        // gets smeared across two pixel rows
-                                        // under `TextureOptions::LINEAR`
-                                        // filtering. Snap just the painted
-                                        // rect's top-left corner to the
-                                        // pixel grid (`rect` itself is left
-                                        // alone, since hit-testing/layout
-                                        // still use it).
-                                        use egui::emath::GuiRounding as _;
-                                        let img_rect = egui::Rect::from_min_size(
-                                            rect.min.round_to_pixels(ui.pixels_per_point()),
-                                            rect.size(),
-                                        );
-                                        ui.painter().image(
-                                            id,
-                                            img_rect,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            egui::Color32::WHITE,
-                                        );
+                                        // lands on a fractional pixel y -
+                                        // `paint_icon` (F26: also used by the
+                                        // drive widgets) snaps just the
+                                        // painted rect's top-left corner to
+                                        // the pixel grid, so a crisp 16x16
+                                        // image doesn't get smeared across
+                                        // two pixel rows under
+                                        // `TextureOptions::LINEAR` filtering
+                                        // (`rect` itself is left alone, since
+                                        // hit-testing/layout still use it).
+                                        paint_icon(ui, id, rect);
                                     }
                                 }
                             }
@@ -703,15 +693,23 @@ pub fn show(
 /// except on `just_opened`, the frame the menu first appeared, when the
 /// popup's own `clicked_elsewhere` has no meaningful rect yet.
 ///
-/// The entries are the same `selectable_label`s the combo's own list uses,
-/// with the highlighted one filled `accent` and its text `on_accent` (the
-/// first statement of the area's `Ui` is `set_list_selection`, 5.7). The list
-/// scrolls inside the room left between the anchor and the bottom of the main
-/// window's content rect, and the highlighted entry is kept in view. In combo
-/// mode the popup is at least as wide as the combo box.
+/// The entries are drawn through the same [`drive_entry`] the combo's own
+/// list uses (Q124, F26.1), with the highlighted one filled `accent` and its
+/// text `on_accent` (the first statement of the area's `Ui` is
+/// `set_list_selection`, 5.7) - and, with drive icons on, its icon too, drawn
+/// on that same fill (F26.7). The list scrolls inside the room left between
+/// the anchor and the bottom of the main window's content rect, and the
+/// highlighted entry is kept in view. In combo mode the popup is at least as
+/// wide as the combo box.
 ///
 /// The popup is an overlay (`Order::Foreground`), so it takes no layout space
-/// and no other rect in the window moves (F20.2, F19.7).
+/// and no other rect in the window moves (F20.2, F19.7) - except, in buttons
+/// mode, its own width when drive icons are on (F26.8).
+///
+/// 8 plain parameters (one over clippy's default limit): `icons` (F26) is
+/// reborrowed into [`drive_entry`] for each entry, `None`/icons-off drawing
+/// the plain pre-F26 `selectable_label` with no slot.
+#[allow(clippy::too_many_arguments)]
 fn drive_menu_popup(
     ctx: &egui::Context,
     menu: &DriveMenu,
@@ -720,6 +718,7 @@ fn drive_menu_popup(
     drive_selector: DriveSelector,
     just_opened: bool,
     palette: &Palette,
+    mut icons: Option<&mut IconCache>,
 ) -> (Option<usize>, bool) {
     let id = egui::Id::new(match side {
         Side::Left => "drive_menu_left",
@@ -761,7 +760,13 @@ fn drive_menu_popup(
                             for (index, drive) in menu.drives.iter().enumerate() {
                                 let is_highlighted = index == menu.highlighted;
                                 let label = drive_combo_label(Some(drive));
-                                let entry = ui.selectable_label(is_highlighted, label);
+                                let entry = drive_entry(
+                                    ui,
+                                    is_highlighted,
+                                    Some(drive),
+                                    label,
+                                    icons.as_deref_mut(),
+                                );
                                 if is_highlighted {
                                     entry.scroll_to_me(None);
                                 }
@@ -991,6 +996,7 @@ fn path_header(
         palette,
         &shown_path,
         None,
+        None,
     )
 }
 
@@ -1029,11 +1035,17 @@ fn path_header(
 /// pre-T70 test still calls (`in_share` is always `false` there, matching a
 /// local, non-share panel's behaviour exactly).
 ///
-/// 9 plain parameters (two over clippy's default limit): kept this way
+/// 10 plain parameters (three over clippy's default limit): kept this way
 /// rather than bundled into a chrome-style struct (as `PanelChrome` is for
 /// [`show`]) because, unlike `show`, this has only two call sites in the
 /// whole crate - [`show`] itself and [`path_header`] above - neither of
 /// which repeats across dozens of tests the way `PanelChrome` literals do.
+///
+/// `icons` (F26, 5.13 "Drive entries"/"Closed combo"): reborrowed
+/// (`as_deref_mut`) into [`drive_buttons_row`] in buttons mode, or into the
+/// combo's own `show_ui` list and the `retain_drives` call right after its
+/// fresh `list_drives` read in combo mode - `None` (every pre-F26 test, via
+/// [`path_header`] above) draws every drive widget exactly as before F26.
 #[allow(clippy::too_many_arguments)]
 fn path_header_shown(
     ui: &mut Ui,
@@ -1045,6 +1057,7 @@ fn path_header_shown(
     palette: &Palette,
     shown_path: &str,
     mut path_edit: Option<PathEditChrome<'_>>,
+    mut icons: Option<&mut IconCache>,
 ) -> HeaderOutput {
     let color = if active {
         palette.active_header
@@ -1067,6 +1080,7 @@ fn path_header_shown(
             drives,
             palette,
             in_share,
+            icons.as_deref_mut(),
         )
     } else {
         (None, egui::Rect::NOTHING)
@@ -1090,15 +1104,46 @@ fn path_header_shown(
             let was_open = ui
                 .data(|d| d.get_temp::<bool>(was_open_key))
                 .unwrap_or(false);
+            let label = if in_share {
+                UNC_COMBO_LABEL.to_string()
+            } else {
+                drive_combo_label(current_drive.as_deref())
+            };
+            // F26.1/F26.8 (5.13 "Closed combo"): with drive icons on, the
+            // label is a `LayoutJob` whose one section reserves `side + gap`
+            // of empty space before it (`leading_space`) - the slot itself
+            // is painted below, once `show_ui` has returned - instead of
+            // the plain label string used when drive icons are off (or no
+            // `icons` at all), which keeps this branch byte-identical to
+            // before F26 in that state. `Color32::PLACEHOLDER` makes the
+            // combo paint the label text in its own state colour, exactly
+            // as plain text would (2.26: "`Painter::galley`'s fallback
+            // colour replaces placeholder text").
+            let shows_drive_icons = icons
+                .as_deref()
+                .is_some_and(|cache| cache.shows_drive_icons());
+            let slot_side = shows_drive_icons.then(|| drive_slot_side(ui));
+            let selected_text: egui::WidgetText = match slot_side {
+                Some(side) => {
+                    let gap = ui.spacing().icon_spacing;
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        &label,
+                        side + gap,
+                        egui::TextFormat::simple(
+                            TextStyle::Button.resolve(ui.style()),
+                            egui::Color32::PLACEHOLDER,
+                        ),
+                    );
+                    job.into()
+                }
+                None => label.into(),
+            };
             let response = egui::ComboBox::from_id_salt(match side {
                 Side::Left => "panel_left_drive_combo",
                 Side::Right => "panel_right_drive_combo",
             })
-            .selected_text(if in_share {
-                UNC_COMBO_LABEL.to_string()
-            } else {
-                drive_combo_label(current_drive.as_deref())
-            })
+            .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 // T54 (5.7, Q59 revised): the first statement, before
                 // anything else in the closure - so the highlighted
@@ -1117,6 +1162,14 @@ fn path_header_shown(
                 } else {
                     let fresh = list_drives();
                     ui.data_mut(|d| d.insert_temp(cache_key, fresh.clone()));
+                    // F26.5/5.13 "Retain triggers" (1): the combo's own
+                    // fresh drive-list read, the frame its list opens, is
+                    // one of the two places a drive list counts as
+                    // "freshly read" - forget any answered drive icon whose
+                    // drive has left the list since it was last read.
+                    if let Some(cache) = icons.as_deref_mut() {
+                        cache.retain_drives(&fresh);
+                    }
                     fresh
                 };
                 for drive in drives {
@@ -1132,7 +1185,9 @@ fn path_header_shown(
                     // root"), which the old `!is_selected` guard wrongly
                     // dropped, e.g. clicking `C:` from `C:\Code\new-project`
                     // must still navigate to `C:\`.
-                    if ui.selectable_label(is_selected, text).clicked() && panel.path != drive {
+                    let entry =
+                        drive_entry(ui, is_selected, Some(&drive), text, icons.as_deref_mut());
+                    if entry.clicked() && panel.path != drive {
                         drive_selected = Some(drive);
                     }
                 }
@@ -1140,6 +1195,33 @@ fn path_header_shown(
             let is_open_now = response.inner.is_some();
             ui.data_mut(|d| d.insert_temp(was_open_key, is_open_now));
             selector_rect = response.response.rect;
+
+            // F26.1/F26.2/F26.8 (5.13 "Closed combo"): paint the current
+            // drive's icon into the slot the layout job above reserved,
+            // now that `show_ui`'s own closure (and so its borrow of
+            // `icons`) has ended. The slot needs no `Sense` of its own -
+            // the combo button's own click covers its whole rect, so a
+            // click on the icon still opens the list (F26.7). An empty
+            // slot, with nothing looked up, while the panel is in a share
+            // (`\\`, Q127) or has no drive root at all (`?`).
+            if let Some(side) = slot_side {
+                let r = selector_rect;
+                let pad = ui.spacing().button_padding;
+                let slot = egui::Rect::from_min_size(
+                    egui::pos2(r.left() + pad.x, r.center().y - side / 2.0),
+                    egui::Vec2::splat(side),
+                );
+                let key = if in_share {
+                    None
+                } else {
+                    current_drive.as_deref().and_then(drive_icon_key)
+                };
+                if let (Some(key), Some(cache)) = (key, icons) {
+                    if let Some(id) = cache.get(&key) {
+                        paint_icon(ui, id, slot);
+                    }
+                }
+            }
         }
         // T44/F1.9 (UX review finding 1): the header elides from the
         // *front* (keeping the trailing path component visible, so two
@@ -1442,6 +1524,92 @@ pub fn prime_path_edit_focus(ctx: &egui::Context, side: Side, text: &str) {
     select_all_path_edit_text(ctx, field_id, text);
 }
 
+/// F26.1: the drive icon slot's side length - `ICON_SIZE` (16 points), or the
+/// button's own inner height (`spacing.interact_size.y` minus twice
+/// `spacing.button_padding.y`) if that is smaller (so a future, shorter row
+/// would still never make the slot taller than its own row). Not the text
+/// style's line height: that is narrower than the inner height and would
+/// scale the icon down and blur it (found during T92's UX review). Centring
+/// and the gap to the label are left to the caller (`drive_entry`'s atom
+/// layout, or the closed combo's own slot rect).
+fn drive_slot_side(ui: &Ui) -> f32 {
+    ICON_SIZE.min(ui.spacing().interact_size.y - 2.0 * ui.spacing().button_padding.y)
+}
+
+/// F25/F26 (5.12 "Name cell", 5.13 "Drive entries"): snaps `rect`'s top-left
+/// corner to the pixel grid (`GuiRounding::round_to_pixels`) before painting
+/// `id` there at `rect`'s own size, with a plain full-opacity UV rect
+/// (`(0,0)`-`(1,1)`). `rect` itself (the slot egui laid out and hit-tests
+/// against) is left alone - only the painted copy is snapped - because the
+/// slot's rect routinely lands on a fractional pixel (it is centred inside a
+/// taller row/button by egui's own layout), and a crisp icon painted there
+/// unsnapped gets smeared across two pixel rows under
+/// `TextureOptions::LINEAR` filtering. Factored out of the Name cell's own
+/// icon paint (F25, T84) so the drive widgets (F26: `drive_entry` and the
+/// closed combo's own slot) share the exact same code, with no change to the
+/// Name cell's own behaviour.
+fn paint_icon(ui: &Ui, id: egui::TextureId, rect: egui::Rect) {
+    use egui::emath::GuiRounding as _;
+    let img_rect =
+        egui::Rect::from_min_size(rect.min.round_to_pixels(ui.pixels_per_point()), rect.size());
+    ui.painter().image(
+        id,
+        img_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+}
+
+/// F26.1/F26.7/F26.8 (5.13 "Drive entries"): one drive widget - a button, a
+/// combo-list item, or a drive-menu entry - with its icon slot. `selected`,
+/// `text` and the returned `Response` mean exactly what they do for
+/// `ui.selectable_label`, the widget this *is* when icons are off: when
+/// `icons` is `None`, or a `Some` cache whose `shows_drive_icons()` is
+/// `false` (icons off at the provider level, or no drive provider at all,
+/// F26.9), this is exactly `ui.selectable_label(selected, text)` - no slot,
+/// byte-identical to every call site's pre-F26 code (F26.8's "with drive
+/// icons off, every drive widget is exactly as before F26").
+///
+/// Otherwise, a square `drive_slot_side` atom is reserved before the label
+/// (egui's own `icon_spacing` gap between atoms, F26.1) via
+/// `egui::Atom::custom`/`Button::selectable(..).atom_ui(ui)` - the same
+/// widget, so T47's `selection.stroke` override (the buttons row) and T54's
+/// `set_list_selection` (the combo list, the drive menu) still apply
+/// unchanged, and the slot is reserved whether or not the icon has arrived
+/// (F26.4's "its slot is empty" while pending), so nothing shifts once it
+/// does. `drive`'s icon (via `drive_icon_key`) is painted into the atom's own
+/// rect, with `paint_icon`, only once the cache already has an answer for
+/// it - `drive` is `None` for a widget with no drive root (not used by any
+/// call site today, but keeps the signature uniform and the fallback total).
+/// The whole widget's `Response` is returned either way, so a click anywhere
+/// on the slot is a click on the entry (F26.7) - the caller's own
+/// click/selection logic around this call does not change.
+fn drive_entry(
+    ui: &mut Ui,
+    selected: bool,
+    drive: Option<&Path>,
+    text: String,
+    icons: Option<&mut IconCache>,
+) -> egui::Response {
+    let cache = match icons {
+        Some(cache) if cache.shows_drive_icons() => cache,
+        _ => return ui.selectable_label(selected, text),
+    };
+    let side = drive_slot_side(ui);
+    let slot = egui::Id::new("drive_icon_slot"); // only needs to be unique within one button
+    let out = egui::Button::selectable(
+        selected,
+        (egui::Atom::custom(slot, egui::Vec2::splat(side)), text),
+    )
+    .atom_ui(ui);
+    if let (Some(rect), Some(key)) = (out.rect(slot), drive.and_then(drive_icon_key)) {
+        if let Some(id) = cache.get(&key) {
+            paint_icon(ui, id, rect);
+        }
+    }
+    out.response
+}
+
 /// F18.2/F18.4's drive-buttons row (`DriveSelector::Buttons`), drawn by
 /// [`path_header`] in place of the F1.15 combo box: one button per drive in
 /// `drives` (already in drive-letter order, the same order
@@ -1480,6 +1648,10 @@ pub fn prime_path_edit_focus(ctx: &egui::Context, side: Side, text: &str) {
 /// `current_drive` - which otherwise could spuriously match a local drive a
 /// fake backend's mount folder (tests) or a stale `current_drive` happens to
 /// sit on.
+///
+/// F26.1/F26.8: `icons` is reborrowed (`as_deref_mut`) into [`drive_entry`]
+/// for each button, which draws the plain pre-F26 `selectable_label` (no
+/// icon, no width change) whenever `icons` is `None` or drive icons are off.
 fn drive_buttons_row(
     ui: &mut Ui,
     panel: &PanelState,
@@ -1487,6 +1659,7 @@ fn drive_buttons_row(
     drives: &[PathBuf],
     palette: &Palette,
     in_share: bool,
+    mut icons: Option<&mut IconCache>,
 ) -> (Option<PathBuf>, egui::Rect) {
     let mut drive_selected = None;
     let row = ui.horizontal_wrapped(|ui| {
@@ -1501,7 +1674,8 @@ fn drive_buttons_row(
         for drive in drives {
             let is_selected = !in_share && current_drive == Some(drive.as_path());
             let text = drive_combo_label(Some(drive));
-            if ui.selectable_label(is_selected, text).clicked() && panel.path != *drive {
+            let resp = drive_entry(ui, is_selected, Some(drive), text, icons.as_deref_mut());
+            if resp.clicked() && panel.path != *drive {
                 drive_selected = Some(drive.clone());
             }
         }
@@ -2751,6 +2925,7 @@ mod tests {
                             palette,
                             &shown_path,
                             None,
+                            None,
                         )
                     } else {
                         path_header(
@@ -3143,6 +3318,7 @@ mod tests {
                     text: &mut text,
                     focus_pending: true,
                 }),
+                None,
             );
         });
         output.textures_delta.clear();
@@ -3205,6 +3381,7 @@ mod tests {
                         text,
                         focus_pending,
                     }),
+                    None,
                 );
             });
             output.textures_delta.clear();
@@ -3311,6 +3488,7 @@ mod tests {
                         text: &mut text,
                         focus_pending: false,
                     }),
+                    None,
                 );
                 selector_rect = out.selector_rect;
             });
@@ -3409,6 +3587,7 @@ mod tests {
                     &palette,
                     path_text,
                     None,
+                    None,
                 );
             });
         });
@@ -3434,6 +3613,7 @@ mod tests {
                         text: &mut text,
                         focus_pending: false,
                     }),
+                    None,
                 );
             });
         });
@@ -4007,6 +4187,52 @@ mod tests {
         let mut best = None;
         for clipped in shapes {
             walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// Like [`tightest_containing_rect`], but only considers a candidate
+    /// rect whose own fill is *exactly* `fill` - the F26 drive-menu analogue
+    /// needed because a highlighted entry there sits inside a
+    /// `ScrollArea`/`Frame::popup`/`Area` stack that can also paint other,
+    /// non-opaque rects around the same spot (e.g. the popup's own shadow),
+    /// which the plain smallest-area rule alone can't tell apart from the
+    /// real `selection.bg_fill` highlight.
+    fn containing_rect_with_exact_fill(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+        fill: egui::Color32,
+    ) -> Option<egui::Rect> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            fill: egui::Color32,
+            best: &mut Option<egui::Rect>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if rect_shape.fill == fill && candidate.contains_rect(inner) {
+                        let better = match best {
+                            Some(b) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some(candidate);
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, fill, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, fill, &mut best);
         }
         best
     }
@@ -5735,8 +5961,8 @@ mod tests {
     // F25 (T84): the icon slot's geometry and its "part of the row, not a
     // widget of its own" click behaviour (5.12 "Name cell", "Test seam").
 
-    use crate::icons::IconKey;
-    use crate::ui::icons::test_support::FakeIconProvider;
+    use crate::icons::{IconImage, IconKey};
+    use crate::ui::icons::test_support::{FakeDriveFactory, FakeIconProvider};
 
     fn click_input_at(pos: egui::Pos2, time: f64) -> egui::RawInput {
         let mut input = click_input(pos);
@@ -6107,6 +6333,1356 @@ mod tests {
             name_on.left(),
             name_off.left(),
             icon_rect.width()
+        );
+    }
+
+    // F26 (T92): drive icons in the drive buttons, the combo and the drive
+    // menu - the F26.11 examples not already covered by T91 (which tested
+    // the cache/threading/retain mechanics directly; these are about
+    // rendering). A fresh `IconCache` (file icons on, via an empty F25
+    // fake, plus a fake per-drive provider via `FakeDriveFactory`) is built
+    // directly, the same seam `ui/mod.rs`'s own F26 tests use one level up.
+
+    fn drive_key_for(letter: char) -> IconKey {
+        IconKey::Drive(format!("{letter}:\\"))
+    }
+
+    /// A cache with file icons on (an empty F25 fake - this section never
+    /// looks up a file key, only drive keys) and a fake per-drive provider
+    /// installed via `FakeDriveFactory`, whose shared call log the caller
+    /// can still inspect through the second return value.
+    fn drive_icon_cache(
+        ctx: &egui::Context,
+        images: HashMap<IconKey, IconImage>,
+    ) -> (IconCache, std::sync::Arc<std::sync::Mutex<Vec<IconKey>>>) {
+        let (make, calls, _factory_calls, _gate) = FakeDriveFactory::build(images, None);
+        let (file_provider, _file_calls) = FakeIconProvider::empty();
+        let mut cache = IconCache::new(Box::new(file_provider), ctx);
+        cache.set_drive_provider(make);
+        assert!(
+            cache.shows_drive_icons(),
+            "sanity: drive icons should be on"
+        );
+        (cache, calls)
+    }
+
+    /// `drive_slot_side`/`icon_spacing`, measured from a real `Ui` the same
+    /// way the production code reads them, for tests that need to predict
+    /// exact pixel geometry rather than just compare two renders.
+    fn measure_drive_slot_geometry(ctx: &egui::Context) -> (f32, f32) {
+        let mut side = 0.0;
+        let mut gap = 0.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            side = drive_slot_side(ui);
+            gap = ui.spacing().icon_spacing;
+        });
+        out.textures_delta.clear();
+        (side, gap)
+    }
+
+    /// `drive_slot_side`'s formula (5.13: `ICON_SIZE.min(interact_size.y -
+    /// 2 * button_padding.y)`) has no floor at zero. A `button_padding.y`
+    /// over half of `interact_size.y` - unrealistic at the defaults (1 vs.
+    /// 18), but not something either value's own type rules out, and
+    /// `Style::spacing` is user/theme-reachable - drives the subtraction
+    /// negative, so `drive_slot_side` returns a negative side rather than
+    /// clamping to `0.0`. This is not a T92 acceptance criterion (F26.1 only
+    /// specifies the normal, non-pathological case), so this test does not
+    /// gate PASS/FAIL on the missing floor; it pins down today's actual
+    /// behaviour (no panic, no NaN) so a future change to either
+    /// `drive_slot_side` or `drive_entry`/`Atom::custom`'s own handling of a
+    /// negative size is a deliberate, visible change rather than a silent
+    /// one. See the task report for why a defensive floor was not added
+    /// here (a tester may only touch test files).
+    #[test]
+    fn drive_slot_side_can_go_negative_with_pathological_button_padding_and_drive_entry_does_not_panic_or_produce_nan(
+    ) {
+        let ctx = egui::Context::default();
+        let mut side = 0.0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.spacing_mut().button_padding.y = 30.0;
+            side = drive_slot_side(ui);
+        });
+        out.textures_delta.clear();
+        assert!(
+            side < 0.0,
+            "button_padding.y (30.0) over half of the default \
+             interact_size.y (18.0) should drive drive_slot_side negative \
+             with today's formula (no floor at 0.0): got {side}"
+        );
+
+        // Driving it through drive_entry/paint_icon must not panic, and must
+        // not produce a NaN response rect (which would poison every rect
+        // comparison/layout downstream of it).
+        let (mut cache, _calls) = drive_icon_cache(&ctx, HashMap::new());
+        let mut response_rect = None;
+        let mut out2 = ctx.run_ui(windowed_input(), |ui| {
+            ui.spacing_mut().button_padding.y = 30.0;
+            let response = drive_entry(
+                ui,
+                false,
+                Some(&PathBuf::from(r"C:\")),
+                "C:".to_string(),
+                Some(&mut cache),
+            );
+            response_rect = Some(response.rect);
+        });
+        out2.textures_delta.clear();
+        let rect = response_rect.expect("drive_entry should return a response");
+        assert!(
+            rect.is_finite(),
+            "drive_entry's response rect must stay finite (no NaN/infinity) \
+             even with a negative slot side: {rect:?}"
+        );
+    }
+
+    /// Every painted rect (`Shape::Text`, walking into `Shape::Vec` nesting)
+    /// whose text is exactly `text`, in paint order - the F26 analogue of
+    /// `text_rect` above (which only returns the first), needed once the
+    /// same label (e.g. `"C:"`) can be painted by more than one widget at
+    /// once (the closed combo and its own open list).
+    fn text_rects(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    out.push(egui::Rect::from_min_size(
+                        text_shape.pos,
+                        text_shape.galley.size(),
+                    ));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, text, &mut out);
+        }
+        out
+    }
+
+    /// Every painted icon mesh's own 2D centre, bounds and texture id
+    /// (`Shape::Mesh`, walking into `Shape::Vec` nesting) - the F26 analogue
+    /// of `mesh_rects`/`mesh_rect_in_row` above, which only need a *row*'s
+    /// y-range because the Name column has one slot per row; several drive
+    /// widgets (buttons, combo list items, menu entries) can share a row's
+    /// y-range, so these are told apart by their full 2D position instead.
+    fn drive_mesh_centers(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Pos2, egui::Rect, egui::TextureId)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, egui::Rect, egui::TextureId)>) {
+            match shape {
+                egui::Shape::Mesh(mesh) => {
+                    let bounds = mesh.calc_bounds();
+                    out.push((bounds.center(), bounds, mesh.texture_id));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The painted icon mesh (its own bounds and texture id) whose centre is
+    /// closest to `near` - for scenes with more than one slot painted at a
+    /// similar height (several drive buttons/list items/menu entries in a
+    /// row or column).
+    fn nearest_drive_mesh(
+        shapes: &[egui::epaint::ClippedShape],
+        near: egui::Pos2,
+    ) -> Option<(egui::Rect, egui::TextureId)> {
+        drive_mesh_centers(shapes)
+            .into_iter()
+            .min_by(|a, b| a.0.distance(near).total_cmp(&b.0.distance(near)))
+            .map(|(_, rect, id)| (rect, id))
+    }
+
+    /// Renders one pass via `pass` (building the drive widget(s) under test,
+    /// with `cache` wired in), waits for every lookup that pass started to
+    /// answer - polling only, never sleeping a fixed time (5.13 "Test
+    /// seam") - then renders one final pass and returns its shapes plus the
+    /// first-pixel colour of every texture any pass uploaded (the same
+    /// `textures_delta.set` walk `ui/mod.rs`'s own `settle_icons` uses).
+    /// Simpler than the F25 Name-cell's own `render_until_icons_ready`
+    /// above, which has to re-render on every loop pass because a newly-
+    /// scrolled-into-view row might not have been requested yet - every
+    /// drive widget here is drawn in full on every single pass, so one
+    /// render already starts every lookup the scene needs.
+    fn settle_drive_icons(
+        ctx: &egui::Context,
+        cache: &mut IconCache,
+        mut pass: impl FnMut(&egui::Context, &mut IconCache) -> egui::FullOutput,
+    ) -> (
+        Vec<egui::epaint::ClippedShape>,
+        HashMap<egui::TextureId, egui::Color32>,
+    ) {
+        let mut colors = HashMap::new();
+        fn record(out: &egui::FullOutput, colors: &mut HashMap<egui::TextureId, egui::Color32>) {
+            for (id, deltas) in &out.textures_delta.set {
+                for delta in deltas {
+                    let egui::epaint::ImageData::Color(image) = &delta.image;
+                    if let Some(&pixel) = image.pixels.first() {
+                        colors.insert(*id, pixel);
+                    }
+                }
+            }
+        }
+        // A warm-up pass: a widget built inside an `egui::Area` with its own
+        // "first ever appearance is a sizing pass" quirk (the drive menu's
+        // own popup, 5.8; the open combo list, 2.26) is invisible - and so
+        // asks for nothing - on the very first external pass after it
+        // opens; only the *next* pass actually draws (and so requests) its
+        // content. Harmless for widgets with no such `Area` (the buttons
+        // row, the closed combo's own slot), which paint identically on
+        // every pass.
+        let mut warm_up = pass(ctx, cache);
+        record(&warm_up, &mut colors);
+        warm_up.textures_delta.clear();
+
+        let mut first = pass(ctx, cache);
+        record(&first, &mut colors);
+        first.textures_delta.clear();
+        let start = Instant::now();
+        while cache.waiting() {
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("drive icon cache did not answer within 5s");
+            }
+            cache.poll(ctx);
+            std::thread::yield_now();
+        }
+        let mut final_out = pass(ctx, cache);
+        record(&final_out, &mut colors);
+        final_out.textures_delta.clear();
+        (final_out.shapes, colors)
+    }
+
+    /// F26.11: buttons mode, with a fake per-drive provider - each button's
+    /// slot shows its own drive's colour, and the selected drive's (`C:`)
+    /// icon is painted on the `accent` fill (same visual treatment F18.2
+    /// already gives its label, F26.7).
+    #[test]
+    fn buttons_mode_each_slot_shows_its_drives_colour_and_selected_is_on_accent() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"E:\"),
+        ];
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        images.insert(
+            drive_key_for('D'),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+        images.insert(
+            drive_key_for('E'),
+            FakeIconProvider::solid_color([70, 80, 90]),
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let (mut cache, _calls) = drive_icon_cache(&ctx, images);
+        let palette = Palette::from(&LIGHT);
+        let shown_path = panel.path.display().to_string();
+
+        let mut expected_fill = egui::Color32::TRANSPARENT;
+        let (shapes, colors) = settle_drive_icons(&ctx, &mut cache, |ctx, cache| {
+            ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &drives,
+                    &palette,
+                    &shown_path,
+                    None,
+                    Some(cache),
+                );
+                expected_fill = ui.visuals().selection.bg_fill;
+            })
+        });
+
+        for (letter, rgb) in [
+            ('C', [10u8, 20, 30]),
+            ('D', [40, 50, 60]),
+            ('E', [70, 80, 90]),
+        ] {
+            let label = format!("{letter}:");
+            let text =
+                text_rect(&shapes, &label).unwrap_or_else(|| panic!("{label} should be painted"));
+            let (_, id) =
+                nearest_drive_mesh(&shapes, egui::pos2(text.left() - 4.0, text.center().y))
+                    .unwrap_or_else(|| panic!("{label}'s icon slot should be painted"));
+            let actual = colors
+                .get(&id)
+                .unwrap_or_else(|| panic!("{label}'s icon texture's colour was never recorded"));
+            assert_eq!(
+                *actual,
+                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "{label}'s slot should show its own drive's colour"
+            );
+        }
+
+        let c_text = text_rect(&shapes, "C:").expect("C: painted");
+        let (c_fill, c_fill_color) =
+            tightest_containing_rect(&shapes, c_text).expect("C:'s button frame");
+        assert_eq!(
+            c_fill_color, expected_fill,
+            "C: (the panel's current drive) should still be drawn selected \
+             (F18.2) with drive icons on"
+        );
+        let (c_mesh, _) =
+            nearest_drive_mesh(&shapes, egui::pos2(c_text.left() - 4.0, c_text.center().y))
+                .expect("C:'s icon mesh");
+        assert!(
+            c_fill.contains_rect(c_mesh),
+            "C:'s icon {c_mesh:?} should be drawn on its selected button's \
+             own accent fill {c_fill:?} (F26.7)"
+        );
+    }
+
+    /// F26.8/Q123: a drive button's height is unchanged by drive icons, and
+    /// its width grows by exactly `drive_slot_side` + `icon_spacing` - the
+    /// one deliberate exception to F19.7.
+    #[test]
+    fn buttons_mode_height_is_unchanged_and_width_grows_by_the_slot_plus_gap() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx_off = egui::Context::default();
+        let mut off = ctx_off.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+                &shown_path,
+                None,
+                None,
+            );
+        });
+        let c_text_off = text_rect(&off.shapes, "C:").expect("C: painted (off)");
+        let (c_frame_off, _) =
+            tightest_containing_rect(&off.shapes, c_text_off).expect("C:'s frame (off)");
+        off.textures_delta.clear();
+
+        let ctx_on = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx_on, HashMap::new());
+        let mut on = ctx_on.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        let c_text_on = text_rect(&on.shapes, "C:").expect("C: painted (on)");
+        let (c_frame_on, _) =
+            tightest_containing_rect(&on.shapes, c_text_on).expect("C:'s frame (on)");
+        on.textures_delta.clear();
+
+        let (side, gap) = measure_drive_slot_geometry(&ctx_on);
+
+        assert!(
+            (c_frame_on.height() - c_frame_off.height()).abs() <= 0.5,
+            "a drive button's height must be unchanged by drive icons: \
+             off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+        assert!(
+            (c_frame_on.width() - (c_frame_off.width() + side + gap)).abs() <= 0.5,
+            "a drive button's width must grow by exactly side ({side}) + \
+             icon_spacing ({gap}): off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+    }
+
+    /// F18.3/F26.7: a click on `D:`'s icon slot is a click on that button,
+    /// same as a click anywhere else on it.
+    #[test]
+    fn buttons_mode_click_on_drives_icon_slot_reports_that_drive() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('D'),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+
+        let ctx = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx, images);
+
+        let (shapes, _colors) = settle_drive_icons(&ctx, &mut cache, |ctx, cache| {
+            ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    &drives,
+                    &palette,
+                    &shown_path,
+                    None,
+                    Some(cache),
+                );
+            })
+        });
+
+        let d_text = text_rect(&shapes, "D:").expect("D: painted");
+        let (slot_rect, _id) =
+            nearest_drive_mesh(&shapes, egui::pos2(d_text.left() - 4.0, d_text.center().y))
+                .expect("D:'s icon slot should be painted");
+
+        let mut drive_selected = None;
+        let mut out = ctx.run_ui(click_input(slot_rect.center()), |ui| {
+            drive_selected = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            )
+            .drive_selected;
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            drive_selected,
+            Some(PathBuf::from(r"D:\")),
+            "clicking D:'s icon slot should report D:\\, same as clicking \
+             anywhere else on that button (F26.7)"
+        );
+    }
+
+    /// F26.8/Q123: unlike the drive buttons, the closed combo's own rect is
+    /// identical whether drive icons are on or off - it already has enough
+    /// unused width (2.26's `max(text + 18, 92)`).
+    #[test]
+    fn combo_mode_closed_rect_is_identical_with_drive_icons_on_and_off() {
+        let (_dir, panel) = panel_on_drive_c();
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx_off = egui::Context::default();
+        let mut selector_off = egui::Rect::NOTHING;
+        let mut off = ctx_off.run_ui(windowed_input(), |ui| {
+            selector_off = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                None,
+            )
+            .selector_rect;
+        });
+        off.textures_delta.clear();
+
+        let ctx_on = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx_on, HashMap::new());
+        let mut selector_on = egui::Rect::NOTHING;
+        let mut on = ctx_on.run_ui(windowed_input(), |ui| {
+            selector_on = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            )
+            .selector_rect;
+        });
+        on.textures_delta.clear();
+
+        assert_eq!(
+            selector_off, selector_on,
+            "the closed combo's own rect must be identical with drive icons \
+             on and off (F26.8, Q123)"
+        );
+    }
+
+    /// F26.1/F26.2: the closed combo's own slot shows the current drive's
+    /// colour, and its label starts `side + icon_spacing` further right than
+    /// with icons off (measured from the actual painted glyphs, not the
+    /// galley's own box, since the reserved leading space is part of that
+    /// box either way).
+    #[test]
+    fn combo_mode_closed_slot_shows_the_current_drives_icon_and_shifts_the_text_right() {
+        let (_dir, panel) = panel_on_drive_c();
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx_off = egui::Context::default();
+        let mut off = ctx_off.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                None,
+            );
+        });
+        let c_off_ink = painted_text_ink(&off.shapes, "C:").expect("C: painted (off)");
+        off.textures_delta.clear();
+
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        let ctx_on = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx_on, images);
+
+        let (shapes, colors) = settle_drive_icons(&ctx_on, &mut cache, |ctx, cache| {
+            ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    &palette,
+                    &shown_path,
+                    None,
+                    Some(cache),
+                );
+            })
+        });
+
+        let c_on_ink = painted_text_ink(&shapes, "C:").expect("C: painted (on)");
+        let (side, gap) = measure_drive_slot_geometry(&ctx_on);
+
+        assert!(
+            (c_on_ink.left() - (c_off_ink.left() + side + gap)).abs() <= 1.0,
+            "the combo's \"C:\" text should start side ({side}) + \
+             icon_spacing ({gap}) further right than with icons off: \
+             off {c_off_ink:?}, on {c_on_ink:?}"
+        );
+
+        let (_, _, id) = drive_mesh_centers(&shapes)
+            .into_iter()
+            .find(|(center, _, _)| (center.y - c_on_ink.center().y).abs() <= 4.0)
+            .expect("the combo's own icon slot should be painted");
+        let actual = colors
+            .get(&id)
+            .expect("the slot's texture colour should have been recorded");
+        assert_eq!(
+            *actual,
+            egui::Color32::from_rgb(10, 20, 30),
+            "the combo's slot should show C:'s own colour"
+        );
+    }
+
+    /// F26.1/F26.7: a click on the closed combo's icon slot opens the list,
+    /// same as a click on its text.
+    #[test]
+    fn combo_mode_click_on_the_closed_slot_opens_the_list() {
+        let (_dir, panel) = panel_on_drive_c();
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx, HashMap::new());
+
+        let mut input = windowed_input();
+        input.time = Some(0.0);
+
+        let mut warm_up = ctx.run_ui(input.clone(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        warm_up.textures_delta.clear();
+
+        let (side, _gap) = measure_drive_slot_geometry(&ctx);
+        let mut pad = egui::Vec2::ZERO;
+        let mut selector_rect = egui::Rect::NOTHING;
+        let mut layout = ctx.run_ui(input.clone(), |ui| {
+            pad = ui.spacing().button_padding;
+            selector_rect = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            )
+            .selector_rect;
+        });
+        layout.textures_delta.clear();
+
+        // The exact slot-rect formula `path_header_shown` itself uses
+        // (5.13 "Closed combo"), so the click lands squarely on the icon
+        // rather than on the text next to it.
+        let slot_center = egui::pos2(
+            selector_rect.left() + pad.x + side / 2.0,
+            selector_rect.center().y,
+        );
+
+        let mut click = click_input(slot_center);
+        click.time = Some(0.0);
+        let mut opened = ctx.run_ui(click, |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        opened.textures_delta.clear();
+
+        // The popup's own `Area` first-ever appearance is a sizing pass
+        // (mirroring `egui::Modal`'s), so the list is only actually visible
+        // from the *next* frame onward - the same quirk
+        // `combo_mode_drive_combo_highlighted_item_uses_on_accent` notes.
+        let mut first_visible = ctx.run_ui(input, |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        first_visible.textures_delta.clear();
+
+        let mut later = windowed_input();
+        later.time = Some(1.0);
+        let mut output = ctx.run_ui(later, |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        let c_count = text_rects(&output.shapes, "C:").len();
+        output.textures_delta.clear();
+
+        assert!(
+            c_count >= 2,
+            "clicking the closed combo's icon slot should open its list \
+             (showing \"C:\" again, this time as a list item, since the \
+             tempdir is on C: - T38's own assumption), same as clicking its \
+             text would - got {c_count} painted \"C:\" labels"
+        );
+    }
+
+    /// F26.1/F26.8: using the real `list_drives` (not a fake - only `C:\` is
+    /// asserted on, since that is guaranteed present via this test's own
+    /// tempdir, T38's own assumption): the open list's item for `C:` has its
+    /// icon, and the list's width is unchanged from icons off.
+    #[test]
+    fn combo_list_item_for_c_has_its_icon_and_the_list_width_is_unchanged() {
+        let (_dir, panel) = panel_on_drive_c();
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        // Opens the combo's own list (warm-up, layout-measure, click,
+        // first-visible - the same sequence `combo_mode_drive_combo_
+        // highlighted_item_uses_on_accent` uses, since the popup's own
+        // `Area` first-ever appearance is a sizing pass), waits for any
+        // drive lookup that *first-visible* pass started to answer
+        // (polling only, no further click or time reset, so the list stays
+        // open exactly as it was), then renders one final, settled pass -
+        // returning its shapes and the closed combo's own rect (to tell
+        // its "C:" from the list item's own, see below).
+        fn open_list(
+            ctx: &egui::Context,
+            panel: &PanelState,
+            palette: &Palette,
+            shown_path: &str,
+            mut cache: Option<&mut IconCache>,
+        ) -> (Vec<egui::epaint::ClippedShape>, egui::Rect) {
+            let mut input = windowed_input();
+            input.time = Some(0.0);
+
+            let mut warm_up = ctx.run_ui(input.clone(), |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    palette,
+                    shown_path,
+                    None,
+                    cache.as_deref_mut(),
+                );
+            });
+            warm_up.textures_delta.clear();
+
+            let mut selector_rect = egui::Rect::NOTHING;
+            let mut layout = ctx.run_ui(input.clone(), |ui| {
+                selector_rect = path_header_shown(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    palette,
+                    shown_path,
+                    None,
+                    cache.as_deref_mut(),
+                )
+                .selector_rect;
+            });
+            layout.textures_delta.clear();
+
+            let mut click = click_input(selector_rect.center());
+            click.time = Some(0.0);
+            let mut opened = ctx.run_ui(click, |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    palette,
+                    shown_path,
+                    None,
+                    cache.as_deref_mut(),
+                );
+            });
+            opened.textures_delta.clear();
+
+            let mut first_visible = ctx.run_ui(input, |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    palette,
+                    shown_path,
+                    None,
+                    cache.as_deref_mut(),
+                );
+            });
+            first_visible.textures_delta.clear();
+
+            if let Some(cache) = cache.as_deref_mut() {
+                let start = Instant::now();
+                while cache.waiting() {
+                    if start.elapsed() > Duration::from_secs(5) {
+                        panic!("drive icon cache did not answer within 5s");
+                    }
+                    cache.poll(ctx);
+                    std::thread::yield_now();
+                }
+            }
+
+            let mut later = windowed_input();
+            later.time = Some(1.0);
+            let mut output = ctx.run_ui(later, |ui| {
+                let _ = path_header_shown(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Combo,
+                    &[],
+                    palette,
+                    shown_path,
+                    None,
+                    cache.as_deref_mut(),
+                );
+            });
+            let shapes = output.shapes.clone();
+            output.textures_delta.clear();
+            (shapes, selector_rect)
+        }
+
+        // Off.
+        let ctx_off = egui::Context::default();
+        let (shapes_off, selector_off) = open_list(&ctx_off, &panel, &palette, &shown_path, None);
+        // `C:` is painted twice (the closed combo, still visible, and the
+        // list's own item for it) - the list item is the one below the
+        // combo's own rect.
+        let c_item_off = text_rects(&shapes_off, "C:")
+            .into_iter()
+            .find(|r| r.top() > selector_off.bottom())
+            .expect("the open list's own C: item should be painted (off)");
+        let (c_frame_off, _) =
+            tightest_containing_rect(&shapes_off, c_item_off).expect("C:'s list item frame (off)");
+
+        // On.
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        let ctx_on = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx_on, images);
+
+        let (shapes_on, selector_on) =
+            open_list(&ctx_on, &panel, &palette, &shown_path, Some(&mut cache));
+        let c_item_on = text_rects(&shapes_on, "C:")
+            .into_iter()
+            .find(|r| r.top() > selector_on.bottom())
+            .expect("the open list's own C: item should be painted (on)");
+        let (c_frame_on, _) =
+            tightest_containing_rect(&shapes_on, c_item_on).expect("C:'s list item frame (on)");
+
+        assert!(
+            (c_frame_on.width() - c_frame_off.width()).abs() <= 0.5,
+            "the open combo list's own width must be unchanged by drive \
+             icons (F26.8): off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+        assert!(
+            (c_frame_on.height() - c_frame_off.height()).abs() <= 0.5,
+            "the open combo list's item height must be unchanged by drive \
+             icons (F26.8): off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+
+        let (c_mesh, _) = nearest_drive_mesh(
+            &shapes_on,
+            egui::pos2(c_item_on.left() - 4.0, c_item_on.center().y),
+        )
+        .expect("C:'s own list item should show its icon");
+        assert!(
+            c_frame_on.contains_rect(c_mesh),
+            "the nearest icon mesh {c_mesh:?} must belong to the list \
+             item itself (frame {c_frame_on:?}), not the closed combo's \
+             own icon drawn above it"
+        );
+    }
+
+    /// F20.2/F26.1/Q124: the Alt+F1/F2 drive menu shows the same icons the
+    /// combo's own list does, and the highlighted entry's icon is drawn on
+    /// the `accent` fill (same visual treatment F18.2 gives the buttons).
+    #[test]
+    fn drive_menu_entries_show_their_icons_and_the_highlighted_one_is_on_accent() {
+        let (_dir, panel) = panel_on_drive_c();
+        let menu = DriveMenu {
+            side: Side::Left,
+            drives: vec![
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"D:\"),
+                PathBuf::from(r"E:\"),
+            ],
+            highlighted: 0,
+        };
+
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        images.insert(
+            drive_key_for('D'),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+        images.insert(
+            drive_key_for('E'),
+            FakeIconProvider::solid_color([70, 80, 90]),
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let (mut cache, _calls) = drive_icon_cache(&ctx, images);
+        let palette = Palette::from(&LIGHT);
+        let shown_path = panel.path.display().to_string();
+
+        let mut expected_fill = egui::Color32::TRANSPARENT;
+        // The drive menu's own `Area` fades in over `animation_time` (2.26,
+        // `egui::containers::area`'s own `fade_in`), based on *real* elapsed
+        // `RawInput::time` between passes - each pass below sets its own,
+        // comfortably spaced-out time so the final pass's fill is fully
+        // opaque rather than still mid-fade, the same explicit-time idiom
+        // `combo_mode_click_on_the_closed_slot_opens_the_list` already uses.
+        let mut call = 0;
+        let (shapes, colors) = settle_drive_icons(&ctx, &mut cache, |ctx, cache| {
+            call += 1;
+            let mut input = windowed_input();
+            input.time = Some(f64::from(call) * 2.0);
+            let out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: Some(&menu),
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &shown_path,
+                            path_edit: None,
+                            palette: &palette,
+                            icons: Some(cache),
+                        },
+                    );
+                    expected_fill = ui.visuals().selection.bg_fill;
+                });
+            });
+            out
+        });
+
+        for (letter, rgb) in [
+            ('C', [10u8, 20, 30]),
+            ('D', [40, 50, 60]),
+            ('E', [70, 80, 90]),
+        ] {
+            let label = format!("{letter}:");
+            // `C:` is painted twice - once by the (still-visible) closed
+            // combo and once by the menu's own entry, in that paint order
+            // (the combo is drawn first, the menu overlay after) - the
+            // *last* match is always the menu's own entry, exactly `D:`/
+            // `E:`'s single match when there is only one.
+            let text = *text_rects(&shapes, &label)
+                .last()
+                .unwrap_or_else(|| panic!("{label} entry should be painted"));
+            let (_, id) =
+                nearest_drive_mesh(&shapes, egui::pos2(text.left() - 4.0, text.center().y))
+                    .unwrap_or_else(|| panic!("{label}'s icon should be painted"));
+            let actual = colors
+                .get(&id)
+                .unwrap_or_else(|| panic!("{label}'s icon texture's colour was never recorded"));
+            assert_eq!(
+                *actual,
+                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "{label}'s menu entry should show its own drive's colour"
+            );
+        }
+
+        let c_text = *text_rects(&shapes, "C:").last().expect("C: entry painted");
+        // Unlike the buttons row (a plain `Ui`), the menu's highlighted
+        // entry sits inside a `ScrollArea`/`Frame::popup`/`Area` stack that
+        // can also paint other, non-opaque rects (e.g. the popup's own
+        // shadow) around the same spot - `tightest_containing_rect`'s
+        // smallest-area rule alone isn't enough to rule those out, so this
+        // also requires an exact fill match to the real `selection.bg_fill`
+        // captured above.
+        let c_fill = containing_rect_with_exact_fill(&shapes, c_text, expected_fill)
+            .expect("C:'s entry should be painted on the accent fill (F20.4/T54)");
+        let (c_mesh, _) =
+            nearest_drive_mesh(&shapes, egui::pos2(c_text.left() - 4.0, c_text.center().y))
+                .expect("C:'s icon mesh");
+        assert!(
+            c_fill.contains_rect(c_mesh),
+            "the highlighted entry's icon {c_mesh:?} should be drawn on its \
+             own accent fill {c_fill:?} (F26.7)"
+        );
+    }
+
+    /// Renders the Alt+F1/F2 drive menu (`menu`, over `panel`) to a settled
+    /// state - enough fade-in passes (2.26) for the highlighted entry's
+    /// `accent` fill to be fully opaque, and, with `icons` on, for every
+    /// lookup a pass started to answer - then returns the final pass's
+    /// shapes plus that pass's own `selection.bg_fill`. Shared by the two
+    /// tests below that each need the highlighted entry's own painted frame
+    /// (`containing_rect_with_exact_fill`), once with drive icons off and
+    /// once on.
+    fn render_drive_menu_settled(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        menu: &DriveMenu,
+        palette: &Palette,
+        shown_path: &str,
+        mut icons: Option<&mut IconCache>,
+    ) -> (Vec<egui::epaint::ClippedShape>, egui::Color32) {
+        let mut expected_fill = egui::Color32::TRANSPARENT;
+        let mut shapes = Vec::new();
+        for call in 1..=4 {
+            let mut input = windowed_input();
+            input.time = Some(f64::from(call) * 2.0);
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: Some(menu),
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path,
+                            path_edit: None,
+                            palette,
+                            icons: icons.as_deref_mut(),
+                        },
+                    );
+                    expected_fill = ui.visuals().selection.bg_fill;
+                });
+            });
+            if let Some(cache) = icons.as_deref_mut() {
+                let start = Instant::now();
+                while cache.waiting() {
+                    if start.elapsed() > Duration::from_secs(5) {
+                        panic!("drive icon cache did not answer within 5s");
+                    }
+                    cache.poll(ctx);
+                    std::thread::yield_now();
+                }
+            }
+            shapes = out.shapes.clone();
+            out.textures_delta.clear();
+        }
+        (shapes, expected_fill)
+    }
+
+    /// F26.8: a drive-menu entry's own height is unchanged by drive icons,
+    /// checked directly on `drive_menu_popup`'s own output rather than only
+    /// inferred from the open combo list's height-equality test
+    /// (`combo_list_item_for_c_has_its_icon_and_the_list_width_is_unchanged`)
+    /// on the grounds that both call the very same `drive_entry` (5.13
+    /// "Drive entries") - a code-review finding during T92 reasoned the
+    /// shared call site makes a dedicated menu test redundant, since
+    /// `drive_entry`'s own widget sizing (`Button::selectable` plus its
+    /// `drive_slot_side` atom) reads only `ui.spacing()` and the entry's own
+    /// `selected` state, never anything about its caller's surrounding
+    /// container (a `ScrollArea` under `ComboBox::show_ui` here, `Frame::
+    /// popup`/`Area` there) - this test exercises that claim directly
+    /// instead of leaving it as an inference.
+    #[test]
+    fn drive_menu_entry_height_is_unchanged_by_drive_icons() {
+        let (_dir, panel) = panel_on_drive_c();
+        let menu = DriveMenu {
+            side: Side::Left,
+            drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+            highlighted: 0,
+        };
+        let palette = Palette::from(&LIGHT);
+        let shown_path = panel.path.display().to_string();
+
+        let ctx_off = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx_off, &LIGHT);
+        let (shapes_off, fill_off) =
+            render_drive_menu_settled(&ctx_off, &panel, &menu, &palette, &shown_path, None);
+        let c_text_off = *text_rects(&shapes_off, "C:")
+            .last()
+            .expect("C: entry should be painted (off)");
+        let c_frame_off = containing_rect_with_exact_fill(&shapes_off, c_text_off, fill_off)
+            .expect("C:'s highlighted frame should be painted (off)");
+
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        images.insert(
+            drive_key_for('D'),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+        let ctx_on = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx_on, &LIGHT);
+        let (mut cache, _calls) = drive_icon_cache(&ctx_on, images);
+        let (shapes_on, fill_on) = render_drive_menu_settled(
+            &ctx_on,
+            &panel,
+            &menu,
+            &palette,
+            &shown_path,
+            Some(&mut cache),
+        );
+        let c_text_on = *text_rects(&shapes_on, "C:")
+            .last()
+            .expect("C: entry should be painted (on)");
+        let c_frame_on = containing_rect_with_exact_fill(&shapes_on, c_text_on, fill_on)
+            .expect("C:'s highlighted frame should be painted (on)");
+
+        assert!(
+            (c_frame_on.height() - c_frame_off.height()).abs() <= 0.5,
+            "a drive-menu entry's height must be unchanged by drive icons \
+             (F26.8): off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+    }
+
+    /// F23.14/F26.2 (Q127): a panel in a share shows `\\` with an empty
+    /// icon slot, and no drive key is ever asked for it - reusing F23.14's
+    /// existing fake-network test rig (a `floor` equal to `path`). What
+    /// this actually proves: the harness below (the shared `calls` log,
+    /// plus `cache.waiting()`) can tell "a request was asked" apart from
+    /// "none was", so the assertions aren't vacuously true. It does *not*
+    /// prove the `in_share` guard itself is doing anything here - `\\srv`
+    /// is a UNC root, and `drive_icon_key` already returns `None` for any
+    /// UNC path regardless of whether the guard exists at all. See
+    /// `share_mounted_on_a_drive_root_asks_no_drive_key` below for the case
+    /// that actually exercises the guard.
+    #[test]
+    fn share_panel_combo_shows_an_empty_slot_and_asks_no_drive_key() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(r"\\srv");
+        panel.floor = Some(PathBuf::from(r"\\srv"));
+        panel.entries = vec![dir("Music"), dir("private"), dir("share")];
+
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let (mut cache, calls) = drive_icon_cache(&ctx, HashMap::new());
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &panel.path.display().to_string(),
+                None,
+                Some(&mut cache),
+            );
+        });
+        let has_mesh = flat_shapes(&output.shapes)
+            .iter()
+            .any(|(_, s)| matches!(s, egui::Shape::Mesh(_)));
+        output.textures_delta.clear();
+
+        assert!(
+            !has_mesh,
+            "a panel in a share shows the combo's \\\\ with an empty icon \
+             slot - no image should be painted (F23.14, Q127)"
+        );
+        // `requested` (what `waiting()` checks) is filled synchronously
+        // inside `get()`, before any lookup thread is spawned - unlike the
+        // call log below, this check is not subject to a race against a
+        // background thread, so it alone already proves nothing was even
+        // asked for, not just "nothing answered yet".
+        assert!(
+            !cache.waiting(),
+            "no drive key should ever be requested for a share (F26.2, Q127)"
+        );
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "no drive key should ever be asked for a share (F26.2, Q127)"
+        );
+    }
+
+    /// F23.14/F26.2 (Q127): a baseline alongside the test above - a panel on
+    /// a plain drive root (not a share, `in_share` is `false` by
+    /// construction) legitimately looks up its drive's icon key, proving a
+    /// real request *can* happen through this same code path. Together with
+    /// the share test above, this shows the harness correctly distinguishes
+    /// "asked" from "not asked" - but neither test exercises the `in_share`
+    /// guard's `true` branch on a path that would otherwise yield a `Some`
+    /// key (the share test's `\\srv` never would, guard or no guard), so
+    /// neither would notice if that guard were removed.
+    /// `share_mounted_on_a_drive_root_asks_no_drive_key` below covers that
+    /// case, with a share whose local mount sits on a drive root exactly
+    /// like F23.14's own `mount_left_panel_in_the_share` fixture (`ui/mod.rs`).
+    #[test]
+    fn non_share_drive_root_combo_does_ask_for_a_drive_key() {
+        let (_dir, mut panel) = panel_on_drive_c();
+        panel.path = PathBuf::from(r"C:\");
+        panel.floor = None;
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+        let ctx = egui::Context::default();
+        let (mut cache, _calls) = drive_icon_cache(&ctx, HashMap::new());
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            cache.waiting(),
+            "a panel on a plain drive root (not a share) should request \
+             its drive's icon key (F26.2)"
+        );
+    }
+
+    /// F23.14/F26.2 (Q127): the case the two tests above cannot reach - a
+    /// share whose own local mount point sits on a drive root, exactly the
+    /// shape `ui/mod.rs`'s own `mount_left_panel_in_the_share` fixture
+    /// builds (`path` a subfolder of the mount, `floor` the mount root
+    /// itself) - built here with `panel_on_drive_c`'s own tempdir, already
+    /// asserted to live on `C:`. Unlike either test above, `current_drive`
+    /// (`drive_root` on this very path) is a real `Some(C:\)` here, so
+    /// without the `in_share` guard this would yield a genuine `Drive(...)`
+    /// key and trigger a lookup - this is the one test that would actually
+    /// fail if the guard were ever removed or broken.
+    #[test]
+    fn share_mounted_on_a_drive_root_asks_no_drive_key() {
+        let (dir, mut panel) = panel_on_drive_c();
+        let mount_root = dir.path().to_path_buf();
+        std::fs::create_dir(mount_root.join("docs")).expect("mkdir");
+        panel.path = mount_root.join("docs");
+        panel.floor = Some(mount_root);
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+        let ctx = egui::Context::default();
+        let (mut cache, calls) = drive_icon_cache(&ctx, HashMap::new());
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        output.textures_delta.clear();
+
+        // Same reasoning as `share_panel_combo_shows_an_empty_slot_and_asks_no_drive_key`
+        // above: `waiting()` is filled synchronously inside `get()`, so this
+        // alone already proves nothing was asked, not just "nothing
+        // answered yet" - but unlike that test, the path here genuinely
+        // would produce a `Some` drive key if `in_share` were not checked.
+        assert!(
+            !cache.waiting(),
+            "a share mounted on a local drive root must still ask no \
+             drive key (F26.2, Q127)"
+        );
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "a share mounted on a local drive root must never ask for a \
+             drive key (F26.2, Q127)"
+        );
+    }
+
+    /// F26.9: a real, *enabled* `IconCache` (file icons genuinely on) with
+    /// no drive provider installed falls back to exactly today's
+    /// `ui.selectable_label` - no slot, no image - the same as `icons: None`
+    /// already proven elsewhere, but here with a cache that is genuinely
+    /// `Some` and `shows_icons()`, just not `shows_drive_icons()`.
+    #[test]
+    fn a_real_cache_with_no_drive_provider_draws_no_drive_icon_slot() {
+        let (_dir, panel) = panel_on_drive_c();
+        let drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let (file_provider, _file_calls) = FakeIconProvider::empty();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(file_provider), &ctx);
+        assert!(cache.shows_icons(), "sanity: file icons are on");
+        assert!(
+            !cache.shows_drive_icons(),
+            "sanity: no drive provider was installed"
+        );
+
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+                &shown_path,
+                None,
+                Some(&mut cache),
+            );
+        });
+        let has_mesh = flat_shapes(&output.shapes)
+            .iter()
+            .any(|(_, s)| matches!(s, egui::Shape::Mesh(_)));
+        output.textures_delta.clear();
+
+        assert!(
+            !has_mesh,
+            "with no drive provider installed, no image should be painted \
+             in any drive widget, even with a real, enabled IconCache (F26.9)"
         );
     }
 }
