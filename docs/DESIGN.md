@@ -2937,9 +2937,12 @@ Acceptance criteria:
   - the closed drive combo (F1.15);
   - each item of the open drive-combo list;
   - each entry of the Alt+F1/Alt+F2 drive menu (F20.2, Q124).
-  The slot is square. Its side is `ICON_SIZE` (16 points), or the height of one line of the
-  `Button` text style if that is smaller. It is centred vertically. The gap between the slot and
-  the label is egui's `spacing.icon_spacing` (4 points). No other drive text or widget changes.
+  The slot is square. Its side is `ICON_SIZE` (16 points), or the button's own inner height
+  (`spacing.interact_size.y` minus twice `spacing.button_padding.y`) if that is smaller - not the
+  text style's line height, which is narrower than the inner height and would scale the icon down
+  and blur it (found during T92's UX review). It is centred vertically. The gap between the slot
+  and the label is egui's `spacing.icon_spacing` (4 points). No other drive text or widget
+  changes.
 - F26.2 **Which icon (Windows).** The small icon Windows gives the drive's real root (`C:\`), as
   Explorer shows it. So two drives of the same type can have different icons (the system drive,
   a drive with its own custom or cloud-app icon, a disc's own icon). Examples are in 2.26.
@@ -5466,7 +5469,10 @@ impl CommanderApp {
 }
 
 // ui/panel_view.rs (private)
-fn drive_slot_side(ui: &Ui) -> f32;                  // ICON_SIZE.min(ui.text_style_height(&TextStyle::Button))
+fn drive_slot_side(ui: &Ui) -> f32;
+// ICON_SIZE.min(ui.spacing().interact_size.y - 2.0 * ui.spacing().button_padding.y)
+// (not text_style_height: that is narrower than the button's own inner height at the
+// defaults, 14.97 vs 16, which blurs the icon - fixed during T92's UX review)
 fn paint_icon(ui: &Ui, id: egui::TextureId, rect: egui::Rect);   // F25's snap-and-paint, factored out
 fn drive_entry(ui: &mut Ui, selected: bool, drive: Option<&Path>, text: String,
                icons: Option<&mut IconCache>) -> egui::Response;
@@ -6935,7 +6941,7 @@ test that matches on `shell_query` or `IconKey` exhaustively, which gains the `D
     - headless `CommanderApp` frames with a fake `list_drives_fn`: a change of `state.drives`
       (a drive menu opened and closed) forgets the missing drive, and no change forgets nothing.
   - Deps: T90.
-- [ ] T92 (F26): Drive icons in the drive buttons, the combo and the drive menu.
+- [x] T92 (F26): Drive icons in the drive buttons, the combo and the drive menu.
   - `ui/panel_view.rs`:
     - `drive_slot_side`, `paint_icon` (the Name cell switches to it, with no behaviour change)
       and `drive_entry`;
