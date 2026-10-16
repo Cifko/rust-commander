@@ -9089,6 +9089,25 @@ fn share_root(net: &Net) -> PathBuf {
     net.share.path().to_path_buf()
 }
 
+/// Puts `share` in the mounts directly, with `owned: false` and no session
+/// credentials recorded - as `mount_share` does for `\\srv\share`, but for
+/// any `ShareName`, as if Windows already had a connection to it (F23.15/
+/// T94's "open without session credentials" examples: `\\locked\Music`, a
+/// share of `nosrv`, a share of `empty`, `\\srv\C$`). The returned `TempDir`
+/// *is* the mount's `local_root` and must be kept alive by the caller for as
+/// long as the mount is used: each call gets its own tempdir, since
+/// `Mounts::containing` cannot tell two mounts with the same `local_root`
+/// apart (5.14 "Test seam").
+fn mount_share_directly(net: &mut Net, share: ShareName) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    net.state.mounts.add(Mount {
+        share,
+        local_root: dir.path().to_path_buf(),
+        owned: false,
+    });
+    dir
+}
+
 /// Waits (with a deadline, never a fixed sleep) until the worker threads have
 /// sent `count` results in total. Each result is sent before its repaint runs,
 /// so once the count is reached the result is in the channel.
@@ -9174,7 +9193,7 @@ fn a_navigation_into_a_share_reads_in_the_background_and_sets_the_floor() {
 }
 
 #[test]
-fn inside_a_share_go_up_stops_at_the_root_and_enter_reads_a_folder_in_the_background() {
+fn inside_a_share_go_root_stays_at_the_root_and_enter_reads_a_folder_in_the_background() {
     let mut net = net_rig(None, false);
     mount_share(&mut net);
     let root = share_root(&net);
@@ -9183,8 +9202,8 @@ fn inside_a_share_go_up_stops_at_the_root_and_enter_reads_a_folder_in_the_backgr
         .expect("starts");
     await_result(&mut net, 1);
 
-    // At the share root, going up or to the drive root does nothing (F23.4).
-    net.state.dispatch(Command::GoUp);
+    // At the share root, Ctrl+\ still does nothing (F23.4, F23.15 unchanged);
+    // `GoUp` there is covered separately (F23.15, T94).
     net.state.dispatch(Command::GoRoot);
     assert_eq!(net.state.left.path, root);
     assert_eq!(net.state.pending_status(Side::Left), None);
@@ -9787,17 +9806,18 @@ fn cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error() 
     assert_eq!(net.state.dialog, None);
 }
 
-/// F23.13's second example: `cd docs` descends with a `[..]` row; Backspace
-/// (`Command::GoUp`) returns to the share root, landing the cursor on
-/// `docs` (F12.7); a second Backspace at the root is a synchronous no-op
-/// (F23.4's `floor`); and `cd ..` there also leaves the panel at the root
-/// (F23.4's "`cd ..` stays there") - via `open_typed_path`'s
-/// `cmdline::is_relative_cd_arg` floor-clamp, since the fake's mount-folder
-/// `local_root` (standing in for a later macOS/Linux mount, 5.9 "Test seam")
-/// gives `resolve_cd_target` no anchor of its own that would otherwise stop
-/// there.
+/// F23.13's second example (updated by F23.15/T94): `cd docs` descends with
+/// a `[..]` row; Backspace (`Command::GoUp`) returns to the share root,
+/// landing the cursor on `docs` (F12.7); `cd ..` there still leaves the
+/// panel at the root (F23.4's "`cd ..` stays there") - via
+/// `open_typed_path`'s `cmdline::is_relative_cd_arg` floor-clamp, since the
+/// fake's mount-folder `local_root` (standing in for a later macOS/Linux
+/// mount, 5.9 "Test seam") gives `resolve_cd_target` no anchor of its own
+/// that would otherwise stop there; and a second Backspace at the root now
+/// goes up again, to the server's share list (F23.15), landing on the share
+/// just left.
 #[test]
-fn cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root() {
+fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     let mut net = net_rig(None, false);
     let root = share_root(&net);
     net.state.command_line = r"cd \\srv\share".to_string();
@@ -9815,18 +9835,33 @@ fn cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root()
     assert_eq!(net.state.left.path, root);
     assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
 
-    // Already at the root/floor: `plan_up` gives `None`, so this never even
-    // starts a background read.
-    net.state.dispatch(Command::GoUp);
-    assert_eq!(net.state.left.path, root);
-    assert_eq!(net.state.pending_status(Side::Left), None);
-
     net.state.command_line = "cd ..".to_string();
     net.state.run_command_line();
     await_result(&mut net, 4);
     assert_eq!(net.state.left.path, root);
     assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
     assert_eq!(net.state.dialog, None);
+
+    // Backspace again at the share root now goes up to the server's share
+    // list (F23.15, T94), exactly as `cd \\srv` does.
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.left.path, root,
+        "the panel keeps its folder meanwhile"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    await_result(&mut net, 5);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
 }
 
 /// `cd \\?\C:\x` gives the F23.1 not-supported error - unchanged by F23.14 -
@@ -11195,6 +11230,666 @@ fn bookmark_on_a_share_list_root_round_trips_through_insert_and_jump() {
         names_of(&net.state, Side::Left),
         ["Music", "private", "share"],
         "the share list is listed again, exactly as typing \\\\srv would"
+    );
+}
+
+// ---- T94 (F23.15): going up from a share root ----------------------------
+
+/// F23.15's basic example: `Command::GoUp` (Backspace/Ctrl+PageUp) at a
+/// share root lists the server's shares exactly as `cd \\srv` does - the
+/// `Connecting to \\srv...` status while the panel keeps the share root,
+/// and after the result the share list with the cursor on the share just
+/// left, nothing marked, and exactly one `list_shares` call with no
+/// credentials.
+#[test]
+fn go_up_at_a_share_root_lists_the_servers_shares() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.left.path, root,
+        "the panel keeps its folder meanwhile"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
+    assert_eq!(net.state.left.summary().marked_files, 0);
+    assert_eq!(net.state.left.summary().marked_dirs, 0, "nothing is marked");
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").as_slice(),
+        [("srv".to_string(), None)]
+    );
+}
+
+/// F23.15's "the command line's text and focus are never changed": `GoUp`
+/// at a share root leaves `command_line` exactly as it was, both while the
+/// request is pending and after the share list lands.
+#[test]
+fn go_up_at_a_share_root_keeps_the_command_lines_text() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    net.state.command_line = "abc".to_string();
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(net.state.command_line, "abc", "while connecting");
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.command_line, "abc", "after the share list lands");
+}
+
+/// F23.15's "in a folder inside a share... Backspace and Ctrl+PageUp go to
+/// the parent folder": from `docs`, the first `GoUp` only reads the share
+/// root (no `list_shares` call); only a second `GoUp`, now at the root,
+/// lists the server's shares.
+#[test]
+fn go_up_from_inside_a_share_only_goes_up_one_level_then_lists_the_shares_next_time() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.join("docs"), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "going up inside a share never lists its server's shares"
+    );
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").as_slice(),
+        [("srv".to_string(), None)]
+    );
+}
+
+/// F23.15's "Unchanged": at a share root, `GoRoot` (Ctrl+\) is a
+/// synchronous no-op (`plan_root` is also `None` there), and `cd ..` still
+/// just stays at the root (F23.4) - neither ever calls `list_shares`.
+#[test]
+fn go_root_and_cd_dotdot_at_a_share_root_start_no_list_and_stay_put() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoRoot);
+    assert_eq!(net.state.left.path, root, "GoRoot");
+    assert_eq!(net.state.pending_status(Side::Left), None, "GoRoot");
+
+    net.state.command_line = "cd ..".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root, "cd ..");
+    assert_eq!(net.state.left.floor, Some(root), "cd ..");
+    assert_eq!(net.state.dialog, None);
+
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "GoRoot and cd .. never list the shares at a share root"
+    );
+}
+
+/// F23.15's "in a share list... they still do nothing": once `GoUp` has
+/// listed the shares, a further `GoUp` or `GoRoot` there changes nothing
+/// and never calls `list_shares` again.
+#[test]
+fn go_up_and_go_root_in_the_share_list_reached_by_go_up_still_do_nothing() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    let calls_before = net.share_calls.lock().expect("share_calls").len();
+    let cursor_before = net.state.left.cursor;
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "GoUp");
+    assert_eq!(net.state.left.cursor, cursor_before, "GoUp");
+    assert_eq!(net.state.pending_status(Side::Left), None, "GoUp");
+
+    net.state.dispatch(Command::GoRoot);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "GoRoot");
+    assert_eq!(net.state.left.cursor, cursor_before, "GoRoot");
+    assert_eq!(net.state.pending_status(Side::Left), None, "GoRoot");
+
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").len(),
+        calls_before,
+        "nothing above the share list is ever listed again"
+    );
+}
+
+/// F23.15's "the server is written as in the share's path": `cd \\SRV\share`
+/// (upper-case) opens that way, and `GoUp` from its root lists `\\SRV`
+/// (case kept) with the cursor on `share`.
+#[test]
+fn go_up_lands_on_the_share_regardless_of_the_servers_letter_case() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\SRV\share".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, share_root(&net), "sanity");
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\SRV"));
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
+}
+
+/// F23.15's `\\locked` example continued: after the credentials prompt is
+/// accepted for the share list, entering `data` and then pressing `GoUp`
+/// reuses those session credentials with no dialog, and the fake's last
+/// `list_shares` call carries them.
+#[test]
+fn go_up_reuses_session_credentials_after_an_initial_locked_auth() {
+    let mut net = net_rig(None, false);
+
+    net.state.command_line = r"cd \\locked".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.dialog, None);
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "data");
+    net.state.dispatch(Command::Enter);
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.path, net.locked.path());
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.dialog, None,
+        "the session credentials are reused without asking"
+    );
+    await_result(&mut net, 4);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\locked"));
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "data");
+
+    let calls = net.share_calls.lock().expect("share_calls").clone();
+    assert_eq!(
+        calls.last(),
+        Some(&("locked".to_string(), Some(bob_pw()))),
+        "GoUp's own list_shares call reuses this session's credentials for locked"
+    );
+}
+
+/// F23.15's `\\locked\Music` example (Q134's retry-landing case): a share
+/// that is already mounted with no session credentials recorded. `GoUp`
+/// there opens `Connect to server` with F23.14's text; Cancel leaves the
+/// panel unchanged with no error; a wrong password reopens the dialog with
+/// the user name kept, an empty password and the error line; the right
+/// password shows the share list with the cursor on `Music` - the share
+/// just left - not row 0.
+#[test]
+fn go_up_at_an_already_mounted_share_without_session_credentials_asks_then_lands_on_it() {
+    let mut net = net_rig(None, false);
+    let music = mount_share_directly(
+        &mut net,
+        ShareName {
+            server: "locked".to_string(),
+            share: "Music".to_string(),
+        },
+    );
+    let music_root = music.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, music_root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert_eq!(net.state.left.path, music_root, "sanity");
+    assert_eq!(net.state.left.floor, Some(music_root.clone()), "sanity");
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    let Some(Dialog::Credentials {
+        side,
+        target,
+        user,
+        error,
+        ..
+    }) = &net.state.dialog
+    else {
+        panic!("expected Dialog::Credentials, got {:?}", net.state.dialog);
+    };
+    assert_eq!(*side, Side::Left);
+    assert_eq!(target, &UncTarget::Server("locked".to_string()));
+    assert_eq!(user.as_str(), "");
+    assert!(error.is_none());
+    assert_eq!(
+        credentials_message(target),
+        "The server \"\\\\locked\" refused to list its shares. Enter a user \
+         name and password for the server \"locked\"."
+    );
+
+    // Cancel: the panel is still at the share root, with no dialog and no error.
+    net.state.cancel_dialog();
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, music_root);
+
+    // Backspace again, then a wrong password: the dialog reopens with the
+    // user name kept, an empty password and the F23.5 error line.
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 3);
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "bad".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 4);
+    let Some(Dialog::Credentials {
+        user,
+        password,
+        error,
+        ..
+    }) = &net.state.dialog
+    else {
+        panic!(
+            "expected Dialog::Credentials again, got {:?}",
+            net.state.dialog
+        );
+    };
+    assert_eq!(user.as_str(), "bob");
+    assert_eq!(password.as_str(), "");
+    assert_eq!(
+        error.as_deref(),
+        Some("The user name or password was not accepted")
+    );
+
+    // The right password: this is the Q134 retry-landing check - the
+    // cursor lands on `Music`, the share just left, not row 0.
+    if let Some(Dialog::Credentials { password, .. }) = &mut net.state.dialog {
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 5);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\locked"));
+    assert_eq!(names_of(&net.state, Side::Left), ["data", "Music"]);
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "Music");
+}
+
+/// F23.15's `nosrv`/`empty` error examples, each for a share that is open
+/// without session credentials: the panel stays at that share's root, with
+/// `floor` unchanged, and the matching F23.14 error text.
+#[test]
+fn go_up_errors_for_nosrv_and_empty_leave_the_panel_at_the_share_root() {
+    let mut net = net_rig(None, false);
+
+    let nosrv = mount_share_directly(
+        &mut net,
+        ShareName {
+            server: "nosrv".to_string(),
+            share: "data".to_string(),
+        },
+    );
+    let nosrv_root = nosrv.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, nosrv_root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: r#"Cannot reach the server "nosrv": The network path was not found."#
+                .to_string(),
+        })
+    );
+    assert_eq!(net.state.left.path, nosrv_root);
+    assert_eq!(net.state.left.floor, Some(nosrv_root));
+
+    net.state.dialog = None;
+
+    let empty = mount_share_directly(
+        &mut net,
+        ShareName {
+            server: "empty".to_string(),
+            share: "data".to_string(),
+        },
+    );
+    let empty_root = empty.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, empty_root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 3);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 4);
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: no_shares_message("empty"),
+        })
+    );
+    assert_eq!(net.state.left.path, empty_root);
+    assert_eq!(net.state.left.floor, Some(empty_root));
+}
+
+/// F23.15's `\\srv\C$` example: a hidden share that `list_shares` never
+/// reports lands on row 0, since `apply_listing`'s `focus_name_ignore_case`
+/// cannot find it among the listed rows.
+#[test]
+fn go_up_from_a_hidden_dollar_share_lands_on_row_0() {
+    let mut net = net_rig(None, false);
+    let dollar = mount_share_directly(
+        &mut net,
+        ShareName {
+            server: "srv".to_string(),
+            share: "C$".to_string(),
+        },
+    );
+    let root = dollar.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(
+        net.state.left.cursor, 0,
+        "C$ is not listed, so this lands on row 0"
+    );
+}
+
+/// F23.15's blocked-listing example: `GoUp` shows `Connecting to \\srv...`
+/// and the panel stays usable (Down/Tab still work) while blocked; after
+/// the (shortened, in tests) timeout the F23.8 timeout error is shown and
+/// the panel is still at the share root; the late result, once released,
+/// changes nothing.
+#[test]
+fn a_blocked_go_up_keeps_the_panel_usable_then_times_out_and_ignores_the_late_result() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    net.state.net_timeout = Duration::from_millis(50);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    net.state.dispatch(Command::CursorDown);
+    assert_eq!(
+        net.state.left.cursor, 1,
+        "the panel is still usable while blocked"
+    );
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right);
+    net.state.active = Side::Left;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.state.dialog.is_none() {
+        assert!(Instant::now() < deadline, "the timeout never fired");
+        std::thread::sleep(Duration::from_millis(1));
+        net.state.poll_net(Instant::now());
+    }
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: timeout_message("srv"),
+        })
+    );
+    assert_eq!(net.state.left.path, root);
+
+    drop(gate_tx);
+    net.state.cancel_dialog();
+    wait_for_results(&net, 2);
+    net.state.poll_net(Instant::now());
+    assert_eq!(net.state.left.path, root, "the late result is ignored");
+    assert_eq!(net.state.dialog, None);
+}
+
+/// F23.15's superseding example word-for-word: "`GoUp`, then `cd <L>` before
+/// the result" - at a share root, then a local navigation of the same
+/// panel typed on the command line before the share list lands. The stale
+/// result must not move the panel, and it stays at `L` afterwards.
+#[test]
+fn go_up_then_a_local_navigation_before_the_result_supersedes_it() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    let local = net.local.path().to_path_buf();
+    net.state.command_line = format!("cd \"{}\"", local.display());
+    net.state.run_command_line();
+    assert_eq!(net.state.left.path, local, "cd <L> is synchronous locally");
+    assert_eq!(net.state.pending_status(Side::Left), None);
+
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.left.path, local,
+        "the stale share list must not move the panel"
+    );
+}
+
+/// F23.15's "An ordinary command" rule: `GoUp` closes an open quick search
+/// first (F8.11/F11.3), then still starts the share list normally.
+#[test]
+fn go_up_closes_an_open_quick_search_first() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dispatch(Command::QuickSearchType('m'));
+    assert!(net.state.search.is_some(), "sanity: the search opened");
+
+    net.state.dispatch(Command::GoUp);
+    assert!(
+        net.state.search.is_none(),
+        "GoUp closes the search first (F11.3)"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+}
+
+/// F23.15's "it is ignored while a modal dialog is open": with `Dialog::MkDir`
+/// open, `GoUp` at a share root does nothing at all - no `list_shares` call,
+/// the panel stays put, and the dialog stays open.
+#[test]
+fn go_up_does_nothing_while_a_modal_dialog_is_open() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.left.path, root,
+        "GoUp does nothing while a dialog is open"
+    );
+    assert_eq!(net.state.pending_status(Side::Left), None);
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "no list_shares call starts while a dialog is open"
+    );
+    assert!(matches!(net.state.dialog, Some(Dialog::MkDir { .. })));
+}
+
+/// Gap beyond T94's own test list: with session credentials already stored
+/// for *two different* servers (`locked`, from a list retry, and `srv`,
+/// from opening `\\srv\private`, with the right panel acting on `srv` right
+/// in between), `GoUp` from the left panel's `\\locked\data` root still
+/// resolves to `locked` - `share_root_server`'s server-name extraction and
+/// the session-credentials lookup both key off the *current* panel's own
+/// share, never the other, more recently touched, server. No dialog
+/// reopens (the stored `locked` credentials are reused), and the recorded
+/// `list_shares` call names `locked`, not `srv`.
+#[test]
+fn go_up_uses_the_current_shares_own_server_even_with_another_servers_credentials_in_play() {
+    let mut net = net_rig(None, false);
+
+    net.state.command_line = r"cd \\locked".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    assert_eq!(net.state.dialog, None, "sanity: locked's list is in");
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "data");
+    net.state.dispatch(Command::Enter);
+    await_result(&mut net, 3);
+    assert_eq!(net.state.left.path, net.locked.path(), "sanity");
+
+    // In between, the *right* panel opens a share of a different server
+    // that also needs credentials, storing its own session entry for `srv`.
+    net.state.active = Side::Right;
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 4);
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 5);
+    assert_eq!(net.state.dialog, None, "sanity: srv's private share is in");
+
+    // Back on the left panel, still at `\\locked\data`'s root: `GoUp` must
+    // resolve to `locked`, not `srv` (the server most recently acted on).
+    net.state.active = Side::Left;
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.dialog, None,
+        "locked's own stored session credentials are reused without asking"
+    );
+    await_result(&mut net, 6);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\locked"));
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "data");
+
+    let calls = net.share_calls.lock().expect("share_calls").clone();
+    assert_eq!(
+        calls.last().map(|(server, _)| server.as_str()),
+        Some("locked"),
+        "GoUp's list_shares call must name the current share's own server"
+    );
+}
+
+/// Gap beyond T94's own test list: a share root reached via a bookmark jump
+/// (F24, `jump_to_bookmark` -> `open_typed_path`, exactly `cd \\srv\share`'s
+/// own path) behaves identically to one reached by typing - `GoUp` there
+/// also lists the server's shares with the cursor on the share just left.
+/// This confirms F23.15 does not special-case how the panel got into the
+/// share.
+#[test]
+fn go_up_after_reaching_a_share_root_via_a_bookmark_lists_the_servers_shares() {
+    let mut net = net_rig(None, false);
+    net.state.settings.bookmarks.paths = vec![r"\\srv\share".to_string()];
+
+    net.state.dispatch(Command::BookmarkMenu);
+    net.state.dispatch(Command::BookmarkJump);
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.left.path,
+        share_root(&net),
+        "sanity: the jump landed"
+    );
+    assert_eq!(
+        net.state.left.floor,
+        Some(share_root(&net)),
+        "sanity: it is a share root"
+    );
+
+    net.state.dispatch(Command::GoUp);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(
+        net.state.left.entries[net.state.left.cursor].name, "share",
+        "same landing as if the share had been reached by typing"
     );
 }
 

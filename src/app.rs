@@ -1009,10 +1009,22 @@ impl AppState {
                 let side = self.active;
                 self.enter_row(side);
             }
+            // F23.15 (T94): `plan_up` is asked first, so Backspace and
+            // Ctrl+PageUp in a local folder, and inside a share above its
+            // root, are unchanged. Only when the panel is exactly at a
+            // share's root (`plan_up` is `None` there, F23.4) does this go
+            // up again, to that server's share list, through the same
+            // `open_server`/`start_share_list` path `cd \\server` uses
+            // (`share_root_server`). Everywhere else `plan_up` is also
+            // `None` - a drive root, a share list's own root - and this is
+            // a no-op, as before.
             Command::GoUp => {
                 let side = self.active;
-                let plan = self.active_panel().plan_up();
-                self.navigate_plan(side, plan);
+                if let Some(plan) = self.active_panel().plan_up() {
+                    self.navigate_plan(side, Some(plan));
+                } else if let Some(server) = self.share_root_server(side) {
+                    self.open_server(side, server);
+                }
             }
             // F11.6: `Command::Enter` (reused for Ctrl+PageDown) already
             // covers F11.5, so this is the only new dispatch arm T33 adds.
@@ -1882,11 +1894,14 @@ impl AppState {
 
     /// Starts listing `server`'s shares (F23.14), with `creds` when the user
     /// gave any - this session's credentials for the server (F23.5/F23.10),
-    /// or the Credentials dialog's retry (`confirm_dialog`). `side`'s panel
-    /// keeps its folder and shows `Connecting to \\server...` until the
-    /// result is applied by `poll_net`. `landing` is `open_typed_path`'s own
-    /// F23.14 "Opening" rule: `Focus(<share>)` when the panel is leaving a
-    /// share of this same server, `Top` otherwise.
+    /// or the Credentials dialog's retry (`confirm_dialog`, which now uses
+    /// `share_list_landing` too, F23.15 and Q134 - T94). `side`'s panel keeps
+    /// its folder and shows `Connecting to \\server...` until the result is
+    /// applied by `poll_net`. `landing` is `share_list_landing`'s rule
+    /// (`open_server`'s own caller, used by `open_typed_path`'s
+    /// `UncTarget::Server` branch and by `GoUp`/Ctrl+PageUp at a share root,
+    /// F23.15): `Focus(<share>)` when the panel is leaving a share of this
+    /// same server, `Top` otherwise.
     pub fn start_share_list(
         &mut self,
         side: Side,
@@ -2401,12 +2416,7 @@ impl AppState {
             return match parse_unc_target(text)? {
                 UncTarget::Path(unc) => self.open_unc(side, unc),
                 UncTarget::Server(server) => {
-                    let landing = self.share_list_landing(&current, &server);
-                    let creds = self
-                        .session_credentials
-                        .get(&server.to_ascii_lowercase())
-                        .cloned();
-                    self.start_share_list(side, server, creds, landing);
+                    self.open_server(side, server);
                     Ok(())
                 }
             };
@@ -2474,6 +2484,22 @@ impl AppState {
         Ok(())
     }
 
+    /// F23.14 "Opening" for a server name that is already parsed:
+    /// `open_typed_path`'s `UncTarget::Server` branch, and `GoUp`/Ctrl+PageUp
+    /// at a share root (F23.15, T94, via `share_root_server`). The landing
+    /// is `share_list_landing(<side's panel path>, &server)`: `Focus(<share>)`
+    /// when the panel is leaving a share of this same server, `Top`
+    /// otherwise. The credentials are this session's for the server, if any.
+    fn open_server(&mut self, side: Side, server: String) {
+        let current = self.side_panel(side).path.clone();
+        let landing = self.share_list_landing(&current, &server);
+        let creds = self
+            .session_credentials
+            .get(&server.to_ascii_lowercase())
+            .cloned();
+        self.start_share_list(side, server, creds, landing);
+    }
+
     /// `side`'s panel shows a share list (F23.14) exactly when
     /// `net::server_of_path` names its path *and* it is at its own `floor`
     /// (5.11 "Share-list panels") - both conditions are required, so no
@@ -2486,6 +2512,25 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// F23.15 (T94): the server of the share whose root `side`'s panel
+    /// shows, for `GoUp`/Ctrl+PageUp at a share root. `Some` only when the
+    /// panel is exactly at its `floor` (a share root, like `plan_up`'s own
+    /// check), it is not a share list (`share_list_server` is `None` - a
+    /// share list's own root must not trigger this), and `share_of` resolves
+    /// the path to a share (`None` in every other case: a share list, a
+    /// folder inside a share that is not its root, a local drive root, or
+    /// anywhere else).
+    fn share_root_server(&self, side: Side) -> Option<String> {
+        let panel = self.side_panel(side);
+        if panel.floor.as_deref() != Some(panel.path.as_path()) {
+            return None;
+        }
+        if self.share_list_server(side).is_some() {
+            return None;
+        }
+        self.share_of(&panel.path).ok().map(|share| share.server)
     }
 
     /// F23.14 "Opening"'s landing rule for `start_share_list`: `Focus(<share>)`
@@ -2812,7 +2857,16 @@ impl AppState {
                 match target {
                     UncTarget::Path(unc) => self.start_open(side, unc, Some(creds), Landing::Top),
                     UncTarget::Server(server) => {
-                        self.start_share_list(side, server, Some(creds), Landing::Top)
+                        // F23.15/Q134 (T94): the same landing rule as the
+                        // first attempt, not always `Top` - the panel has
+                        // not moved while this modal dialog was open
+                        // (results wait, F23.9), so this lands on the share
+                        // just left when the panel is in a share of
+                        // `server`, exactly as a fresh `cd \\server` or
+                        // `GoUp` would.
+                        let current = self.side_panel(side).path.clone();
+                        let landing = self.share_list_landing(&current, &server);
+                        self.start_share_list(side, server, Some(creds), landing)
                     }
                 }
             }
