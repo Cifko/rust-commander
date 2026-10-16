@@ -7231,7 +7231,7 @@ T94. It builds only on the done T80 and T81. It touches no `src/ui/**` file, so 
 review and the tests, but no ux-reviewer approval. It follows the user's decision on Q114 and the
 assumptions in section 19 (Q130-Q134).
 
-- [ ] T94 (F23): Backspace and Ctrl+PageUp at a share root go up to the server's share list
+- [x] T94 (F23): Backspace and Ctrl+PageUp at a share root go up to the server's share list
   (F23.15).
   - `app.rs` (5.14):
     - add `open_server`. The body of `open_typed_path`'s `Server` branch moves into it
