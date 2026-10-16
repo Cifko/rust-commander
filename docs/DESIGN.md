@@ -6966,7 +6966,7 @@ test that matches on `shell_query` or `IconKey` exhaustively, which gains the `D
   - Manual check (headless screenshots are enough): all three built-in themes, the selected
     drive button, the hovered and open combo, and the highlighted menu entry.
   - Deps: T91.
-- [ ] T93 (F26): The Windows drive provider.
+- [x] T93 (F26): The Windows drive provider.
   - `icons/windows.rs`: `lookup_icon` refuses a `Drive` key that fails `is_drive_root` before any
     OS call, and passes `shell_flags(key)`. Update the `// SAFETY:` comment (5.13 "Windows
     provider").
