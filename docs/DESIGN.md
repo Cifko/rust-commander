@@ -11,7 +11,8 @@ twenty-six things (items 6-9 were added in the second pass, see F6-F9, items 10-
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
 F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
 plus the server share list of item 23 in the eighth pass, see F25 and F23.14, and item 26 in
-the ninth pass, see F26):
+the ninth pass, see F26, and in the tenth pass going up from a share root to its server's share
+list, F23.15, from the user's feedback on item 23):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -65,7 +66,8 @@ the ninth pass, see F26):
     error, see F23.12. macOS and Linux support is a later pass, T73-T75.)*
     Typing just `\\server` lists that server's shares as folders, and choosing one opens it
     (F23.14, eighth pass, Windows only). Discovering servers on the network is still not part
-    of it.
+    of it. Backspace or Ctrl+PageUp at the root of a share goes up to that server's share list,
+    with the cursor on the share just left (F23.15, tenth pass, the user's feedback).
 24. Ctrl+D opens a bookmark popup over the active panel. It lists saved folder paths, local or
     UNC, and Enter or a click goes to one. Inside the popup, Insert adds the panel's current
     folder, Delete removes an entry, and Ctrl+Up/Ctrl+Down move an entry. The list is saved in the
@@ -229,6 +231,14 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - Listing drives that `list_drives` does not list today, such as an empty DVD drive or an empty
   card-reader slot (Q128).
 - Drive icons on macOS and Linux, and a setting for drive icons (F26.9).
+
+**Non-goals added with F23.15 (going up to the share list):**
+- Anything above a server's share list: no list of servers, domains or workgroups (unchanged,
+  F23.14). Backspace and Ctrl+PageUp in a share list still do nothing.
+- A `[..]` row at a share root, and `cd ..` or the path field's `..` leaving a share root
+  (Q130, Q131).
+- Going up from the root of a drive letter mapped to a share (`Z:\`). It is a drive root
+  (F11.2, F23.11).
 
 ## 2. Reference analysis
 
@@ -878,6 +888,48 @@ Not observed: the wording for several items or for directories, a permanent-dele
     answered quickly would hold up every file-type icon queued after it. So drive lookups must
     not go through that thread (Q125).
 
+### 2.27 Going up from a share root (F23.15). Source: the user's feedback only
+
+- **The request.** After using the app, the user reported this: inside an open share such as
+  `\\naska\Other\`, the UI offers no way back up to the server's share list `\\naska`. Backspace
+  and Ctrl+PageUp do nothing there (F23.4), so the only way is to type `cd \\naska`. The user
+  confirmed that the alternative recorded in Q114 is what they want, and says it is how the
+  reference behaves.
+- **No artifact.** `reference/` is unchanged and still has no `notes.md`. SPEC item 23 is
+  unchanged. Nothing in `reference/` shows the reference app going up from a share. The behaviour
+  comes from the user's statement. It also fits SPEC's "Fidelity" line ("the same functionality
+  as described and expected in this type of software").
+- **Settled by the user:**
+  - only at a share's root (`\\srv\share\`), Backspace and Ctrl+PageUp go up one level, to that
+    server's share list (`\\srv`, F23.14);
+  - it works exactly as typing `cd \\srv` does, including the background connect, the
+    credentials dialog and the errors, and the cursor lands on the share just left;
+  - going up inside a share (`\\srv\share\docs` to `\\srv\share\`) already works and is not
+    touched;
+  - Ctrl+\ still means "the root of the current share" (F11.6, F23.4), not the share list;
+  - the share list stays the top. Discovering servers is still not part of item 23.
+- **Found in the code (commit 7855d9c):**
+  - `ui/keys.rs` maps Backspace and Ctrl+PageUp (`map_key`), and Ctrl+PageUp while the command
+    line has focus (`map_command_line_key`), to `Command::GoUp`. It maps Ctrl+\ to `GoRoot`.
+    Backspace in the command line or in a quick search never becomes `GoUp`. So no key mapping
+    has to change.
+  - `dispatch`'s `GoUp` arm is `navigate_plan(side, plan_up())`. `PanelState::plan_up` returns
+    `None` at `floor`. `floor` is the share root in a share and `\\srv` in a share list, so both
+    are no-ops today.
+  - `share_list_server(side)` (T80) recognises a share list: `server_of_path(path)` is `Some`
+    and `floor == path`. A share root is the other case of `floor == path`.
+  - `open_typed_path`'s `Server` branch already does what F23.15 needs.
+    `share_list_landing(current, server)` gives `Focus(<share>)` when the current folder is in a
+    share of that server. Then come the session credentials and `start_share_list`.
+    `poll_net`'s `Shares` handling gives the status line, the timeout, the refusal dialog and the
+    errors.
+  - `share_of(path)` gives the share, and so the server, of a path in an open share. It reads
+    `mounts` or the UNC text.
+  - One gap: `confirm_dialog`'s `Server` retry starts the list with `Landing::Top`. So after the
+    `Connect to server` dialog the cursor would not land on the share just left (5.14, Q134).
+- **Not copied from the reference:** nothing. F23.15 adds no new text, and every message and
+  dialog is F23.14's.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1107,7 +1159,8 @@ Acceptance criteria:
   cleared). Enter on `[..]`, or Backspace anywhere, goes to the parent, and the cursor lands on the
   directory you just left (e.g. going up from `D:\x\sub` puts the cursor on `[sub]` in `D:\x`).
   Enter on a file does nothing (F22: F3/F4 open it). Mouse double-click acts like Enter. A single click moves the cursor
-  and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent.)*
+  and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent. F23.15:
+  at the root of a network share, Backspace goes to the server's share list instead.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
@@ -1681,7 +1734,8 @@ Acceptance criteria:
 - F11.1 In the active panel, Ctrl+PageUp does exactly what Backspace does (F1.10). It goes to the
   parent directory, the cursor lands on the directory just left, and the marks are cleared.
   Example: in `D:\x\sub`, Ctrl+PageUp shows `D:\x` with the cursor on `[sub]`.
-- F11.2 At a drive root Ctrl+PageUp does nothing and shows no error.
+- F11.2 At a drive root Ctrl+PageUp does nothing and shows no error. *(F23.15: at the root of a
+  network share it goes to the server's share list instead, like Backspace.)*
 - F11.3 Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ are ordinary commands: each ends a Shift sweep
   (F7.4), closes an open quick search first (F8.11), and is ignored while a modal dialog is open.
   Each also works while the command line has focus (F12.3); the field keeps its text and its
@@ -2393,9 +2447,10 @@ Acceptance criteria:
   - F3 and F4 open the file with its local path (F22). On Windows that is the UNC path; on macOS
     and Linux (later pass, Q81) it is the file's path in the mount folder;
   - the panels re-read after every operation (F1.16, F2.7).
-  The share root is a root: it has no `[..]` row (F1.3), Backspace and Ctrl+PageUp do nothing
-  there (F11.2), `cd ..` stays there, and Ctrl+\ goes to the share root (F11.6), doing nothing
-  when already there.
+  The share root is a root: it has no `[..]` row (F1.3), `cd ..` stays there, and Ctrl+\ goes to
+  the share root (F11.6), doing nothing when already there. *(Changed in the tenth pass:
+  Backspace and Ctrl+PageUp at the share root no longer do nothing. They go up to the server's
+  share list, F23.15. Inside the share they go to the parent folder, as listed above.)*
 - F23.5 **Credentials.** When a share refuses access while it is being opened (F23.3), a modal
   dialog titled `Connect to server` opens in the main window.
   - Text: `The share "\\srv\share" refused access. Enter a user name and password for the server "srv".`
@@ -2541,7 +2596,8 @@ Acceptance criteria:
     empty. After the result: the header shows `\\srv\share\`, the rows are `[docs]` and `a.txt`
     with no `[..]`, and the cursor is on row 0.
   - Then `cd docs`: `\\srv\share\docs` with `[..]` and `[2026]`. Backspace: `\\srv\share\` with
-    the cursor on `[docs]`. Backspace again: nothing changes. `cd ..`: nothing changes.
+    the cursor on `[docs]`. `cd ..`: nothing changes. Backspace again (changed in the tenth pass,
+    F23.15): `Connecting to \\srv...`, then the share list `\\srv` with the cursor on `[share]`.
   - From `\\srv\share\docs\2026`, Ctrl+\ shows `\\srv\share\`.
   - Clicking the header path opens the field with `\\srv\share\` selected. Typing `docs`, Enter:
     `\\srv\share\docs`.
@@ -2554,7 +2610,8 @@ Acceptance criteria:
       `0 k / 0 k in 0 / 0 file(s), 0 / 3 dir(s)`.
     - Down, Down, Enter: `Connecting to \\srv\share...`, then `\\srv\share\` with `[docs]` and
       `a.txt`.
-    - `cd \\srv` from there: the share list again, with the cursor on `[share]`.
+    - `cd \\srv` from there: the share list again, with the cursor on `[share]`. Backspace or
+      Ctrl+PageUp from there gives the same (F23.15).
     - Enter on `[private]`: `Connect to server` for `\\srv\private` (F23.5).
     More cases are in F23.14.
   - `cd \\?\C:\x`: the not-supported error. The fake is never called.
@@ -2595,12 +2652,17 @@ Acceptance criteria:
       cleared at once. A new navigation of that panel replaces the request. After 20 seconds,
       `The server "srv" did not respond within 20 seconds.` is shown.
     - It uses the session credentials for `srv` when there are any (F23.5), and none otherwise.
+    - Backspace and Ctrl+PageUp at the root of a share of `srv` ask in the same way, with no
+      text typed (F23.15).
   - **Credentials.** When the server refuses to list its shares, the `Connect to server` dialog
     opens. It has F23.5's fields, buttons, keys and focus rules, and this text:
     `The server "\\srv" refused to list its shares. Enter a user name and password for the server "srv".`
     - OK lists the shares again with these credentials.
-      - Accepted: the list is shown. The credentials are kept for `srv` for the session, so
-        opening any share of `srv` afterwards uses them without asking.
+      - Accepted: the list is shown, and the cursor lands as "The share list" below says: on
+        the share just left when the panel is in a share of `srv` (changed in the tenth pass,
+        F23.15 and Q134; before, it was always row 0 after this dialog). The credentials are
+        kept for `srv` for the session, so opening any share of `srv` afterwards uses them
+        without asking.
       - Refused again: the dialog opens again, with F23.5's error line.
     - Cancel: nothing changes, and no error is shown.
     - The connection the app made for this is closed at exit (F23.10).
@@ -2625,7 +2687,8 @@ Acceptance criteria:
     - Enter, a double-click or Ctrl+PageDown on a share opens `\\srv\<share>` exactly as typing
       that UNC path would (F23.3-F23.5). A share that is already open is shown at once (F23.4).
     - Backspace, Ctrl+PageUp and Ctrl+\ do nothing, because the share list is a root (F1.3,
-      F11).
+      F11). F23.15 does not change this. Nothing is above the share list, because finding
+      servers is not part of F23.
     - `cd` text and path-field text that is neither UNC nor starts with a drive letter is taken
       relative to `\\srv\`:
       - `cd share` is `cd \\srv\share`, `cd share\docs` is `cd \\srv\share\docs`, and
@@ -2696,6 +2759,89 @@ Acceptance criteria:
     - Approving the close after the `\\locked` example: the fake's `disconnect` is called for
       the listing's session mount (`\\locked\IPC$`), as for every other owned mount, and for
       nothing that was not owned.
+
+- F23.15 **Going up from a share root** (tenth pass, from the user's feedback; Windows only, like
+  the rest of F23, Q81). Backspace and Ctrl+PageUp at the root of a share go up one level, to the
+  server's share list (F23.14). Source: 2.27. The mechanism is in 5.14, and the remaining details
+  are assumptions (Q130-Q134). In the examples, `srv` is a server and `share` one of its shares.
+  - **Where.** It applies only when the active panel shows the root of an open share,
+    `\\srv\share\`, which has no `[..]` row (F23.4). Everywhere else nothing changes:
+    - in a folder inside a share (`\\srv\share\docs`), Backspace and Ctrl+PageUp go to the parent
+      folder, with the cursor on the folder just left (F1.10, F11.1, F23.4);
+    - in a share list (`\\srv`), they still do nothing (F23.14). Nothing is above it;
+    - at a drive root, also one mapped to a share (`Z:\`, F23.11), they still do nothing (F1.3,
+      F11.2).
+  - **What it does.** It lists the shares of the server named in the share's path, exactly as
+    typing `cd \\srv` in that panel does (F23.14 "Opening", "Credentials" and "Errors"):
+    - the server is written as in the share's path, so `\\NASKA\Other\` goes to `\\NASKA`;
+    - the panel keeps the share root and shows `Connecting to \\srv...` in its status line. It
+      stays usable meanwhile, and a new navigation of that panel replaces the request (F23.9).
+      With no result after 20 seconds, `The server "srv" did not respond within 20 seconds.` is
+      shown;
+    - the session credentials for `srv` are used when there are any (F23.5), and none otherwise;
+    - when the server refuses to list its shares, `Connect to server` opens with F23.14's text.
+      OK lists the shares with those credentials. Cancel leaves the panel at the share root and
+      shows no error;
+    - any other failure shows F23.14's error in an Error dialog, and the panel stays at the
+      share root. That includes `The server "srv" has no shared folders to show.` (Q132);
+    - the command line's text and focus are never changed. No `cd` text is involved.
+  - **Landing.** On success the panel shows the share list as F23.14 "The share list" says. The
+    cursor is on the share just left (names compared ignoring case), and nothing is marked. This
+    also holds after the `Connect to server` dialog (Q134). A share that the list does not show,
+    such as a hidden `C$`, lands on row 0.
+  - **An ordinary command (F11.3).** It ends a Shift sweep. It first closes an open quick search,
+    the drive menu and the bookmark popup. It is ignored while a modal dialog is open.
+    Ctrl+PageUp also works while the command line has focus, and the field keeps its text and its
+    focus. Backspace typed in the command line or in the path field stays with that field (F12.3,
+    F23.2). In a quick search, Backspace edits the query (F8.8).
+  - **Unchanged.**
+    - Ctrl+\ at a share root still does nothing. It goes to the root of the current share (F11.6,
+      F23.4), never to the share list.
+    - `cd ..`, `cd .` and `..` in the path field at a share root stay there (F23.4, Q130).
+    - The share root still has no `[..]` row, so Enter, a double-click and Ctrl+PageDown never go
+      up from it (Q131).
+    - There is no new text, dialog or setting.
+  - **Examples.** These use the fake backend of F23.13 and F23.14. The left panel is active. "Open
+    without session credentials" means the share is already in the mounts, as when Windows already
+    had a connection to it (5.14 "Test seam").
+    - `cd \\srv\share`, then Backspace: the status line shows `Connecting to \\srv...`, and the
+      panel is still at `\\srv\share\`. After the result, the header shows `\\srv`, the rows are
+      `[Music]`, `[private]` and `[share]`, and the cursor is on `[share]`. The fake's
+      `list_shares` was called once, for `srv`, with no credentials.
+    - Ctrl+PageUp gives the same result. With the command line focused and holding `abc`,
+      Ctrl+PageUp also gives the same result, and the field still holds `abc`.
+    - In `\\srv\share\docs`: Backspace shows `\\srv\share\` with the cursor on `[docs]`, and
+      `list_shares` is not called. Backspace again shows the share list, with the cursor on
+      `[share]`.
+    - At `\\srv\share\`: Ctrl+\ and `cd ..` change nothing, and `list_shares` is not called.
+    - In the share list reached above: Backspace, Ctrl+PageUp and Ctrl+\ change nothing, and
+      `list_shares` is not called again.
+    - `cd \\SRV\share`, then Backspace: the header shows `\\SRV`, and the cursor is on `[share]`.
+    - `cd \\locked`, OK with `bob`/`pw`, Enter on `[data]`, then Backspace: the share list of
+      `locked`, with no dialog and the cursor on `[data]`. The fake's last `list_shares` call
+      received `bob`/`pw`.
+    - `\\locked\Music` is open without session credentials, in its own folder. Backspace there
+      opens `Connect to server` with
+      `The server "\\locked" refused to list its shares. Enter a user name and password for the server "locked".`
+      - Cancel: the panel is still at `\\locked\Music\`, and no dialog is open.
+      - Backspace again, then OK with `bob`/`bad`: the dialog opens again, with `bob`, an empty
+        password and the error line.
+      - OK with `bob`/`pw`: the rows `[data]` and `[Music]`, with the cursor on `[Music]`.
+    - A share of `nosrv` is open: Backspace gives
+      `Cannot reach the server "nosrv": The network path was not found.`, and the panel stays at
+      that share's root.
+    - A share of `empty` is open: Backspace gives
+      `The server "empty" has no shared folders to show.`, and the panel stays at that share's root.
+    - `\\srv\C$` is open, in its own folder: Backspace gives the share list of `srv` with the
+      cursor on row 0, `[Music]`.
+    - The fake blocks the list for `srv`. At `\\srv\share\`, Backspace shows
+      `Connecting to \\srv...`. Down moves the cursor in the share root, and Tab works. After the
+      timeout (shortened in tests), the timeout error is shown and the panel is at
+      `\\srv\share\`. The late result is ignored.
+    - At `\\srv\share\`, Backspace and then `cd <L>` before the result: the panel is at `L`, and
+      the late share list is ignored.
+    - At `\\srv\share\` with a quick search open: Ctrl+PageUp closes the search and lists the
+      shares.
 
 ### F24 - Ctrl+D bookmark popup
 Ctrl+D opens a popup over the active panel that lists bookmarked folders. It goes to one, and it
@@ -4645,7 +4791,8 @@ impl AppState {
     closes and the sweep ends. `Err(m)` goes to `show_error(m)`.
   - `resolve_cd_target` loses its UNC branch, because UNC text never reaches it any more.
 - **Navigation (F23.3, F23.9).** Every navigation goes through `navigate`. The call sites are:
-  - `Enter` and Ctrl+PageDown (`plan_enter`), `GoUp` (`plan_up`) and `GoRoot` (`plan_root`);
+  - `Enter` and Ctrl+PageDown (`plan_enter`), `GoUp` (`plan_up`; at a share root it lists the
+    server's shares instead, F23.15 and 5.14) and `GoRoot` (`plan_root`);
   - `double_click_row`, `select_drive` (and so `choose_drive`), and `open_typed_path`;
   - the F2.7 refresh after mkdir (`Focus(new)` for the active panel, `Keep` for the other);
   - the F1.16 refresh after a job, through a private `refresh_side(side)` (`Keep`).
@@ -5164,7 +5311,9 @@ Rules:
   - the timeout uses `timeout_message(server)`.
 - **Credentials.** `confirm_dialog` on `Credentials` builds `Credentials` as before (moved, not
   cloned), then `Path(unc)` calls `start_open(side, unc, Some(creds), Top)`, and `Server(s)`
-  calls `start_share_list(side, s, Some(creds), Top)`. `credentials_message(&target)` gives
+  calls `start_share_list(side, s, Some(creds), landing)`. `landing` is
+  `share_list_landing(<side's panel path>, &s)` (changed by T94, F23.15 and Q134; it was `Top`).
+  `credentials_message(&target)` gives
   F23.5's text for `Path` and
   `The server "\\srv" refused to list its shares. Enter a user name and password for the server "srv".`
   for `Server`.
@@ -5176,7 +5325,8 @@ Rules:
 - **Guards.** In `dispatch`, while the active panel shows a share list, `ToggleMark`,
   `ToggleMarkAndDown`, `SelectUp`, `SelectDown`, `SelectPageUp`, `SelectPageDown`, `MkDir`,
   `Copy`, `Move`, `Delete`, `View` and `Edit` do nothing. `ctrl_click_row` on a share-list side
-  does nothing either. `GoUp` and `GoRoot` already do nothing through `floor`.
+  does nothing either. `GoUp` and `GoRoot` already do nothing in a share list through `floor`.
+  F23.15's share-root step leaves a share list out explicitly (5.14).
 - **F5/F6 into a share list.** In `Command::Copy` and `Command::Move`, when `sources` is not
   empty and the inactive panel shows a share list, call
   `show_error(not_a_folder_target_message(&display_path(&inactive.path)))` instead of opening
@@ -5610,6 +5760,90 @@ Rules:
   today's code. With them on, the only rect that changes is each drive button's width (and, in
   buttons mode, the overlay drive menu's width). That is the deliberate exception recorded in
   F26.8 and Q123.
+
+### 5.14 Additions and rules for going up from a share root (F23.15)
+
+There are no new crates, files, modules or public interfaces. Only `src/app.rs` changes, plus
+tests in `tests/app.rs`. These stay unchanged on purpose:
+- `panel.rs`: `plan_up` still gives `None` at `floor`, so `tests/panel.rs` does not change;
+- `command.rs`;
+- `ui/keys.rs`: Backspace, Ctrl+PageUp and the command line's Ctrl+PageUp already give
+  `Command::GoUp`, and Ctrl+\ gives `GoRoot`;
+- every other `src/ui/**` file, and `net/**`.
+
+```
+src/
+  app.rs        # + open_server(), share_root_server() (private); the GoUp arm; the landing of
+                #   confirm_dialog's Server retry
+tests/
+  app.rs        # F23.15 cases; two existing tests change (T94)
+```
+
+Private helpers (signatures; programmers may add more private helpers):
+
+```rust
+impl AppState {
+    /// F23.14 "Opening" for a server name that is already parsed. The landing is
+    /// `share_list_landing(<side's panel path>, &server)`. The credentials are this session's
+    /// for the server, if any. Then it calls `start_share_list`. `open_typed_path`'s `Server`
+    /// branch becomes exactly this call, followed by `Ok(())`.
+    fn open_server(&mut self, side: Side, server: String);
+    /// F23.15: the server of the share whose root `side`'s panel shows. `Some` only when
+    /// `panel.floor == Some(panel.path)`, `share_list_server(side)` is `None`, and
+    /// `share_of(&panel.path)` is `Ok` (it returns that share's `server`). `None` in a share list,
+    /// in a folder inside a share, and in every local folder.
+    fn share_root_server(&self, side: Side) -> Option<String>;
+}
+```
+
+Rules:
+- **GoUp.** `dispatch`'s `Command::GoUp` arm has three steps:
+  1. if `plan_up()` is `Some(plan)`, call `navigate_plan(side, Some(plan))`, exactly as today;
+  2. otherwise, if `share_root_server(side)` is `Some(server)`, call `open_server(side, server)`;
+  3. otherwise do nothing (a drive root, a share list).
+  `plan_up` is asked first, so Backspace in a local folder and inside a share is unchanged. The
+  top-of-`dispatch` rules run before the arm, as for every command: the dialog guard, the end of
+  a Shift sweep, closing a quick search, and closing the drive menu and the bookmark popup.
+- **One code path.** Step 2 must reach the share list only through `open_server`, then
+  `start_share_list`, then `NetJob::Shares`, then `poll_net`'s existing `Shares` handling. That
+  path gives F23.15 everything it needs: the status line, replacing a pending request, the
+  timeout, the Credentials dialog, the error texts, the owned `IPC$` session mount and the stored
+  session credentials. So:
+  - do not build a second listing path;
+  - do not format `\\server` text and parse it again;
+  - do not go through `run_command_line`, which would clear the command line (F11.3), and do not
+    touch `path_edit`.
+- **Server name.** It is `share_of(&panel.path)?.server`. That is the open mount's
+  `ShareName.server`, as the share was first typed. On Windows' real backend it is the server in
+  the UNC path text. The share list's path is `\\<that server>`, so the header shows it in that
+  letter case.
+- **Landing.** `share_list_landing(&panel.path, &server)`. At a root of a share on that server
+  it is always `Focus(<share>)`. When the share is not listed (a `$` share),
+  `apply_listing`'s `focus_name_ignore_case` leaves the cursor on row 0.
+- **Credentials retry (Q134).** `confirm_dialog`'s `UncTarget::Server(s)` arm passes
+  `self.share_list_landing(&<side's panel path>, &s)` instead of `Landing::Top`. The panel has
+  not moved while the modal dialog was open, because results wait (F23.9). So this is the same
+  landing as the first attempt's. From a local folder, or from a share of another server, it is
+  still `Top`, so every T80 and T81 test stays as it is.
+- **Unchanged.** These do not change: `GoRoot`, `PanelState::plan_up` and `plan_root`,
+  `has_parent_row` (no `[..]` at a share root), `open_typed_path`'s `floor` clamp for `cd ..`,
+  `share_list_server`, the share-list guards, `refresh_side`, the F5/F6 target error and F21's
+  working folder.
+- **Spacing invariant (F19.7).** Nothing is drawn differently. No `src/ui/**` file changes, so
+  T94 needs no ux-reviewer approval.
+- **Test seam.** The `tests/app.rs` fake (`FakeNet`, `net_rig`) does not change:
+  - a share that is "open without session credentials" (`\\locked\Music`, a share of `nosrv`, a
+    share of `empty`, `\\srv\C$`) is added to `state.mounts` directly with `owned: false`, as
+    `mount_share` does. Each one gets **its own** tempdir. `Mounts::containing` cannot tell two
+    mounts with the same `local_root` apart, so never reuse `share_root(&net)` for them. Then
+    `navigate(Side::Left, <root>, Landing::Top)` and `await_result` put the panel there. The
+    fake's `connect` is never called for these shares;
+  - the blocked case uses `net_rig(Some(gate_rx), ..)` with `mount_share` and `navigate`. The
+    `navigate` starts a `List` job, which the gate does not block, so only `list_shares` waits on
+    the gate;
+  - the timeout uses the existing pattern (`net_timeout` set to a few milliseconds);
+  - results are awaited with `await_result`, which counts every worker result. So each
+    Backspace that starts a list adds one to the count.
 
 ## 6. Tasks
 
@@ -6990,6 +7224,87 @@ test that matches on `shell_query` or `IconKey` exhaustively, which gains the `D
       times.
   - Deps: T92.
 
+### Tasks for going up from a share root (T94)
+
+T93 is the highest done task, and T86-T89 stay reserved by `docs/UX_REVIEW.md`, so this task is
+T94. It builds only on the done T80 and T81. It touches no `src/ui/**` file, so it needs the code
+review and the tests, but no ux-reviewer approval. It follows the user's decision on Q114 and the
+assumptions in section 19 (Q130-Q134).
+
+- [ ] T94 (F23): Backspace and Ctrl+PageUp at a share root go up to the server's share list
+  (F23.15).
+  - `app.rs` (5.14):
+    - add `open_server`. The body of `open_typed_path`'s `Server` branch moves into it
+      unchanged, and the branch calls it;
+    - add `share_root_server`;
+    - give the `GoUp` arm its three steps;
+    - make `confirm_dialog`'s `Server` retry use `share_list_landing` instead of `Landing::Top`;
+    - update the doc comments that describe the old behaviour (the `GoUp` arm,
+      `share_list_landing`, and `start_share_list`'s landing note). The comments that say
+      `GoUp`/`GoRoot` do nothing in a share *list* are still true and stay.
+  - Existing tests that change (`tests/app.rs`). Every other existing test must pass unchanged:
+    - `inside_a_share_go_up_stops_at_the_root_and_enter_reads_a_folder_in_the_background`:
+      remove the `dispatch(Command::GoUp)` at the share root, and keep the `GoRoot` no-op and its
+      assertions. Rename it to
+      `inside_a_share_go_root_stays_at_the_root_and_enter_reads_a_folder_in_the_background` and
+      fix its comment. The later `await_result` counts (2 and 3) stay;
+    - `cd_docs_then_up_twice_and_cd_dotdot_all_stay_at_or_return_to_the_share_root`: follow the
+      new F23.13 order:
+      - after the first `GoUp` (result 3, cursor on `docs`), `cd ..` gives result 4: still the
+        share root, the cursor on `docs`, and no dialog;
+      - then `GoUp`: the status is `Connecting to \\srv...`, and the panel is still at the root;
+      - after result 5: the path and `floor` are `\\srv`, the rows are `Music`, `private` and
+        `share`, and the cursor is on `share`.
+      Rename it to `cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares` and
+      rewrite its comment.
+  - Existing tests that must stay unchanged. They pin the parts F23.15 does not change:
+    - `tests/panel.rs`: `a_floor_stops_plan_up_and_is_where_plan_root_goes` and
+      `plan_up_and_plan_root_are_none_at_a_drive_root`;
+    - `tests/app.rs`: `cd_dotdot_in_a_share_list_does_nothing`, and the T80 and T81 `cd \\srv`
+      and `\\locked` tests;
+    - `src/ui/keys.rs`'s mapping tests;
+    - `src/ui/mod.rs`'s F11 tests, including the one where Ctrl+PageUp does nothing at a drive
+      root.
+  - New tests, in `tests/app.rs` with `net_rig` (5.14 "Test seam"), one for each F23.15 example:
+    - `GoUp` at `\\srv\share\`: the pending status and the panel still at the root before the
+      result. After it: the path, `floor`, the rows, the cursor on `share`, no marks, and exactly
+      one `share_calls` entry, `("srv", None)`;
+    - with `command_line = "abc"`, `GoUp` at the share root: the same share list, and
+      `command_line` is still `abc`;
+    - from `\\srv\share\docs`: the first `GoUp` reads the root and adds no `share_calls` entry.
+      The second one lists the shares;
+    - at the share root, `GoRoot` and `cd ..` start no `list_shares` call and leave the panel
+      there;
+    - in the share list reached by `GoUp`: `GoUp` and `GoRoot` change nothing and add no
+      `share_calls` entry;
+    - `cd \\SRV\share`, then `GoUp`: the path is `\\SRV`, and the cursor is on `share`;
+    - `cd \\locked`, OK with `bob`/`pw`, Enter on `data`, then `GoUp`: no dialog, the cursor on
+      `data`, and the last `share_calls` entry has `bob`/`pw`;
+    - `\\locked\Music` in the mounts:
+      - the dialog and its exact text;
+      - Cancel: the panel is unchanged, and there is no dialog and no error;
+      - `bob`/`bad`: the error line;
+      - `bob`/`pw`: the rows `data` and `Music`, with the cursor on `Music`. This checks the
+        retry's landing;
+    - the `nosrv` and `empty` errors, with the panel still at the share root and `floor`
+      unchanged;
+    - `\\srv\C$` in the mounts: the cursor on row 0;
+    - the blocked fake: the status, `CursorDown` and `SwitchPanel` work, the timeout text, and
+      the panel at the share root. After the gate opens, the late result is ignored;
+    - `GoUp`, then `cd <L>` before the result: the panel is at `L` and stays there after the
+      late result;
+    - a quick search open (`QuickSearchType`), then `GoUp`: `search` is `None` and the list
+      starts;
+    - a modal dialog open (`Dialog::MkDir`), then `GoUp`: nothing starts.
+  - Manual check on Windows, recorded in the task report. This is the user's case:
+    - open `\\<server>\<share>` on a real server or NAS (for example `\\naska\Other`) and press
+      Backspace. The share list appears with the cursor on that share, and Enter goes back in;
+    - the same with Ctrl+PageUp, and with Ctrl+PageUp while the command line has focus;
+    - Ctrl+\ at the share root does nothing;
+    - if one is available, a server that needs other credentials for listing: the dialog, then
+      the list with the cursor on the share just left.
+  - Deps: T81 (done). The manual check uses T82's backend (done).
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -7973,12 +8288,16 @@ like folders. Q108 is a fact, not a choice.
     through `ERROR_EXTENDED_ERROR` (1208).
   - The codes a NAS really returns are recorded during T82.
   *Alternative:* show the empty list, with a `No shares` status line.
-- **Q114 - Going up from a share.** *Assumption:* unchanged. A share root is still a root
-  (F23.4), so Backspace there does nothing, and the share list is reached only by typing `\\srv`
-  or through a bookmark. `cd \\srv` from inside a share lands on that share. SPEC only asks for
-  typing.
-  *Alternative:* Backspace or Ctrl+PageUp at a share root goes to the server's share list, with
-  the cursor on the share just left, as the reference's network view does.
+- **Q114 - Going up from a share.** *Resolved by the user (tenth pass, after using the app):* the
+  alternative below. Backspace and Ctrl+PageUp at a share root go to the server's share list,
+  exactly as `cd \\srv` does, with the cursor on the share just left (F23.15, T94). Ctrl+\ still
+  goes only to the current share's root, and the share list itself is still a root. The details
+  are in section 19 (Q130-Q134).
+  *Original assumption:* unchanged. A share root is still a root (F23.4), so Backspace there does
+  nothing, and the share list is reached only by typing `\\srv` or through a bookmark. `cd \\srv`
+  from inside a share lands on that share. SPEC only asks for typing.
+  *Alternative (now chosen):* Backspace or Ctrl+PageUp at a share root goes to the server's share
+  list, with the cursor on the share just left, as the reference's network view does.
 
 ## 16. Open questions - F24 (bookmarks)
 
@@ -8194,3 +8513,39 @@ of the points below has been raised with the user yet. T90-T93 go ahead on these
   are on and `main.rs` has also installed a drive provider (F26.9). In this pass both happen
   together on Windows. A later icon-source setting (F25.9) then controls both at once.
   *Alternative:* a separate drive-icon switch or setting (SPEC asks for none).
+
+## 19. Open questions - going up from a share root (F23.15)
+
+The user settled the core in the tenth pass. Backspace and Ctrl+PageUp at a share root go up to
+the server's share list, exactly as `cd \\server` does, with the cursor on the share just left
+(Q114). Ctrl+\ and the share list's own root stay as they were. The points below have not been
+raised with the user. T94 goes ahead on these assumptions.
+
+- **Q130 - `cd ..` at a share root.** *Assumption:* unchanged. `cd ..`, `cd .` and `..` in the
+  path field stay at the share root (F23.4, F23.13). The user asked for Backspace and Ctrl+PageUp
+  only. The same `floor` clamp also keeps text such as `cd ..\..\x` inside the share.
+  *Alternative:* a `cd ..` that folds to above the share root lists the server's shares too, like
+  Backspace. `cd ..\other` would then open `\\srv\other`.
+- **Q131 - Still no `[..]` row at a share root.** *Assumption:* unchanged (F1.3, F23.4). So Enter,
+  a double-click and Ctrl+PageDown cannot go up from a share root. Only Backspace and Ctrl+PageUp
+  can.
+  *Alternative:* a `[..]` row at a share root that lists the shares, as file managers of this type
+  often show. That changes F23.13's rows, `has_parent_row` and several existing tests.
+- **Q132 - Failures that a key can now cause.** *Assumption:* the same dialogs and texts as
+  `cd \\srv` (F23.14), with no new text. For example, at `\\srv\C$\` on a server whose only shares
+  end in `$`, Backspace shows `The server "srv" has no shared folders to show.`. A server that
+  refuses to enumerate its shares shows `Cannot list the shares of "\\srv": <reason>`. Either way
+  the panel stays at the share root.
+  *Alternative:* Backspace silently does nothing when the list is empty or fails. Only a refusal
+  would still ask for credentials.
+- **Q133 - Pressing again while the list is pending.** *Assumption:* the panel is still at the
+  share root while `Connecting to \\srv...` is shown. So another Backspace starts a new request,
+  which replaces the pending one (F23.9), and the 20-second timeout starts again.
+  *Alternative:* ignore a repeat while a share-list request for the same server is pending in
+  that panel.
+- **Q134 - The landing after the `Connect to server` dialog.** T80 starts the retried list with
+  the cursor on row 0. After a credentials prompt, the cursor would then not land on the share
+  just left. *Assumption:* the retry uses the same landing as the first attempt (5.14). That also
+  applies to a typed `cd \\srv` from a share of `srv`. From a local folder nothing changes.
+  *Alternative:* keep row 0 after the dialog. That breaks F23.15's landing on servers that ask
+  for credentials.
