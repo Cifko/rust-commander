@@ -142,6 +142,14 @@ fn main() -> anyhow::Result<()> {
                     Box::new(commander::icons::windows::SystemIconProvider::default()),
                     &cc.egui_ctx,
                 );
+                // F26.2/F26.9 (5.13 "Windows provider", T93): the only place
+                // that installs the real drive-icon factory. Must come after
+                // `set_icon_provider` above, which replaces the whole cache
+                // (and so would drop a drive provider set before it).
+                app.set_drive_icon_provider(std::sync::Arc::new(|| {
+                    Box::new(commander::icons::windows::SystemIconProvider::default())
+                        as Box<dyn commander::icons::IconProvider>
+                }));
             }
             Ok(Box::new(app))
         }),

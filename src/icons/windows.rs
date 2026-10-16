@@ -183,10 +183,7 @@ mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
-    use super::{
-        bgra_to_rgba, shell_query, IconImage, IconKey, SHGFI_ICON, SHGFI_SMALLICON,
-        SHGFI_USEFILEATTRIBUTES,
-    };
+    use super::{bgra_to_rgba, is_drive_root, shell_flags, shell_query, IconImage, IconKey};
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
@@ -403,17 +400,31 @@ mod win {
         }
     }
 
-    /// One icon lookup (5.12 steps 2-8): `shell_query(key)` as a wide,
-    /// NUL-terminated name, through `SHGetFileInfoW`, `GetIconInfo`,
-    /// `GetObjectW` and `GetDIBits`, built into an `IconImage` with
-    /// `bgra_to_rgba`. `None` on any failure along the way (step 3: a zero
-    /// result or a null `hIcon`; step 4: `GetIconInfo` failing, or a null
-    /// `hbmColor`, i.e. a monochrome icon; step 5: a bitmap outside
-    /// `1..=256` on either side; step 6: `GetDIBits` not returning exactly
-    /// `height` for the colour bitmap - a failing mask read is not a hard
-    /// failure, just a `None` mask, F25.5). Every handle this acquires is
-    /// freed by `guard` regardless of which path is taken (step 8).
+    /// One icon lookup (5.12 steps 2-8, plus F26.2's new step 0): a `Drive`
+    /// key whose root fails `is_drive_root` is refused immediately, before
+    /// any OS call. Otherwise `shell_query(key)` becomes a wide,
+    /// NUL-terminated name, looked up with `shell_flags(key)` through
+    /// `SHGetFileInfoW`, `GetIconInfo`, `GetObjectW` and `GetDIBits`, built
+    /// into an `IconImage` with `bgra_to_rgba`. `None` on any failure along
+    /// the way (step 3: a zero result or a null `hIcon`; step 4:
+    /// `GetIconInfo` failing, or a null `hbmColor`, i.e. a monochrome icon;
+    /// step 5: a bitmap outside `1..=256` on either side; step 6:
+    /// `GetDIBits` not returning exactly `height` for the colour bitmap - a
+    /// failing mask read is not a hard failure, just a `None` mask, F25.5).
+    /// Every handle this acquires is freed by `guard` regardless of which
+    /// path is taken (step 8).
     pub(super) fn lookup_icon(key: &IconKey) -> Option<IconImage> {
+        // 5.13 "Windows provider" (F26.2, T93): a drive key can never
+        // legitimately name a folder, a file or a UNC path, so a `Drive`
+        // whose root fails `is_drive_root` is refused before any OS call -
+        // cheap insurance against a malformed key, not a path `drive_icon_key`
+        // itself can produce.
+        if let IconKey::Drive(root) = key {
+            if !is_drive_root(root) {
+                return None;
+            }
+        }
+
         let (name, attrs) = shell_query(key);
         let name_w = to_wide(&name);
 
@@ -426,16 +437,22 @@ mod win {
         };
         // SAFETY: `name_w` is a valid, NUL-terminated wide string kept alive
         // for the whole call; `info` is a valid, zeroed, properly sized
-        // `SHFILEINFOW` the call writes through. `SHGFI_USEFILEATTRIBUTES`
-        // means `name_w` is used only as a made-up name alongside `attrs`,
-        // never resolved against a real file or share (F25.3).
+        // `SHFILEINFOW` the call writes through. For every key but `Drive`,
+        // `shell_flags` includes `SHGFI_USEFILEATTRIBUTES`, so `name_w` is
+        // used only as a made-up name alongside `attrs`, never resolved
+        // against a real file or share (F25.3). For a `Drive` key,
+        // `shell_flags` omits that flag, so this call instead resolves
+        // `name_w` (the drive root itself) and may touch the real medium,
+        // `autorun.inf` or the network to get that drive's own icon (F26.2) -
+        // that is why a drive lookup only ever runs on its own thread
+        // (F26.4), never on the UI thread.
         let result = unsafe {
             SHGetFileInfoW(
                 name_w.as_ptr(),
                 attrs,
                 &mut info,
                 std::mem::size_of::<ShFileInfoW>() as u32,
-                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                shell_flags(key),
             )
         };
         let mut guard = HandleGuard {
