@@ -182,8 +182,22 @@ impl Drop for SystemIconProvider {
 mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::Mutex;
 
     use super::{bgra_to_rgba, is_drive_root, shell_flags, shell_query, IconImage, IconKey};
+
+    /// Serializes the whole OS icon-extraction sequence below
+    /// (`SHGetFileInfoW` through `GetDIBits`, T94 bugfix): `SHGetFileInfoW`
+    /// is not safe to call concurrently from multiple threads - under real
+    /// concurrent load (every drive's lookup fires on its own thread at
+    /// once, F26.4) several simultaneous calls were observed to return a
+    /// nonzero ("success") result with a null `hIcon` anyway, losing that
+    /// lookup's icon for good (nothing in [`IconCache`](crate::ui::icons::IconCache)
+    /// retries a `None` answer). `CoInitializeEx`/`CoUninitialize` stay
+    /// per-thread (Q125's own reasoning still applies to COM init/teardown);
+    /// only the shell/GDI calls that touch shared, not-thread-safe OS state
+    /// are serialized here.
+    static LOOKUP_LOCK: Mutex<()> = Mutex::new(());
 
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
@@ -427,6 +441,15 @@ mod win {
 
         let (name, attrs) = shell_query(key);
         let name_w = to_wide(&name);
+
+        // Held until `lookup_icon` returns (see `LOOKUP_LOCK`'s own doc
+        // comment): a poisoned lock (some other lookup panicked while
+        // holding it) is recovered from rather than propagated - nothing
+        // this critical section does keeps state across calls, so a panic
+        // mid-call leaves nothing here to be sorry about.
+        let _lock = LOOKUP_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let mut info = ShFileInfoW {
             hIcon: std::ptr::null_mut(),
