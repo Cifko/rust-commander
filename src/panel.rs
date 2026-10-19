@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::format::PanelSummary;
-use crate::fs::{read_dir, Entry, EntryKind, ListError};
+use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
 
 /// Where the cursor goes after a listing is applied (F1.10, F1.16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,12 @@ pub struct PanelState {
     /// The share root this panel may not leave (F23.4), or `None` for a
     /// local folder. Set by the app when a network listing is applied.
     pub floor: Option<PathBuf>,
+    /// This panel's own sort order (F28.1): a column and a direction, kept
+    /// for the rest of the session and never read from or written to the
+    /// settings file (Q135). `apply_listing` sorts every incoming listing by
+    /// it, so it applies to every route in F28.5 with no change to any of
+    /// their callers.
+    sort_order: SortOrder,
 }
 
 impl PanelState {
@@ -46,7 +52,30 @@ impl PanelState {
             cursor: 0,
             marked: BTreeSet::new(),
             floor: None,
+            sort_order: SortOrder::default(),
         })
+    }
+
+    /// This panel's current sort order (F28.1).
+    pub fn sort_order(&self) -> SortOrder {
+        self.sort_order
+    }
+
+    /// Changes this panel's sort order (F28.4): records `order` and re-sorts
+    /// `entries` in place with it. The cursor follows its entry by exact
+    /// name (names within one listing are unique), landing on row 0 with an
+    /// empty panel. Marks are stored by name (see `marked` above), so they
+    /// need no special handling - they survive the reorder on their own.
+    /// This never reads the disk and never touches `path` or `floor`.
+    pub fn set_sort_order(&mut self, order: SortOrder) {
+        let old_name = self.entries.get(self.cursor).map(|e| e.name.clone());
+
+        self.sort_order = order;
+        sort_entries_by(&mut self.entries, order);
+
+        self.cursor = old_name
+            .and_then(|name| self.entries.iter().position(|e| e.name == name))
+            .unwrap_or(0);
     }
 
     /// Moves the cursor by `delta` rows, clamped to the first/last row with
@@ -166,10 +195,17 @@ impl PanelState {
     /// Replaces the panel's directory and listing, and places the cursor and
     /// marks as `landing` says (F1.10, F1.16). Used by the local navigation
     /// methods here and by the app when a background read finishes (F23.9).
-    /// `floor` is not touched.
-    pub fn apply_listing(&mut self, path: PathBuf, entries: Vec<Entry>, landing: Landing) {
+    /// `floor` is not touched. `entries` is sorted by this panel's own
+    /// `sort_order` (F28.5) before the cursor is placed, so every route that
+    /// goes through this method - entering/leaving a folder, `cd`, the drive
+    /// selector and menu, a bookmark, the path field, a refresh, and a
+    /// network/share-list read in the background - lands on the panel's
+    /// chosen order with no change needed in any of those callers.
+    pub fn apply_listing(&mut self, path: PathBuf, mut entries: Vec<Entry>, landing: Landing) {
         let old_name = self.entries.get(self.cursor).map(|e| e.name.clone());
         let old_cursor = self.cursor;
+
+        sort_entries_by(&mut entries, self.sort_order);
 
         self.path = path;
         self.entries = entries;

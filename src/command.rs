@@ -4,6 +4,7 @@
 //! without a window (DESIGN.md section 5, T6).
 
 use crate::app::Side;
+use crate::fs::SortColumn;
 
 /// One user action, independent of how it was triggered (currently only the
 /// keyboard, per `ui/keys.rs::map_key`; mouse input is wired in T7).
@@ -128,4 +129,11 @@ pub enum Command {
     /// Ignored while no popup is open.
     BookmarkMoveUp,
     BookmarkMoveDown,
+    /// F28.2: Ctrl+F3/F4/F5/F6 sort the active panel by Name/Ext/Date/Size.
+    /// The key of the column the panel is already sorted by reverses the
+    /// direction; the key of another column switches to that column,
+    /// ascending (`SortOrder::toggled`). `ui/keys.rs::map_key`/
+    /// `map_command_line_key` map these from T98 onward; nothing else
+    /// produces it yet.
+    SortBy(SortColumn),
 }

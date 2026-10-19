@@ -1350,6 +1350,15 @@ impl AppState {
                     }
                 }
             }
+            // F28.2 (5.16 "Dispatch"): the active panel's own column key
+            // toggles its direction, another column's key switches to that
+            // column, ascending. A pure, instant, in-memory reorder of
+            // whatever the panel already has - no disk access, no network
+            // request, and the other panel is untouched.
+            Command::SortBy(column) => {
+                let order = self.active_panel().sort_order().toggled(column);
+                self.active_panel_mut().set_sort_order(order);
+            }
         }
     }
 

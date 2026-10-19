@@ -1538,3 +1538,402 @@ fn apply_listing_keep_clamps_the_index_when_the_cursor_name_is_gone() {
     assert_eq!(panel.cursor, panel.entries.len() - 1);
     assert_eq!(panel.entries[panel.cursor].name, "a.txt");
 }
+
+// ---- T97 (F28): the per-panel sort order ----------------------------------
+
+use commander::fs::{Entry, SortColumn, SortDirection, SortOrder};
+use std::time::{Duration, SystemTime};
+
+fn t97_dir(name: &str, modified: Option<SystemTime>) -> Entry {
+    Entry {
+        name: name.to_string(),
+        kind: EntryKind::Dir,
+        size: 0,
+        modified,
+        hidden: false,
+    }
+}
+
+fn t97_file(name: &str, size: u64, modified: Option<SystemTime>) -> Entry {
+    Entry {
+        name: name.to_string(),
+        kind: EntryKind::File,
+        size,
+        modified,
+        hidden: false,
+    }
+}
+
+fn t97_parent() -> Entry {
+    Entry {
+        name: "..".to_string(),
+        kind: EntryKind::Parent,
+        size: 0,
+        modified: None,
+        hidden: false,
+    }
+}
+
+fn t97_time(days_since_epoch: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(days_since_epoch * 86_400)
+}
+
+/// Rebuilds the exact F28.3 worked example (`fs/sort.rs`'s own
+/// `f28_3_example`, kept in sync here since the unit tests module it lives
+/// in is private to that crate): `[..]`, the directories `Alpha`/`beta`/
+/// `Gamma` and the files `a.md`/`b.txt`/`C.TXT`/`README`/`d.md`, with the
+/// exact modification times/sizes from the design table.
+fn f28_3_example() -> Vec<Entry> {
+    vec![
+        t97_parent(),
+        t97_dir("Alpha", Some(t97_time(3))),
+        t97_dir("beta", Some(t97_time(1))),
+        t97_dir("Gamma", Some(t97_time(2))),
+        t97_file("a.md", 100, Some(t97_time(33))),
+        t97_file("b.txt", 300, Some(t97_time(31))),
+        t97_file("C.TXT", 200, Some(t97_time(32))),
+        t97_file("README", 300, Some(t97_time(34))),
+        t97_file("d.md", 100, Some(t97_time(31))),
+    ]
+}
+
+fn t97_names(entries: &[Entry]) -> Vec<&str> {
+    entries.iter().map(|e| e.name.as_str()).collect()
+}
+
+fn t97_order(column: SortColumn, direction: SortDirection) -> SortOrder {
+    SortOrder { column, direction }
+}
+
+/// A newly opened panel is Name ascending (F28.1).
+#[test]
+fn a_new_panel_is_name_ascending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    assert_eq!(
+        panel.sort_order(),
+        SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Ascending
+        }
+    );
+}
+
+/// `set_sort_order` on the F28.3 entries gives exactly the F28.3 table's row
+/// for each of the eight orders.
+#[test]
+fn set_sort_order_matches_the_f28_3_table_for_every_order() {
+    let cases: [(SortColumn, SortDirection, &[&str]); 8] = [
+        (
+            SortColumn::Name,
+            SortDirection::Ascending,
+            &[
+                "..", "Alpha", "beta", "Gamma", "a.md", "b.txt", "C.TXT", "d.md", "README",
+            ],
+        ),
+        (
+            SortColumn::Name,
+            SortDirection::Descending,
+            &[
+                "..", "Gamma", "beta", "Alpha", "README", "d.md", "C.TXT", "b.txt", "a.md",
+            ],
+        ),
+        (
+            SortColumn::Ext,
+            SortDirection::Ascending,
+            &[
+                "..", "Alpha", "beta", "Gamma", "README", "a.md", "d.md", "b.txt", "C.TXT",
+            ],
+        ),
+        (
+            SortColumn::Ext,
+            SortDirection::Descending,
+            &[
+                "..", "Gamma", "beta", "Alpha", "C.TXT", "b.txt", "d.md", "a.md", "README",
+            ],
+        ),
+        (
+            SortColumn::Date,
+            SortDirection::Ascending,
+            &[
+                "..", "beta", "Gamma", "Alpha", "b.txt", "d.md", "C.TXT", "a.md", "README",
+            ],
+        ),
+        (
+            SortColumn::Date,
+            SortDirection::Descending,
+            &[
+                "..", "Alpha", "Gamma", "beta", "README", "a.md", "C.TXT", "d.md", "b.txt",
+            ],
+        ),
+        (
+            SortColumn::Size,
+            SortDirection::Ascending,
+            &[
+                "..", "Alpha", "beta", "Gamma", "a.md", "d.md", "C.TXT", "b.txt", "README",
+            ],
+        ),
+        (
+            SortColumn::Size,
+            SortDirection::Descending,
+            &[
+                "..", "Gamma", "beta", "Alpha", "README", "b.txt", "C.TXT", "d.md", "a.md",
+            ],
+        ),
+    ];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (column, direction, expected) in cases {
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.entries = f28_3_example();
+        panel.set_sort_order(t97_order(column, direction));
+        assert_eq!(
+            t97_names(&panel.entries),
+            *expected,
+            "{column:?} {direction:?}"
+        );
+    }
+}
+
+/// F28.4: the cursor on `README` (row 8 under Name ascending) moves to row 4
+/// under Name descending.
+#[test]
+fn set_sort_order_moves_the_cursor_with_its_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries = f28_3_example();
+    panel.set_sort_order(t97_order(SortColumn::Name, SortDirection::Ascending));
+    panel.cursor = row_of(&panel, "README");
+    assert_eq!(panel.cursor, 8);
+
+    panel.set_sort_order(t97_order(SortColumn::Name, SortDirection::Descending));
+    assert_eq!(panel.cursor, 4);
+    assert_eq!(panel.entries[panel.cursor].name, "README");
+}
+
+/// F28.4: the cursor on `[..]` stays on row 0 regardless of sort order.
+#[test]
+fn set_sort_order_keeps_the_cursor_on_parent_at_row_0() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries = f28_3_example();
+    panel.cursor = 0;
+    assert_eq!(panel.entries[panel.cursor].name, "..");
+
+    for (column, direction) in [
+        (SortColumn::Name, SortDirection::Descending),
+        (SortColumn::Ext, SortDirection::Ascending),
+        (SortColumn::Date, SortDirection::Descending),
+        (SortColumn::Size, SortDirection::Ascending),
+    ] {
+        panel.set_sort_order(t97_order(column, direction));
+        assert_eq!(panel.cursor, 0);
+        assert_eq!(panel.entries[panel.cursor].name, "..");
+    }
+}
+
+/// F28.4: with no entries at all, the cursor stays at 0 - no panic, no
+/// out-of-bounds.
+#[test]
+fn set_sort_order_on_an_empty_panel_keeps_the_cursor_at_0() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries.clear();
+    panel.cursor = 0;
+
+    panel.set_sort_order(t97_order(SortColumn::Date, SortDirection::Descending));
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F28.4: marks on `b.txt` and `Gamma` survive every one of the eight
+/// orders - `is_marked` is still true at their new row, and `summary()`
+/// doesn't change, because marks are stored by name.
+#[test]
+fn set_sort_order_keeps_marks_on_the_same_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries = f28_3_example();
+    panel.toggle_mark_at(row_of(&panel, "b.txt"));
+    panel.toggle_mark_at(row_of(&panel, "Gamma"));
+    let summary_before = panel.summary();
+
+    for (column, direction) in [
+        (SortColumn::Name, SortDirection::Ascending),
+        (SortColumn::Name, SortDirection::Descending),
+        (SortColumn::Ext, SortDirection::Ascending),
+        (SortColumn::Ext, SortDirection::Descending),
+        (SortColumn::Date, SortDirection::Ascending),
+        (SortColumn::Date, SortDirection::Descending),
+        (SortColumn::Size, SortDirection::Ascending),
+        (SortColumn::Size, SortDirection::Descending),
+    ] {
+        panel.set_sort_order(t97_order(column, direction));
+        assert!(
+            panel.is_marked(row_of(&panel, "b.txt")),
+            "{column:?} {direction:?}: b.txt should stay marked"
+        );
+        assert!(
+            panel.is_marked(row_of(&panel, "Gamma")),
+            "{column:?} {direction:?}: Gamma should stay marked"
+        );
+        let summary = panel.summary();
+        assert_eq!(
+            summary.marked_files, summary_before.marked_files,
+            "{column:?} {direction:?}"
+        );
+        assert_eq!(
+            summary.marked_dirs, summary_before.marked_dirs,
+            "{column:?} {direction:?}"
+        );
+        assert_eq!(
+            summary.marked_bytes, summary_before.marked_bytes,
+            "{column:?} {direction:?}"
+        );
+    }
+}
+
+/// F28.5: `apply_listing` sorts its incoming entries with the panel's own
+/// sort order regardless of the raw listing's input order. Fed the F28.3
+/// entries in reversed order, at Date descending, the resulting rows are in
+/// Date descending order, and the three `Landing` variants land per their
+/// usual rules on the now-sorted rows.
+#[test]
+fn apply_listing_sorts_by_the_panels_order_regardless_of_input_order() {
+    use commander::panel::Landing;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Landing::Focus("Gamma"): row 2 under Date descending (F28.3 table).
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.set_sort_order(t97_order(SortColumn::Date, SortDirection::Descending));
+    let mut reversed = f28_3_example();
+    reversed.reverse();
+    panel.apply_listing(
+        dir.path().to_path_buf(),
+        reversed.clone(),
+        Landing::Focus("Gamma".to_string()),
+    );
+    assert_eq!(
+        t97_names(&panel.entries),
+        vec!["..", "Alpha", "Gamma", "beta", "README", "a.md", "C.TXT", "d.md", "b.txt"]
+    );
+    assert_eq!(panel.cursor, 2);
+    assert_eq!(panel.entries[panel.cursor].name, "Gamma");
+
+    // Landing::Keep: the cursor stays on its name, following the reorder.
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.set_sort_order(t97_order(SortColumn::Date, SortDirection::Descending));
+    panel.entries = vec![t97_dir("Gamma", Some(t97_time(2)))];
+    panel.cursor = 0;
+    panel.apply_listing(dir.path().to_path_buf(), reversed.clone(), Landing::Keep);
+    assert_eq!(
+        t97_names(&panel.entries),
+        vec!["..", "Alpha", "Gamma", "beta", "README", "a.md", "C.TXT", "d.md", "b.txt"]
+    );
+    assert_eq!(panel.entries[panel.cursor].name, "Gamma");
+
+    // Landing::Top: row 0.
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.set_sort_order(t97_order(SortColumn::Date, SortDirection::Descending));
+    panel.apply_listing(dir.path().to_path_buf(), reversed, Landing::Top);
+    assert_eq!(
+        t97_names(&panel.entries),
+        vec!["..", "Alpha", "Gamma", "beta", "README", "a.md", "C.TXT", "d.md", "b.txt"]
+    );
+    assert_eq!(panel.cursor, 0);
+}
+
+/// F28.5: real subdirectories `a`, `b` and `c` at Name descending list as
+/// `[..]`, `c`, `b`, `a`; entering `a` and going back up keep Name
+/// descending with the cursor on `a` at its row, and a refresh keeps the
+/// order too.
+#[test]
+fn name_descending_survives_enter_go_up_and_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir(dir.path().join(name)).expect("mkdir");
+    }
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.set_sort_order(t97_order(SortColumn::Name, SortDirection::Descending));
+    assert_eq!(t97_names(&panel.entries), vec!["..", "c", "b", "a"]);
+
+    panel.cursor = row_of(&panel, "a");
+    panel.enter().expect("enter a");
+    assert_eq!(
+        panel.sort_order(),
+        t97_order(SortColumn::Name, SortDirection::Descending)
+    );
+
+    panel.go_up().expect("go up");
+    assert_eq!(t97_names(&panel.entries), vec!["..", "c", "b", "a"]);
+    assert_eq!(panel.cursor, 3);
+    assert_eq!(panel.entries[panel.cursor].name, "a");
+    assert_eq!(
+        panel.sort_order(),
+        t97_order(SortColumn::Name, SortDirection::Descending)
+    );
+
+    panel.refresh().expect("refresh");
+    assert_eq!(t97_names(&panel.entries), vec!["..", "c", "b", "a"]);
+    assert_eq!(
+        panel.sort_order(),
+        t97_order(SortColumn::Name, SortDirection::Descending)
+    );
+}
+
+/// `set_sort_order` called twice with the *same* `SortOrder` value (as a
+/// future caller might, e.g. a header click that happens to already be the
+/// active column - Q141 keeps that out of the UI for now, but the method
+/// itself must still behave) is a correct no-op: the rows, the cursor and
+/// the marks are exactly as they were after the first call. This is not the
+/// same case as F28.2's "pressing the same key again", which flips the
+/// direction via `SortOrder::toggled` before ever reaching
+/// `set_sort_order` - here the *identical* order is passed straight through.
+#[test]
+fn set_sort_order_with_the_same_order_twice_is_a_no_op() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    panel.entries = f28_3_example();
+    panel.toggle_mark_at(row_of(&panel, "b.txt"));
+
+    let order = t97_order(SortColumn::Date, SortDirection::Descending);
+    panel.set_sort_order(order);
+    panel.cursor = row_of(&panel, "Gamma");
+    let names_after_first: Vec<String> = t97_names(&panel.entries)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let cursor_after_first = panel.cursor;
+    let summary_after_first = panel.summary();
+
+    // Same order again: nothing should move.
+    panel.set_sort_order(order);
+
+    assert_eq!(panel.sort_order(), order);
+    assert_eq!(
+        t97_names(&panel.entries),
+        names_after_first
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        panel.cursor, cursor_after_first,
+        "the cursor must stay on Gamma, not reset to 0 or move"
+    );
+    assert_eq!(panel.entries[panel.cursor].name, "Gamma");
+    assert!(panel.is_marked(row_of(&panel, "b.txt")));
+    let summary_after_second = panel.summary();
+    assert_eq!(
+        summary_after_second.marked_files,
+        summary_after_first.marked_files
+    );
+    assert_eq!(
+        summary_after_second.marked_dirs,
+        summary_after_first.marked_dirs
+    );
+    assert_eq!(
+        summary_after_second.marked_bytes,
+        summary_after_first.marked_bytes
+    );
+}

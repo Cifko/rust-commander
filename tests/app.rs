@@ -26,7 +26,7 @@ use commander::app::{
 };
 use commander::command::Command;
 use commander::format::format_status;
-use commander::fs::EntryKind;
+use commander::fs::{EntryKind, SortColumn, SortDirection, SortOrder};
 use commander::jobs::{JobEvent, JobId, JobOutcome, JobRun};
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::net::worker::NetFailure;
@@ -12729,4 +12729,338 @@ fn confirm_path_edit_with_empty_text_only_closes_it() {
     assert_eq!(state.path_edit, None);
     assert_eq!(state.left.path, path_before);
     assert!(state.dialog.is_none());
+}
+
+// ---- T97 (F28): `Command::SortBy` dispatch ----
+
+/// F28.2's exact example sequence, driven through `Command::SortBy` on the
+/// active (left) panel, while the inactive (right) panel stays at its own,
+/// unaffected Name ascending throughout. After `SwitchPanel`, `SortBy(Date)`
+/// changes only the (now-active) right panel, leaving the left panel's
+/// order untouched.
+#[test]
+fn sort_by_follows_f28_2_example_sequence_on_the_active_panel_only() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let right_order_before = state.right.sort_order();
+    assert_eq!(state.left.sort_order(), SortOrder::default());
+
+    state.dispatch(Command::SortBy(SortColumn::Name));
+    assert_eq!(
+        state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending
+        }
+    );
+    assert_eq!(state.right.sort_order(), right_order_before);
+
+    state.dispatch(Command::SortBy(SortColumn::Name));
+    assert_eq!(state.left.sort_order(), SortOrder::default());
+    assert_eq!(state.right.sort_order(), right_order_before);
+
+    state.dispatch(Command::SortBy(SortColumn::Date));
+    assert_eq!(
+        state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Date,
+            direction: SortDirection::Ascending
+        }
+    );
+    assert_eq!(state.right.sort_order(), right_order_before);
+
+    state.dispatch(Command::SortBy(SortColumn::Date));
+    assert_eq!(
+        state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Date,
+            direction: SortDirection::Descending
+        }
+    );
+    assert_eq!(state.right.sort_order(), right_order_before);
+
+    state.dispatch(Command::SortBy(SortColumn::Size));
+    assert_eq!(
+        state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Size,
+            direction: SortDirection::Ascending
+        }
+    );
+    assert_eq!(state.right.sort_order(), right_order_before);
+
+    // The last Date direction (descending) is not remembered: switching back
+    // to Date starts ascending again.
+    state.dispatch(Command::SortBy(SortColumn::Date));
+    assert_eq!(
+        state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Date,
+            direction: SortDirection::Ascending
+        }
+    );
+    assert_eq!(
+        state.right.sort_order(),
+        right_order_before,
+        "the right panel must stay untouched through the entire sequence"
+    );
+
+    // After SwitchPanel, SortBy changes only the now-active right panel.
+    let left_order_before = state.left.sort_order();
+    state.dispatch(Command::SwitchPanel);
+    state.dispatch(Command::SortBy(SortColumn::Date));
+    assert_eq!(
+        state.right.sort_order(),
+        SortOrder {
+            column: SortColumn::Date,
+            direction: SortDirection::Ascending
+        }
+    );
+    assert_eq!(
+        state.left.sort_order(),
+        left_order_before,
+        "the left panel must not change once it is inactive"
+    );
+}
+
+/// 5.16 "Dispatch": `SortBy` is a command like any other, so it closes an
+/// open quick search first (F8.11), mirroring
+/// `bookmark_menu_closes_an_open_quick_search`.
+#[test]
+fn sort_by_closes_an_open_quick_search() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search should be open");
+
+    state.dispatch(Command::SortBy(SortColumn::Name));
+
+    assert!(state.search.is_none(), "the open search is closed first");
+}
+
+/// 5.16 "Dispatch": `SortBy` ends an active Shift sweep, mirroring
+/// `a_non_select_command_ends_the_sweep_mid_sequence`.
+#[test]
+fn sort_by_ends_a_shift_sweep() {
+    let (_left, _right, mut state) = f7_example_state();
+    // A sweep with s = false: the start row (1, `a`) was marked, so
+    // SelectDown unmarks it and moves on to row 2 (`b`).
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    state.dispatch(Command::SelectDown);
+    assert!(!state.left.is_marked(1));
+
+    state.dispatch(Command::SortBy(SortColumn::Name));
+
+    // Name descending reorders the rows to `..`, `d`, `c`, `b`, `a`; the
+    // cursor follows `b` to its new row.
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(3),
+        "SortBy ended the sweep, so this SelectDown recomputes s (row 3 is \
+         `b`, unmarked, so s = true) instead of reusing s = false"
+    );
+}
+
+/// 5.16 "Dispatch": `SortBy` does nothing at all while a modal dialog
+/// (`Dialog::MkDir`, used as the representative case, like
+/// `dispatch_is_ignored_while_a_dialog_is_open` does for other commands) is
+/// open - no panel order changes, and the dialog stays open.
+#[test]
+fn sort_by_does_nothing_while_a_dialog_is_open() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+    let left_order_before = state.left.sort_order();
+    let right_order_before = state.right.sort_order();
+
+    state.dispatch(Command::SortBy(SortColumn::Date));
+
+    assert_eq!(state.left.sort_order(), left_order_before);
+    assert_eq!(state.right.sort_order(), right_order_before);
+    assert!(
+        matches!(state.dialog, Some(Dialog::MkDir { .. })),
+        "the dialog must stay open"
+    );
+}
+
+/// 5.16 "Dispatch": `SortBy` is a pure, in-memory panel reorder - neither
+/// panel's `path`, nor `command_line`, nor `settings` change.
+#[test]
+fn sort_by_changes_only_the_panel_order_nothing_else() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.command_line = "some text".to_string();
+    let left_path_before = state.left.path.clone();
+    let right_path_before = state.right.path.clone();
+    let command_line_before = state.command_line.clone();
+    let settings_before = state.settings.clone();
+
+    state.dispatch(Command::SortBy(SortColumn::Size));
+    state.dispatch(Command::SortBy(SortColumn::Date));
+
+    assert_eq!(state.left.path, left_path_before);
+    assert_eq!(state.right.path, right_path_before);
+    assert_eq!(state.command_line, command_line_before);
+    assert_eq!(state.settings, settings_before);
+}
+
+/// F28.5's F7 example: directories `a` and `c` at Name descending; creating
+/// `b` via F7/MkDir (confirmed) lands it at its sorted row, not appended at
+/// the end - rows `[..]`, `c`, `b`, `a`, cursor on `b` at row 2.
+#[test]
+fn sort_by_then_mkdir_lands_the_new_directory_at_its_sorted_row() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("a")).expect("mkdir a");
+    std::fs::create_dir(left_dir.path().join("c")).expect("mkdir c");
+    state.left.refresh().expect("refresh");
+
+    state.dispatch(Command::SortBy(SortColumn::Name)); // Name ascending -> descending
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["..", "c", "a", "c.txt", "b.txt", "a.txt"],
+        "sanity: Name descending puts directories before files"
+    );
+
+    state.dispatch(Command::MkDir);
+    if let Some(Dialog::MkDir { text, .. }) = &mut state.dialog {
+        *text = "b".to_string();
+    }
+    state.confirm_dialog();
+
+    assert!(state.dialog.is_none());
+    assert!(left_dir.path().join("b").is_dir());
+    assert_eq!(
+        state
+            .left
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Dir)
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b", "a"]
+    );
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b")
+        .expect("b listed after refresh");
+    assert_eq!(idx, 2, "b lands at its sorted row, not appended at the end");
+    assert_eq!(state.left.cursor, idx, "cursor lands on the new directory");
+}
+
+/// 5.16 "Dispatch": `SortBy` is *not* added to `is_blocked_in_share_list`
+/// (unlike `ToggleMark`, `MkDir`, `Copy`, etc., covered by
+/// `commands_that_do_nothing_in_a_share_list`), so it still reorders the
+/// rows while the active panel shows a real share list (F23.14) - F28.2's
+/// own "it works in a share list too" rule, at the dispatch level (the key
+/// mapping itself is T98).
+#[test]
+fn sort_by_reorders_a_share_list_instead_of_being_blocked() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"],
+        "sanity: Name ascending, per cd_to_a_bare_server_lists_its_shares"
+    );
+    let floor_before = net.state.left.floor.clone();
+    let path_before = net.state.left.path.clone();
+
+    net.state.dispatch(Command::SortBy(SortColumn::Name));
+
+    assert_eq!(
+        net.state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending
+        },
+        "SortBy must actually run, not be swallowed by the share-list guard"
+    );
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["share", "private", "Music"]
+    );
+    assert_eq!(net.state.left.floor, floor_before, "floor is untouched");
+    assert_eq!(net.state.left.path, path_before, "path is untouched");
+    assert_eq!(net.state.dialog, None);
+
+    // Every column gives name order in a share list, since share rows have
+    // no extension, date or size (F28.2's last bullet): switching to the
+    // (different) Ext column gives Ext ascending, every row ties on the
+    // (empty) ext key, and the tie-break is name ascending - the same
+    // result as plain Name ascending.
+    net.state.dispatch(Command::SortBy(SortColumn::Ext));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+}
+
+/// 5.16 "Dispatch": `SortBy` never touches pending network state - a pure,
+/// synchronous, in-memory reorder of whatever the panel already shows
+/// (`set_sort_order`/`apply_listing`'s "one sort point per panel", 5.16).
+/// Sorting the active panel *while* its background read is still blocked on
+/// `connect` ("Connecting to ..." is shown) takes effect immediately, and
+/// once the read's result finally arrives, `apply_listing` picks up that
+/// (by-then-current) order - not the one in effect when the read started,
+/// and not the default - so nothing about the race is lost or overwritten.
+#[test]
+fn sort_by_while_a_read_is_pending_is_picked_up_by_its_eventual_apply_listing() {
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let mut net = net_rig(Some(gate_rx), false);
+    // `docs` already has a `2026` subdirectory (`net_rig`); add two files so
+    // Name ascending and descending actually differ once the read lands.
+    std::fs::write(net.share.path().join("docs").join("a.txt"), b"a").expect("write a.txt");
+    std::fs::write(net.share.path().join("docs").join("b.txt"), b"b").expect("write b.txt");
+
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share\docs"), None, Landing::Top);
+    assert!(
+        net.state.pending_status(Side::Left).is_some(),
+        "sanity: the connect is gated, so the read is still pending"
+    );
+    assert_eq!(net.state.left.sort_order(), SortOrder::default());
+
+    // Sort the (still-local) panel while the read is blocked.
+    net.state.dispatch(Command::SortBy(SortColumn::Name));
+    assert_eq!(
+        net.state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending
+        },
+        "SortBy takes effect immediately, even with a read pending"
+    );
+    assert!(
+        net.state.pending_status(Side::Left).is_some(),
+        "SortBy must not disturb the pending read"
+    );
+
+    drop(gate_tx);
+    await_result(&mut net, 1);
+
+    assert_eq!(net.state.left.path, share_root(&net).join("docs"));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["..", "2026", "b.txt", "a.txt"],
+        "the listing that arrived after SortBy is sorted by the order set \
+         while it was pending, not the default order in effect when the \
+         read started"
+    );
+    assert_eq!(
+        net.state.left.sort_order(),
+        SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending
+        }
+    );
 }
