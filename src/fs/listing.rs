@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::entry::{Entry, EntryKind};
+use super::sort::{sort_entries_by, SortOrder};
 
 /// Error reading a directory for a panel (F1.11: the panel keeps its old
 /// directory and the message is shown in the app).
@@ -124,17 +125,12 @@ pub fn read_dir_with_parent(path: &Path, has_parent: bool) -> Result<Vec<Entry>,
 
 /// Sorts rows per F1.2: `..` first, then all directories, then all files;
 /// within each group by full name, case-insensitively (ordinal comparison
-/// of the lowercased name).
+/// of the lowercased name). This is [`sort_entries_by`] at
+/// [`SortOrder::default`] (F28.1); `read_dir`, `read_dir_with_parent` and
+/// `net::share_entries` keep this fixed default order, while a panel's own
+/// order (F28) is applied separately, on top of this.
 pub fn sort_entries(entries: &mut [Entry]) {
-    entries.sort_by_cached_key(|e| (group(e), e.name.to_lowercase()));
-}
-
-fn group(entry: &Entry) -> u8 {
-    match entry.kind {
-        EntryKind::Parent => 0,
-        EntryKind::Dir => 1,
-        EntryKind::File => 2,
-    }
+    sort_entries_by(entries, SortOrder::default());
 }
 
 /// Lists the existing local drive roots (`C:\`, `D:\`, ...), by probing
