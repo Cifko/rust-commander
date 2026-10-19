@@ -10,6 +10,7 @@ use egui::{Key, Modifiers};
 
 use crate::app::Side;
 use crate::command::Command;
+use crate::fs::SortColumn;
 
 /// Maps one key press to a [`Command`], or `None` if the key has no meaning
 /// in the app for the given `mods`. Per DESIGN.md section 5.1's updated
@@ -19,12 +20,13 @@ use crate::command::Command;
 /// Comma** opens Settings (F6.1, Q20); **Ctrl (only) +
 /// PageUp/PageDown/\\** goes to the parent, opens the cursor's directory and
 /// goes to the drive root respectively (F11, Q53); **Ctrl (only) + D** opens
-/// or closes the bookmark popup on the active panel (F24.1, T77); **Shift
-/// (only)** together with ArrowUp/ArrowDown/PageUp/PageDown marks and moves
-/// (F7, T24); plain F3/F4 view and edit the cursor's file (F22.1); every
-/// other modifier combination (Shift+Alt, Ctrl+Alt, Ctrl+Shift,
-/// Ctrl+anything-else, Shift+anything-but-the-four-movement-keys, ...) maps
-/// to `None` here -
+/// or closes the bookmark popup on the active panel (F24.1, T77); **Ctrl
+/// (only) + F3/F4/F5/F6** sorts the active panel by Name/Ext/Date/Size
+/// (F28.2, T98); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
+/// PageDown marks and moves (F7, T24); plain F3/F4 view and edit the
+/// cursor's file (F22.1); every other modifier combination (Shift+Alt,
+/// Ctrl+Alt, Ctrl+Shift, Ctrl+anything-else,
+/// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
 /// quick search's own key handling (F8) lives in `map_search_key`/
 /// `handle_keyboard`, not here.
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
@@ -56,6 +58,17 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
             // existing meaning. Shift+Ctrl+D and Ctrl+Alt+D (AltGr) fall
             // through to `None` below since this branch is exact-Ctrl only.
             Key::D => Some(Command::BookmarkMenu),
+            // F28.2 (T98): Ctrl+F3-Ctrl+F6 sort the active panel by Name/
+            // Ext/Date/Size respectively, toggling the direction when the
+            // panel is already sorted by that column (`SortOrder::toggled`,
+            // via `Command::SortBy`'s own dispatch arm). Plain F3-F6 keep
+            // their view/edit/copy/move meaning below; Shift/Alt/Ctrl+Shift/
+            // Ctrl+Alt (AltGr) with F3-F6 are not this exact-Ctrl branch, so
+            // they still fall through to `None`.
+            Key::F3 => Some(Command::SortBy(SortColumn::Name)),
+            Key::F4 => Some(Command::SortBy(SortColumn::Ext)),
+            Key::F5 => Some(Command::SortBy(SortColumn::Date)),
+            Key::F6 => Some(Command::SortBy(SortColumn::Size)),
             _ => None,
         };
     }
@@ -108,8 +121,9 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
 /// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1), Ctrl+D
-/// (F24.1, T77) and Alt+F1/Alt+F2 (F20.1) are mapped here - the same
-/// commands `map_key` already maps those same keys to, kept as a separate
+/// (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98) and Alt+F1/Alt+F2 (F20.1) are
+/// mapped here - the same commands `map_key` already maps those same keys
+/// to, kept as a separate
 /// function (rather than reusing `map_key` wholesale) because `map_key`'s
 /// own no-modifier scheme maps far more keys than these, none of which the
 /// command line is supposed to dispatch
@@ -140,6 +154,12 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
             // F24.1: "It also works while the command line has focus. The
             // field keeps its text and its focus."
             Key::D => Some(Command::BookmarkMenu),
+            // F28.2 (T98): "it also works while the command line has
+            // focus. The field keeps its text and its focus" (Q140).
+            Key::F3 => Some(Command::SortBy(SortColumn::Name)),
+            Key::F4 => Some(Command::SortBy(SortColumn::Ext)),
+            Key::F5 => Some(Command::SortBy(SortColumn::Date)),
+            Key::F6 => Some(Command::SortBy(SortColumn::Size)),
             _ => None,
         };
     }
@@ -751,13 +771,13 @@ mod tests {
         assert_eq!(map_key(Key::F4, Modifiers::NONE), Some(Command::Edit));
     }
 
-    /// F22.1: Shift, Ctrl and Alt with F3/F4 do nothing new (Alt+F4 still
-    /// closes the window, through F17, not through `map_key`).
+    /// F22.1: Shift, Alt and Ctrl+Alt with F3/F4 do nothing new (Alt+F4
+    /// still closes the window, through F17, not through `map_key`). Ctrl
+    /// (only) + F3/F4 now sorts (F28.2, T98) - see `ctrl_f3_to_f6_sort`.
     #[test]
-    fn f3_and_f4_with_shift_ctrl_or_alt_give_none() {
+    fn f3_and_f4_with_shift_alt_or_ctrl_alt_give_none() {
         for key in [Key::F3, Key::F4] {
             assert_eq!(map_key(key, Modifiers::SHIFT), None);
-            assert_eq!(map_key(key, Modifiers::CTRL), None);
             assert_eq!(map_key(key, Modifiers::ALT), None);
             assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::ALT), None);
             assert_eq!(map_key(key, Modifiers::SHIFT | Modifiers::ALT), None);
@@ -766,13 +786,77 @@ mod tests {
 
     /// F22.1/F12.3: the command line keeps F3/F4 for its field, so
     /// `map_command_line_key` gives them `None`, with or without modifiers.
+    /// Ctrl (only) + F3/F4 now sorts even with the field focused (F28.2,
+    /// Q140, T98) - see `ctrl_f3_to_f6_sort`.
     #[test]
     fn map_command_line_key_leaves_f3_and_f4_to_the_field() {
         for key in [Key::F3, Key::F4] {
             assert_eq!(map_command_line_key(key, Modifiers::NONE), None);
             assert_eq!(map_command_line_key(key, Modifiers::ALT), None);
-            assert_eq!(map_command_line_key(key, Modifiers::CTRL), None);
             assert_eq!(map_command_line_key(key, Modifiers::SHIFT), None);
+        }
+    }
+
+    /// F28.2 (T98): Ctrl (only) + F3/F4/F5/F6 sort the active panel by
+    /// Name/Ext/Date/Size, in both `map_key` and `map_command_line_key` -
+    /// including the mirrored `CTRL | COMMAND` combination real Windows key
+    /// events carry (the same style as
+    /// `ctrl_comma_opens_settings_with_mirrored_command_modifier`).
+    #[test]
+    fn ctrl_f3_to_f6_sort() {
+        let cases = [
+            (Key::F3, SortColumn::Name),
+            (Key::F4, SortColumn::Ext),
+            (Key::F5, SortColumn::Date),
+            (Key::F6, SortColumn::Size),
+        ];
+        for (key, column) in cases {
+            assert_eq!(map_key(key, Modifiers::CTRL), Some(Command::SortBy(column)));
+            assert_eq!(
+                map_key(key, Modifiers::CTRL | Modifiers::COMMAND),
+                Some(Command::SortBy(column))
+            );
+            assert_eq!(
+                map_command_line_key(key, Modifiers::CTRL),
+                Some(Command::SortBy(column))
+            );
+            assert_eq!(
+                map_command_line_key(key, Modifiers::CTRL | Modifiers::COMMAND),
+                Some(Command::SortBy(column))
+            );
+        }
+    }
+
+    /// F28.2: Ctrl+Shift, Ctrl+Alt (AltGr), Shift and Alt with F3-F6 all
+    /// give `None` in `map_key`, and plain F3-F6 still view/edit/copy/move
+    /// (F22.1/F3.1/F4.1).
+    #[test]
+    fn f3_to_f6_with_other_modifiers_give_none_and_plain_keep_their_meaning() {
+        for key in [Key::F3, Key::F4, Key::F5, Key::F6] {
+            assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::SHIFT), None);
+            assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::ALT), None);
+            assert_eq!(map_key(key, Modifiers::SHIFT), None);
+            assert_eq!(map_key(key, Modifiers::ALT), None);
+        }
+        assert_eq!(map_key(Key::F3, Modifiers::NONE), Some(Command::View));
+        assert_eq!(map_key(Key::F4, Modifiers::NONE), Some(Command::Edit));
+        assert_eq!(map_key(Key::F5, Modifiers::NONE), Some(Command::Copy));
+        assert_eq!(map_key(Key::F6, Modifiers::NONE), Some(Command::Move));
+    }
+
+    /// F28.2: while a quick search, the drive menu or the bookmark popup is
+    /// open, none of their own key functions map Ctrl+F3-Ctrl+F6 - those
+    /// functions simply have no case for them, not because of any added
+    /// exclusion. `handle_keyboard`'s fall-through to `map_key` (F8.11) is
+    /// what then runs the sort while a search is open; the drive menu and
+    /// bookmark popup take every key instead (5.8/5.10 "Keyboard"), so
+    /// `None` here is the end of the story for them.
+    #[test]
+    fn search_drive_menu_and_bookmark_menu_do_not_map_ctrl_f3_to_f6() {
+        for key in [Key::F3, Key::F4, Key::F5, Key::F6] {
+            assert_eq!(map_search_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_drive_menu_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_bookmark_menu_key(key, Modifiers::CTRL), None);
         }
     }
 

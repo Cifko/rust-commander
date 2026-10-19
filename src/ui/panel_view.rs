@@ -21,7 +21,7 @@ use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status};
-use crate::fs::{list_drives, Entry, EntryKind};
+use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
@@ -49,6 +49,14 @@ const EXT_SAMPLE: &str = "MMMMMM";
 const SIZE_SAMPLE: &str = "999,999,999,999";
 /// The widest possible Date value (F1.7): `00-00-0000 00:00`.
 const DATE_SAMPLE: &str = "00-00-0000 00:00";
+
+/// F28.7's header mark geometry: the gap, in px, between the title's right
+/// edge and the mark's left edge.
+const SORT_MARK_GAP: f32 = 4.0;
+/// F28.7's header mark geometry: the mark's width, in px.
+const SORT_MARK_WIDTH: f32 = 7.0;
+/// F28.7's header mark geometry: the mark's height, in px.
+const SORT_MARK_HEIGHT: f32 = 4.0;
 
 /// F23.6: the drive combo's own selected text while the panel is in an open
 /// share, in place of a drive letter.
@@ -495,23 +503,29 @@ pub fn show(
                     builder = builder.scroll_to_row(panel.cursor, None);
                 }
 
+                // F28.7: the header of the column this panel is sorted by
+                // (`panel.sort_order()`) gets its direction's mark; the
+                // other three get none.
+                let order = panel.sort_order();
+                let mark_for =
+                    |column: SortColumn| (order.column == column).then_some(order.direction);
                 let table = builder.header(HEADER_HEIGHT, |mut header| {
                     header.col(|ui| {
-                        ui.strong("Name");
+                        header_title(ui, "Name", mark_for(SortColumn::Name));
                     });
                     header.col(|ui| {
                         table_cell_centered(ui, |ui| {
-                            ui.strong("Ext");
+                            header_title(ui, "Ext", mark_for(SortColumn::Ext));
                         })
                     });
                     header.col(|ui| {
                         table_cell_centered(ui, |ui| {
-                            ui.strong("Size");
+                            header_title(ui, "Size", mark_for(SortColumn::Size));
                         })
                     });
                     header.col(|ui| {
                         table_cell_centered(ui, |ui| {
-                            ui.strong("Date");
+                            header_title(ui, "Date", mark_for(SortColumn::Date));
                         })
                     });
                 });
@@ -1000,6 +1014,80 @@ fn table_cell_centered(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         Layout::centered_and_justified(egui::Direction::TopDown),
         add_contents,
     );
+}
+
+/// F28.7's header mark geometry: the 3 points of the small filled triangle
+/// painted just after a sorted column's title, given that title label's own
+/// rect and the direction to point it in. `x0` is the mark's left edge (the
+/// title's right edge plus [`SORT_MARK_GAP`]); `cy` is the title's vertical
+/// centre. Ascending points up, descending points down.
+fn sort_mark_points(title: egui::Rect, direction: SortDirection) -> [egui::Pos2; 3] {
+    let x0 = title.right() + SORT_MARK_GAP;
+    let cy = title.center().y;
+    let w = SORT_MARK_WIDTH;
+    let h = SORT_MARK_HEIGHT;
+    match direction {
+        SortDirection::Ascending => [
+            egui::pos2(x0, cy + h / 2.0),
+            egui::pos2(x0 + w, cy + h / 2.0),
+            egui::pos2(x0 + w / 2.0, cy - h / 2.0),
+        ],
+        SortDirection::Descending => [
+            egui::pos2(x0, cy - h / 2.0),
+            egui::pos2(x0 + w, cy - h / 2.0),
+            egui::pos2(x0 + w / 2.0, cy + h / 2.0),
+        ],
+    }
+}
+
+/// Draws one table header title exactly as before F28 (`ui.strong(title)`),
+/// then - only when `mark` is `Some(direction)` - additionally paints
+/// [`sort_mark_points`]'s filled triangle in empty space right after it
+/// (F28.7). Nothing is allocated for the mark: no `allocate_*` call, no
+/// extra label, and no change to the title's own text or position, so the
+/// title sits in exactly the same place with or without a mark (F28.7,
+/// F19.7). Callers run this directly for the Name column, and inside
+/// [`table_cell_centered`] for Ext/Size/Date, exactly where `ui.strong(title)`
+/// used to be called directly.
+///
+/// For Ext/Size/Date, `table_cell_centered`'s layout centres *and justifies*
+/// the label, so `response.rect` itself is the whole, wide cell (sized for
+/// `EXT_SAMPLE`/`SIZE_SAMPLE`/`DATE_SAMPLE`, not the short title) - using it
+/// directly for `sort_mark_points` would put the mark at the cell's far
+/// edge, past the visible glyphs and often into the next column. The title
+/// actually painted (`ui.strong`'s own `TextShape`) sits centred *inside*
+/// that rect, at `response.intrinsic_size()` (the label's un-justified,
+/// natural size, per `Response::intrinsic_size`'s own doc comment) - which
+/// is exactly the slack DESIGN.md 5.16 "Header mark" means by "the Ext,
+/// Size and Date cells have room for the mark beside their centred titles".
+/// Placing that intrinsic size back within `response.rect` using `ui`'s own
+/// layout (the same `Layout::align_size_within_rect` a `Label` itself uses
+/// to place its galley) recovers the title's own tight, visible rect.
+/// `intrinsic_size()` is actually `Some` for every title here, including
+/// Name's - a `Label` always sets it, per `Response::intrinsic_size`'s own
+/// doc comment - but Name's cell isn't justified/stretched like
+/// Ext/Size/Date's, so `response.rect` is already tight around its visible
+/// text there, and placing that same size within an already-tight rect is a
+/// no-op. The `None` fallback below exists only because the API's own
+/// contract allows it; it isn't actually reachable for a `Label` in
+/// practice.
+fn header_title(ui: &mut Ui, title: &str, mark: Option<SortDirection>) {
+    let response = ui.strong(title);
+    if let Some(direction) = mark {
+        let color = ui.visuals().strong_text_color();
+        let title_rect = match response.intrinsic_size() {
+            Some(size) => ui
+                .layout()
+                .align_size_within_rect(size.min(response.rect.size()), response.rect),
+            None => response.rect,
+        };
+        let points = sort_mark_points(title_rect, direction);
+        ui.painter().add(egui::Shape::convex_polygon(
+            points.to_vec(),
+            color,
+            egui::Stroke::NONE,
+        ));
+    }
 }
 
 /// Test-only convenience wrapper around [`path_header_shown`] (T70): calls
@@ -1938,6 +2026,7 @@ pub fn click_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::SortOrder;
     use crate::theme::{BUILTIN_THEMES, DARK, LIGHT};
     use std::collections::HashMap;
     use std::time::{Duration, Instant, SystemTime};
@@ -6523,6 +6612,123 @@ mod tests {
         );
     }
 
+    /// The painted icon mesh inside `row` (via [`mesh_rect_in_row`]), paired
+    /// with its own `texture_id` - for F28/F25 cross-checks where several
+    /// rows each have their own, distinct icon key.
+    fn mesh_texture_id_in_row(
+        shapes: &[egui::epaint::ClippedShape],
+        row: egui::Rect,
+    ) -> egui::TextureId {
+        fn walk(shape: &egui::Shape, row: egui::Rect, out: &mut Vec<egui::TextureId>) {
+            match shape {
+                egui::Shape::Mesh(mesh) => {
+                    let bounds = mesh.calc_bounds();
+                    if row.top() <= bounds.center().y && bounds.center().y <= row.bottom() {
+                        out.push(mesh.texture_id);
+                    }
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, row, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, row, &mut out);
+        }
+        assert_eq!(
+            out.len(),
+            1,
+            "expected exactly one painted icon mesh inside row {row:?}, got {out:?}"
+        );
+        out[0]
+    }
+
+    /// F28.6/F25/F26: icons are keyed by each row's own `Entry` (its kind
+    /// and extension, `icons::icon_key`), never by row index - so a sorted
+    /// listing's icons must still line up with the correct rows once the
+    /// order reverses them. A real directory (`subdir`) and two real files
+    /// with distinct extensions (`a.aaa`, `b.bbb`) are listed at Name
+    /// descending, which (F28.3: `[..]`, then directories, then files,
+    /// each group reversed) swaps `a.aaa` and `b.bbb`'s rows relative to
+    /// Name ascending while leaving the lone directory where it is - and
+    /// each row's painted icon mesh must still be the texture for *that*
+    /// row's own entry (checked by `IconCache::get`'s own texture id for
+    /// each key, not merely "some icon is painted somewhere").
+    #[test]
+    fn sorting_keeps_each_rows_icon_matched_to_its_own_entry_not_its_row_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("a.aaa"), b"x").unwrap();
+        std::fs::write(dir.path().join("b.bbb"), b"x").unwrap();
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.set_sort_order(SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Descending,
+        });
+        // Sanity: the files are genuinely swapped relative to Name
+        // ascending order ('subdir' first either way, as a directory).
+        let names: Vec<&str> = panel.entries.iter().map(|e| e.display_name()).collect();
+        assert_eq!(
+            names,
+            vec!["..", "subdir", "b", "a"],
+            "sanity: Name descending should list the directory first, then \
+             the files in reverse name order"
+        );
+
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([9, 9, 9]));
+        images.insert(
+            IconKey::File("aaa".to_string()),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        images.insert(
+            IconKey::File("bbb".to_string()),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        let palette = Palette::from(&LIGHT);
+
+        let shapes = render_until_icons_ready(&ctx, &panel, &mut cache, &palette);
+
+        let subdir_row = text_rect(&shapes, "[subdir]").expect("'[subdir]' row painted");
+        let b_row = text_rect(&shapes, "b").expect("'b' row painted");
+        let a_row = text_rect(&shapes, "a").expect("'a' row painted");
+
+        let subdir_icon = mesh_texture_id_in_row(&shapes, subdir_row);
+        let b_icon = mesh_texture_id_in_row(&shapes, b_row);
+        let a_icon = mesh_texture_id_in_row(&shapes, a_row);
+
+        let folder_id = cache.get(&IconKey::Folder).expect("folder icon ready");
+        let aaa_id = cache
+            .get(&IconKey::File("aaa".to_string()))
+            .expect("'aaa' icon ready");
+        let bbb_id = cache
+            .get(&IconKey::File("bbb".to_string()))
+            .expect("'bbb' icon ready");
+
+        assert_eq!(
+            subdir_icon, folder_id,
+            "the directory's row must show the folder icon"
+        );
+        assert_eq!(
+            b_icon, bbb_id,
+            "'b.bbb' (now above 'a.aaa' after the Name-descending re-sort) \
+             must show *its own* '.bbb' icon, not '.aaa's"
+        );
+        assert_eq!(
+            a_icon, aaa_id,
+            "'a.aaa' (now below 'b.bbb') must show *its own* '.aaa' icon, \
+             not '.bbb's"
+        );
+        assert_ne!(
+            b_icon, a_icon,
+            "sanity: the two files' icons must actually differ"
+        );
+    }
+
     /// F27 (5.15, T95; F25.6): with icons on, hovering the pointer exactly
     /// on row 5's icon slot paints no hover fill either - the slot's own
     /// `Sense::hover()` (5.12 "Name cell") never painted anything for hover
@@ -8032,6 +8238,475 @@ mod tests {
             !has_mesh,
             "with no drive provider installed, no image should be painted \
              in any drive widget, even with a real, enabled IconCache (F26.9)"
+        );
+    }
+
+    // F28.7/T98: the header mark.
+
+    /// [`sort_mark_points`]'s exact geometry (5.16 "Header mark"), for both
+    /// directions, mirroring the formula in the design word for word so a
+    /// typo in either place would show up as a test failure.
+    #[test]
+    fn sort_mark_points_matches_the_spec_formula() {
+        let rect = egui::Rect::from_min_size(egui::pos2(120.0, 40.0), egui::vec2(37.0, 18.0));
+        let x0 = rect.right() + SORT_MARK_GAP;
+        let cy = rect.center().y;
+        let w = SORT_MARK_WIDTH;
+        let h = SORT_MARK_HEIGHT;
+
+        let ascending = sort_mark_points(rect, SortDirection::Ascending);
+        assert_eq!(ascending[0].x, x0);
+        assert_eq!(ascending[0].y, cy + h / 2.0);
+        assert_eq!(ascending[1].x, x0 + w);
+        assert_eq!(ascending[1].y, cy + h / 2.0);
+        assert_eq!(ascending[2].x, x0 + w / 2.0);
+        assert_eq!(ascending[2].y, cy - h / 2.0);
+
+        let descending = sort_mark_points(rect, SortDirection::Descending);
+        assert_eq!(descending[0].x, x0);
+        assert_eq!(descending[0].y, cy - h / 2.0);
+        assert_eq!(descending[1].x, x0 + w);
+        assert_eq!(descending[1].y, cy - h / 2.0);
+        assert_eq!(descending[2].x, x0 + w / 2.0);
+        assert_eq!(descending[2].y, cy + h / 2.0);
+    }
+
+    /// `ui.visuals().strong_text_color()` as `header_title` would see it on
+    /// `ctx`, read via a disposable frame (there's no other way to reach a
+    /// context's current visuals without going through a `Ui`).
+    fn strong_text_color_of(ctx: &egui::Context) -> Color32 {
+        let mut color = Color32::BLACK;
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            color = ui.visuals().strong_text_color();
+        });
+        output.textures_delta.clear();
+        color
+    }
+
+    /// Every painted triangle filled with `color` (5.16's test seam: "the
+    /// one `Shape::Path` that is closed, has 3 points and is filled with
+    /// the title colour") - the colour check is what tells our one sort
+    /// mark apart from, for example, the drive combo's own dropdown arrow,
+    /// which `egui::ComboBox` also happens to paint as a closed 3-point
+    /// `Shape::Path`, just in a different colour.
+    fn mark_shapes(shapes: &[egui::epaint::ClippedShape], color: Color32) -> Vec<Vec<egui::Pos2>> {
+        flat_shapes(shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == color => {
+                    Some(p.points.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Renders `panel` through `show` in a 500x300 `Ui`, wide/tall enough
+    /// that a 5-or-6-entry panel needs no scrollbar (so column widths are
+    /// settled on the first pass, unlike [`show_until_scroll_settles`]'s
+    /// animated-scroll case). Returns that one frame's painted shapes.
+    fn render_header_frame(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        active: bool,
+        palette: &Palette,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                let _ = show(
+                    ui,
+                    panel,
+                    Side::Left,
+                    active,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette,
+                        icons: None,
+                    },
+                );
+            });
+        });
+        let shapes = std::mem::take(&mut output.shapes);
+        output.textures_delta.clear();
+        shapes
+    }
+
+    /// The header title text for a column, matching `show`'s header closure.
+    fn column_title(column: SortColumn) -> &'static str {
+        match column {
+            SortColumn::Name => "Name",
+            SortColumn::Ext => "Ext",
+            SortColumn::Size => "Size",
+            SortColumn::Date => "Date",
+        }
+    }
+
+    /// The eight sort orders F28.3's table enumerates, in the same order as
+    /// F28.2's worked example (Name, Ext, Date, Size, each ascending then
+    /// descending).
+    fn all_sort_orders() -> [SortOrder; 8] {
+        [
+            SortOrder {
+                column: SortColumn::Name,
+                direction: SortDirection::Ascending,
+            },
+            SortOrder {
+                column: SortColumn::Name,
+                direction: SortDirection::Descending,
+            },
+            SortOrder {
+                column: SortColumn::Ext,
+                direction: SortDirection::Ascending,
+            },
+            SortOrder {
+                column: SortColumn::Ext,
+                direction: SortDirection::Descending,
+            },
+            SortOrder {
+                column: SortColumn::Date,
+                direction: SortDirection::Ascending,
+            },
+            SortOrder {
+                column: SortColumn::Date,
+                direction: SortDirection::Descending,
+            },
+            SortOrder {
+                column: SortColumn::Size,
+                direction: SortDirection::Ascending,
+            },
+            SortOrder {
+                column: SortColumn::Size,
+                direction: SortDirection::Descending,
+            },
+        ]
+    }
+
+    /// The direction [`sort_mark_points`]'s formula implies for an already-
+    /// painted mark: two points sharing the larger `y` (the flat base) means
+    /// the lone remaining point (the apex) sits above them, pointing up
+    /// (ascending); two points sharing the smaller `y` means the apex sits
+    /// below, pointing down (descending).
+    fn mark_direction(points: &[egui::Pos2]) -> SortDirection {
+        let max_y = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        let at_max = points.iter().filter(|p| (p.y - max_y).abs() < 0.01).count();
+        if at_max == 2 {
+            SortDirection::Ascending
+        } else {
+            SortDirection::Descending
+        }
+    }
+
+    /// F28.7/F19.7, for every one of the eight sort orders: exactly one mark
+    /// is painted, beside the title of `order.column`, pointing the right
+    /// way, filled with `strong_text_color()`, [`SORT_MARK_WIDTH`]/
+    /// [`SORT_MARK_HEIGHT`] in size, its left edge `SORT_MARK_GAP` px after
+    /// that title's own painted ink (`painted_text_ink`, not the widget's
+    /// `Response::rect` - see `header_title`'s own doc comment for why: for
+    /// Ext/Size/Date that rect is the whole, wide, `table_cell_centered`
+    /// cell, not the short title) and its vertical centre within 1px of the
+    /// title's own centre height - and nothing else moves: the four titles'
+    /// text rects, the table area's fill and the status line's text rect
+    /// all equal the Name-ascending frame's (the panel's own starting
+    /// order), the `[..]` row (F28.3: always row 0, whatever the order) is
+    /// painted in the same rect too, and so is the *set* of data rows'
+    /// rects below it - which file is in which row changes with the
+    /// order, but the rects themselves, compared by y-position rather than
+    /// which name is painted where, do not.
+    #[test]
+    fn header_mark_appears_on_the_sorted_column_for_every_order() {
+        let (_dir, mut panel) = panel_with_files(5);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let expected_color = strong_text_color_of(&ctx);
+
+        let baseline_shapes = render_header_frame(&ctx, &panel, true, &palette);
+        let titles = ["Name", "Ext", "Size", "Date"];
+        let baseline_titles: Vec<egui::Rect> = titles
+            .iter()
+            .map(|t| text_rect(&baseline_shapes, t).unwrap_or_else(|| panic!("{t} painted")))
+            .collect();
+        let baseline_ink: Vec<egui::Rect> = titles
+            .iter()
+            .map(|t| painted_text_ink(&baseline_shapes, t).unwrap_or_else(|| panic!("{t} painted")))
+            .collect();
+        let baseline_table = {
+            let mut rects = table_area_rects(&baseline_shapes, &palette);
+            assert_eq!(rects.len(), 1, "expected exactly one table-area fill");
+            rects.remove(0)
+        };
+        let status_text = format_status(&panel.summary());
+        let baseline_status =
+            text_rect(&baseline_shapes, &status_text).expect("status line painted");
+        let baseline_row0 = text_rect(&baseline_shapes, "[..]").expect("'..' row painted");
+        // The 5 data rows' own names - which row holds which name changes
+        // with the order, so these are gathered and sorted by y-position
+        // below, not compared name-by-name like `[..]` above.
+        let row_names: Vec<String> = (0..5).map(|i| format!("f{i:03}")).collect();
+        let sorted_row_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::Rect> {
+            let mut rects: Vec<egui::Rect> = row_names
+                .iter()
+                .map(|n| text_rect(shapes, n).unwrap_or_else(|| panic!("{n} painted")))
+                .collect();
+            rects.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+            rects
+        };
+        let baseline_rows = sorted_row_rects(&baseline_shapes);
+
+        for order in all_sort_orders() {
+            panel.set_sort_order(order);
+            let shapes = render_header_frame(&ctx, &panel, true, &palette);
+
+            // Nothing moves (F19.7).
+            for (t, baseline) in titles.iter().zip(&baseline_titles) {
+                let rect = text_rect(&shapes, t).unwrap_or_else(|| panic!("{t} painted"));
+                assert_eq!(rect, *baseline, "{t} should not move for order {order:?}");
+            }
+            let mut table_rects = table_area_rects(&shapes, &palette);
+            assert_eq!(table_rects.len(), 1);
+            assert_eq!(
+                table_rects.remove(0),
+                baseline_table,
+                "the table area's fill should not move for order {order:?}"
+            );
+            let status = text_rect(&shapes, &status_text).expect("status line painted");
+            assert_eq!(
+                status, baseline_status,
+                "the status line should not move for order {order:?}"
+            );
+            let row0 = text_rect(&shapes, "[..]").expect("'..' row painted");
+            assert_eq!(
+                row0, baseline_row0,
+                "'..' should stay on row 0 for order {order:?} (F28.3)"
+            );
+            let rows = sorted_row_rects(&shapes);
+            assert_eq!(
+                rows, baseline_rows,
+                "the data rows' rects (by y-position, not by which name is \
+                 painted where) should not move for order {order:?}"
+            );
+
+            // Exactly one mark, beside the sorted column's title.
+            let marks = mark_shapes(&shapes, expected_color);
+            assert_eq!(
+                marks.len(),
+                1,
+                "expected exactly one mark for order {order:?}, got {marks:?}"
+            );
+            let points = &marks[0];
+            let title_index = titles
+                .iter()
+                .position(|t| *t == column_title(order.column))
+                .expect("every column has a title");
+            let title_ink = baseline_ink[title_index];
+
+            let left = points.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+            let right = points.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+            let top = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let bottom = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (left - (title_ink.right() + SORT_MARK_GAP)).abs() <= 2.0,
+                "mark left edge ({left}) should sit {SORT_MARK_GAP}px after {:?}'s \
+                 ink ({title_ink:?}) for order {order:?}",
+                column_title(order.column)
+            );
+            assert!(
+                (right - left - SORT_MARK_WIDTH).abs() <= 0.1,
+                "mark width should be {SORT_MARK_WIDTH} for order {order:?}, got {}",
+                right - left
+            );
+            assert!(
+                (bottom - top - SORT_MARK_HEIGHT).abs() <= 0.1,
+                "mark height should be {SORT_MARK_HEIGHT} for order {order:?}, got {}",
+                bottom - top
+            );
+            let mark_cy = (top + bottom) / 2.0;
+            assert!(
+                (mark_cy - title_ink.center().y).abs() <= 1.0,
+                "mark vertical centre ({mark_cy}) should be within 1px of {:?}'s \
+                 centre ({}) for order {order:?}",
+                column_title(order.column),
+                title_ink.center().y
+            );
+            assert_eq!(
+                mark_direction(points),
+                order.direction,
+                "mark should point {:?} for order {order:?}",
+                order.direction
+            );
+        }
+    }
+
+    /// F28.7: "Both panels show their own mark, active or not" - the
+    /// inactive panel (`active = false`) paints its mark too, at the same
+    /// place and in the same direction as the active panel would.
+    #[test]
+    fn header_mark_also_shows_on_the_inactive_panel() {
+        let (_dir, mut panel) = panel_with_files(5);
+        panel.set_sort_order(SortOrder {
+            column: SortColumn::Date,
+            direction: SortDirection::Descending,
+        });
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let expected_color = strong_text_color_of(&ctx);
+
+        let active_shapes = render_header_frame(&ctx, &panel, true, &palette);
+        let inactive_shapes = render_header_frame(&ctx, &panel, false, &palette);
+
+        let active_marks = mark_shapes(&active_shapes, expected_color);
+        let inactive_marks = mark_shapes(&inactive_shapes, expected_color);
+        assert_eq!(active_marks.len(), 1, "active panel should show one mark");
+        assert_eq!(
+            inactive_marks.len(),
+            1,
+            "inactive panel should show its own mark too (F28.7)"
+        );
+        assert_eq!(
+            active_marks[0], inactive_marks[0],
+            "the mark should be the same whether or not the panel is active"
+        );
+    }
+
+    /// Renders `panel` through `show` in a `width`x300 `Ui` (narrower than
+    /// [`render_header_frame`]'s fixed 500px, to force the Name column -
+    /// `Column::remainder().at_least(40.0)` - down to its 40px floor),
+    /// settling over several passes the same way [`show_until_scroll_
+    /// settles`] does for the animated scroll, since `egui_extras::
+    /// TableBuilder`'s column widths likewise take a few frames to
+    /// converge on a new, narrower width. Returns the final pass's shapes.
+    fn render_header_frame_at_width(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        width: f32,
+        palette: &Palette,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut shapes = Vec::new();
+        for _ in 0..8 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(width, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette,
+                            icons: None,
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+        shapes
+    }
+
+    /// 5.16 "Header mark"'s documented, ux-reviewer-accepted deviation: "In
+    /// a very narrow Name column the mark is clipped together with the
+    /// title (`Column::clip(true)`)." At the Name column's 40px floor
+    /// (`Column::remainder().at_least(40.0)`, reached once the panel is
+    /// narrow enough that the fixed Ext/Size/Date columns leave Name no
+    /// more room), "Name" itself (about 34px wide) still fits, but there
+    /// isn't room left for `SORT_MARK_GAP` + `SORT_MARK_WIDTH` (11px)
+    /// beyond it - so the mark's own clip rect (not just its raw,
+    /// unclipped geometry) must cut it off a few pixels in, while the
+    /// title's painted rect must stay entirely inside the column, exactly
+    /// where it is with no mark at all (sorted by a different column) -
+    /// proving `header_title`'s `align_size_within_rect`/`intrinsic_size`
+    /// geometry math for the mark never feeds back into the title's own,
+    /// already-painted `ui.strong(title)` text or position.
+    #[test]
+    fn header_mark_in_an_extremely_narrow_name_column_clips_the_mark_not_the_title() {
+        let (_dir, mut panel) = panel_with_files(5);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let expected_color = strong_text_color_of(&ctx);
+        // Narrow enough that the fixed Ext/Size/Date columns leave the
+        // remainder column at its 40px floor (confirmed empirically: the
+        // Name column stops shrinking any further below this width).
+        const NARROW_WIDTH: f32 = 220.0;
+
+        panel.set_sort_order(SortOrder {
+            column: SortColumn::Ext,
+            direction: SortDirection::Ascending,
+        });
+        let unmarked_shapes = render_header_frame_at_width(&ctx, &panel, NARROW_WIDTH, &palette);
+        let unmarked_name_rect =
+            text_rect(&unmarked_shapes, "Name").expect("'Name' painted with no mark");
+
+        panel.set_sort_order(SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Ascending,
+        });
+        let marked_shapes = render_header_frame_at_width(&ctx, &panel, NARROW_WIDTH, &palette);
+        let marked_name_rect =
+            text_rect(&marked_shapes, "Name").expect("'Name' painted with its own mark");
+
+        assert_eq!(
+            marked_name_rect, unmarked_name_rect,
+            "the title's own painted rect must be identical with or without \
+             the mark, even in this very narrow column"
+        );
+        assert!(
+            marked_name_rect.width() < 40.0,
+            "sanity: the title itself must fit inside the 40px floor \
+             unclipped, got {marked_name_rect:?}"
+        );
+
+        let flat = flat_shapes(&marked_shapes);
+        let (mark_clip, mark_points) = flat
+            .iter()
+            .find_map(|(clip, s)| match s {
+                egui::Shape::Path(p)
+                    if p.closed && p.points.len() == 3 && p.fill == expected_color =>
+                {
+                    Some((*clip, p.points.clone()))
+                }
+                _ => None,
+            })
+            .expect("exactly one mark should be painted on the Name column");
+        let mark_right = mark_points
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            mark_right - mark_clip.right() > 1.0,
+            "sanity: the mark's own geometry ({mark_right}) should extend \
+             past its clip rect's right edge ({}) in this narrow column - \
+             otherwise this test isn't exercising the clipped case at all",
+            mark_clip.right()
+        );
+        // The Name column's own floor is `Column::remainder().at_least(40.0)`
+        // (5.16's own interface listing), with the column's left edge at 0
+        // in this test (the first column) - so the mark's clip rect should
+        // end at that 40px floor, a few pixels past the title's own ~34px
+        // right edge, not at the mark's full, unclipped 7px-wide geometry.
+        assert!(
+            (mark_clip.right() - 40.0).abs() <= 1.0,
+            "the mark's clip rect should end at the Name column's 40px \
+             floor, got {mark_clip:?}"
         );
     }
 }

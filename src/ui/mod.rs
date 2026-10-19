@@ -20,6 +20,7 @@ use eframe::egui;
 
 use crate::app::{AppState, CloseDecision, Dialog, Side};
 use crate::command::Command;
+use crate::fs::SortOrder;
 use crate::icons::{IconProvider, IconProviderFactory};
 use icons::IconCache;
 
@@ -27,13 +28,24 @@ use icons::IconCache;
 /// every frame.
 pub struct CommanderApp {
     pub state: AppState,
-    /// The `(path, cursor)` each panel had the last time a frame was
-    /// rendered, so `ui/panel_view.rs` only scrolls the cursor row into
-    /// view when it (or the panel's directory) actually changed, rather
-    /// than every frame - which would otherwise undo the user manually
-    /// scrolling the table with the mouse wheel.
-    left_scroll_key: Option<(PathBuf, usize)>,
-    right_scroll_key: Option<(PathBuf, usize)>,
+    /// The `(path, cursor, sort_order)` each panel had the last time a
+    /// frame was rendered, so `ui/panel_view.rs` only scrolls the cursor row
+    /// into view when it (or the panel's directory, or its sort order)
+    /// actually changed, rather than every frame - which would otherwise
+    /// undo the user manually scrolling the table with the mouse wheel.
+    /// *Changed by F28 (T98):* the panel's `sort_order()` joined the tuple,
+    /// so a re-sort counts as a change even on the frames where it doesn't
+    /// also change the cursor's index - `PanelState::set_sort_order` keeps
+    /// the cursor on its entry by name across the re-sort, so an unchanged
+    /// index does mean that entry's row didn't move either (e.g. the cursor
+    /// is already on `[..]`, F28.4). The reason `SortOrder` still needs to
+    /// be in the tuple is that the user may have scrolled away from the
+    /// cursor row with the mouse wheel *before* sorting - without it here,
+    /// an index-unchanged re-sort wouldn't be seen as a change at all, so it
+    /// would never re-trigger scrolling the cursor's row back into view,
+    /// even though a sort just happened.
+    left_scroll_key: Option<(PathBuf, usize, SortOrder)>,
+    right_scroll_key: Option<(PathBuf, usize, SortOrder)>,
     /// Number of frames, from launch, for which `ui` should keep requesting
     /// an immediate repaint. Works around `egui_extras::TableBuilder`'s
     /// per-id column-width state not having converged yet on the very first
@@ -425,11 +437,19 @@ impl CommanderApp {
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;
 
-        let left_key = (self.state.left.path.clone(), self.state.left.cursor);
+        let left_key = (
+            self.state.left.path.clone(),
+            self.state.left.cursor,
+            self.state.left.sort_order(),
+        );
         let left_scroll = self.left_scroll_key.as_ref() != Some(&left_key);
         self.left_scroll_key = Some(left_key);
 
-        let right_key = (self.state.right.path.clone(), self.state.right.cursor);
+        let right_key = (
+            self.state.right.path.clone(),
+            self.state.right.cursor,
+            self.state.right.sort_order(),
+        );
         let right_scroll = self.right_scroll_key.as_ref() != Some(&right_key);
         self.right_scroll_key = Some(right_key);
 
@@ -4350,6 +4370,361 @@ mod ctrl_navigation_keyboard_tests {
     }
 }
 
+/// F28.2/T98 (5.16 "Keys"): drives the real `handle_keyboard` through a
+/// headless `egui::Context`, the same way `ctrl_navigation_keyboard_tests`
+/// above does, to check Ctrl+F3-Ctrl+F6 end to end against the F28.2 rules
+/// that aren't already covered elsewhere: only the active panel sorts, a
+/// quick search closes first, the drive menu/bookmark popup/a dialog block
+/// the key entirely (they take every key, so there's no new exclusion to
+/// add - `map_search_key`/`map_drive_menu_key`/`map_bookmark_menu_key`
+/// simply have no case for Ctrl+F3-F6), and the scroll-into-view rule (5.16
+/// "Scroll") actually moves the viewport, not just the cursor index.
+#[cfg(test)]
+mod sort_shortcut_keyboard_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, QuickSearch, SearchStatus, Side};
+    use crate::command::Command;
+    use crate::fs::{SortColumn, SortDirection, SortOrder};
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// The real Windows modifier combination a Ctrl+key event carries
+    /// (egui-winit mirrors ctrl into command on non-macOS platforms), the
+    /// same form `ctrl_navigation_keyboard_tests::ctrl` pins.
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn press(
+        state: &mut AppState,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(key, modifiers));
+        let mut out = ctx.run_ui(raw_input, |_ui| {
+            handle_keyboard(ctx, state);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn two_panel_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (left_dir, right_dir, AppState::new(left, right))
+    }
+
+    /// F28.2's worked example, step one: Ctrl+F5 sorts the active (left)
+    /// panel by Date, ascending (a new column always starts ascending,
+    /// F28.2/Q136) - the right panel does not change. The left panel is
+    /// then toggled a second time (to Date descending) so it is
+    /// distinguishable from the still-default right panel; `Tab` switches
+    /// the active panel, and a second Ctrl+F5 sorts *only* the now-active
+    /// right panel - the left panel's order stays exactly as it was.
+    #[test]
+    fn ctrl_f5_sorts_only_the_active_panel() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::F5, ctrl());
+        press(&mut state, &ctx, egui::Key::F5, ctrl());
+        let left_order = state.left.sort_order();
+        assert_eq!(
+            left_order,
+            SortOrder {
+                column: SortColumn::Date,
+                direction: SortDirection::Descending
+            }
+        );
+        assert_eq!(
+            state.right.sort_order(),
+            SortOrder::default(),
+            "sanity: the right panel must still be untouched"
+        );
+
+        press(&mut state, &ctx, egui::Key::Tab, egui::Modifiers::NONE);
+        assert_eq!(state.active, Side::Right);
+        press(&mut state, &ctx, egui::Key::F5, ctrl());
+
+        assert_eq!(
+            state.right.sort_order(),
+            SortOrder {
+                column: SortColumn::Date,
+                direction: SortDirection::Ascending
+            },
+            "Ctrl+F5 should sort the now-active right panel"
+        );
+        assert_eq!(
+            state.left.sort_order(),
+            left_order,
+            "the left panel's order must stay untouched once it is inactive"
+        );
+    }
+
+    /// F28.2/F8.11: with a quick search open, Ctrl+F6 closes it first and
+    /// then still sorts (by Size, F28.2's key table) - the same "closes an
+    /// open quick search first" rule every other command follows.
+    #[test]
+    fn ctrl_f6_closes_an_open_search_then_sorts() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.search = Some(QuickSearch {
+            query: "a".to_string(),
+            status: SearchStatus::Found,
+        });
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::F6, ctrl());
+
+        assert!(state.search.is_none(), "the search must be closed");
+        assert_eq!(
+            state.left.sort_order(),
+            SortOrder {
+                column: SortColumn::Size,
+                direction: SortDirection::Ascending
+            }
+        );
+    }
+
+    /// F28.2: while the drive menu is open, Ctrl+F3 changes no order and
+    /// the popup stays open - `map_drive_menu_key` simply has no case for
+    /// it (the menu takes every key, 5.8 "Keyboard"), so this is `None`
+    /// there, not any new exclusion.
+    #[test]
+    fn ctrl_f3_does_nothing_while_the_drive_menu_is_open() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(state.drive_menu.is_some(), "sanity: the menu is open");
+        let order_before = state.left.sort_order();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::F3, ctrl());
+
+        assert_eq!(state.left.sort_order(), order_before);
+        assert!(state.drive_menu.is_some(), "the drive menu must stay open");
+    }
+
+    /// F28.2: the bookmark popup's own version of the test above - it takes
+    /// every key too (5.10 "Keyboard"), so Ctrl+F3 does nothing while it is
+    /// open.
+    #[test]
+    fn ctrl_f3_does_nothing_while_the_bookmark_popup_is_open() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.dispatch(Command::BookmarkMenu);
+        assert!(state.bookmark_menu.is_some(), "sanity: the popup is open");
+        let order_before = state.left.sort_order();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::F3, ctrl());
+
+        assert_eq!(state.left.sort_order(), order_before);
+        assert!(
+            state.bookmark_menu.is_some(),
+            "the bookmark popup must stay open"
+        );
+    }
+
+    /// F28.2: while a modal dialog is open, Ctrl+F3 changes nothing -
+    /// `handle_keyboard`'s dialog-open branch only ever consumes Enter/Esc,
+    /// never reaching `map_key` at all (the same guard
+    /// `ctrl_navigation_keyboard_tests::all_three_keys_do_nothing_while_a_
+    /// dialog_is_open` checks for F11's keys).
+    #[test]
+    fn ctrl_f3_does_nothing_while_a_dialog_is_open() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        let order_before = state.left.sort_order();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::F3, ctrl());
+
+        assert_eq!(state.left.sort_order(), order_before);
+        assert!(
+            matches!(state.dialog, Some(Dialog::MkDir { .. })),
+            "the dialog must stay open and untouched"
+        );
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring every other
+    /// module's own small `text_rect` helper in this file.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The table area's own `list_background` fill whose horizontal span
+    /// contains `x` - the same T51 technique `panel_view::tests::
+    /// table_area_rects` uses (the `CONTAINER_RADIUS` corner radius tells
+    /// the table area apart from the scrollbar track, painted in the same
+    /// colour but with the smaller `CONTROL_RADIUS`), picked by `x` here
+    /// since a frame paints one such fill per panel and a text's own x
+    /// position says which panel it was painted in.
+    fn table_area_rect_at(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &palette::Palette,
+        x: f32,
+    ) -> egui::Rect {
+        fn walk(shape: &egui::Shape, palette: &palette::Palette, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.list_background
+                        && r.corner_radius
+                            == egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(r.rect);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, palette, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, palette, &mut rects);
+        }
+        rects
+            .into_iter()
+            .find(|r| r.x_range().contains(x))
+            .expect("a table area fill should exist at that x position")
+    }
+
+    /// A left panel of 60 files (`f000.txt`-`f059.txt`, plus `..` at row 0)
+    /// - more than fit in one screen, so scrolling is actually exercised.
+    fn panel_with_60_files() -> (tempfile::TempDir, PanelState) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..60 {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, panel)
+    }
+
+    /// 5.16 "Scroll": a re-sort scrolls the cursor row into view even
+    /// though, in this example, the cursor's *index* also changes (F28.4's
+    /// own worked example in 5.16 and F28.2's task test both use this same
+    /// shape) - the real proof that the scroll genuinely happened is that
+    /// `f000`'s text is actually painted on the next frame, not just that
+    /// `left.cursor` moved. With the cursor starting on row 1 (`f000`, the
+    /// first file row under the default Name ascending order) in a panel
+    /// with 60 files, Ctrl+F3 flips to Name descending - `f000` becomes the
+    /// *last* row (F28.3: `..` first, then the files, reversed) - which
+    /// without a fresh scroll would sit far below the visible ~15-row
+    /// window the 800px-tall test window gives the table.
+    #[test]
+    fn ctrl_f3_scrolls_the_cursor_row_into_view_after_a_resort() {
+        let (_dir, mut left) = panel_with_60_files();
+        left.cursor = 1;
+        assert_eq!(left.entries[left.cursor].name, "f000.txt", "sanity");
+        let right_dir = tempfile::tempdir().unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let ctx = egui::Context::default();
+
+        // Settle the table's column-width state and F1.8's initial
+        // scroll-to-cursor before pressing the sort key, the same reason
+        // `ui/panel_view.rs`'s `show_until_scroll_settles` runs more than
+        // one pass.
+        for _ in 0..5 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        let mut raw_input = windowed_input();
+        raw_input.events.push(key_event(egui::Key::F3, ctrl()));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.left.sort_order(),
+            SortOrder {
+                column: SortColumn::Name,
+                direction: SortDirection::Descending
+            }
+        );
+        assert_eq!(
+            app.state.left.entries[app.state.left.cursor].name,
+            "f000.txt"
+        );
+        assert_eq!(
+            app.state.left.cursor,
+            app.state.left.entries.len() - 1,
+            "f000 should now be the last row (F28.3)"
+        );
+
+        // The animated scroll needs a few passes to settle (same reason
+        // `show_until_scroll_settles` runs 40 of them) - once it has,
+        // `f000`'s text is actually painted, and inside the table's own
+        // visible area rather than merely somewhere on screen:
+        // `egui_extras::TableBody` never paints a row that's scrolled out
+        // of view, so this proves the scroll genuinely happened, not just
+        // the cursor index.
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+        }
+        let text = text_rect(&shapes, "f000")
+            .expect("'f000' should be painted after the re-sort scrolled it into view");
+        let palette = super::test_palette();
+        let table = table_area_rect_at(&shapes, &palette, text.left());
+        assert!(
+            table.contains_rect(text),
+            "'f000' ({text:?}) should be painted inside the table's visible \
+             area ({table:?}), not merely painted somewhere"
+        );
+    }
+}
+
 /// T43/F12: `handle_keyboard`'s command-line routing (DESIGN.md 5.4
 /// "Keyboard (F10-F12)" steps 3/4), driven the same headless-`egui::Context`
 /// way `ctrl_navigation_keyboard_tests`/`quick_search_keyboard_tests` drive
@@ -4843,6 +5218,40 @@ mod command_line_keyboard_tests {
         assert_eq!(requests.borrow().len(), 0, "F3 and F4 start nothing");
         assert!(state.dialog.is_none(), "no dialog opens");
         assert_eq!(state.left.cursor, cursor_before, "the cursor is unchanged");
+        assert!(has_command_line_focus(&ctx), "the field keeps its focus");
+    }
+
+    /// F28.2/Q140/T98: "it also works while the command line has focus. The
+    /// field keeps its text and its focus" - unlike plain F3/F4 just above,
+    /// Ctrl+F3 *does* sort the active panel (by Name, F28.2's key table),
+    /// while the field's own text and focus are untouched, the same shape
+    /// `field_focused_ctrl_page_up_goes_up_keeping_focus_and_text` (in
+    /// `ctrl_navigation_keyboard_tests`) checks for F11's own Ctrl keys.
+    #[test]
+    fn ctrl_f3_sorts_while_the_command_line_keeps_its_text_and_focus() {
+        let (_left_dir, _right_dir, mut state) = state_with_a_file();
+        state.command_line = "abc".to_string();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        focus_command_line(&ctx);
+        // A neutral pass that builds the field while it has focus, so the
+        // key press below sees it as focused (as in the real app).
+        run(&mut state, &ctx, windowed_input());
+        assert!(has_command_line_focus(&ctx), "sanity: the field has focus");
+
+        press(&mut state, &ctx, egui::Key::F3, ctrl());
+
+        assert_eq!(
+            state.left.sort_order(),
+            crate::fs::SortOrder {
+                column: crate::fs::SortColumn::Name,
+                direction: crate::fs::SortDirection::Descending
+            },
+            "Ctrl+F3 on the already Name-ascending default panel should \
+             flip it to Name descending (F28.2)"
+        );
+        assert_eq!(state.command_line, "abc", "the field keeps its text");
         assert!(has_command_line_focus(&ctx), "the field keeps its focus");
     }
 }
