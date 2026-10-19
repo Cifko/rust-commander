@@ -7736,7 +7736,7 @@ stays unused. T95 resolves finding 6.
 Do T95 first. It does not depend on F28, and it changes the row tests that T98's header tests
 sit next to.
 
-- [ ] T95 (F27): Remove the panel rows' mouse-hover highlight.
+- [x] T95 (F27): Remove the panel rows' mouse-hover highlight.
   - `ui/panel_view.rs` (5.15): `row.set_hovered(false)` after `row.set_selected(..)`, and the
     comment updates. Nothing else changes.
   - Existing tests that change (in `ui/panel_view.rs`). Every other existing test must pass
