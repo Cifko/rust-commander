@@ -346,16 +346,21 @@ pub fn show(
                 );
 
                 // F19.5/5.6 "Clip the table to its area" (T51 code review):
-                // `egui_extras` paints each row's stripe/cursor/hover fill a
-                // few px wider than its column rect on both sides (its own
+                // `egui_extras` paints each row's stripe/cursor fill a few
+                // px wider than its column rect on both sides (its own
                 // overhang, independent of the bottom-corner mask below),
                 // so without this clip those fills could show past the
                 // rounded table area's left/right edges. Shrinking this
                 // `Ui`'s clip rect to `list_rect` confines everything painted
-                // by the table/`ScrollArea` built from it - rows, stripes,
-                // hover tint and the scrollbar - to the table area. This
-                // changes painting only, not layout: nothing below reads the
-                // clip rect to size or place anything.
+                // by the table/`ScrollArea` built from it - rows, stripes
+                // and the scrollbar - to the table area. This changes
+                // painting only, not layout: nothing below reads the clip
+                // rect to size or place anything.
+                //
+                // *Changed by F27 (T95):* rows paint no hover fill at all
+                // now (`row.set_hovered(false)` below), so there is nothing
+                // of theirs left to confine here either - only the stripe/
+                // cursor fill and the scrollbar still need this clip.
                 ui.shrink_clip_rect(list_rect);
 
                 // `builder.header(HEADER_HEIGHT, ..)` below allocates the
@@ -413,21 +418,28 @@ pub fn show(
                 // `widgets.inactive/hovered/active.bg_fill` (for example a
                 // `TextEdit`'s background) keeps `widget_background`.
                 //
-                // `widgets.hovered`/`widgets.active` are also exactly what
-                // `egui_extras` reads to paint a non-selected row's hover/
-                // press highlight (`egui_extras::layout::StripLayout::add`,
-                // gated on the table's `Sense::CLICK` above being
-                // interactive) - from this *same* `Ui`, since the
-                // `ScrollArea`/`TableBody` built from `ui` below are its
-                // descendants. Left unaddressed, hovering any row would
-                // paint it with this scrollbar thumb-hover colour instead
-                // of the normal row-hover tint (UX review follow-up to
-                // finding 5). `base_widgets`/`base_extreme` save this `Ui`'s
-                // pre-override values so the `table.body` closure below can
-                // restore them on `TableBody::ui_mut()` - the row-painting
-                // `Ui` egui_extras hands back - before any row is painted,
-                // while the scrollbar itself (painted from this outer `ui`
-                // once the whole table/body closure has returned, by
+                // `widgets.hovered` is also exactly what `egui_extras` used
+                // to read to paint a non-selected row's hover highlight
+                // (`egui_extras::layout::StripLayout::add`, gated on the
+                // table's `Sense::CLICK` above being interactive and on the
+                // row not having called `set_hovered(false)`) - from this
+                // *same* `Ui`, since the `ScrollArea`/`TableBody` built from
+                // `ui` below are its descendants. Before F27 (T95), leaving
+                // this unaddressed meant hovering any row painted it with
+                // this scrollbar thumb-hover colour instead of the row's
+                // own hover tint (UX review follow-up to finding 5).
+                //
+                // *Changed by F27 (T95):* rows no longer have a hover tint
+                // to protect (each row calls `row.set_hovered(false)`
+                // below), so `base_widgets`/`base_extreme` and the
+                // `TableBody::ui_mut()` restore below are no longer needed
+                // for that reason. They stay anyway, as a defensive guard:
+                // so these scrollbar-only overrides (`widgets.inactive`/
+                // `hovered`/`active.bg_fill`, `extreme_bg_color`) can never
+                // reach row painting through some other field egui_extras
+                // might start reading from this `Ui` in the future, while
+                // the scrollbar itself (painted from this outer `ui` once
+                // the whole table/body closure has returned, by
                 // `egui::containers::scroll_area::Prepared::end`) still
                 // sees the overrides set just below.
                 let base_widgets = ui.visuals().widgets.clone();
@@ -512,13 +524,21 @@ pub fn show(
                     // ui_mut()` (egui_extras 0.36.2 `table.rs:948`) returns
                     // `&mut egui::Ui` for exactly the `Ui` `egui_extras`'s
                     // row-painting code (`layout.rs:145-150`) reads
-                    // `widgets.hovered.bg_fill`/`selection.bg_fill` from -
-                    // a descendant of this cell's `ui` created by the
-                    // table's own `ScrollArea`, separate from the `ui`
-                    // the scrollbar itself paints from (see the comment
-                    // above `base_widgets`). Restoring it here undoes the
-                    // scrollbar-only override for rows without touching
-                    // the scrollbar's own colours.
+                    // `selection.bg_fill` from (and, before F27, read
+                    // `widgets.hovered.bg_fill` from too) - a descendant of
+                    // this cell's `ui` created by the table's own
+                    // `ScrollArea`, separate from the `ui` the scrollbar
+                    // itself paints from (see the comment above
+                    // `base_widgets`).
+                    //
+                    // *Changed by F27 (T95):* now that every row calls
+                    // `row.set_hovered(false)`, there is no row hover tint
+                    // left for this restore to protect - `selection.bg_fill`
+                    // (the cursor row) was never touched by the scrollbar
+                    // override above, so nothing here is strictly needed any
+                    // more. It stays as a defensive guard anyway, so the
+                    // scrollbar's `widgets`/`extreme_bg_color` overrides can
+                    // never leak into row painting through some other field.
                     body.ui_mut().visuals_mut().widgets = base_widgets;
                     body.ui_mut().visuals_mut().extreme_bg_color = base_extreme;
 
@@ -530,6 +550,16 @@ pub fn show(
                         let marked = panel.is_marked(idx);
                         let is_cursor_row = active && idx == panel.cursor;
                         row.set_selected(is_cursor_row);
+                        // F27/5.15 (T95): turn off `egui_extras`' own hover
+                        // fill for this row's cells. SPEC item 27: the mouse
+                        // pointer must change nothing on a row. This is the
+                        // crate's public switch for exactly that fill - it
+                        // does not touch the row's `Sense` or its
+                        // click/double-click/Ctrl+click response below
+                        // (`row.response()`), and it leaves `set_selected`'s
+                        // cursor-row fill (read from `selection.bg_fill`,
+                        // untouched by hover) alone.
+                        row.set_hovered(false);
 
                         row.col(|ui| {
                             // F25.1/F25.6 (5.12 "Name cell"): a small icon
@@ -607,17 +637,21 @@ pub fn show(
 
                 // F19.5/5.6 "Panel table area" (T51): egui does not clip
                 // content to a rounded container, so the square corners of
-                // a row's stripe/cursor fill, hover tint or the scrollbar
-                // thumb in the last visible row would poke out past the
-                // rounded bottom edge. Paint an outside stroke in the
-                // canvas colour (`palette.background`) over just the bottom
-                // band of the table area: it covers the slivers between the
-                // rounded edge and the square corners, and the clip keeps
-                // the rest of the stroke (outside the table) from being
-                // painted. The stroke is at least 0.42 * radius wide, which
-                // is what reaches the sliver's furthest point. The top
-                // corners need no mask (the header has no fill and the body
-                // is clipped below it).
+                // a row's stripe/cursor fill or the scrollbar thumb in the
+                // last visible row would poke out past the rounded bottom
+                // edge. Paint an outside stroke in the canvas colour
+                // (`palette.background`) over just the bottom band of the
+                // table area: it covers the slivers between the rounded
+                // edge and the square corners, and the clip keeps the rest
+                // of the stroke (outside the table) from being painted. The
+                // stroke is at least 0.42 * radius wide, which is what
+                // reaches the sliver's furthest point. The top corners need
+                // no mask (the header has no fill and the body is clipped
+                // below it).
+                //
+                // *Changed by F27 (T95):* rows paint no hover tint any more
+                // (`row.set_hovered(false)` above), so there is one less
+                // fill this mask ever needed to cover.
                 let r = CONTAINER_RADIUS;
                 let bottom_band = egui::Rect::from_min_max(
                     egui::pos2(list_rect.left(), list_rect.bottom() - r as f32),
@@ -4126,6 +4160,27 @@ mod tests {
         shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
     }
 
+    /// The colour of the first `Shape::Text` shape (walking into
+    /// `Shape::Vec` nesting) whose text is exactly `text`, read from its
+    /// galley's first section (same lookup `show_paints_marked_and_cursor_
+    /// cell_text_in_palette_colours`/`path_header_paints_active_and_muted_
+    /// text_colours` above inline), or `None`.
+    fn text_color(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Color32> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => text_shape
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|s| s.format.color),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
     /// The screen-space *ink* bounds (`TextShape::visual_bounding_rect`, i.e.
     /// the galley's glyph mesh bounds offset by the shape's position) of the
     /// first `Shape::Text` whose text is exactly `text`, or `None`. Unlike
@@ -4976,6 +5031,36 @@ mod tests {
             .collect()
     }
 
+    /// A row's own cell fills - stripe and/or cursor (`egui_extras::
+    /// layout::StripLayout::add` paints each with `CornerRadius::ZERO`,
+    /// `layout.rs:130-150`) - whose vertical centre falls within 3px of
+    /// `row_center_y` (the same tolerance the pre-F27 hover tests used) and
+    /// whose right edge sits left of `scrollbar_left`. Excludes the table
+    /// area's own background fill (painted with `CONTAINER_RADIUS`) and the
+    /// scrollbar's track/thumb (their own non-zero radius, and to the right
+    /// of `scrollbar_left` in any case). Used by the F27 hover tests (T95,
+    /// 5.15's test seam) to compare a row's fills before and after hovering
+    /// it, leaving the scrollbar out of the comparison.
+    fn row_cell_fills(
+        shapes: &[egui::epaint::ClippedShape],
+        row_center_y: f32,
+        scrollbar_left: f32,
+    ) -> Vec<(egui::Color32, egui::Rect)> {
+        flat_shapes(shapes)
+            .iter()
+            .filter_map(|(_, s)| match s {
+                egui::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::ZERO
+                        && (r.rect.center().y - row_center_y).abs() <= 3.0
+                        && r.rect.right() <= scrollbar_left + 0.5 =>
+                {
+                    Some((r.fill, r.rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A tempdir with `file_count` files plus the panel's own `..` row
     /// (`read_dir`'s F1.2 rule for a non-root directory), opened as a
     /// `PanelState` with `file_count + 1` entries in total.
@@ -5394,10 +5479,10 @@ mod tests {
     /// for one painted frame: every shape painted after the table area's
     /// `list_background` fill and before its corner mask has a clip rect
     /// inside the table area (±0.5 px). Each fill in `must_see` (the cursor
-    /// row, stripes, a hover tint) must be present in that range, and each
-    /// such rect, intersected with its clip rect, must start no further left
-    /// than the table's left edge - 0.5 px and end no further right than its
-    /// right edge + 0.5 px.
+    /// row, stripes) must be present in that range, and each such rect,
+    /// intersected with its clip rect, must start no further left than the
+    /// table's left edge - 0.5 px and end no further right than its right
+    /// edge + 0.5 px.
     fn assert_table_rows_are_clipped(
         shapes: &[egui::epaint::ClippedShape],
         palette: &Palette,
@@ -5483,11 +5568,12 @@ mod tests {
 
     /// T51 (5.6 "Clip the table to its area", Q68; the row clip fix): with
     /// the cursor on the last entry (End) and, in a second frame, the
-    /// pointer over the visible row above it (so the hover tint is painted),
-    /// every shape painted between the table area fill and its corner mask
-    /// is clipped to the table area. The cursor-row, stripe and hover-tint
-    /// fills stay inside its left and right edges. Checked for every
-    /// built-in theme.
+    /// pointer resting over the visible row above it, every shape painted
+    /// between the table area fill and its corner mask is clipped to the
+    /// table area. The cursor-row and stripe fills stay inside its left and
+    /// right edges in both frames, and (F27/T95) no hover fill is painted in
+    /// row f044's band in the hover frame either. Checked for every built-in
+    /// theme.
     #[test]
     fn table_rows_are_clipped_to_the_table_area_in_end_and_hover_frames() {
         let (_dir, mut panel) = panel_with_files(46);
@@ -5560,10 +5646,11 @@ mod tests {
 
             let hovered = rects_filled_with(&hover_shapes, hover_fill);
             assert!(
-                hovered
+                !hovered
                     .iter()
                     .any(|r| (r.center().y - row_rect.center().y).abs() <= 3.0),
-                "{name}: row f044 should be hover-tinted in the second frame, got {hovered:?}"
+                "{name}: no rect in row f044's band should be filled with the hover \
+                 colour (F27), got {hovered:?}"
             );
             assert_table_rows_are_clipped(
                 &hover_shapes,
@@ -5571,7 +5658,6 @@ mod tests {
                 &[
                     ("cursor-row", palette.cursor_background),
                     ("stripe", palette.list_stripe),
-                    ("hover-tint", hover_fill),
                 ],
                 &format!("{name}, hover frame"),
             );
@@ -5806,23 +5892,72 @@ mod tests {
         }
     }
 
-    /// Regression test for a bug the T48 scrollbar fix introduced: the
-    /// scrollbar's table-scoped `widgets.hovered/active.bg_fill` override
-    /// (set on `ui` just above `TableBuilder::new(ui)`) is read not only by
-    /// the scrollbar's own thumb but also by `egui_extras`'s own row-hover
-    /// highlight, painted from a descendant of that same `Ui`
-    /// (`egui_extras` 0.36.2 `layout::StripLayout::add`, `layout.rs:
-    /// 145-150`, gated on the table's `Sense::CLICK` - set via `.sense(..)`
-    /// above - being interactive). Without restoring the base `widgets`/
-    /// `extreme_bg_color` on `TableBody::ui_mut()` before painting rows,
-    /// hovering any non-cursor row filled it with the scrollbar's thumb-
-    /// hover colour (`blend_towards(muted_text, text, 0.3)`) instead of the
-    /// base `widgets.hovered.bg_fill` - a severe contrast regression,
-    /// especially for marked/red-text rows. This hovers row index 5 (not
+    /// Runs `show` (no icons) through one pass of `ctx`, in the same
+    /// 500x300 `Ui` the hover/click tests above and below use, returning
+    /// the painted shapes and the [`PanelOutput`]. `textures_delta` is
+    /// cleared, as every other test in this module does. The F27 hover
+    /// tests below (T95, 5.15) share this instead of each repeating the
+    /// same `PanelChrome` boilerplate.
+    fn show_plain(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        panel: &PanelState,
+        side: Side,
+        active: bool,
+        palette: &Palette,
+    ) -> (Vec<egui::epaint::ClippedShape>, PanelOutput) {
+        let mut out = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
+                out = Some(show(
+                    ui,
+                    panel,
+                    side,
+                    active,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &panel.path.display().to_string(),
+                        path_edit: None,
+                        palette,
+                        icons: None,
+                    },
+                ));
+            });
+        });
+        let shapes = std::mem::take(&mut output.shapes);
+        output.textures_delta.clear();
+        (shapes, out.expect("show always returns a PanelOutput"))
+    }
+
+    /// F27 (5.15, T95): hovering a panel row paints nothing at all - no
+    /// `widgets.hovered.bg_fill` (the base hover tint `egui_extras` painted
+    /// before T95) and no T48 scrollbar thumb-hover colour either (the bug
+    /// this test's predecessor, `hovering_a_row_keeps_the_base_hover_tint_
+    /// not_the_scrollbar_override`, regression-tested: see 2.28 for how the
+    /// scrollbar's table-scoped override used to leak into row painting).
+    /// SPEC item 27 removes the tint outright instead of just fixing which
+    /// colour it used, which is why T52 (`docs/UX_REVIEW.md` finding 6, a
+    /// weaker tint) is retired in favour of this. Hovers row index 5 (not
     /// row 0, so it can't be confused with cursor-row/`selection.bg_fill`
-    /// styling) and checks both halves of the fix in the same frame: the
-    /// row keeps the base hover tint, and the scrollbar still shows its new
-    /// thumb/track colours.
+    /// styling), for every built-in theme, and checks:
+    /// - no rect in row 5's band is filled with either colour;
+    /// - row 5's own fills (left of the scrollbar) are exactly the same
+    ///   whether or not it is hovered;
+    /// - the scrollbar's track and thumb are each still painted exactly
+    ///   once (F27.4: hover feedback elsewhere is unaffected);
+    /// - a click at the same point still reports `PanelClick::Cursor(5)` -
+    ///   the sanity step 5.15 calls for, proving the pointer really was
+    ///   over row 5's own clickable area, so the "no tint" assertions
+    ///   above aren't passing vacuously because the hover never
+    ///   registered.
     ///
     /// `selectable_labels` must be turned off (`main.rs`'s
     /// `eframe::run_native` closure, see `ui/mod.rs`'s
@@ -5836,57 +5971,35 @@ mod tests {
     /// quirk `ui/mod.rs`'s `selectable_label_text_can_steal_a_click_from_
     /// its_row` documents for clicks; it affects hover identically.
     #[test]
-    fn hovering_a_row_keeps_the_base_hover_tint_not_the_scrollbar_override() {
+    fn hovering_a_row_paints_no_hover_tint() {
         let (_dir, mut panel) = panel_with_files(46);
         panel.cursor = 0;
 
-        for theme in [&LIGHT, &DARK] {
-            let palette = Palette::from(theme);
-            let expected = crate::ui::palette::visuals_for(theme);
+        for (theme_name, theme) in BUILTIN_THEMES {
+            let palette = Palette::from(&theme);
+            let expected = crate::ui::palette::visuals_for(&theme);
             let scrollbar_hover_color = blend_towards(palette.muted_text, palette.text, 0.3);
 
             let ctx = egui::Context::default();
             ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
-            crate::ui::palette::apply_theme(&ctx, theme);
+            crate::ui::palette::apply_theme(&ctx, &theme);
 
             // Let the scroll-to-cursor animation settle first (same helper
             // the scrollbar geometry tests above use), then find row 5's
             // Name-column text ("f004": entries[0] is ".." and entries[1..]
             // are "f000.txt".."f045.txt" sorted, `fs::listing::
             // sort_entries`; the Name column shows the base name without
-            // its extension, F1.4/F1.7) painted rect to hover.
+            // its extension, F1.4/F1.7) painted rect, before any hover.
             let shapes0 = show_until_scroll_settles(&ctx, &panel, &palette);
             let row_rect = text_rect(&shapes0, "f004").expect("row 5's name painted");
+            let scrollbar_left = scrollbar_track_rects(&shapes0, &palette)
+                .first()
+                .expect("the scrollbar track should be painted before any hover")
+                .left();
+            let fills_before = row_cell_fills(&shapes0, row_rect.center().y, scrollbar_left);
 
             let render = |ctx: &egui::Context, input: egui::RawInput| {
-                let mut output = ctx.run_ui(input, |ui| {
-                    ui.allocate_ui(egui::vec2(500.0, 300.0), |ui| {
-                        let _ = show(
-                            ui,
-                            &panel,
-                            Side::Left,
-                            true,
-                            false,
-                            PanelChrome {
-                                search: None,
-                                mode: MatchMode::Prefix,
-                                drive_selector: DriveSelector::Combo,
-                                drives: &[],
-                                drive_menu: None,
-                                bookmark_menu: None,
-                                bookmarks: &[],
-                                pending: None,
-                                shown_path: &panel.path.display().to_string(),
-                                path_edit: None,
-                                palette: &palette,
-                                icons: None,
-                            },
-                        );
-                    });
-                });
-                let shapes = std::mem::take(&mut output.shapes);
-                output.textures_delta.clear();
-                shapes
+                show_plain(ctx, input, &panel, Side::Left, true, &palette)
             };
 
             // Pass 1: move the pointer onto row 5. `egui_extras` only
@@ -5904,58 +6017,207 @@ mod tests {
             // 1 left it (`PointerState::begin_pass` only overwrites
             // `latest_pos` on an actual `Event::PointerMoved`, as the
             // path-header tooltip tests above also rely on) - this is the
-            // pass whose output actually paints row 5 as hovered.
-            let shapes = render(&ctx, windowed_input());
+            // pass that would have painted the hover tint before F27.
+            let (hover_shapes, _) = render(&ctx, windowed_input());
 
-            // `egui_extras` paints the hover fill once per *cell*, not once
-            // for the whole row (`StripLayout::add` is called from
-            // `TableRow::col`, once per column) - so all 4 of row 5's
-            // columns (Name/Ext/Size/Date) should show this fill, each
-            // sharing row 5's y-range.
-            let hovered_rects = rects_filled_with(&shapes, expected.widgets.hovered.bg_fill);
-            assert_eq!(
-                hovered_rects.len(),
-                4,
-                "expected row 5's 4 cells to be painted with the base \
-                 widgets.hovered.bg_fill ({:?}) once row 5 is hovered, for \
-                 {theme:?}, got {hovered_rects:?}",
+            let leaked_base = rects_filled_with(&hover_shapes, expected.widgets.hovered.bg_fill)
+                .into_iter()
+                .filter(|r| (r.center().y - row_rect.center().y).abs() <= 3.0)
+                .collect::<Vec<_>>();
+            assert!(
+                leaked_base.is_empty(),
+                "{theme_name}: no rect in row 5's band should be filled with the \
+                 base widgets.hovered.bg_fill ({:?}) - F27 removes the row hover \
+                 tint entirely, got {leaked_base:?}",
                 expected.widgets.hovered.bg_fill
             );
-            for rect in &hovered_rects {
-                assert!(
-                    (rect.center().y - row_rect.center().y).abs() <= 3.0,
-                    "the base-hover-tinted rect {rect:?} should be row 5 \
-                     ({row_rect:?}), for {theme:?}"
-                );
-            }
-
-            let leaked_rects = rects_filled_with(&shapes, scrollbar_hover_color);
+            let leaked_scrollbar = rects_filled_with(&hover_shapes, scrollbar_hover_color)
+                .into_iter()
+                .filter(|r| (r.center().y - row_rect.center().y).abs() <= 3.0)
+                .collect::<Vec<_>>();
             assert!(
-                leaked_rects
-                    .iter()
-                    .all(|r| (r.center().y - row_rect.center().y).abs() > 1.0),
-                "row 5 must not be painted with the scrollbar's thumb-hover \
-                 colour ({scrollbar_hover_color:?}) - the scrollbar-only \
-                 override leaked into row hover highlighting, for \
-                 {theme:?}: {leaked_rects:?}"
+                leaked_scrollbar.is_empty(),
+                "{theme_name}: no rect in row 5's band should be filled with the \
+                 scrollbar's thumb-hover colour ({scrollbar_hover_color:?}) either, \
+                 got {leaked_scrollbar:?}"
             );
 
-            // The scrollbar itself must still show its T48 track/thumb
-            // colours in this same frame - the fix must not trade row-hover
-            // correctness for a broken scrollbar.
+            let fills_after = row_cell_fills(&hover_shapes, row_rect.center().y, scrollbar_left);
             assert_eq!(
-                scrollbar_track_rects(&shapes, &palette).len(),
+                fills_after, fills_before,
+                "{theme_name}: row 5's fills (left of the scrollbar) should be \
+                 exactly the same whether or not it is hovered"
+            );
+
+            // The scrollbar itself must still show its own T48 track/thumb
+            // colours in this same frame - F27 must not disturb hover
+            // feedback outside the panel rows (F27.4).
+            assert_eq!(
+                scrollbar_track_rects(&hover_shapes, &palette).len(),
                 1,
-                "the scrollbar track (palette.list_background, T51/Q68) should still be \
-                 painted while row 5 is hovered, for {theme:?}"
+                "{theme_name}: the scrollbar track (palette.list_background, \
+                 T51/Q68) should still be painted exactly once while row 5 is \
+                 hovered"
             );
             assert_eq!(
-                rects_filled_with(&shapes, palette.muted_text).len(),
+                rects_filled_with(&hover_shapes, palette.muted_text).len(),
                 1,
-                "the scrollbar thumb (palette.muted_text) should still be \
-                 painted while row 5 is hovered, for {theme:?}"
+                "{theme_name}: the scrollbar thumb (palette.muted_text) should \
+                 still be painted exactly once while row 5 is hovered"
+            );
+
+            // Sanity (5.15): a click at the same point must still move the
+            // cursor to row 5, proving the pointer really was over its own
+            // clickable area.
+            let (_click_shapes, click_out) = render(&ctx, click_input(row_rect.center()));
+            assert_eq!(
+                click_out.click,
+                Some(PanelClick::Cursor(5)),
+                "{theme_name}: a click at the same point should report \
+                 PanelClick::Cursor(5)"
             );
         }
+    }
+
+    /// Two-pass hover (5.15's test seam): moves the pointer to `pos`, then
+    /// runs a second pass with no new pointer event so the pointer stays
+    /// put - the pass in which `egui_extras` would have painted a row's
+    /// hover tint before F27 (T95). Returns that second pass's shapes and
+    /// `PanelOutput`.
+    fn hover_twice(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        side: Side,
+        active: bool,
+        palette: &Palette,
+        pos: egui::Pos2,
+    ) -> (Vec<egui::epaint::ClippedShape>, PanelOutput) {
+        let mut hover_input = windowed_input();
+        hover_input.events.push(egui::Event::PointerMoved(pos));
+        let _ = show_plain(ctx, hover_input, panel, side, active, palette);
+        show_plain(ctx, windowed_input(), panel, side, active, palette)
+    }
+
+    /// F27 (5.15, T95): hovering the cursor row of the active panel changes
+    /// nothing about it. `set_selected`'s `selection.bg_fill` was never
+    /// read from hover state even before F27 (2.28), so this nails that
+    /// down with a real headless pass instead of just trusting the code
+    /// reading: both the row's own fills and its `cursor_text` text colour
+    /// are exactly the same whether or not the pointer rests on it.
+    #[test]
+    fn hovering_the_cursor_row_does_not_change_its_fills_or_cursor_text() {
+        let (_dir, mut panel) = panel_with_files(4);
+        panel.cursor = 1; // entries[0] is "..", entries[1] is "f000.txt"
+                          // (the Name column shows "f000", F1.4/F1.7).
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let (shapes_before, _) =
+            show_plain(&ctx, windowed_input(), &panel, Side::Left, true, &palette);
+        let row_rect = text_rect(&shapes_before, "f000").expect("cursor row's name painted");
+        let fills_before = row_cell_fills(&shapes_before, row_rect.center().y, f32::INFINITY);
+        let text_before = text_color(&shapes_before, "f000");
+        assert_eq!(
+            text_before,
+            Some(palette.cursor_text),
+            "sanity: the cursor row's text should start as palette.cursor_text"
+        );
+
+        let (shapes_after, _) =
+            hover_twice(&ctx, &panel, Side::Left, true, &palette, row_rect.center());
+        let fills_after = row_cell_fills(&shapes_after, row_rect.center().y, f32::INFINITY);
+        assert_eq!(
+            fills_after, fills_before,
+            "the cursor row's fills should be unchanged by hovering it"
+        );
+        assert_eq!(
+            text_color(&shapes_after, "f000"),
+            text_before,
+            "the cursor row's cursor_text colour should be unchanged by \
+             hovering it"
+        );
+    }
+
+    /// F27 (5.15, T95): hovering a marked row changes nothing about it
+    /// either - its text stays `marked_text` (taking priority over the
+    /// hover state, same as it already does over the cursor row's own
+    /// colour, F1.12/2.28), and its fills equal the no-hover frame's.
+    #[test]
+    fn hovering_a_marked_row_keeps_marked_text_and_unchanged_fills() {
+        let (_dir, mut panel) = panel_with_files(4);
+        let marked_idx = panel
+            .entries
+            .iter()
+            .position(|e| e.name == "f001.txt")
+            .expect("f001.txt present");
+        panel.toggle_mark_at(marked_idx);
+        panel.cursor = 0; // keep the cursor off the marked row.
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let (shapes_before, _) =
+            show_plain(&ctx, windowed_input(), &panel, Side::Left, true, &palette);
+        let row_rect = text_rect(&shapes_before, "f001").expect("marked row's name painted");
+        let fills_before = row_cell_fills(&shapes_before, row_rect.center().y, f32::INFINITY);
+        assert_eq!(
+            text_color(&shapes_before, "f001"),
+            Some(palette.marked_text),
+            "sanity: the marked row's text should start as palette.marked_text"
+        );
+
+        let (shapes_after, _) =
+            hover_twice(&ctx, &panel, Side::Left, true, &palette, row_rect.center());
+        assert_eq!(
+            text_color(&shapes_after, "f001"),
+            Some(palette.marked_text),
+            "the marked row's text should stay palette.marked_text once hovered"
+        );
+        let fills_after = row_cell_fills(&shapes_after, row_rect.center().y, f32::INFINITY);
+        assert_eq!(
+            fills_after, fills_before,
+            "the marked row's fills should be unchanged by hovering it"
+        );
+    }
+
+    /// F27 (5.15, T95; Q142): hovering a row of the *inactive* panel paints
+    /// no hover fill either - the switch in `show`'s `body.rows` closure
+    /// does not read `active` at all, so this holds for the inactive panel
+    /// exactly as it does for the active one.
+    #[test]
+    fn hovering_a_row_of_the_inactive_panel_paints_no_hover_fill() {
+        let (_dir, mut panel) = panel_with_files(4);
+        panel.cursor = 0;
+        let palette = test_palette();
+        let expected = crate::ui::palette::visuals_for(&LIGHT);
+
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+
+        let (shapes0, _) = show_plain(&ctx, windowed_input(), &panel, Side::Left, false, &palette);
+        let row_rect = text_rect(&shapes0, "f001").expect("row painted in the inactive panel");
+        let fills_before = row_cell_fills(&shapes0, row_rect.center().y, f32::INFINITY);
+
+        let (shapes_after, _) =
+            hover_twice(&ctx, &panel, Side::Left, false, &palette, row_rect.center());
+        let leaked = rects_filled_with(&shapes_after, expected.widgets.hovered.bg_fill)
+            .into_iter()
+            .filter(|r| (r.center().y - row_rect.center().y).abs() <= 3.0)
+            .collect::<Vec<_>>();
+        assert!(
+            leaked.is_empty(),
+            "no rect in the inactive panel's hovered row should be filled \
+             with widgets.hovered.bg_fill, got {leaked:?}"
+        );
+        let fills_after = row_cell_fills(&shapes_after, row_rect.center().y, f32::INFINITY);
+        assert_eq!(
+            fills_after, fills_before,
+            "the inactive panel's hovered row's fills should be unchanged by hovering it"
+        );
     }
 
     // F25 (T84): the icon slot's geometry and its "part of the row, not a
@@ -6258,6 +6520,93 @@ mod tests {
             "a quick second click on the same spot (a real double-click) on \
              a directory row's icon slot should open it, exactly as a \
              double-click anywhere else on the row would"
+        );
+    }
+
+    /// F27 (5.15, T95; F25.6): with icons on, hovering the pointer exactly
+    /// on row 5's icon slot paints no hover fill either - the slot's own
+    /// `Sense::hover()` (5.12 "Name cell") never painted anything for hover
+    /// to begin with, and the row's own `set_hovered(false)` (5.15) still
+    /// turns off its cells' fill even when the pointer sits on the slot
+    /// rather than elsewhere in the row. A click on the slot still reports
+    /// `PanelClick::Cursor(5)` (F25.6/Q3), unaffected by F27.
+    #[test]
+    fn hovering_the_icon_slot_paints_no_hover_fill_and_click_still_works() {
+        let (_dir, panel) = panel_with_files(46);
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| e.name == "f004.txt")
+            .expect("f004.txt present (row 5, entries[0] is '..')")
+            .clone();
+
+        let mut images = HashMap::new();
+        images.insert(icon_key(&entry), FakeIconProvider::solid_color([7, 7, 7]));
+        let (provider, _calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        let palette = Palette::from(&LIGHT);
+        let expected = crate::ui::palette::visuals_for(&LIGHT);
+
+        let shapes0 = render_until_icons_ready(&ctx, &panel, &mut cache, &palette);
+        let row_rect = text_rect(&shapes0, "f004").expect("row 5's name painted");
+        // Every `.txt` file shares `icon_key`'s extension-only key (F25.2),
+        // so more than one row's icon mesh is painted here - `mesh_rect_in_
+        // row`, not `only_mesh_rect`, finds row 5's own one.
+        let icon_rect = mesh_rect_in_row(&shapes0, row_rect);
+
+        // Two-pass hover (5.15's test seam), pointer on the icon slot
+        // itself rather than the row generally.
+        let mut hover_input = windowed_input();
+        hover_input
+            .events
+            .push(egui::Event::PointerMoved(icon_rect.center()));
+        let _ = show_with_icons(
+            &ctx,
+            hover_input,
+            &panel,
+            Side::Left,
+            true,
+            &mut cache,
+            &palette,
+        );
+        let (hover_shapes, _) = show_with_icons(
+            &ctx,
+            windowed_input(),
+            &panel,
+            Side::Left,
+            true,
+            &mut cache,
+            &palette,
+        );
+
+        let leaked = rects_filled_with(&hover_shapes, expected.widgets.hovered.bg_fill)
+            .into_iter()
+            .filter(|r| (r.center().y - row_rect.center().y).abs() <= 3.0)
+            .collect::<Vec<_>>();
+        assert!(
+            leaked.is_empty(),
+            "no rect in row 5's band should be filled with \
+             widgets.hovered.bg_fill while the pointer is on its icon slot, \
+             got {leaked:?}"
+        );
+
+        let (_click_shapes, click_out) = show_with_icons(
+            &ctx,
+            click_input(icon_rect.center()),
+            &panel,
+            Side::Left,
+            true,
+            &mut cache,
+            &palette,
+        );
+        assert_eq!(
+            click_out.click,
+            Some(PanelClick::Cursor(5)),
+            "a click on row 5's icon slot should still report \
+             PanelClick::Cursor(5)"
         );
     }
 
