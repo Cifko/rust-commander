@@ -7786,7 +7786,7 @@ sit next to.
     - the existing `tests/listing.rs` F1.2 tests and the `tests/net.rs` share-list tests pass
       unchanged.
   - Deps: none (T2 is done).
-- [ ] T97 (F28): The per-panel order and the `SortBy` command.
+- [x] T97 (F28): The per-panel order and the `SortBy` command.
   - `panel.rs` (5.16): the `sort_order` field, `sort_order`, `set_sort_order`, `apply_listing`
     sorting its incoming entries, and the doc comments. `command.rs`: `SortBy(SortColumn)` with
     a doc comment. `app.rs`: the `dispatch` arm.
