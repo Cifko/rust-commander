@@ -7767,7 +7767,7 @@ sit next to.
     still work. The scroll bar thumb still changes under the pointer, and the drive buttons and
     the drive combo still show their hover.
   - Deps: none (T48, T51 and T84 are done).
-- [ ] T96 (F28): Sort orders and the sort itself.
+- [x] T96 (F28): Sort orders and the sort itself.
   - `fs/sort.rs` (new): `SortColumn`, `SortDirection`, `SortOrder` (with `Default` and
     `toggled`) and `sort_entries_by` (5.16 "Sort algorithm"). `fs/mod.rs`: `pub mod sort;`, the
     re-exports, and its module comment. `fs/listing.rs`: `sort_entries` calls
