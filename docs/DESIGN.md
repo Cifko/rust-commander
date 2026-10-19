@@ -7814,7 +7814,7 @@ sit next to.
     - F28.5's F7 example: directories `a` and `c`, Name descending, F7 with `b`, OK. The rows
       are `[..]`, `c`, `b`, `a`, and the cursor is on row 2.
   - Deps: T96.
-- [ ] T98 (F28): The keys, the scrolling and the header mark.
+- [x] T98 (F28): The keys, the scrolling and the header mark.
   - `ui/keys.rs`: Ctrl+F3-Ctrl+F6 in `map_key` and `map_command_line_key` (5.16 "Keys"), and
     both doc comments. `ui/mod.rs`: the scroll keys (5.16 "Scroll"). `ui/panel_view.rs`:
     `header_title`, `sort_mark_points`, the three constants and the header closure (5.16
