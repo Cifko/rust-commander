@@ -165,6 +165,10 @@ every built-in theme. Not blocking F19.
 - [ ] T52 (F1/F19): Reduce the panel list's mouse-hover row tint so it no longer outranks the
   keyboard-cursor row's contrast in any built-in theme.
 
+**Superseded (eleventh pass, SPEC item 27):** F27 removes the panel rows' hover tint entirely
+(`docs/DESIGN.md` F27, task T95), so there is no tint left to reduce and the cursor row is the
+only highlighted row. T52 is retired: do not implement it. Its ID stays unused.
+
 ### 7. In Warm Paper, the text-field focus border and caret use egui's default teal-navy, clashing with the violet palette (Low)
 
 **What's wrong:** Found during T49's (F19) UX review. Focused text fields' border/caret color is

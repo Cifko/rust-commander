@@ -7,12 +7,13 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-twenty-six things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+twenty-eight things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
 F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
 plus the server share list of item 23 in the eighth pass, see F25 and F23.14, and item 26 in
 the ninth pass, see F26, and in the tenth pass going up from a share root to its server's share
-list, F23.15, from the user's feedback on item 23):
+list, F23.15, from the user's feedback on item 23, and in the eleventh pass items 27 and 28, see
+F27 and F28):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -82,6 +83,12 @@ list, F23.15, from the user's feedback on item 23):
     shows for that drive (hard disk, USB stick, DVD, network drive, or a drive's own custom
     icon). Each drive is looked up on its own background thread, so a slow or unreachable drive
     never holds anything up. On macOS and Linux there are no drive icons in this pass (F26).
+27. Moving the mouse over a row of a panel's list no longer tints it. The cursor row, marked rows,
+    the stripes and every other control's own highlight stay as they are (F27).
+28. Ctrl+F3, Ctrl+F4, Ctrl+F5 and Ctrl+F6 sort the active panel by Name, Ext, Date or Size. The
+    key of the column already in use reverses the order. Directories always come before files,
+    and `[..]` stays first. Each panel keeps its own order for the session, and the sorted
+    column's header shows a small up or down triangle (F28).
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -104,7 +111,9 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - Attributes column (SPEC says no attributes).
 - Calculating directory sizes when a directory is marked (observed in the reference, see
   Open question Q9).
-- Column-header click sorting (see Q4). A single fixed sort order is used.
+- Column-header click sorting (see Q4). ~~A single fixed sort order is used.~~ *(Changed by F28:
+  each panel can be sorted by Name, Ext, Date or Size with Ctrl+F3-Ctrl+F6. Clicking a header
+  still does nothing, Q141.)*
 - ~~Configuration file or persisted settings.~~ **Design change (F6):** SPEC item 6 now asks for
   settings, and items 8 and 9 say their choices live there, so a settings file is added (F6.5).
   Only the settings listed in F6-F9 are stored. Panel paths, window size and anything else are
@@ -239,6 +248,17 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   (Q130, Q131).
 - Going up from the root of a drive letter mapped to a share (`Z:\`). It is a drive root
   (F11.2, F23.11).
+
+**Non-goals added with F27 (no row hover highlight) and F28 (sorting):**
+- Any other hover effect on panel rows: no outline, no text colour change, no changed mouse
+  pointer. Hover feedback on other controls stays (F27.4).
+- Sorting by clicking a column header, and any sort menu or Settings entry (Q141).
+- Saving the sort order. It is not in the settings file, and every start is Name ascending
+  (Q135).
+- Other sort keys: attributes, creation time, "unsorted", natural (number-aware) name order, and
+  sorting directories by their content size, which is not computed (Q9).
+- A remembered direction per column (Q136), and a setting for the default order.
+- The reference's arrow in front of the title and its highlighted header cell (Q138).
 
 ## 2. Reference analysis
 
@@ -930,6 +950,77 @@ Not observed: the wording for several items or for directories, a permanent-dele
 - **Not copied from the reference:** nothing. F23.15 adds no new text, and every message and
   dialog is F23.14's.
 
+### 2.28 No mouse-hover row highlight (F27). Source: SPEC item 27 and our own code
+
+- **The request.** SPEC item 27: a row of a panel's list gets no tint or background change just
+  because the mouse pointer is over it. The cursor row's own highlight, marked rows, and the
+  selected or active states elsewhere are unaffected.
+- **No artifact.** The screenshots are static and show no pointer, so `reference/` says nothing
+  about hover either way. The behaviour comes from SPEC alone.
+- **Found in the code (commit 0ad534e) and in the `egui_extras` 0.36.2 crate it uses:**
+  - `ui/panel_view.rs` builds each panel's table with `TableBuilder::sense(Sense::CLICK)`. The
+    row's own response gives the click, double-click and Ctrl+click (Q3).
+  - `egui_extras`' `StripLayout::add` fills each cell of a row with `widgets.hovered.bg_fill`
+    when the row is hovered, is not selected, and the table's sense is interactive. That fill is
+    the hover tint. It is the only thing hover paints on a row. The hovered row is the index
+    `egui_extras` stored on the previous frame.
+  - The cursor row comes from `row.set_selected(is_cursor_row)`, which `egui_extras` fills with
+    `selection.bg_fill` (`cursor_background`, set in the table's own `Ui`). The text colour
+    (`cursor_text`, `marked_text` or `text`) is set by `cell_label`. Stripes use
+    `faint_bg_color` (`list_stripe`). None of these reads the hover state.
+  - `TableRow::set_hovered(bool)` is `egui_extras`' public switch for the hover fill of the
+    cells added after it. It does not change the row's sense or its response.
+  - Nothing else uses a row's hover. Rows have no tooltip (the path header's tooltip is not a
+    row). The Name cell's icon slot senses hover only so that it takes no clicks (F25.6), and it
+    paints nothing for it. `selectable_labels` is off app-wide.
+  - T48's `TableBody::ui_mut()` restore (5.5) exists only to keep the scroll bar's thumb colours
+    out of the row hover tint.
+  - `docs/UX_REVIEW.md` finding 6 (candidate T52) found that the hover tint outranks the cursor
+    row in all three themes, and proposed a weaker tint. Removing the tint removes the problem,
+    so T52 is superseded (T95).
+- **Unaffected** (SPEC: "the selected/active states elsewhere are unaffected"): the scroll bar
+  thumb's own hover colour (T48), the drive buttons, the drive combo and its list, the drive menu
+  and bookmark popup entries, the menu bar, dialog buttons, the operations strip, and the
+  Settings and Queue windows.
+- **Not copied from the reference:** nothing.
+
+### 2.29 Sorting by column (F28). Source: f1-screenshot.png and SPEC item 28
+
+- **Observed in f1-screenshot.png** (see also 2.1):
+  - each panel has its own order. The left panel is sorted by Ext ascending, with an up arrow in
+    front of the `Ext` title. The right panel is sorted by Date descending, with a down arrow in
+    front of `Date`. The sorted column's header cell also looks lightly highlighted;
+  - the right panel lists `[new-project]` (23-09-2026) before `[dex-reader]` (21-09-2026). So
+    directories are sorted by their own date, newest first under a descending Date sort, as SPEC
+    item 28 says;
+  - the left panel lists `[.claude]` and `[.git]` before `CLAUDE.md` and `SPEC.md`: directories
+    first, and the two `md` files, equal in Ext, in name order;
+  - `[..]` is the first row in both panels.
+- **SPEC item 28:** Ctrl+F3 Name, Ctrl+F4 Extension, Ctrl+F5 Date, Ctrl+F6 Size, "matching the
+  original app's own shortcuts". The key of the column already in use reverses the direction.
+  Directories are sorted by the same column as files but always come first. `[..]` always stays
+  first of all.
+- **Not documented (our assumptions, Q135-Q141):** the direction a newly chosen column starts
+  in, the order of items that are equal in the chosen column, whether the cursor stays on its
+  item, whether the order is saved, whether the keys work while the command line has focus, and
+  whether a header click sorts. The screenshot does not show how the panels got their orders.
+- **Found in the code (commit 0ad534e):**
+  - `fs::listing::sort_entries` holds F1.2's fixed order. `read_dir_with_parent` (local and
+    network folders) and `net::share_entries` (share lists) call it;
+  - every listing reaches a panel through `PanelState::apply_listing`: local navigation
+    (`go_to`), `refresh`, and the app's own navigation, including the background reads of
+    network folders and share lists (F23.9). Only `PanelState::open` (startup) builds a panel
+    without it. So there is one place where a panel's own order can be applied;
+  - marks are stored by name (`PanelState::marked`), so reordering rows does not touch them;
+  - `ui/keys.rs` maps keys by exact modifier sets. Ctrl+F3-Ctrl+F6 map to nothing today. Two
+    tests in `keys.rs` assert that Ctrl+F3 and Ctrl+F4 give `None`; they change in T98. Plain
+    F3-F6 are View, Edit, Copy and Move and do not change;
+  - `ui/mod.rs` scrolls a panel's cursor row into view only when the panel's `(path, cursor)`
+    pair changed since the last frame.
+- **Not copied from the reference:** the arrow in front of the title and the highlighted header
+  cell. Our mark is a small painted triangle after the title, so no title moves when the order
+  changes (F19.7, Q138).
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1133,6 +1224,9 @@ Acceptance criteria:
   and system items are shown. Example: a non-root directory containing the files `b.txt`, `a.md`,
   `.gitignore` and `C.log`, and the directories `zeta`, `.hidden` (hidden attribute) and `Alpha`,
   is listed as `[..]`, `[.hidden]`, `[Alpha]`, `[zeta]`, `.gitignore`, `a.md`, `b.txt`, `C.log`.
+  *(F28: this is the default order, Name ascending. Ctrl+F3-Ctrl+F6 change a panel's order, see
+  F28.3. F28 also adds a last tie-break to every order: two names that are equal ignoring case,
+  which only a case-sensitive share can hold, are ordered by the exact name, ordinal.)*
 - F1.3 A drive root such as `C:\` has no `[..]` row. *(F23.4: neither has the root of a network
   share, such as `\\srv\share\`.)*
 - F1.4 Name/Ext split (files only, at the last dot, with a leading dot not counting as a
@@ -1786,6 +1880,8 @@ Acceptance criteria:
   focus. Clicking a panel row gives focus back to the panels and keeps the text.
   *(F20.1: Alt+F1 and Alt+F2 are also exceptions. They open the drive menu, and the field keeps
   its text and focus. F22.1: F3 and F4 stay with the field and open nothing.)*
+  *(F28.2: Ctrl+F3, Ctrl+F4, Ctrl+F5 and Ctrl+F6 are exceptions too. They sort the active panel,
+  and the field keeps its text and its focus, Q140.)*
 - F12.4 Esc clears the field and gives focus back to the panels. Enter on an empty or
   whitespace-only field gives focus back to the panels and does nothing else.
 - F12.5 Enter runs the command and gives focus back to the panels. After trimming, the text must
@@ -2324,6 +2420,8 @@ Acceptance criteria:
     They are ignored while a modal dialog is open.
   - While the command line has focus, they go to the field and do nothing (F12.3).
   - Shift, Ctrl or Alt with F3/F4 does nothing new. Alt+F4 still closes the window through F17.
+    *(Changed by F28: Ctrl+F3 and Ctrl+F4 now sort the active panel by Name and by Ext, F28.2.
+    Shift and Alt with F3/F4 still do nothing new.)*
   - Pressed in the Settings or Queue window, they do nothing (F10.2).
   - Enter and double-click on a file still do nothing (F1.10, Q15).
 - F22.2 Default (for F3 the `Viewer` setting, for F4 the `Editor` setting, is empty): the file
@@ -3186,6 +3284,140 @@ Acceptance criteria:
   - With drive icons off (no drive provider), the rects of both table areas, both path headers,
     the combo or each drive button, and the column header are identical to a build without
     F26's code path (the T51 layout helper). No image is painted in any drive widget.
+
+### F27 - No mouse-hover highlight on panel rows
+Moving the mouse over a panel's list changes nothing on screen. Source: 2.28.
+
+Acceptance criteria:
+- F27.1 With the pointer over any row of either panel, the row looks exactly as it does with the
+  pointer outside the window: the same fills, in the same rectangles and colours, and the same
+  text colours. This holds for:
+  - a plain row, a striped row, a marked row and the cursor row;
+  - a row with or without an icon slot (F25), including with the pointer on the icon;
+  - the active and the inactive panel;
+  - a local folder, a share and a share list.
+  Example: with the cursor on row 0 and the pointer resting on row 5 for two frames, no rectangle
+  in row 5's band is filled with `widgets.hovered.bg_fill` or with the scroll bar's hover colour
+  (5.5), and row 5's fills equal those of a frame where the pointer was never over the panel.
+- F27.2 The cursor row's highlight is unchanged: `cursor_background` with `cursor_text` in the
+  active panel, and no cursor row in the inactive one (F1.9). Marked rows keep `marked_text`
+  (F1.12), and the stripes keep `list_stripe`.
+- F27.3 The mouse works as before: a click moves the cursor and activates the panel, a
+  double-click acts like Enter, and Ctrl+click toggles the mark (F1.10, F1.12, Q3), also on the
+  icon slot (F25.6).
+- F27.4 Hover feedback outside the panel rows stays: the scroll bar thumb under the pointer or
+  being dragged (5.5), the drive buttons, the drive combo and its list, the drive menu and
+  bookmark popup entries, the menu bar's `Settings` button, dialog and operations-strip buttons,
+  and the Settings and Queue windows. The path header's tooltip (F23.2) still shows.
+- F27.5 Nothing moves (F19.7). Every rectangle in the window is the same as before F27.
+
+### F28 - Sorting a panel by column (Ctrl+F3-Ctrl+F6)
+Each panel can be sorted by Name, Ext, Date or Size, ascending or descending, from the keyboard.
+Source: 2.29. The points marked with a Q are assumptions (section 20).
+
+Acceptance criteria:
+- F28.1 **Order per panel.** Each panel has its own sort order: a column (Name, Ext, Date or
+  Size) and a direction (ascending or descending). At start both panels are Name ascending, which
+  is exactly F1.2's order. The order belongs to the panel for the rest of the session. It is not
+  saved: the next start is Name ascending again, and the settings file does not change (Q135).
+- F28.2 **Keys.** In the main window, with no modal dialog open:
+  - Ctrl+F3 sorts the active panel by Name, Ctrl+F4 by Ext, Ctrl+F5 by Date and Ctrl+F6 by
+    Size. The other panel does not change;
+  - the key of the column the panel is already sorted by reverses the direction. The key of
+    another column switches to that column, ascending (Q136);
+  - example, starting from Name ascending: Ctrl+F3 gives Name descending, Ctrl+F3 again gives
+    Name ascending, Ctrl+F5 gives Date ascending, Ctrl+F5 gives Date descending, Ctrl+F6 gives
+    Size ascending, and Ctrl+F5 gives Date ascending (the last Date direction is not
+    remembered);
+  - only Ctrl alone counts. Ctrl+Shift, Ctrl+Alt (AltGr), Shift and Alt with F3-F6 do nothing
+    new. Plain F3, F4, F5 and F6 still view, edit, copy and move (F22.1, F3.1, F4.1);
+  - like other commands, the key ends a Shift sweep (F7.4) and closes an open quick search
+    first (F8.11);
+  - it also works while the command line has focus. The field keeps its text and its focus
+    (F12.3, Q140). In the path field (F23.2) the keys stay with the field and do nothing;
+  - while a modal dialog, the drive menu (F20) or the bookmark popup (F24) is open, the keys do
+    nothing, because those take every key. In the Settings and Queue windows they do nothing
+    (F10.2);
+  - it works in a share list (F23.14) too. Share rows have no extension, date or size, so every
+    column gives name order there, and descending reverses it.
+- F28.3 **The order.** The rows are always in three groups: `[..]` first (when there is one,
+  F1.3), then all directories, then all files. No column and no direction changes the groups.
+  Inside each group, ascending order is:
+  - Name: the full name, ignoring case (the lowercased name, ordinal), as in F1.2;
+  - Ext: the Ext column's text (F1.4), ignoring case. An empty extension comes first.
+    Directories have no extension (F1.4), so they are all equal here;
+  - Date: the modification time, oldest first, at full precision, so two files shown with the
+    same minute can still differ. An entry with no time comes before every entry with one;
+  - Size: the size in bytes, smallest first. Directories all have size 0 (Q9), so they are all
+    equal here.
+
+  Entries that are equal in the column are ordered by name, ignoring case, and then by the exact
+  name, ordinal (two names equal ignoring case only exist on a case-sensitive share). So the
+  order depends only on the entries, never on the order the folder was read in. Descending is
+  the exact reverse of ascending inside each group, ties included (Q137). `[..]` stays first, and
+  directories stay before files.
+
+  Example: a non-root folder with the directories `Alpha` (modified 03-01-2026 10:00), `beta`
+  (01-01-2026 10:00) and `Gamma` (02-01-2026 10:00), and the files `a.md` (100 B, 03-02-2026
+  10:00), `b.txt` (300 B, 01-02-2026 10:00), `C.TXT` (200 B, 02-02-2026 10:00), `README` (300 B,
+  04-02-2026 10:00) and `d.md` (100 B, 01-02-2026 10:00). It is listed like this (`[..]` is first
+  in every case and is left out of the table):
+
+  | Order | Directories | Files |
+  |---|---|---|
+  | Name ascending | `Alpha`, `beta`, `Gamma` | `a.md`, `b.txt`, `C.TXT`, `d.md`, `README` |
+  | Name descending | `Gamma`, `beta`, `Alpha` | `README`, `d.md`, `C.TXT`, `b.txt`, `a.md` |
+  | Ext ascending | `Alpha`, `beta`, `Gamma` | `README`, `a.md`, `d.md`, `b.txt`, `C.TXT` |
+  | Ext descending | `Gamma`, `beta`, `Alpha` | `C.TXT`, `b.txt`, `d.md`, `a.md`, `README` |
+  | Date ascending | `beta`, `Gamma`, `Alpha` | `b.txt`, `d.md`, `C.TXT`, `a.md`, `README` |
+  | Date descending | `Alpha`, `Gamma`, `beta` | `README`, `a.md`, `C.TXT`, `d.md`, `b.txt` |
+  | Size ascending | `Alpha`, `beta`, `Gamma` | `a.md`, `d.md`, `C.TXT`, `b.txt`, `README` |
+  | Size descending | `Gamma`, `beta`, `Alpha` | `README`, `b.txt`, `C.TXT`, `d.md`, `a.md` |
+
+  More examples:
+  - Ext ascending of the files `.gitignore`, `x.`, `a.md` and `B` gives `.gitignore`, `B`, `x.`,
+    `a.md`. The first three have no extension (F1.4);
+  - a file with no modification time is the first file under Date ascending and the last file
+    under Date descending;
+  - on a case-sensitive share, the files `A.txt` and `a.txt` are listed `A.txt`, `a.txt` under
+    Name ascending and `a.txt`, `A.txt` under Name descending;
+  - a drive root has no `[..]` and is sorted the same way.
+- F28.4 **Re-sorting.** A sort key only reorders the rows already shown:
+  - the cursor stays on the same item, which moves to its new row and is scrolled into view
+    (F1.8, Q139). Example: in the F28.3 folder at Name ascending with the cursor on `README`
+    (row 8), Ctrl+F3 gives Name descending with the cursor on `README` at row 4. On `[..]` the
+    cursor stays on row 0;
+  - marks stay on the same items (F1.12), and the status line does not change (F1.14);
+  - the folder is not read again. There is no disk access, no network request and no pending
+    status (F23.3). The other panel, both paths and the command line's text do not change;
+  - in an empty panel (for example an empty drive root) only the order is recorded.
+- F28.5 **The order stays with the panel.** Every listing a panel shows from then on is in that
+  panel's order: entering a folder, going up, `cd`, the drive selector and drive menu, a
+  bookmark, the path field, a refresh after a file operation (F1.16), a network folder or share
+  list read in the background (F23.9), and the share list reached by going up (F23.15). The
+  landing rules apply to the sorted rows:
+  - going up puts the cursor on the folder just left, wherever it now is (F1.10). Example: at
+    Date descending in the F28.3 folder, Enter on `[Gamma]` and then Backspace give the same
+    order with the cursor on `[Gamma]` at row 2;
+  - after F7 the cursor is on the new directory at its sorted row (F2.2). Example: in a folder
+    with the directories `a` and `c` at Name descending, creating `b` gives `[..]`, `[c]`, `[b]`,
+    `[a]` with the cursor on `[b]` (row 2);
+  - a refresh keeps the cursor on the same name (F1.16).
+- F28.6 **Rows follow the shown order.** Every row-based feature works on the rows as shown:
+  Up/Down, PageUp/PageDown, Home/End, Insert's move down (F1.12), Shift marking (F7), quick
+  search and its next and previous match (F8), Enter and Ctrl+PageDown, and the mouse. Copy, move
+  and delete act on the same items as before (F1.13). Only the order they are listed in may
+  differ.
+- F28.7 **Header mark.** The header of the column a panel is sorted by shows a small filled
+  triangle right after its title: pointing up for ascending, pointing down for descending
+  (Q138). It is drawn in the title's own colour, 4 px after the title's right edge, 7 px wide and
+  4 px tall, and centred on the title vertically. The other three headers show no mark. Both
+  panels show their own mark, active or not, so at start each panel shows it after `Name`,
+  pointing up.
+  - Nothing moves (F19.7). With any of the eight orders, the four titles, the table area, the
+    rows and the status line are in exactly the same rectangles as with Name ascending, and as
+    before F28. The mark is painted in empty space in the header cell and takes no layout room.
+  - Clicking a header still does nothing (Q4, Q141).
 
 ## 5. Architecture
 
@@ -4068,6 +4300,11 @@ assumptions below are what the tasks implement unless the user decides otherwise
     `TableBody::ui_mut()`) before any row is painted, so rows keep the base, unmodified hover/active
     tint from 5.2 "Colours (F9)" while the scrollbar (painted separately, after the table body, from
     the outer `Ui`) keeps the overrides above.
+  - *Changed by F27 (T95):* rows paint no hover tint at all now. Each row calls
+    `row.set_hovered(false)` before its first cell (5.15), so `egui_extras` never reads
+    `widgets.hovered.bg_fill` for a row. The `TableBody::ui_mut()` restore above stays as a
+    guard, so the scroll bar's overrides cannot reach the rows through any other field. The
+    scroll bar keeps its overrides, its hover colour included.
   - **Track colour inside the rounded table area (T51, Q68).** T48 first set the track to
     `background`. Since T51 the table area is a rounded `list_background` surface (5.6 "Panel
     table area"), and the scroll bar sits inside it, against its right edge. A canvas-coloured
@@ -5845,6 +6082,186 @@ Rules:
   - results are awaited with `await_result`, which counts every worker result. So each
     Backspace that starts a list adds one to the count.
 
+### 5.15 Additions and rules for F27 (no row hover highlight)
+
+There are no new crates, files, modules or public interfaces. Only `src/ui/panel_view.rs`
+changes: one call, some comments, and tests.
+
+```
+src/
+  ui/panel_view.rs   # row.set_hovered(false) on every table row; comments; two tests change (T95)
+```
+
+Rules:
+- **The switch.** In `show`'s `body.rows` closure, call `row.set_hovered(false)` right after
+  `row.set_selected(is_cursor_row)` and before the first `row.col`. That turns off exactly
+  `egui_extras`' hover fill (2.28) and nothing else:
+  - keep `.sense(egui::Sense::CLICK)` on the `TableBuilder`. `row.response()` gives the click,
+    double-click and Ctrl+click;
+  - keep `set_selected`, `cell_label` and `.striped(true)` as they are;
+  - do not hide the tint by changing `widgets.hovered` in any `Visuals` or `Style` (for example
+    a transparent fill). That would reach other widgets (the T47/T48 lesson, 5.5), and it would
+    still paint a shape.
+- **The T48 restore stays.** The restore of `widgets` and `extreme_bg_color` on
+  `body.ui_mut()` (5.5) is no longer needed for the hover tint. It stays as a guard, so the
+  scroll bar's overrides never reach the rows through any other field. Update its comment to say
+  so. The scroll bar's own colours, its hover colour included, do not change (F27.4).
+- **Comments.** Update the `panel_view.rs` comments that say a row hover tint is painted: the
+  table-clip comment, the `base_widgets` comment and the corner-mask comment.
+- **Spacing invariant (F19.7).** Only a fill disappears. No layout code changes.
+- **Test seam.** Headless `egui::Context` frames, as the existing hover tests use:
+  - turn `selectable_labels` off (`ctx.all_styles_mut(|s| s.interaction.selectable_labels =
+    false)`). Otherwise a cell's label wins the hit test, the row never counts as hovered, and a
+    "no tint" test would pass for the wrong reason;
+  - hover takes two passes. Pass 1 moves the pointer (`Event::PointerMoved`). Pass 2, with no
+    new pointer event, is the pass in which `egui_extras` would paint the tint;
+  - prove that the pointer is over the row's own click region: a click at the same point reports
+    `PanelClick::Cursor(<that row>)`;
+  - compare the fills in the row's band (its y range), leaving out the scroll bar's x range.
+
+### 5.16 Additions and rules for F28 (sorting by column)
+
+There are no new crates. There is one new file, `src/fs/sort.rs`. The settings file and its
+schema do not change.
+
+```
+src/
+  fs/
+    sort.rs          # new: SortColumn, SortDirection, SortOrder, sort_entries_by()
+    mod.rs           # + pub mod sort; re-exports
+    listing.rs       # sort_entries() = sort_entries_by(.., SortOrder::default())
+  panel.rs           # + sort_order field, sort_order(), set_sort_order(); apply_listing sorts
+  command.rs         # + Command::SortBy(SortColumn)
+  app.rs             # + the SortBy dispatch arm
+  ui/
+    keys.rs          # Ctrl+F3..F6 in map_key and map_command_line_key
+    mod.rs           # the scroll keys gain the sort order
+    panel_view.rs    # header titles with the sort mark
+tests/
+  panel.rs  app.rs   # F28 cases
+```
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// fs/sort.rs (egui-free, no I/O)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn { Name, Ext, Date, Size }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection { Ascending, Descending }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortOrder { pub column: SortColumn, pub direction: SortDirection }
+impl Default for SortOrder { /* Name, Ascending (F28.1) */ }
+impl SortOrder {
+    /// F28.2: the same column flips the direction; another column gives that column, ascending.
+    pub fn toggled(self, column: SortColumn) -> SortOrder;
+}
+/// F28.3: `[..]`, then directories, then files; inside each group by `order`.
+pub fn sort_entries_by(entries: &mut [Entry], order: SortOrder);
+
+// fs/listing.rs (signature unchanged)
+pub fn sort_entries(entries: &mut [Entry]); // sort_entries_by(entries, SortOrder::default())
+
+// panel.rs
+pub struct PanelState { /* ... */ sort_order: SortOrder /* private; default in open() */ }
+impl PanelState {
+    pub fn sort_order(&self) -> SortOrder;
+    /// F28.4: records `order` and re-sorts `entries` in place. The cursor follows its entry by
+    /// name. Marks are untouched. No disk access.
+    pub fn set_sort_order(&mut self, order: SortOrder);
+}
+
+// command.rs
+pub enum Command { /* ... */ SortBy(SortColumn) }  // F28.2: Ctrl+F3 / F4 / F5 / F6
+
+// ui/panel_view.rs (private; the names are suggestions)
+const SORT_MARK_GAP: f32 = 4.0;
+const SORT_MARK_WIDTH: f32 = 7.0;
+const SORT_MARK_HEIGHT: f32 = 4.0;
+fn sort_mark_points(title: egui::Rect, direction: SortDirection) -> [egui::Pos2; 3];
+fn header_title(ui: &mut egui::Ui, title: &str, mark: Option<SortDirection>);
+```
+
+Rules:
+- **Sort algorithm.** `sort_entries_by` works in two steps:
+  1. sort ascending, with a stable sort, by the key (group, column key, lowercased name, exact
+     name). The group is `Parent` 0, `Dir` 1, `File` 2, as in today's `group`. The column key is
+     the lowercased name for Name, the lowercased `Entry::ext()` for Ext, `modified`
+     (`Option<SystemTime>`, where `None` sorts before `Some`) for Date, and `size` for Size;
+  2. for `Descending`, reverse the run of directories and the run of files in place, each on
+     its own. `[..]` stays at index 0.
+
+  Reversing whole runs is what makes descending the exact reverse of ascending, ties included
+  (F28.3). Compute keys once per entry (`sort_by_cached_key`, or keys collected into a vector),
+  so that a large folder does not lowercase each name once per comparison. `Entry::ext()` is
+  always empty for directories (F1.4). Do not split directory names.
+- **One sort point per panel.** `PanelState::apply_listing` sorts its incoming `entries` with
+  `self.sort_order` before it places the cursor. So every route in F28.5 gets the panel's order
+  with no change to its caller. `read_dir`, `read_dir_with_parent` and `share_entries` keep
+  sorting by the default order, so their tests and callers do not change. `PanelState::open`
+  starts at `SortOrder::default()`. `read_dir`'s order already is that order.
+- **set_sort_order.** Remember the cursor entry's name, set the order, call `sort_entries_by`,
+  and put the cursor back on that name (exact match; names in one listing are unique). With no
+  entries the cursor stays 0. Marks are names, so they need nothing. It does not read the disk
+  and does not touch `path` or `floor`. It is the same for a local folder, a share and a share
+  list.
+- **Dispatch.** `Command::SortBy(column)` computes
+  `self.active_panel().sort_order().toggled(column)` and passes it to
+  `self.active_panel_mut().set_sort_order(..)`. The top-of-`dispatch` rules run first, as for
+  every command: the dialog guard, the end of a Shift sweep, and closing a quick search, the
+  drive menu and the bookmark popup. `SortBy` is not added to `is_blocked_in_share_list`,
+  `is_quick_search_command`, `is_drive_menu_command` or `is_bookmark_command`. It never starts a
+  background read and never touches pending network state.
+- **Keys.** In the exact-Ctrl branch of `map_key` and of `map_command_line_key`: `F3` gives
+  `SortBy(Name)`, `F4` gives `SortBy(Ext)`, `F5` gives `SortBy(Date)` and `F6` gives
+  `SortBy(Size)`. Nothing else in `keys.rs` changes:
+  - plain F3-F6 keep their mappings, and Shift, Alt, Ctrl+Shift and Ctrl+Alt with F3-F6 still
+    give `None`;
+  - `map_search_key`, `map_drive_menu_key` and `map_bookmark_menu_key` do not map them.
+  `handle_keyboard` already walks every key event through these functions, so it does not
+  change. In a quick search, `map_search_key` gives `None` for a Ctrl key, and the event falls
+  through to `map_key` (F8.11). The path field's handler leaves Ctrl keys to the field.
+- **Scroll.** `CommanderApp`'s `left_scroll_key` and `right_scroll_key` become
+  `Option<(PathBuf, usize, SortOrder)>`, built with the panel's `sort_order()`. A re-sort then
+  counts as a change, and the cursor row is scrolled into view on that frame (F28.4), even when
+  its index did not change.
+- **Header mark.** In `show`'s `builder.header` closure, each of the four titles goes through
+  `header_title`. It draws the title exactly as today (`ui.strong(title)`, inside
+  `table_cell_centered` for Ext, Size and Date). When `mark` is `Some(direction)`, it also paints
+  one filled triangle with
+  `ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE))`:
+  - `color` is the title's own colour, `ui.visuals().strong_text_color()`;
+  - `points` is `sort_mark_points(<the title label's rect>, direction)`. With
+    `x0 = rect.right() + SORT_MARK_GAP`, `cy = rect.center().y`, `w = SORT_MARK_WIDTH` and
+    `h = SORT_MARK_HEIGHT`: ascending is `(x0, cy + h/2)`, `(x0 + w, cy + h/2)`,
+    `(x0 + w/2, cy - h/2)`; descending is `(x0, cy - h/2)`, `(x0 + w, cy - h/2)`,
+    `(x0 + w/2, cy + h/2)`;
+  - nothing is allocated: no `allocate_*` call, no extra label, and no change to the title text
+    or to `table_cell_centered`. The title is in the same place with or without a mark (F28.7,
+    F19.7). Do not use a text glyph (`▲`, `↑`): it needs a font that has it, and it would be laid
+    out as text;
+  - `mark` is `Some(panel.sort_order().direction)` for the header of
+    `panel.sort_order().column` only, and `None` for the other three. `show` already takes
+    `&PanelState`, so `PanelChrome` does not change;
+  - the Ext, Size and Date cells have room for the mark beside their centred titles, because
+    they are sized for `MMMMMM`, `999,999,999,999` and `00-00-0000 00:00`. In a very narrow
+    Name column the mark is clipped together with the title (`Column::clip(true)`).
+- **Spacing invariant (F19.7).** The mark is the only new thing on screen. No size, gap or
+  position changes.
+- **Test seam.**
+  - `fs/sort.rs`: pure unit tests on synthesized `Entry` values with explicit `modified` times
+    (`SystemTime::UNIX_EPOCH + Duration`). No file system;
+  - `tests/panel.rs`: `PanelState::open` on a tempdir, then either replace `entries` with
+    synthesized ones (the field is public, as `panel_view`'s tests already use) or use real
+    subdirectories when a test navigates. Directory times are never set on disk;
+  - `tests/app.rs`: `two_panel_state()`-style states and `Command` values dispatched directly;
+  - `src/ui/keys.rs`: mapping tests;
+  - `src/ui/panel_view.rs`: headless frames. The mark is the one `Shape::Path` that is closed,
+    has 3 points and is filled with the title colour. Titles are found with the existing
+    `text_rect` helper;
+  - `src/ui/mod.rs`: headless `CommanderApp` frames with the existing `press` helper, for key
+    routing and scrolling.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -7305,6 +7722,147 @@ assumptions in section 19 (Q130-Q134).
       the list with the cursor on the share just left.
   - Deps: T81 (done). The manual check uses T82's backend (done).
 
+### Tasks for F27 (T95) and F28 (T96-T98)
+
+T94 is the highest done task. T52, T53, T55-T59 and T86-T89 stay reserved by
+`docs/UX_REVIEW.md`, so these start at T95. They build only on done tasks. T95 and T98 touch
+`src/ui/**`, so they also need the ux-reviewer's approval. They go ahead on the assumptions in
+section 20 (Q135-Q142).
+
+**T52 is retired.** `docs/UX_REVIEW.md` finding 6's candidate T52 (a weaker row hover tint) is
+superseded by F27, which removes the tint (SPEC item 27). It must not be implemented, and its ID
+stays unused. T95 resolves finding 6.
+
+Do T95 first. It does not depend on F28, and it changes the row tests that T98's header tests
+sit next to.
+
+- [ ] T95 (F27): Remove the panel rows' mouse-hover highlight.
+  - `ui/panel_view.rs` (5.15): `row.set_hovered(false)` after `row.set_selected(..)`, and the
+    comment updates. Nothing else changes.
+  - Existing tests that change (in `ui/panel_view.rs`). Every other existing test must pass
+    unchanged:
+    - `hovering_a_row_keeps_the_base_hover_tint_not_the_scrollbar_override` becomes
+      `hovering_a_row_paints_no_hover_tint`, for `Light`, `Dark` and `Warm Paper`. After the two
+      hover passes over row 5:
+      - no rect in row 5's band is filled with `visuals_for(theme).widgets.hovered.bg_fill` or
+        with the T48 thumb hover colour;
+      - row 5's fills, left of the scroll bar, equal those of the settled frame before the
+        hover;
+      - the scroll bar's track and thumb are still painted, once each;
+      - a click at the same point reports `PanelClick::Cursor(5)` (the sanity step, 5.15);
+    - `table_rows_are_clipped_to_the_table_area_in_end_and_hover_frames`: drop
+      `("hover-tint", hover_fill)` from the hover frame's `must_see`, and replace "row f044
+      should be hover-tinted" with "no rect in row f044's band is filled with the hover colour".
+      Both frames' clip checks stay.
+  - New tests (headless, `selectable_labels` off):
+    - hovering the cursor row of the active panel: its fills and its `cursor_text` text are the
+      same as without hover;
+    - hovering a marked row: its text stays `marked_text`, and its fills equal the no-hover
+      frame's;
+    - hovering a row of an inactive panel (`active = false`): no hover fill;
+    - with icons on (`FakeIconProvider`, as the F25 tests use), the pointer on row 5's icon
+      slot: no hover fill, and a click there still reports `PanelClick::Cursor(5)`.
+  - Manual check (headless screenshots are enough for the themes): in all three built-in themes,
+    move the pointer across both panels. No row changes. Click, double-click and Ctrl+click
+    still work. The scroll bar thumb still changes under the pointer, and the drive buttons and
+    the drive combo still show their hover.
+  - Deps: none (T48, T51 and T84 are done).
+- [ ] T96 (F28): Sort orders and the sort itself.
+  - `fs/sort.rs` (new): `SortColumn`, `SortDirection`, `SortOrder` (with `Default` and
+    `toggled`) and `sort_entries_by` (5.16 "Sort algorithm"). `fs/mod.rs`: `pub mod sort;`, the
+    re-exports, and its module comment. `fs/listing.rs`: `sort_entries` calls
+    `sort_entries_by(entries, SortOrder::default())`, and its doc comment names F28.
+  - Tests (unit, in `fs/sort.rs`, every OS):
+    - the F28.3 table: each of the eight orders gives exactly its row, with `[..]` first;
+    - the F28.3 "More examples": the Ext example, a `None` time first under Date ascending and
+      last under Date descending, `A.txt`/`a.txt` in both directions, and a list without `[..]`
+      (a drive root) that keeps directories before files;
+    - the result does not depend on the input order: the F28.3 entries reversed, and rotated by
+      three, give the same eight results;
+    - `sort_entries` and `sort_entries_by(.., SortOrder::default())` both give F1.2's example
+      order;
+    - `SortOrder::default()` is Name ascending, and `toggled` gives F28.2's example sequence step
+      by step;
+    - the existing `tests/listing.rs` F1.2 tests and the `tests/net.rs` share-list tests pass
+      unchanged.
+  - Deps: none (T2 is done).
+- [ ] T97 (F28): The per-panel order and the `SortBy` command.
+  - `panel.rs` (5.16): the `sort_order` field, `sort_order`, `set_sort_order`, `apply_listing`
+    sorting its incoming entries, and the doc comments. `command.rs`: `SortBy(SortColumn)` with
+    a doc comment. `app.rs`: the `dispatch` arm.
+  - Tests in `tests/panel.rs`:
+    - a newly opened panel is Name ascending;
+    - `set_sort_order` on the F28.3 entries:
+      - the rows match the table for each of the eight orders;
+      - the cursor on `README` moves from row 8 to row 4 under Name descending;
+      - the cursor on `[..]` stays on row 0;
+      - with empty `entries` the cursor stays 0;
+    - marks on `b.txt` and `Gamma` survive every order, `is_marked` is true at their new rows,
+      and `summary()` does not change;
+    - `apply_listing` at Date descending, with the F28.3 entries passed in reversed order: the
+      rows are in Date descending order. With `Landing::Focus("Gamma")` the cursor is on row 2,
+      with `Landing::Keep` it stays on its name, and with `Landing::Top` it is on row 0;
+    - real subdirectories `a`, `b` and `c` at Name descending: the rows are `[..]`, `c`, `b`,
+      `a`. `enter` on `a` and then `go_up` keep Name descending with the cursor on `a` (row 3),
+      and `refresh` keeps the order.
+  - Tests in `tests/app.rs`:
+    - F28.2's example sequence with `Command::SortBy` on the left panel, while the right panel
+      stays Name ascending. After `SwitchPanel`, `SortBy(Date)` changes only the right panel;
+    - `SortBy` closes an open quick search (`search` is `None`) and ends a Shift sweep. It does
+      nothing while `Dialog::MkDir` is open;
+    - `SortBy` changes neither panel's `path`, nor `command_line`, nor `settings`;
+    - F28.5's F7 example: directories `a` and `c`, Name descending, F7 with `b`, OK. The rows
+      are `[..]`, `c`, `b`, `a`, and the cursor is on row 2.
+  - Deps: T96.
+- [ ] T98 (F28): The keys, the scrolling and the header mark.
+  - `ui/keys.rs`: Ctrl+F3-Ctrl+F6 in `map_key` and `map_command_line_key` (5.16 "Keys"), and
+    both doc comments. `ui/mod.rs`: the scroll keys (5.16 "Scroll"). `ui/panel_view.rs`:
+    `header_title`, `sort_mark_points`, the three constants and the header closure (5.16
+    "Header mark").
+  - Existing tests that change (`ui/keys.rs`):
+    - `f3_and_f4_with_shift_ctrl_or_alt_give_none`: drop the `Modifiers::CTRL` assertion (F3
+      and F4 with Ctrl now sort). The Shift, Alt, Ctrl+Alt and Shift+Alt assertions stay. Rename
+      it `f3_and_f4_with_shift_alt_or_ctrl_alt_give_none`;
+    - `map_command_line_key_leaves_f3_and_f4_to_the_field`: drop the `Modifiers::CTRL`
+      assertion. The others stay.
+    Every other existing test must pass unchanged. If a test counts every shape painted in the
+    table area and now sees the one mark, let it allow exactly that mark, and say so in the
+    report.
+  - New tests:
+    - `keys.rs`:
+      - Ctrl+F3, F4, F5 and F6 give `SortBy(Name)`, `SortBy(Ext)`, `SortBy(Date)` and
+        `SortBy(Size)` in `map_key` and in `map_command_line_key`, also with `CTRL | COMMAND`;
+      - Ctrl+Shift, Ctrl+Alt, Shift and Alt with F3-F6 give `None` in `map_key`, and plain
+        F3-F6 still give View, Edit, Copy and Move;
+      - `map_search_key`, `map_drive_menu_key` and `map_bookmark_menu_key` give `None` for
+        Ctrl+F3-Ctrl+F6;
+    - `panel_view.rs`, `sort_mark_points`: F28.7's geometry for both directions, for a given
+      rect;
+    - `panel_view.rs`, headless frames, for each of the eight orders:
+      - exactly one mark, beside the right title, pointing the right way, filled with
+        `strong_text_color()`, its left edge 4 px after the title's right edge, and its centre
+        within 1 px of the title's centre height;
+      - the four titles' text rects, the table area's fill, the rows' text rects and the status
+        line's text rect equal those of the Name ascending frame;
+      - the inactive panel (`active = false`) shows its mark too;
+    - `ui/mod.rs`, headless `CommanderApp`:
+      - Ctrl+F5 sorts the left panel by Date. Tab, then Ctrl+F5 sorts only the right panel;
+      - with the command line focused and `abc` typed, Ctrl+F3 sorts, and the field keeps `abc`
+        and its focus;
+      - with a quick search open, Ctrl+F6 closes it and sorts;
+      - with the drive menu or the bookmark popup open, Ctrl+F3 changes no order and the popup
+        stays open. With a dialog open, it changes nothing;
+    - `ui/mod.rs`, scrolling: a left panel with 60 files and the cursor on row 1 (`f000`).
+      Ctrl+F3 gives Name descending with the cursor on `f000` at the last row, and on the next
+      frame `f000`'s text is painted inside the table area.
+  - Manual check on Windows, recorded in the task report:
+    - Ctrl+F3-Ctrl+F6 reach the app (Windows does not take Ctrl+F4) and sort as F28.2-F28.4
+      say, in a local folder and in a share;
+    - the marks look right in all three themes and in both panels, and nothing moves when the
+      order changes;
+    - when the scroll bar appears and disappears, the marks stay next to their titles.
+  - Deps: T97, T95.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -7331,6 +7889,8 @@ source material, not a decision.
   ascending, right by Date descending). SPEC does not ask for sorting. *Assumption:* one fixed
   order (`..`, then directories, then files, each by name case-insensitively) and no clickable
   headers. Should header-click sorting (Name/Ext/Size/Date, asc/desc) be added?
+  *(Changed by F28, SPEC item 28: Ctrl+F3-Ctrl+F6 sort each panel by Name, Ext, Date or Size, in
+  either direction. Clicking a header still does nothing, Q141.)*
 - **Q5 - Overwrite/rename/skip conflicts during copy/move are not documented.** *Assumption:*
   pause the job and ask in the non-modal operations strip with Overwrite / Skip / Overwrite all /
   Skip all / Cancel job. "Rename target", "overwrite older only" and size/date comparison are not
@@ -8549,3 +9109,57 @@ raised with the user. T94 goes ahead on these assumptions.
   applies to a typed `cd \\srv` from a share of `srv`. From a local folder nothing changes.
   *Alternative:* keep row 0 after the dialog. That breaks F23.15's landing on servers that ask
   for credentials.
+
+## 20. Open questions - F27 and F28
+
+SPEC items 27 and 28 settle the core: no row hover tint; Ctrl+F3-Ctrl+F6 sort by Name, Ext, Date
+and Size; the current column's key reverses the direction; directories come before files; `[..]`
+stays first. The points below have not been raised with the user. T95-T98 go ahead on these
+assumptions.
+
+- **Q135 - The order is not saved.** *Assumption:* each panel's order lasts for the session
+  only, and every start is Name ascending. Panel state such as the paths is not saved either
+  (Q17), and the reference screenshot does not show whether its orders survive a restart. The
+  settings file does not change.
+  *Alternative:* save each panel's order in `settings.toml` (for example a `[panels]` table with
+  `left_sort = "date-desc"`), loaded at start like the bookmarks (F24). That adds settings
+  fields, their parse rules and a save on every change.
+- **Q136 - The direction of a newly chosen column.** *Assumption:* ascending for every column,
+  so one rule covers all four keys. Date ascending is oldest first, and Size ascending is
+  smallest first.
+  *Alternative:* Date and Size start descending (newest and largest first), as many file
+  managers do, or each column remembers its last direction for the session. The reference's right
+  panel is at Date descending, but the screenshot does not show how it got there.
+- **Q137 - Ties, and descending.** *Assumption:* entries equal in the chosen column are in name
+  order, and descending is the exact reverse of ascending inside each group, ties included. So
+  at Size descending two 100-byte files are in reverse name order, and at Ext or Size descending
+  the directories, which have no extension and no size, are in reverse name order. Pressing a
+  key a second time shows each group exactly upside down.
+  *Alternative:* ties are always in ascending name order, whatever the direction. Directories
+  would then stay A-Z under Ext and Size in both directions.
+- **Q138 - The header mark.** *Assumption:* a small filled triangle painted after the title in
+  the title's colour, up for ascending and down for descending, with no cell highlight. The
+  reference draws an arrow in front of the title and seems to highlight the cell. In front of
+  the title, the title would have to move, or space would have to be reserved for the mark, and
+  F19.7 allows neither. A text glyph also depends on the font.
+  *Alternative:* the mark in front of the title with its space always reserved (every title
+  moves right once, by the mark's width), and/or a tinted header cell for the sorted column.
+- **Q139 - The cursor follows its item.** *Assumption:* after a re-sort the cursor stays on the
+  same item at its new row, as F1.16's refresh does. A sort changes no folder, and a reset would
+  lose the user's place.
+  *Alternative:* the cursor goes to row 0.
+- **Q140 - With the command line focused.** *Assumption:* Ctrl+F3-Ctrl+F6 sort the active panel,
+  and the field keeps its text and its focus, like the other Ctrl panel keys (Ctrl+PageUp,
+  Ctrl+\, Ctrl+D, F12.3). The field has no use for them. The path field (F23.2) keeps every key,
+  so there they do nothing.
+  *Alternative:* the command line keeps them, as it keeps plain F3-F8.
+- **Q141 - No header clicks.** *Assumption:* clicking a header still does not sort (Q4). SPEC
+  item 28 asks for the shortcuts only.
+  *Alternative:* a click on a header acts like its shortcut. That adds a sense on the header
+  cells, click routing through `PanelOutput`, and tests.
+- **Q142 - What "the panel list's hover highlight" covers.** *Assumption:* every row of both
+  panels' file tables, active or not, in local folders, shares and share lists. The drive menu,
+  the bookmark popup and the drive combo's list are not the panel list and keep whatever hover
+  feedback they have. The scroll bar thumb keeps its hover colour (T48): it is a control's state,
+  not a row highlight.
+  *Alternative:* also remove hover feedback from those popups' entries and from the scroll bar.
