@@ -22,7 +22,8 @@ use crate::fs::SortColumn;
 /// goes to the drive root respectively (F11, Q53); **Ctrl (only) + D** opens
 /// or closes the bookmark popup on the active panel (F24.1, T77); **Ctrl
 /// (only) + F3/F4/F5/F6** sorts the active panel by Name/Ext/Date/Size
-/// (F28.2, T98); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
+/// (F28.2, T98); **Ctrl (only) + Up/Down** opens the history popup (F30.3,
+/// T101); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
 /// PageDown marks and moves (F7, T24); plain F3/F4 view and edit the
 /// cursor's file (F22.1); every other modifier combination (Shift+Alt,
 /// Ctrl+Alt, Ctrl+Shift, Ctrl+anything-else,
@@ -69,6 +70,12 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::F4 => Some(Command::SortBy(SortColumn::Ext)),
             Key::F5 => Some(Command::SortBy(SortColumn::Date)),
             Key::F6 => Some(Command::SortBy(SortColumn::Size)),
+            // F30.3 (T101): Ctrl+Up/Ctrl+Down (only) open the history popup.
+            // Plain Up/Down and Shift+Up/Down keep their own meanings below
+            // (F30.3's "Shift+Ctrl and Ctrl+Alt with Up/Down do nothing
+            // new").
+            Key::ArrowUp => Some(Command::HistoryMenu),
+            Key::ArrowDown => Some(Command::HistoryMenu),
             _ => None,
         };
     }
@@ -121,8 +128,9 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
 /// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1), Ctrl+D
-/// (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98) and Alt+F1/Alt+F2 (F20.1) are
-/// mapped here - the same commands `map_key` already maps those same keys
+/// (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98), Ctrl+Up/Ctrl+Down (F30.3,
+/// T101) and Alt+F1/Alt+F2 (F20.1) are mapped here - the same commands
+/// `map_key` already maps those same keys
 /// to, kept as a separate
 /// function (rather than reusing `map_key` wholesale) because `map_key`'s
 /// own no-modifier scheme maps far more keys than these, none of which the
@@ -160,6 +168,10 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::F4 => Some(Command::SortBy(SortColumn::Ext)),
             Key::F5 => Some(Command::SortBy(SortColumn::Date)),
             Key::F6 => Some(Command::SortBy(SortColumn::Size)),
+            // F30.3: "With the command line focused: the field keeps its
+            // text and its focus, and the text cursor goes to the end."
+            Key::ArrowUp => Some(Command::HistoryMenu),
+            Key::ArrowDown => Some(Command::HistoryMenu),
             _ => None,
         };
     }
@@ -238,6 +250,43 @@ pub fn map_bookmark_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
         Key::Delete => Some(Command::BookmarkRemove),
         _ => None,
     }
+}
+
+/// Maps one key press to a [`Command`] while the history popup (F30) is
+/// open, per DESIGN.md 5.17's "Keyboard (F30)" steps, mirroring
+/// [`map_drive_menu_key`]/[`map_bookmark_menu_key`]'s own shape: Up and
+/// Ctrl+Up highlight the next older matching entry, Down and Ctrl+Down the
+/// next newer one (F30.6, no wrap-around, applied by `AppState::dispatch`,
+/// not here), Enter chooses the highlighted entry (F30.7) and Esc closes
+/// the popup (F30.6/F30.8). Unlike the drive menu and the bookmark popup,
+/// there is no letter-to-choose key and no Alt+F1/Alt+F2 (F30.6's "no drive
+/// menu").
+///
+/// Every other key this function gives `None` falls into one of two other
+/// buckets once the popup is open, decided by `ui/mod.rs`'s keyboard
+/// routing (T102), not here: a key that `map_command_line_key` would
+/// otherwise map (Tab, Alt+F1/Alt+F2, Ctrl+D, Ctrl+F3-F6, the F11 Ctrl keys,
+/// etc.) is consumed and does nothing while the popup is open; everything
+/// else - typed text, Backspace, arrow-left/right, Home/End, and so on - is
+/// left queued for the field's own `TextEdit` to handle (F30.5).
+pub fn map_history_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
+    if mods.matches_exact(Modifiers::NONE) {
+        return match key {
+            Key::ArrowUp => Some(Command::HistoryOlder),
+            Key::ArrowDown => Some(Command::HistoryNewer),
+            Key::Enter => Some(Command::HistoryChoose),
+            Key::Escape => Some(Command::HistoryClose),
+            _ => None,
+        };
+    }
+    if mods.matches_exact(Modifiers::CTRL) {
+        return match key {
+            Key::ArrowUp => Some(Command::HistoryOlder),
+            Key::ArrowDown => Some(Command::HistoryNewer),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
@@ -440,12 +489,19 @@ mod tests {
         );
     }
 
-    /// The task's other worked example: Ctrl+ArrowUp is *not* the same as a
-    /// plain ArrowUp - it's an unmapped modifier combination, so it maps to
-    /// `None` rather than silently falling back to `CursorUp`.
+    /// F30.3 (T101): Ctrl+ArrowUp is *not* the same as a plain ArrowUp - it
+    /// opens the history popup rather than silently falling back to
+    /// `CursorUp`.
     #[test]
-    fn ctrl_arrow_up_gives_none() {
-        assert_eq!(map_key(Key::ArrowUp, Modifiers::CTRL), None);
+    fn ctrl_arrow_up_opens_the_history_popup() {
+        assert_eq!(
+            map_key(Key::ArrowUp, Modifiers::CTRL),
+            Some(Command::HistoryMenu)
+        );
+        assert_ne!(
+            map_key(Key::ArrowUp, Modifiers::CTRL),
+            Some(Command::CursorUp)
+        );
     }
 
     /// Ctrl held together with a key other than Comma is still just "Ctrl",
@@ -970,5 +1026,123 @@ mod tests {
     #[test]
     fn map_drive_menu_key_does_not_map_ctrl_d() {
         assert_eq!(map_drive_menu_key(Key::D, Modifiers::CTRL), None);
+    }
+
+    /// F30.3 (T101): Ctrl (only) + Up/Down open the history popup, in both
+    /// `map_key` and `map_command_line_key` - including the mirrored
+    /// `CTRL | COMMAND` combination real Windows key events carry (the same
+    /// style as `ctrl_comma_opens_settings_with_mirrored_command_modifier`).
+    #[test]
+    fn ctrl_up_and_down_open_the_history_popup() {
+        for mods in [Modifiers::CTRL, Modifiers::CTRL | Modifiers::COMMAND] {
+            assert_eq!(map_key(Key::ArrowUp, mods), Some(Command::HistoryMenu));
+            assert_eq!(map_key(Key::ArrowDown, mods), Some(Command::HistoryMenu));
+            assert_eq!(
+                map_command_line_key(Key::ArrowUp, mods),
+                Some(Command::HistoryMenu)
+            );
+            assert_eq!(
+                map_command_line_key(Key::ArrowDown, mods),
+                Some(Command::HistoryMenu)
+            );
+        }
+    }
+
+    /// F30.3: "Only Ctrl alone counts. Shift+Ctrl and Ctrl+Alt (AltGr) with
+    /// Up/Down do nothing new." Plain Up/Down and Shift+Up/Down keep their
+    /// pre-F30 meanings.
+    #[test]
+    fn shift_ctrl_and_ctrl_alt_up_down_give_none_and_plain_keep_their_meaning() {
+        for key in [Key::ArrowUp, Key::ArrowDown] {
+            assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::SHIFT), None);
+            assert_eq!(map_key(key, Modifiers::CTRL | Modifiers::ALT), None);
+        }
+        assert_eq!(
+            map_key(Key::ArrowUp, Modifiers::NONE),
+            Some(Command::CursorUp)
+        );
+        assert_eq!(
+            map_key(Key::ArrowDown, Modifiers::NONE),
+            Some(Command::CursorDown)
+        );
+        assert_eq!(
+            map_key(Key::ArrowUp, Modifiers::SHIFT),
+            Some(Command::SelectUp)
+        );
+        assert_eq!(
+            map_key(Key::ArrowDown, Modifiers::SHIFT),
+            Some(Command::SelectDown)
+        );
+    }
+
+    /// F30.6/5.17: the full `map_history_menu_key` table - NONE or CTRL
+    /// (exactly) map Up/Down to `HistoryOlder`/`HistoryNewer`, and only NONE
+    /// maps Enter/Escape to `HistoryChoose`/`HistoryClose`.
+    #[test]
+    fn map_history_menu_key_table() {
+        let none = Modifiers::NONE;
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(
+            map_history_menu_key(Key::ArrowUp, none),
+            Some(Command::HistoryOlder)
+        );
+        assert_eq!(
+            map_history_menu_key(Key::ArrowDown, none),
+            Some(Command::HistoryNewer)
+        );
+        assert_eq!(
+            map_history_menu_key(Key::ArrowUp, ctrl),
+            Some(Command::HistoryOlder)
+        );
+        assert_eq!(
+            map_history_menu_key(Key::ArrowDown, ctrl),
+            Some(Command::HistoryNewer)
+        );
+        assert_eq!(
+            map_history_menu_key(Key::Enter, none),
+            Some(Command::HistoryChoose)
+        );
+        assert_eq!(
+            map_history_menu_key(Key::Escape, none),
+            Some(Command::HistoryClose)
+        );
+    }
+
+    /// F30.6: everything else gives `None` - Tab, Space, a plain letter,
+    /// Home, End, Insert, Delete, Backspace, Shift+Up, Alt+F1 and Ctrl+D (no
+    /// drive menu, no bookmark popup, no editing keys here - those go to the
+    /// field, F30.5), and Enter/Escape are not mapped with Ctrl held either.
+    #[test]
+    fn map_history_menu_key_gives_none_for_everything_else() {
+        assert_eq!(map_history_menu_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::Space, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::A, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::Home, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::End, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::Insert, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::Delete, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::Backspace, Modifiers::NONE), None);
+        assert_eq!(map_history_menu_key(Key::ArrowUp, Modifiers::SHIFT), None);
+        assert_eq!(map_history_menu_key(Key::F1, Modifiers::ALT), None);
+        assert_eq!(map_history_menu_key(Key::D, Modifiers::CTRL), None);
+        assert_eq!(map_history_menu_key(Key::Enter, Modifiers::CTRL), None);
+        assert_eq!(map_history_menu_key(Key::Escape, Modifiers::CTRL), None);
+    }
+
+    /// F30.3/5.17: the other three popups' own key functions are unaffected
+    /// by F30 - `map_drive_menu_key` still has no case for Ctrl+Up (so it
+    /// gives `None`, consumed and ignored per F30.3's "While the drive menu
+    /// is open they do nothing"), `map_bookmark_menu_key` still moves the
+    /// highlighted bookmark, and `map_search_key` still gives `None` (so
+    /// `handle_keyboard`'s fall-through to `map_key` is what opens the
+    /// history popup and closes the search, F30.9).
+    #[test]
+    fn the_other_three_popups_own_key_functions_are_unaffected_by_history() {
+        assert_eq!(map_drive_menu_key(Key::ArrowUp, Modifiers::CTRL), None);
+        assert_eq!(
+            map_bookmark_menu_key(Key::ArrowUp, Modifiers::CTRL),
+            Some(Command::BookmarkMoveUp)
+        );
+        assert_eq!(map_search_key(Key::ArrowUp, Modifiers::CTRL), None);
     }
 }

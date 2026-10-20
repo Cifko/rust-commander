@@ -8433,6 +8433,464 @@ fn cancel_settings_leaves_a_recorded_command_in_the_history_unchanged() {
     }
 }
 
+// ---- T101 (F30): history popup model, commands and keys -----------------
+
+/// DESIGN.md's F30 "example history", oldest to newest: `cd D:\Projects`,
+/// `git status`, `dir /b`, `git log --oneline`, `notepad todo.txt`.
+fn example_history() -> Vec<String> {
+    vec![
+        "cd D:\\Projects".to_string(),
+        "git status".to_string(),
+        "dir /b".to_string(),
+        "git log --oneline".to_string(),
+        "notepad todo.txt".to_string(),
+    ]
+}
+
+/// `two_panel_state` with `settings.command_history.commands` set to the
+/// F30 example history. Unlike T100's `history_state`, the model/dispatch
+/// side of F30 (T101) never saves anything to disk, so this needs no real
+/// `settings_location`.
+fn history_menu_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.settings.command_history.commands = example_history();
+    (left_dir, right_dir, state)
+}
+
+/// F30.3: with the field empty, every entry matches, and the newest
+/// (`notepad todo.txt`, index 4) is highlighted; the popup's `query` starts
+/// out as the (empty) field text, and opening it asks the UI to focus and
+/// re-cursor the field.
+#[test]
+fn history_menu_opens_with_the_newest_match_and_requests_focus() {
+    let (_l, _r, mut state) = history_menu_state();
+
+    state.dispatch(Command::HistoryMenu);
+
+    let menu = state.history_menu.as_ref().expect("the popup should open");
+    assert_eq!(menu.highlighted, Some(4));
+    assert_eq!(menu.query, "");
+    assert!(state.command_line_focus_request);
+}
+
+/// F30.6: `HistoryOlder`/`HistoryNewer` move within `history_matches()` -
+/// with every entry matching, that's just the raw index.
+#[test]
+fn history_older_and_newer_move_within_the_matches() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(4));
+
+    state.dispatch(Command::HistoryOlder);
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(2));
+
+    state.dispatch(Command::HistoryNewer);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(3));
+}
+
+/// F30.6: "They stop at the oldest and the newest entry (no wrap-around)."
+#[test]
+fn history_older_and_newer_stop_at_the_oldest_and_newest_entry() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+
+    state.history_menu.as_mut().unwrap().highlighted = Some(0);
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(
+        state.history_menu.as_ref().unwrap().highlighted,
+        Some(0),
+        "already at the oldest match: HistoryOlder is a no-op"
+    );
+
+    state.history_menu.as_mut().unwrap().highlighted = Some(4);
+    state.dispatch(Command::HistoryNewer);
+    assert_eq!(
+        state.history_menu.as_ref().unwrap().highlighted,
+        Some(4),
+        "already at the newest match: HistoryNewer is a no-op"
+    );
+}
+
+/// F30.7: chooses the highlighted entry, closing the popup, putting its
+/// text into the field, and requesting focus - without running it (no
+/// launcher call) or touching the history itself.
+#[test]
+fn history_choose_closes_the_popup_puts_the_entry_in_the_field_and_runs_nothing() {
+    let (_l, _r, mut state) = history_menu_state();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    let history_before = state.settings.command_history.commands.clone();
+
+    state.dispatch(Command::HistoryMenu);
+    state.history_menu.as_mut().unwrap().highlighted = Some(3);
+
+    state.dispatch(Command::HistoryChoose);
+
+    assert!(state.history_menu.is_none(), "the popup closes");
+    assert_eq!(state.command_line, "git log --oneline");
+    assert!(state.command_line_focus_request);
+    assert!(
+        requests.borrow().is_empty(),
+        "choosing never launches anything"
+    );
+    assert_eq!(
+        state.settings.command_history.commands, history_before,
+        "choosing never touches the history itself"
+    );
+}
+
+/// F30.7/5.17 "Dispatch": `command_line_focus_request` is set by
+/// `choose_history` itself, a second code path independent of
+/// `HistoryMenu`'s own request (the flag is also set when the popup
+/// *opens*). Clearing the flag right after opening, before choosing, rules
+/// out the assertion merely observing leftover state from the `HistoryMenu`
+/// dispatch above it.
+#[test]
+fn history_choose_sets_the_focus_request_independently_of_history_menu_opening() {
+    let (_l, _r, mut state) = history_menu_state();
+
+    state.dispatch(Command::HistoryMenu);
+    state.history_menu.as_mut().unwrap().highlighted = Some(3);
+    state.command_line_focus_request = false;
+
+    state.dispatch(Command::HistoryChoose);
+
+    assert!(
+        state.command_line_focus_request,
+        "choose_history must set the flag itself, not rely on HistoryMenu's \
+         earlier request"
+    );
+}
+
+/// F30.5: typing filters the list and re-highlights the newest match, and
+/// `HistoryChoose`/`HistoryOlder`/`HistoryNewer` all do nothing once
+/// nothing matches - the popup stays open.
+#[test]
+fn history_menu_filter_and_moves_follow_the_example_history() {
+    let (_l, _r, mut state) = history_menu_state();
+
+    state.command_line = "git".to_string();
+    state.dispatch(Command::HistoryMenu);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(3));
+
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(1));
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(
+        state.history_menu.as_ref().unwrap().highlighted,
+        Some(1),
+        "already at the oldest match: no-op"
+    );
+
+    state.command_line = "git s".to_string();
+    state.sync_history_filter();
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(1));
+
+    state.command_line = "zz".to_string();
+    state.sync_history_filter();
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, None);
+
+    state.dispatch(Command::HistoryChoose);
+    assert!(
+        state.history_menu.is_some(),
+        "nothing highlighted: the popup stays open"
+    );
+    assert_eq!(state.command_line, "zz");
+
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, None);
+    state.dispatch(Command::HistoryNewer);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, None);
+}
+
+/// F30.5: `sync_history_filter` re-highlights to the *newest* match of the
+/// new filter, not the oldest and not whatever was highlighted before -
+/// this needs several matches whose newest differs from the stale
+/// highlight to actually distinguish the three. With the field empty,
+/// every entry matches and the newest (index 4) is highlighted; two
+/// `HistoryOlder` presses move that down to index 2 ("dir /b"), which
+/// matches neither "git status" (1) nor "git log --oneline" (3). Filtering
+/// to "git" then must highlight index 3, the newest of `{1, 3}` - index 1
+/// (the oldest of the two, and `history_matches("git").first()`) would
+/// mean `sync_history_filter` picked the oldest match instead of the
+/// newest, and index 2 (unchanged) would mean it kept the stale highlight.
+#[test]
+fn sync_history_filter_rehighlights_to_the_newest_match_of_the_new_filter() {
+    let (_l, _r, mut state) = history_menu_state();
+
+    state.dispatch(Command::HistoryMenu);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(4));
+    state.dispatch(Command::HistoryOlder);
+    state.dispatch(Command::HistoryOlder);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, Some(2));
+
+    state.command_line = "git".to_string();
+    state.sync_history_filter();
+    assert_eq!(
+        state.history_menu.as_ref().unwrap().highlighted,
+        Some(3),
+        "must be the newest git match (3), not the oldest (1) or the stale highlight (2)"
+    );
+}
+
+/// F30.4/F30.3: "It opens even when the history is empty." Nothing is
+/// highlighted, and `HistoryChoose` does nothing (the popup stays open).
+#[test]
+fn history_menu_with_an_empty_history_opens_with_nothing_highlighted() {
+    let (_l, _r, mut state) = two_panel_state();
+    assert!(state.settings.command_history.commands.is_empty());
+
+    state.dispatch(Command::HistoryMenu);
+    assert_eq!(state.history_menu.as_ref().unwrap().highlighted, None);
+
+    state.dispatch(Command::HistoryChoose);
+    assert!(state.history_menu.is_some(), "the popup stays open");
+    assert_eq!(state.command_line, "");
+}
+
+/// 5.17 "Dispatch": the four `History*` commands other than `HistoryMenu`
+/// are ignored while no popup is open.
+#[test]
+fn history_commands_other_than_menu_are_ignored_while_no_popup_is_open() {
+    let (_l, _r, mut state) = history_menu_state();
+    let command_line_before = state.command_line.clone();
+
+    for cmd in [
+        Command::HistoryOlder,
+        Command::HistoryNewer,
+        Command::HistoryChoose,
+        Command::HistoryClose,
+    ] {
+        state.dispatch(cmd);
+    }
+
+    assert!(state.history_menu.is_none());
+    assert_eq!(state.command_line, command_line_before);
+}
+
+/// F30.3: "Ignored while it is already open" - a second `HistoryMenu`
+/// changes nothing about the popup already open.
+#[test]
+fn history_menu_while_already_open_changes_nothing() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    state.history_menu.as_mut().unwrap().highlighted = Some(2);
+    let menu_before = state.history_menu.clone();
+
+    state.dispatch(Command::HistoryMenu);
+
+    assert_eq!(state.history_menu, menu_before);
+}
+
+/// F30.3/F10.2: `HistoryMenu` is ignored while a modal dialog
+/// (`Dialog::MkDir`, standing in for "any modal dialog") is open.
+#[test]
+fn history_menu_is_ignored_while_a_dialog_is_open() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.dispatch(Command::HistoryMenu);
+
+    assert!(state.history_menu.is_none());
+}
+
+/// F30.3: "Like any other command ... closes an open quick search first."
+#[test]
+fn history_menu_closes_an_open_quick_search() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::QuickSearchType('a'));
+    assert!(state.search.is_some(), "sanity: the search should be open");
+
+    state.dispatch(Command::HistoryMenu);
+
+    assert!(state.search.is_none(), "the open search is closed first");
+    assert!(state.history_menu.is_some());
+}
+
+/// F30.3: "the key ends a Shift sweep (F7.4)".
+#[test]
+fn history_menu_ends_a_shift_sweep() {
+    let (_l, _r, mut state) = history_menu_state();
+    // A sweep with s = false: the start row (1) was marked, so SelectDown
+    // unmarks it and moves on to row 2.
+    state.left.cursor = 1;
+    state.left.toggle_mark_at(1);
+    state.dispatch(Command::SelectDown);
+    assert!(!state.left.is_marked(1));
+
+    state.dispatch(Command::HistoryMenu);
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        state.left.is_marked(2),
+        "the popup ended the sweep, so this SelectDown recomputes s (row 2 \
+         is unmarked, so s = true) instead of reusing s = false"
+    );
+}
+
+/// 5.17 "Dispatch": any command that isn't a `History*` one closes the open
+/// popup first (mirroring the drive menu's/bookmark popup's own version of
+/// this rule).
+#[test]
+fn dispatching_cursor_down_while_the_history_popup_is_open_closes_it_first() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    assert!(state.history_menu.is_some());
+
+    state.dispatch(Command::CursorDown);
+
+    assert!(state.history_menu.is_none(), "the popup closes first");
+    assert_eq!(state.left.cursor, 1, "then CursorDown runs as usual");
+}
+
+/// 5.17 "Dispatch": `DriveMenu(Left)` and `BookmarkMenu` each close an open
+/// history popup first, so at most one of the three is ever open.
+#[test]
+fn drive_menu_and_bookmark_menu_close_an_open_history_popup() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+
+    state.dispatch(Command::HistoryMenu);
+    assert!(
+        state.history_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(
+        state.history_menu.is_none(),
+        "DriveMenu(Left) closes the open history popup first"
+    );
+    assert!(state.drive_menu.is_some());
+
+    state.drive_menu = None;
+    state.dispatch(Command::HistoryMenu);
+    assert!(
+        state.history_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+    state.dispatch(Command::BookmarkMenu);
+    assert!(
+        state.history_menu.is_none(),
+        "BookmarkMenu closes the open history popup first"
+    );
+    assert!(state.bookmark_menu.is_some());
+}
+
+/// 5.17 "Dispatch": `HistoryMenu` closes an open drive menu and an open
+/// bookmark popup, the symmetric half of the rule above.
+#[test]
+fn history_menu_closes_an_open_drive_menu_and_bookmark_popup() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.active = Side::Left;
+    state.dispatch(Command::DriveMenu(Side::Left));
+    assert!(
+        state.drive_menu.is_some(),
+        "sanity: the menu should be open"
+    );
+
+    state.dispatch(Command::HistoryMenu);
+
+    assert!(
+        state.drive_menu.is_none(),
+        "HistoryMenu closes the open drive menu first"
+    );
+    assert!(state.history_menu.is_some());
+
+    state.history_menu = None;
+    state.dispatch(Command::BookmarkMenu);
+    assert!(
+        state.bookmark_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+
+    state.dispatch(Command::HistoryMenu);
+
+    assert!(
+        state.bookmark_menu.is_none(),
+        "HistoryMenu closes the open bookmark popup first"
+    );
+    assert!(state.history_menu.is_some());
+}
+
+/// F23.2/F30.8: `begin_path_edit` closes an open history popup first.
+#[test]
+fn begin_path_edit_closes_an_open_history_popup() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    assert!(
+        state.history_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+
+    state.begin_path_edit(Side::Right);
+
+    assert!(
+        state.history_menu.is_none(),
+        "the open history popup is closed first"
+    );
+}
+
+/// F30.8: `run_command_line` closes an open history popup first too (a
+/// direct caller could run it while the popup is open).
+#[test]
+fn run_command_line_closes_an_open_history_popup() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    assert!(
+        state.history_menu.is_some(),
+        "sanity: the popup should be open"
+    );
+    state.command_line = String::new();
+
+    state.run_command_line();
+
+    assert!(state.history_menu.is_none());
+}
+
+/// `choose_history`'s own dialog guard (defensive, for direct callers/tests
+/// - the keyboard can never reach it while a dialog is open).
+#[test]
+fn choose_history_does_nothing_while_a_dialog_is_open() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    state.dialog = Some(Dialog::MkDir {
+        text: String::new(),
+        error: None,
+    });
+
+    state.choose_history(3);
+
+    assert!(
+        state.history_menu.is_some(),
+        "the popup stays open while a dialog is open"
+    );
+    assert_eq!(state.command_line, "");
+}
+
+/// `choose_history` with an index out of range of `commands`: the popup
+/// still closes (it is taken first), but nothing else changes.
+#[test]
+fn choose_history_out_of_range_only_closes_the_popup() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    // Reset the flag `HistoryMenu` itself just set, so the assertion below
+    // observes only what `choose_history` does.
+    state.command_line_focus_request = false;
+
+    state.choose_history(99);
+
+    assert!(state.history_menu.is_none(), "the popup still closes");
+    assert_eq!(state.command_line, "", "no change to the field otherwise");
+    assert!(!state.command_line_focus_request);
+}
+
 // ---- T60 (F20): drive menu model ---------------------------------------
 
 thread_local! {

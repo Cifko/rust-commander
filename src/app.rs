@@ -424,6 +424,24 @@ pub struct BookmarkMenu {
     pub error: Option<String>,
 }
 
+/// F30's history popup (`AppState::history_menu`): `Some` exactly while it
+/// is open, mirroring `DriveMenu`/`BookmarkMenu`'s own shape (5.17
+/// "Dispatch": at most one of the three is ever open). The list itself
+/// lives only in `self.settings.command_history.commands` - this struct
+/// holds no copy of it, only which entry is highlighted and the text the
+/// list was last filtered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryMenu {
+    /// Index into `settings.command_history.commands` of the highlighted
+    /// entry. Always one of `history_matches()`, or `None` when nothing
+    /// matches (F30.5).
+    pub highlighted: Option<usize>,
+    /// The `command_line` text the list was last filtered with (F30.5).
+    /// `sync_history_filter` keeps this in step with `command_line` as the
+    /// field is edited.
+    pub query: String,
+}
+
 /// F23.2's editable path header (`AppState::path_edit`): `Some` exactly
 /// while `side`'s path header is in edit mode, holding the field's current
 /// text and whether this is the first frame since `begin_path_edit` opened
@@ -554,6 +572,11 @@ pub struct AppState {
     /// `drive_menu` and this is ever `Some` (5.10 "Dispatch": each closes the
     /// other). `AppState::new`/`new_with_repaint` leave this `None`.
     pub bookmark_menu: Option<BookmarkMenu>,
+    /// F30: `Some` exactly while the history popup is open. At most one of
+    /// `drive_menu`, `bookmark_menu` and this is ever `Some` (5.17
+    /// "Dispatch": each closes the other two). `AppState::new`/
+    /// `new_with_repaint` leave this `None`.
+    pub history_menu: Option<HistoryMenu>,
     /// F16.1: `true` while the Queue window should be showing. Unlike
     /// `settings_window` there is no separate draft to hold - F16.2-F16.5's
     /// whole content is read straight from `self.ops`/`self.jobs`, so a
@@ -588,6 +611,14 @@ pub struct AppState {
     /// or `cd` alone (F12.5) and leaves it as-is on any error (F12.8, F21.6).
     /// `AppState::new`/`new_with_repaint` leave this empty.
     pub command_line: String,
+    /// F30.3/F30.7: set by `HistoryMenu` opening the popup and by
+    /// `choose_history`, asking the UI to focus the command line, show it
+    /// (F29.2) and move its text cursor to the end - `ui/mod.rs` (T102) is
+    /// the only reader, and clears this back to `false` once it has acted
+    /// on it, the same one-shot shape `settings_focus_request`/
+    /// `queue_focus_request` already have. `AppState::new`/
+    /// `new_with_repaint` leave this `false`.
+    pub command_line_focus_request: bool,
     /// F21/F22: starts external programs (5.8 "Launching"). `new`/
     /// `new_with_repaint` install a private `NoLauncher` that refuses every
     /// request, the same safe-default pattern as `trasher_factory`, so a test
@@ -864,10 +895,12 @@ impl AppState {
             list_drives_fn: list_drives,
             drive_menu: None,
             bookmark_menu: None,
+            history_menu: None,
             queue_window: false,
             queue_focus_request: false,
             exit_approved: false,
             command_line: String::new(),
+            command_line_focus_request: false,
             launcher: Box::new(NoLauncher),
             net_backend: Arc::new(NoNetBackend),
             mounts: Mounts::default(),
@@ -971,6 +1004,20 @@ impl AppState {
         // tests can).
         if self.bookmark_menu.is_some() && !is_bookmark_command(&cmd) {
             self.bookmark_menu = None;
+        }
+
+        // 5.17 "Dispatch" (F30): the history popup's own version of the two
+        // rules above - any command that isn't a `History*` one closes it
+        // first. Since neither `Command::DriveMenu(..)` nor
+        // `Command::BookmarkMenu` is a `History*` command, this already
+        // closes the history popup for them too, and since
+        // `Command::HistoryMenu` isn't a `DriveMenu*` or `Bookmark*`
+        // command, the two rules above already close the drive menu and the
+        // bookmark popup for it - so at most one of the three popups is ever
+        // open (the keyboard never sends any of them across - each popup
+        // takes every key - but direct callers and tests can).
+        if self.history_menu.is_some() && !is_history_command(&cmd) {
+            self.history_menu = None;
         }
 
         // F23.14 "Working in the share list" (T81): while the active panel
@@ -1359,6 +1406,47 @@ impl AppState {
                 let order = self.active_panel().sort_order().toggled(column);
                 self.active_panel_mut().set_sort_order(order);
             }
+            // F30.3: opens the popup, filtered by the command line's
+            // current text, with the newest match highlighted. Ignored
+            // while it is already open (`HistoryOlder`/`HistoryNewer` move
+            // the highlight instead, F30.6).
+            Command::HistoryMenu => {
+                if self.history_menu.is_none() {
+                    let highlighted = self.history_matches().last().copied();
+                    self.history_menu = Some(HistoryMenu {
+                        highlighted,
+                        query: self.command_line.clone(),
+                    });
+                    self.command_line_focus_request = true;
+                }
+            }
+            // F30.6: each of the other `History*` commands starts with
+            // `sync_history_filter` (5.17 "Dispatch"), then is a no-op while
+            // no popup is open, since `history_menu` (and so `highlighted`)
+            // is `None` then.
+            Command::HistoryOlder => {
+                self.sync_history_filter();
+                self.move_history_highlight(false);
+            }
+            Command::HistoryNewer => {
+                self.sync_history_filter();
+                self.move_history_highlight(true);
+            }
+            // F30.7: with nothing highlighted, does nothing and the popup
+            // stays open.
+            Command::HistoryChoose => {
+                self.sync_history_filter();
+                if let Some(highlighted) =
+                    self.history_menu.as_ref().and_then(|menu| menu.highlighted)
+                {
+                    self.choose_history(highlighted);
+                }
+            }
+            // F30.6 Esc, F30.8.
+            Command::HistoryClose => {
+                self.sync_history_filter();
+                self.close_history_menu();
+            }
         }
     }
 
@@ -1559,6 +1647,90 @@ impl AppState {
         if let Some(loc) = &self.settings_location {
             let _ = settings::save_to(&loc.file(), &self.settings);
         }
+    }
+
+    /// F30.5: the indices (ascending, so oldest first) of
+    /// `settings.command_history.commands` that contain `command_line`,
+    /// ignoring case. An empty `command_line` gives every index.
+    pub fn history_matches(&self) -> Vec<usize> {
+        self.settings.command_history.matches(&self.command_line)
+    }
+
+    /// F30.5: while the popup is open, keeps `history_menu`'s `query` and
+    /// `highlighted` in step with `command_line` as the field is edited -
+    /// `ui/mod.rs` (T102) calls this every frame the `TextEdit` may have
+    /// just changed the text. A no-op while no popup is open, or while the
+    /// text hasn't actually changed since the list was last filtered.
+    pub fn sync_history_filter(&mut self) {
+        let needs_update = self
+            .history_menu
+            .as_ref()
+            .is_some_and(|menu| menu.query != self.command_line);
+        if !needs_update {
+            return;
+        }
+        let highlighted = self.history_matches().last().copied();
+        let query = self.command_line.clone();
+        if let Some(menu) = &mut self.history_menu {
+            menu.query = query;
+            menu.highlighted = highlighted;
+        }
+    }
+
+    /// F30.6's shared `HistoryOlder`/`HistoryNewer` move: finds the
+    /// highlighted entry's position within `history_matches()` and moves to
+    /// the previous (`forward == false`) or next (`forward == true`)
+    /// element of that list, if there is one - stopping at the oldest/newest
+    /// match (no wrap-around). A no-op while no popup is open, or with
+    /// nothing currently highlighted.
+    fn move_history_highlight(&mut self, forward: bool) {
+        let Some(highlighted) = self.history_menu.as_ref().and_then(|menu| menu.highlighted) else {
+            return;
+        };
+        let matches = self.history_matches();
+        let Some(pos) = matches.iter().position(|&i| i == highlighted) else {
+            return;
+        };
+        let new_index = if forward {
+            matches.get(pos + 1).copied()
+        } else if pos > 0 {
+            matches.get(pos - 1).copied()
+        } else {
+            None
+        };
+        if let Some(new_index) = new_index {
+            if let Some(menu) = &mut self.history_menu {
+                menu.highlighted = Some(new_index);
+            }
+        }
+    }
+
+    /// F30.7 (Enter, or a click on a row, T102): ignored while a modal
+    /// dialog is open. Otherwise closes the popup (taking it first, as
+    /// `choose_drive`/`jump_to_bookmark` do) and, if `index` is in range of
+    /// `settings.command_history.commands`, puts that entry's full text
+    /// into the command line and asks the UI to focus and re-cursor the
+    /// field (`command_line_focus_request`). Nothing runs, and nothing else
+    /// changes: not the panels, the marks, or the history itself - the
+    /// entry is recorded again only when it is submitted
+    /// (`run_command_line`).
+    pub fn choose_history(&mut self, index: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.history_menu.take().is_none() {
+            return;
+        }
+        if let Some(text) = self.settings.command_history.commands.get(index).cloned() {
+            self.command_line = text;
+            self.command_line_focus_request = true;
+        }
+    }
+
+    /// F30.6 Esc, F30.8: closes the history popup, if one is open, with no
+    /// other change.
+    pub fn close_history_menu(&mut self) {
+        self.history_menu = None;
     }
 
     /// `side`'s panel, read-only (the immutable twin of `panel_mut`).
@@ -2266,7 +2438,7 @@ impl AppState {
     /// something closes these other things first" shape `click_row`/
     /// `select_drive` (F8.11) already have: "Opening it closes an open quick
     /// search, the drive menu, the bookmark popup (F24.8), and ends a Shift
-    /// sweep."
+    /// sweep." F30.8 adds the history popup to that list.
     pub fn begin_path_edit(&mut self, side: Side) {
         if self.dialog.is_some() {
             return;
@@ -2275,6 +2447,7 @@ impl AppState {
         self.search = None;
         self.drive_menu = None;
         self.bookmark_menu = None;
+        self.history_menu = None;
         self.active = side;
         let text = self.display_path(&self.side_panel(side).path);
         self.path_edit = Some(PathEdit {
@@ -2603,6 +2776,9 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
+
+        // F30.8: a direct caller could run this while the popup is open.
+        self.history_menu = None;
 
         // F30.1/F30.2: every submitted, non-empty-after-trim text is
         // recorded before the command is handled - this covers `cd` and
@@ -3386,6 +3562,21 @@ fn is_bookmark_command(cmd: &Command) -> bool {
             | Command::BookmarkRemove
             | Command::BookmarkMoveUp
             | Command::BookmarkMoveDown
+    )
+}
+
+/// Whether `cmd` is one of the `Command::History*` variants (F30), so
+/// `dispatch` knows which commands leave an open history popup alone (5.17
+/// "Dispatch": every other command closes it first) - the popup's own
+/// version of [`is_drive_menu_command`]/[`is_bookmark_command`].
+fn is_history_command(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::HistoryMenu
+            | Command::HistoryOlder
+            | Command::HistoryNewer
+            | Command::HistoryChoose
+            | Command::HistoryClose
     )
 }
 

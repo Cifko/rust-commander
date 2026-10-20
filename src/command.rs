@@ -136,4 +136,29 @@ pub enum Command {
     /// `map_command_line_key` map these from T98 onward; nothing else
     /// produces it yet.
     SortBy(SortColumn),
+    /// F30.3: Ctrl+Up/Ctrl+Down while the history popup is closed. Opens it
+    /// (`AppState::history_menu`), filtered by the command line's current
+    /// text (F30.5), with the newest matching entry highlighted. Dispatch
+    /// ignores it while the popup is already open - but `ui/keys.rs::map_key`/
+    /// `map_command_line_key` map Ctrl+Up/Ctrl+Down to this command either
+    /// way. While the popup is open, `ui/mod.rs`'s keyboard routing sends
+    /// Up/Down/Enter/Esc through `map_history_menu_key` instead of reaching
+    /// this command via `map_key`/`map_command_line_key` (T102).
+    HistoryMenu,
+    /// F30.6: Up/Ctrl+Up and Down/Ctrl+Down while the history popup is open
+    /// move the highlight to the previous/next entry of
+    /// `AppState::history_matches()` (the row above/below), stopping at the
+    /// oldest/newest entry (no wrap-around). Ignored while no popup is open.
+    HistoryOlder,
+    HistoryNewer,
+    /// F30.7: Enter while the history popup is open (or a click on a row,
+    /// T102) chooses the highlighted entry (`AppState::choose_history`),
+    /// closing the popup and putting the entry's text into the command
+    /// line. With nothing highlighted, does nothing and the popup stays
+    /// open. Ignored while no popup is open.
+    HistoryChoose,
+    /// F30.6/F30.8: Esc closes the open history popup
+    /// (`AppState::close_history_menu`) with no other change. Ignored while
+    /// no popup is open.
+    HistoryClose,
 }
