@@ -8671,7 +8671,7 @@ T101 the egui-free popup model and the keys, and T102 the screen.
       - `choose_history` while a dialog is open does nothing; with an index out of range it only
         closes the popup.
   - Deps: T100.
-- [ ] T102 (F30): History popup on screen and keyboard routing.
+- [x] T102 (F30): History popup on screen and keyboard routing.
   - `ui/command_line.rs`: `show` returns the field's rect; `history_popup`,
     `HistoryPopupOutput` and the constants (5.17 "History popup").
   - `ui/mod.rs`: the 5.17 "Keyboard (F30)" steps (`history_menu_event`), and the 5.17 "Frame
