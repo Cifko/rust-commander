@@ -7,13 +7,13 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-twenty-eight things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+thirty things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
 F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
 plus the server share list of item 23 in the eighth pass, see F25 and F23.14, and item 26 in
 the ninth pass, see F26, and in the tenth pass going up from a share root to its server's share
 list, F23.15, from the user's feedback on item 23, and in the eleventh pass items 27 and 28, see
-F27 and F28):
+F27 and F28, and in the twelfth pass items 29 and 30, see F29 and F30):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -89,6 +89,14 @@ F27 and F28):
     key of the column already in use reverses the order. Directories always come before files,
     and `[..]` stays first. Each panel keeps its own order for the session, and the sorted
     column's header shows a small up or down triangle (F28).
+29. The command-line row, its prompt and its field together, is hidden while its text is empty
+    and it does not have keyboard focus. Typing a character shows it at once, focused. While it
+    is hidden, the panels take its space (F29).
+30. The command line keeps a history of every command submitted with Enter, `cd` and terminal
+    commands alike, saved in the settings file. Ctrl+Up or Ctrl+Down opens a popup above the
+    field that lists the history, newest at the bottom. The arrows move the highlight, typing
+    filters the list by substring, and Enter or a click puts the entry into the field without
+    running it. From the panels, the same keys first show and focus the command line (F30).
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -137,7 +145,9 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - Command-line commands other than `cd`: no running programs, no command history, no tab
   completion, no environment variables (`%USERPROFILE%`) and no `~` (Q47, Q48). *(Changed by
   F21: a command other than `cd` is now run in a terminal, and that terminal's shell does its own
-  expansion. The app itself still has no history, no completion and no expansion.)*
+  expansion. The app itself still has no history, no completion and no expansion.)* *(Changed by
+  F30: the command line now keeps a saved history of submitted commands. There is still no
+  completion and no expansion.)*
 - Remembering the position or size of the Settings and Queue windows, or the last Settings tab,
   between runs (Q42, Q46).
 - Keeping the Settings and Queue windows always on top (Q42).
@@ -170,7 +180,8 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 **Non-goals added with F20-F22:**
 - A built-in viewer or editor. F3/F4 only pass the file to another program (F22).
 - Capturing or showing a command's output inside the app, command history, completion,
-  Shift+Enter-style variants, and running a command without a terminal window (Q72).
+  Shift+Enter-style variants, and running a command without a terminal window (Q72). *(Changed
+  by F30: command history now exists, see F30.)*
 - Opening a terminal with no command (an "open a terminal here" key).
 - Tracking, waiting for or closing programs the app started. F17 does not count them (F21.5,
   F22.5).
@@ -259,6 +270,26 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   sorting directories by their content size, which is not computed (Q9).
 - A remembered direction per column (Q136), and a setting for the default order.
 - The reference's arrow in front of the title and its highlighted header cell (Q138).
+
+**Non-goals added with F29 (hidden command line) and F30 (command history):**
+- A click target, a key or a menu entry that focuses the hidden, empty command line, other than
+  typing (F12.2) and Ctrl+Up/Ctrl+Down (F30.3) (Q145).
+- A thin placeholder strip, an animation or a setting for hiding the row (Q144).
+- Changing the history by hand inside the app: no removing, reordering, pinning or clearing of
+  entries, in the popup or in Settings, and no Settings tab or setting for the history (no on/off
+  switch and no size setting). Editing `[command_history]` in the settings file is the only way
+  (Q155).
+- A shell-style preview of entries in the field while stepping, and a stash of the typed text
+  to step back to (Q147).
+- Running an entry straight from the popup (the user's decision).
+- Reverse incremental search (Ctrl+R), fuzzy or regex filtering, and the F8 match modes in the
+  history filter (Q152).
+- Per-panel or per-folder history, and storing timestamps, exit codes or the folder a command
+  ran in.
+- Keeping commands out of the history (for example, ones that start with a space) or hiding
+  secrets in them (Q155).
+- Importing or exporting history, including the reference app's or a shell's.
+- History, or a history popup, in the path field (F23.2) or in dialog fields.
 
 ## 2. Reference analysis
 
@@ -1021,6 +1052,100 @@ Not observed: the wording for several items or for directories, a permanent-dele
   cell. Our mark is a small painted triangle after the title, so no title moves when the order
   changes (F19.7, Q138).
 
+### 2.30 Command-line visibility and history (F29, F30). Source: SPEC items 29 and 30 and the user's answers only
+
+- **SPEC item 29:** "The command-line row (its path prompt and the input field together) is
+  hidden whenever it is empty and unfocused, and appears as soon as the user starts typing a
+  character into it."
+- **SPEC item 30:** "Ctrl+Up and Ctrl+Down in the command line step through its history of
+  previously entered commands (both `cd` and terminal-run ones). Pressing either also opens a
+  popup listing the history, similar to the Ctrl+D bookmark popup, that the user can keep
+  navigating with Ctrl+Up/Down or the arrow keys; typing while it is open filters the shown list
+  by substring match anywhere in each entry's text, not just a prefix match. Selecting an entry
+  (Enter or a click) fills the command line with it for the user to review or edit, rather than
+  running it immediately. The history is saved and persists across restarts, like the
+  bookmarks."
+- **Settled by the user** before the items were written:
+  - (a) the **whole** row hides, prompt and field together, not only the prompt text;
+  - (b) the history persists across restarts;
+  - (c) choosing an entry fills the command line and does **not** run it.
+- **No artifact.** `reference/` is unchanged (the five F1-F5 screenshots) and there is still no
+  `notes.md`. f1-screenshot.png shows no command line at all (2.13). Nothing shows how the
+  reference app's command line, its history or its history list look or behave. Everything
+  below that the user did not settle is our own design, recorded in Q143-Q155. Nothing is copied
+  from the reference.
+- **Reused from F24 (the bookmark popup), as SPEC asks ("similar to the Ctrl+D bookmark
+  popup"):** an `egui::Area` with `Order::Foreground` and `Frame::popup`, so it is an overlay and
+  nothing moves (F19.7), with the container radius; the highlighted entry drawn as a combo-style
+  list item (`set_list_selection`, 5.7); a `ScrollArea` list with the highlighted entry kept in
+  view; no wrap-around; a hint line in `muted_text`; Esc closes it; it opens even with an empty
+  list; a dialog, any other command and the path field close it; `Popup::close_all` on the frame
+  it opens; and at most one of the three popups (drive menu, bookmarks, history) is open.
+- **Different from F24:**
+  - **Anchor.** It opens upwards from the command-line field, which is at the bottom of the
+    window. The bookmark popup opens downwards over a panel's table.
+  - **The field stays live.** The bookmark popup takes every key. The history popup takes only
+    the navigation keys, Enter and Esc. Typing and editing keys still go to the focused command
+    line, and its text is the filter (F30.5).
+  - **Filtering.** The bookmark popup has none (Q98). The history popup filters by
+    case-insensitive substring.
+  - **No editing.** The list grows by itself when commands are submitted. There is no add,
+    remove or move key, so Ctrl+Up/Ctrl+Down are free to navigate (in the bookmark popup they
+    move an entry).
+  - **Order.** Oldest at the top, newest at the bottom next to the field, and Up means "older"
+    (Q148). Bookmarks are in the user's own order.
+  - **Long entries** are cut at the **end** with `…` (a command's start matters most), not
+    elided at the front like paths.
+  - **Saving** happens on every submitted command, and a failure is silent (Q151). Bookmarks show
+    a save error inside their popup, but the history popup is usually closed when a command is
+    submitted.
+- **Found in the code (commit 5d6963f):**
+  - `CommanderApp::frame` always shows `egui::Panel::bottom("command_line")`, after the
+    operations strip's own bottom panel and before the `CentralPanel` that holds the two panels.
+    A bottom panel that is not shown on a frame takes no space, and the `CentralPanel` gets that
+    space. The operations strip already works this way when it is hidden (F3.6). So hiding the
+    row is a matter of not showing its panel.
+  - The field is reached only by typing a character (F12.2, `handle_panel_keyboard`) or by
+    clicking it. No key focuses it. While the row is hidden there is nothing to click.
+  - **Ctrl+Up and Ctrl+Down are free:**
+    - `map_key` maps them to nothing (its exact-Ctrl branch has Comma, PageUp, PageDown,
+      Backslash, D and F3-F6). A test, `ctrl_arrow_up_gives_none`, asserts this and changes in
+      T101;
+    - `map_command_line_key` does not map them, so today they reach the field's `TextEdit`. In
+      egui 0.36.2 (`text_selection/cursor_range.rs`) Ctrl+Up moves the text cursor to the start
+      and Ctrl+Down to the end. F30 takes these two keys over;
+    - with a quick search open, `map_search_key` returns `None` for any Ctrl key, and `map_key`
+      then gives `None`;
+    - the drive menu consumes them and maps nothing (`map_drive_menu_key`);
+    - the bookmark popup uses them to move an entry (`map_bookmark_menu_key`, F24.6). That does
+      not change;
+    - the path field (F23.2) leaves them to its own `TextEdit`. That does not change;
+    - Ctrl+PageUp (F11) is a different key and is not affected.
+  - `AppState::run_command_line` is the only place a command-line text is submitted. Every Enter
+    in the focused field goes there (`handle_command_line_keyboard`). `cmdline::parse` gives
+    `Empty`, `Cd(None)`, `Cd(Some(..))` or `Run(..)`. A failed `cd` or a failed terminal start
+    keeps the text in the field and shows an Error dialog.
+  - The bookmark persistence pattern to copy: `BookmarkSettings` with `#[serde(default)]`,
+    `Settings::bookmarks`, `save_bookmarks` (the whole settings file, synchronously), and
+    `confirm_settings`'s `new.bookmarks = self.settings.bookmarks.clone()`, which stops a Settings
+    OK from undoing popup changes. `settings::from_toml_str` is the single parse point that every
+    load goes through.
+  - `command_line::focus_and_move_cursor_to_end`'s doc comment relies on the bar being built
+    every frame from startup. With F29 that is no longer true. egui keeps a focus request for one
+    frame for a widget that has not been built yet (`Memory`'s end-of-pass check skips a widget
+    that only just gained focus), and the row is shown on the same frame the focus is requested
+    (F29.1), so the existing request-then-build order still works. T99 checks it.
+  - In egui 0.36.2 a focused `TextEdit` gives up its focus when the pointer is pressed anywhere
+    outside it (`Context` interaction, `SurrenderFocusOn`). A press on a popup row would
+    therefore take the focus away from the command line before the click completes. 5.17 asks for
+    the field's focus again on such a press.
+  - `egui::Area::pivot(Align2::LEFT_BOTTOM)` with `fixed_pos` anchors an area by its bottom-left
+    corner. That is what an upward popup needs. A pivoted area is placed using the size it had on
+    the previous frame (5.17 "History popup").
+  - `CommanderApp`'s scroll keys (`left_scroll_key`, `right_scroll_key`) scroll a panel's cursor
+    row into view only when the key changes. A table area that becomes shorter (the row
+    reappearing) changes no key today.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1203,6 +1328,10 @@ them, and nothing in this pass depends on them.
   already in the pinned egui. No custom widget is written.
 - **Background lookups:** one short-lived `std::thread` per drive lookup (at most one pending per
   drive letter), sending through the existing `IconCache` result channel (5.13 "Cache").
+
+**F29 and F30 add no crates.** The history is one more table in the existing TOML settings file
+(`serde`, `toml`). The popup uses `egui::Area` (with `pivot`), `Frame::popup`, `ScrollArea` and
+`Button::selectable(..).truncate()`, all in the pinned egui 0.36.2.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -1860,7 +1989,7 @@ routing and `cd` rules are our own design, confirmed by the user (Q47, Q48).
 
 Acceptance criteria:
 - F12.1 A command line runs across the full width of the main window, below both panels and
-  above the operations strip. It is always visible and one line high. It shows the prompt
+  above the operations strip. It is always visible *(changed by F29: it is hidden while its text is empty and it does not have focus, F29.1)* and one line high. It shows the prompt
   `<active panel path>>` (for example `D:\Code\proj>`) followed by a text field that fills the
   rest of the width. The prompt follows the active panel, so after Tab it shows the other
   panel's path.
@@ -1882,6 +2011,9 @@ Acceptance criteria:
   its text and focus. F22.1: F3 and F4 stay with the field and open nothing.)*
   *(F28.2: Ctrl+F3, Ctrl+F4, Ctrl+F5 and Ctrl+F6 are exceptions too. They sort the active panel,
   and the field keeps its text and its focus, Q140.)*
+  *(F30.3: Ctrl+Up and Ctrl+Down are exceptions too. They open the command history popup, and
+  the field keeps its text and its focus. They no longer move the field's text cursor to the
+  start or the end. While the popup is open, F30.6 decides where each key goes.)*
 - F12.4 Esc clears the field and gives focus back to the panels. Enter on an empty or
   whitespace-only field gives focus back to the panels and does nothing else.
 - F12.5 Enter runs the command and gives focus back to the panels. After trimming, the text must
@@ -2249,6 +2381,9 @@ Acceptance criteria:
   *(F26 makes one deliberate exception: with drive icons on, each drive button is wider by its
   icon slot and gap. Its height does not change, and the closed drive combo keeps its rect
   exactly. See F26.8 and Q123.)*
+  *(F29 makes a second deliberate exception: while the command line is hidden, the panels take
+  its space, so both table areas and their status lines reach further down by the row's height.
+  See F29.4 and Q144.)*
 - F19.8 The radii are in place from the first painted frame. They are the same before and after
   any theme change, so F13's one-step switching is not affected. A custom theme gets the same
   radii as the built-ins.
@@ -2340,6 +2475,8 @@ Acceptance criteria:
   - anything else: run in the terminal (F21.2-F21.6). This replaces F12.5's `Unknown command`
     error, which no longer exists.
   In every case the field gives focus back to the panels (F12.5).
+  *(F30.1: before any of this, a submitted text that is not empty after trimming is recorded in
+  the command history.)*
 - F21.2 The terminal opens a new window of its own and runs the command there.
   - Its working directory is the active panel's path.
   - The command is the trimmed field text exactly as typed. The app does not quote, split or
@@ -3418,6 +3555,253 @@ Acceptance criteria:
     rows and the status line are in exactly the same rectangles as with Name ascending, and as
     before F28. The mark is painted in empty space in the header cell and takes no layout room.
   - Clicking a header still does nothing (Q4, Q141).
+
+### F29 - Command line hidden while empty and unfocused
+The command-line row disappears when there is nothing in it and nobody is typing in it, and the
+panels get its space. Source: 2.30. The user settled that the whole row hides. The rest is our
+own design (Q144, Q145). The mechanism is in 5.17.
+
+Acceptance criteria:
+- F29.1 **When it is shown.** The command-line row is the prompt and the field together (F12.1).
+  It is drawn on a frame exactly when at least one of these holds:
+  - the field's text is not empty (one or more characters, spaces included);
+  - the field has keyboard focus;
+  - the history popup (F30) is open.
+  Otherwise the whole row is not drawn: no prompt, no field, no empty strip and nothing to click.
+  At startup the text is empty and the field has no focus, so the row is hidden.
+- F29.2 **Appearing.**
+  - Typing (F12.2): the row appears on the same frame as the first typed character. The field
+    has focus, holds that character, and the text cursor is after it. The rest of that frame's
+    typing also goes into the field. Example: from a fresh start, typing `cd src` shows the row
+    with `cd src`.
+  - Ctrl+Up or Ctrl+Down from the panels shows it too, focused, with the history popup open
+    (F30.3).
+  - Nothing else shows it. While it is hidden there is nothing to click (Q145). Space, Alt with
+    typing (the quick search), the panel keys, dialogs, the drive menu, the bookmark popup and
+    the path field do not show it.
+- F29.3 **Disappearing.** F29.1 is checked again on every frame:
+  - Esc in the field (F12.4) clears it and gives focus back to the panels. The row is hidden on
+    that frame;
+  - Enter on an empty field (F12.4) gives focus back. The row is hidden on that frame. A field
+    holding only spaces keeps its text (F12.4), so that row stays;
+  - a successful `cd` or terminal start clears the field and gives focus back (F12.7, F21.5). The
+    row is hidden on that frame;
+  - a failure (F12.8, F21.6) keeps the text, so the row stays, behind the Error dialog;
+  - when an empty field loses focus in another way, such as a click on a panel row, a drive
+    button, the path header or the menu bar, the row is hidden from the next frame. A field with
+    text stays shown after losing focus (F12.3 is unchanged);
+  - deleting the last character while the field has focus keeps the row (it still has focus);
+  - Tab with the field focused keeps its focus (F12.3), so the row stays.
+- F29.4 **The panels take the space** (a deliberate exception to F19.7, Q144).
+  - While the row is hidden, the area below both panels that it used is given to the panels.
+    Both table areas reach further down by exactly the row's height (the full height of the
+    command line's bottom panel), and the status lines (F1.14) or quick-search lines (F8.3) move
+    down with the table areas' bottom edges. More rows fit (`page_rows`, F1.8).
+  - Nothing else moves. The menu bar, the path headers, the drive combo or drive buttons, the
+    column headers, the tops, lefts and rights of the table areas, and the rows already shown are
+    in the same place. The operations strip (F15), when it is shown, stays at the bottom of the
+    window with the same rect, and the panels end directly above it.
+  - When the row appears again, the table areas get shorter by the same amount. If the cursor row
+    would then be cut off at the bottom, the list scrolls so that it stays in view (F1.8).
+- F29.5 **Nothing else changes.** While it is shown, the row looks and works exactly as F12, F21
+  and F23.6 say: the same place (below both panels, above the operations strip), the same height,
+  the same prompt (front-elided, with its tooltip), the same field width, colours and focus
+  border, the same key routing, and the same `cd` and terminal behaviour. Hiding and showing never
+  change the field's text, the active panel or anything else.
+- F29.6 **Examples** (headless frames, left panel active in a tempdir with the subfolder `sub`):
+  - Fresh start: no prompt text and no field are painted. Each table area's bottom edge is lower,
+    by the row's height, than in a frame where the row is shown with the text `x`.
+  - Type `c`: on that frame the row is shown, the field has focus and holds `c`, and the text
+    cursor is at 1. Backspace: the row stays, empty and focused. Then a click on a panel row:
+    the cursor moves to that row, and from the next frame the row is hidden.
+  - Type `cd sub`, Enter: the panel shows `sub`, and the row is hidden on that frame.
+  - Type `cd nosuch`, Enter: the Error dialog opens, and the row shows `cd nosuch`. After OK the
+    row still shows `cd nosuch`, without focus.
+  - Type `dir`, then click a panel row: the row stays, showing `dir`, without focus.
+  - Type `c`, Esc: the row is hidden on that frame.
+  - Type `c`, Tab: the right panel becomes active, and the row stays with `c`, focused.
+  - With the operations strip shown (F15): the strip's rect is the same with the row hidden and
+    shown, and with the row hidden the table areas end directly above the strip.
+  - 60 files, the cursor on the last row that is fully visible while the row is hidden. Type
+    `x`: the row appears, and on the next frame the cursor row's text is painted inside the
+    shorter table area.
+
+### F30 - Command-line history and its popup
+The command line remembers the commands submitted in it, saves them, and lists them in a popup
+above the field, where typing filters them and Enter or a click puts one into the field. Source:
+2.30. The user settled that the history persists and that choosing an entry fills the field
+without running it. The rest is our own design (Q143, Q146-Q155). The mechanism is in 5.17.
+
+In the examples, the **example history** is, from oldest to newest:
+`cd D:\Projects`, `git status`, `dir /b`, `git log --oneline`, `notepad todo.txt`.
+
+Acceptance criteria:
+- F30.1 **What is recorded.**
+  - Every Enter in the command line that submits a text that is not empty after trimming
+    records the trimmed text, before the command is handled. This covers `cd` commands in every
+    F12.5 form (bare `cd` included), terminal commands (F21), and successes and failures alike:
+    a `cd nosuch` that shows the F12.8 error is recorded, and so is a command whose terminal
+    cannot be started (F21.6) (Q149).
+  - Enter on an empty or whitespace-only field records nothing.
+  - Only the command line records. The path field (F23.2), bookmarks (F24), the drive menu and
+    choosing a history entry (F30.7) record nothing.
+  - **No duplicates.** Texts are compared exactly, case and inner spaces included. If the text is
+    already in the history, that entry is removed and the text is added as the newest entry. So
+    each text appears at most once, at the place of its last use. Submitting the newest entry
+    again changes nothing.
+  - **At most 200 entries** (Q150). When an addition makes it 201, the oldest entry is dropped.
+- F30.2 **Storage.**
+  - The history is the `commands` array of the `[command_history]` table in the settings file,
+    from oldest to newest (5.17 schema). The default is an empty list.
+  - Every change is saved to the settings file at once (F6.5: `.tmp`, then rename), the whole file
+    as for bookmarks (F24.7).
+  - It is loaded at startup with the other settings (F6.6), so it persists across restarts. A
+    file with more than 200 entries keeps only the newest 200, in order. The file itself is
+    rewritten at the next save.
+  - Any array of strings is valid. A `commands` value that is not an array of strings makes the
+    file invalid (F6.6). Entries are used as stored, so hand-edited duplicates or empty strings
+    are kept and shown.
+  - **A failed save is silent** (Q151), including with no settings location (F6.9). The entry
+    is still in the history for this session. No Error dialog and no message are shown, and the
+    command is handled as usual.
+  - The Settings window has no history controls. Its OK keeps the current history, including
+    commands submitted while the window was open. Its Cancel changes nothing. Moving the settings
+    folder (F6.15) moves the history with the rest of the file.
+- F30.3 **Opening.** Ctrl+Up or Ctrl+Down opens the **history popup** (Q146).
+  - Only Ctrl alone counts. Shift+Ctrl and Ctrl+Alt (AltGr) with Up/Down do nothing new. Plain
+    Up/Down and Shift+Up/Down keep their meanings (F1.8, F7).
+  - With the command line focused: the field keeps its text and its focus, and the text cursor
+    goes to the end of the text. The keys no longer move the field's text cursor to the start or
+    the end (F12.3).
+  - From the panels (no dialog and no popup open, and the path field not focused): the command
+    line gets focus and is shown (F29.2), with the text cursor at the end of whatever text it
+    already holds, and the popup opens.
+  - Like any other command, the key ends a Shift sweep (F7.4) and closes an open quick search
+    first (F8.11). It never starts a quick search. It also works in a share list (F23.14).
+  - It is ignored while a modal dialog is open. In the Settings and Queue windows it does nothing
+    (F10.2). While the path field has focus, the keys stay with that field (F23.2) and open
+    nothing.
+  - While the drive menu is open they do nothing (F20.3). While the bookmark popup is open they
+    still move the highlighted bookmark (F24.6).
+  - It opens even when the history is empty (F30.4).
+  - When it opens, the list is filtered by the field's current text (F30.5), and the **newest**
+    matching entry is highlighted. Pressed while the popup is already open, the two keys move the
+    highlight (F30.6) instead.
+- F30.4 **Look and place:** a popup drawn directly above the command-line field.
+  - Its bottom-left corner is at the field's top-left corner, and it is exactly as wide as the
+    field, so it never covers the prompt. Its bottom edge stays on the field's top edge on every
+    painted frame, also on a frame where the number of rows changes because of typing.
+  - It lists the matching entries (F30.5) in history order: **oldest at the top, newest at the
+    bottom**, next to the field (Q148). Each row is one line with the entry's full text. A text
+    that does not fit is cut at the end with `…`, and hovering over such a row shows the full text
+    as a tooltip.
+  - The highlighted entry is drawn like the highlighted entry of the drive menu and the bookmark
+    popup: an `accent` fill with `on_accent` text (5.7).
+  - At most 12 rows are visible at once. A longer list scrolls, and the highlighted entry is
+    always in view. The popup is also never taller than the room between the field's top and the
+    top of the window's content area.
+  - Below the list, a hint line in `muted_text`, wrapped to the popup's width:
+    `Up/Down: move · Enter: put in command line · Esc: close · Type to filter`
+  - With an empty history, the list area shows `No commands yet.` in `muted_text`. With entries
+    but no match, it shows `No matching commands.` in `muted_text`. Nothing is highlighted then.
+  - It is drawn on top, so nothing else moves or changes size (F19.7). It has the container
+    radius (F19.5).
+- F30.5 **Typing filters the list.**
+  - While the popup is open, the field keeps working as a text field, as in F12.3: typed text,
+    Space, Backspace, Delete, Left/Right, Home/End, selection with Shift, Ctrl+A, copy, cut,
+    paste and IME input all edit the field's text.
+  - The list shows exactly the entries that contain the field's whole current text anywhere in
+    them, ignoring case (Unicode lowercase on both sides). The text is taken literally, spaces
+    included: no regex, no wildcards and no trimming. The F8 match-mode setting does not apply
+    (Q152). An empty field shows every entry.
+  - After every change of the field's text, the highlight goes to the newest matching entry, or
+    to nothing when nothing matches.
+  - Moving the highlight never changes the field's text (Q147). Only choosing does (F30.7).
+  - Examples with the example history:
+
+    | Field text | Rows shown (top to bottom) | Highlighted |
+    |---|---|---|
+    | (empty) | all five | `notepad todo.txt` |
+    | `git` | `git status`, `git log --oneline` | `git log --oneline` |
+    | `LOG` | `git log --oneline` | `git log --oneline` |
+    | `status` | `git status` (a match in the middle, not a prefix) | `git status` |
+    | `o` | `cd D:\Projects`, `git log --oneline`, `notepad todo.txt` | `notepad todo.txt` |
+    | `git l` | `git log --oneline` | `git log --oneline` |
+    | `d:\p` | `cd D:\Projects` | `cd D:\Projects` |
+    | `x` | `No matching commands.` | none |
+- F30.6 **Keys while the popup is open** (main window):
+  - Up and Ctrl+Up highlight the next older matching entry (the row above). Down and Ctrl+Down
+    highlight the next newer one (the row below). They stop at the oldest and the newest entry
+    (no wrap-around);
+  - Enter chooses the highlighted entry (F30.7). With nothing highlighted, it does nothing and
+    the popup stays open (Q153);
+  - Esc closes the popup. The field keeps its text and its focus. A second Esc then clears the
+    field (F12.4);
+  - the editing keys of F30.5 go to the field;
+  - Tab, Ctrl+PageUp, Ctrl+PageDown, Ctrl+\, Ctrl+, , Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1 and Alt+F2
+    do nothing while the popup is open: no panel switch, no navigation, no Settings, no bookmark
+    popup, no sorting and no drive menu (Q153). The other keys the field ignores (the F-keys,
+    PageUp/PageDown, Insert) still do nothing;
+  - no command runs, no quick search starts, and no dialog opens.
+  Alt+F4 still asks to close the window (F17), and that closes the popup (F30.8).
+- F30.7 **Choosing an entry** (Enter, or a click on its row) closes the popup and puts the
+  entry's full text into the field, replacing whatever was there. The field keeps its focus, and
+  the text cursor is at the end. **Nothing runs:** the user can edit the text, and Enter then
+  submits it as usual (F12.5, F21). Choosing changes nothing else: not the panels, not the marks
+  and not the history. The entry is recorded again only when it is submitted.
+- F30.8 **Closing.** Besides Esc and choosing, the popup closes, with no other change, in these
+  cases:
+  - the field loses focus. This includes a mouse press anywhere outside both the popup and the
+    field, and that click then also does what it normally does (for example, moves a panel's
+    cursor);
+  - a modal dialog opens in the main window, for example the F17 close confirmation or a waiting
+    F10.6 error;
+  - the path field opens (F23.2);
+  - any other command reaches the app (the dispatch-order rule, 5.17).
+  A press inside the popup (on a row, the hint or its scroll bar) or on the field does not close
+  it, and does not take the focus away from the field. Typing never closes it. At most one of the
+  drive menu, the bookmark popup and the history popup is open at a time.
+- F30.9 **Examples.** The settings location is a tempdir, launches go to a recording launcher
+  (5.8), and the history is the example history. The left panel is active in a local folder `L`,
+  and the command-line row is hidden. The steps follow on from each other until the first
+  separate example.
+  - Ctrl+Up: the row appears, focused and empty, and the popup above the field lists all five
+    entries with `notepad todo.txt` highlighted at the bottom.
+  - Up, Up: `dir /b` is highlighted. The field is still empty.
+  - Ctrl+Down: `git log --oneline` is highlighted.
+  - Enter: the popup closes. The field holds `git log --oneline`, has focus, and the text cursor
+    is at the end. Nothing was launched.
+  - Enter: the terminal is started with `git log --oneline` (F21). The field is cleared and the
+    row is hidden. The history is now `cd D:\Projects`, `git status`, `dir /b`,
+    `notepad todo.txt`, `git log --oneline`, and `settings.toml` holds that list in that order.
+  Separate examples, each starting from the setup above:
+  - Type `git`, then Ctrl+Up: the popup shows `git status` and `git log --oneline`, with
+    `git log --oneline` highlighted. Type ` s`: only `git status` is shown, and it is highlighted.
+    Backspace twice: both are shown again, with `git log --oneline` highlighted. Type `X`:
+    `No matching commands.`, and Enter does nothing. Esc: the popup closes, and the field holds
+    `gitX` and has focus.
+  - Type `dir`, then Ctrl+Down: the popup opens with `dir /b`, the only match, highlighted. A
+    click on that row: the field holds `dir /b`.
+  - With the popup open, a click on a panel row: the popup closes, the cursor moves to that row,
+    and the field loses focus.
+  - With the popup open, Tab, Ctrl+D and Alt+F1 change nothing, and the popup stays open.
+  - With a quick search open, Ctrl+Up closes the search and opens the popup.
+  - With the bookmark popup open, Ctrl+Up moves the highlighted bookmark, and the history popup
+    does not open. With the drive menu open, Ctrl+Up does nothing.
+  - With the F7 dialog open, Ctrl+Up does nothing.
+  - With the path field focused, Ctrl+Up opens nothing.
+  - Type `cd nosuch`, Enter: the F12.8 Error dialog opens, and `cd nosuch` is now the newest
+    entry.
+  - Type `  dir /b  `, Enter: `dir /b` moves to the newest place, and the history still has five
+    entries.
+  - With 200 entries, a new command drops the oldest one, and 200 remain.
+  - A settings file whose `commands` has 250 entries loads the newest 200, in order.
+  - With no settings location, a submitted command is in the history for this session, and no
+    dialog opens.
+  - Settings is opened, a command is submitted, and Settings OK is pressed: the command is still
+    in the history and in the file.
+  - With an empty history, Ctrl+Up shows `No commands yet.`, and Enter, Up and Down do nothing.
+  - A fresh startup load of the settings file gives the same history in the same order.
 
 ## 5. Architecture
 
@@ -6262,6 +6646,272 @@ Rules:
   - `src/ui/mod.rs`: headless `CommanderApp` frames with the existing `press` helper, for key
     routing and scrolling.
 
+### 5.17 Additions and rules for F29 (hidden command line) and F30 (command history)
+
+No new crates and no new files. Changed files (everything above stays in place):
+
+```
+src/
+  settings.rs        # + CommandHistorySettings ([command_history]), COMMAND_HISTORY_CAP;
+                     #   from_toml_str enforces the cap
+  command.rs         # + HistoryMenu, HistoryOlder, HistoryNewer, HistoryChoose, HistoryClose
+  app.rs             # + HistoryMenu, history_menu, command_line_focus_request, history_matches(),
+                     #   sync_history_filter(), choose_history(), close_history_menu(), save_history();
+                     #   run_command_line records; the dispatch rules; confirm_settings keeps the live
+                     #   history; begin_path_edit closes the popup
+  ui/
+    keys.rs          # Ctrl+Up/Ctrl+Down in map_key and map_command_line_key; + map_history_menu_key()
+    command_line.rs  # show() returns the field's rect; + history_popup(); doc comments
+    mod.rs           # F29 visibility; the focus request; history keyboard routing; the popup and its
+                     #   outcome; popup cleared while a dialog is open; scroll keys gain the visibility
+tests/
+  settings.rs  app.rs  # F30 cases
+```
+
+Settings file schema addition (every key optional, F6.6; older files load with an empty list):
+
+```toml
+[command_history]
+commands = ['cd D:\Projects', 'git status', 'dir /b']   # F30.2: oldest first; at most 200
+```
+
+(The `toml` crate chooses the quoting itself. Literal or basic strings are both fine, as long as
+the round trip is exact.)
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// settings.rs
+pub const COMMAND_HISTORY_CAP: usize = 200;                      // F30.1 (Q150)
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandHistorySettings { pub commands: Vec<String> }  // oldest first, newest last
+impl CommandHistorySettings {
+    /// F30.1: trims `text`. Empty: returns false and changes nothing. Equal (exactly) to the last
+    /// entry: returns false and changes nothing. Otherwise removes every entry equal to it, appends
+    /// it, drops entries from the front while len > COMMAND_HISTORY_CAP, and returns true.
+    pub fn record(&mut self, text: &str) -> bool;
+    /// F30.2: drops entries from the front while len > COMMAND_HISTORY_CAP.
+    pub fn enforce_cap(&mut self);
+    /// F30.5: the indices (ascending, so oldest first) of the entries that contain `query`,
+    /// compared after `to_lowercase()` on both sides. An empty `query` gives every index.
+    pub fn matches(&self, query: &str) -> Vec<usize>;
+}
+#[serde(default)] pub struct Settings { /* ...existing... */ pub command_history: CommandHistorySettings }
+// from_toml_str: after a successful parse, settings.command_history.enforce_cap().
+
+// command.rs
+pub enum Command { /* ...existing... */
+    HistoryMenu,                  // F30.3: Ctrl+Up / Ctrl+Down while the popup is closed
+    HistoryOlder, HistoryNewer,   // F30.6: Up / Ctrl+Up, Down / Ctrl+Down while it is open
+    HistoryChoose, HistoryClose } // Enter, Esc
+
+// app.rs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryMenu {
+    /// Index into `settings.command_history.commands` of the highlighted entry. Always one of
+    /// `history_matches()`, or None when nothing matches.
+    pub highlighted: Option<usize>,
+    /// The `command_line` text the list was last filtered with (F30.5).
+    pub query: String,
+}
+pub struct AppState { /* ...existing... */
+    pub history_menu: Option<HistoryMenu>,     // F30: Some while the popup is open
+    pub command_line_focus_request: bool,      // F30.3/F30.7: the UI focuses the field, puts the
+                                               //   text cursor at the end, then clears it
+}
+impl AppState {
+    pub fn history_matches(&self) -> Vec<usize>;  // settings.command_history.matches(&command_line)
+    pub fn sync_history_filter(&mut self);        // F30.5, below
+    pub fn choose_history(&mut self, index: usize); // F30.7 (Enter, click); index into commands
+    pub fn close_history_menu(&mut self);         // F30.6 Esc, F30.8
+}
+// The list itself lives only in `self.settings.command_history.commands`; the popup holds no copy.
+
+// ui/keys.rs
+// map_key: CTRL (exactly) + ArrowUp / ArrowDown -> HistoryMenu.
+// map_command_line_key: the same two keys.
+pub fn map_history_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Command>;
+//   NONE or CTRL exactly: ArrowUp -> HistoryOlder, ArrowDown -> HistoryNewer.
+//   NONE: Enter -> HistoryChoose, Escape -> HistoryClose.
+//   Everything else -> None.
+// map_search_key, map_drive_menu_key and map_bookmark_menu_key do not change.
+
+// ui/command_line.rs
+/// Unchanged drawing; now returns the field's rect (the TextEdit response's rect).
+pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &Palette) -> egui::Rect;
+pub struct HistoryPopupOutput {
+    pub choice: Option<usize>,   // a clicked row: its index into `commands`
+    pub pressed_inside: bool,    // a pointer press started inside the popup on this frame
+}
+pub fn history_popup(ctx: &egui::Context, field_rect: egui::Rect, commands: &[String],
+                     matches: &[usize], highlighted: Option<usize>, just_opened: bool,
+                     palette: &Palette) -> HistoryPopupOutput;
+```
+
+Rules:
+- **Recording and saving (F30.1, F30.2).** In `run_command_line`, right after the dialog guard:
+  1. `self.history_menu = None` (a direct caller could run it while the popup is open);
+  2. if `self.settings.command_history.record(&self.command_line)` is true, call the private
+     `save_history()`;
+  3. then the existing parse and handling, unchanged.
+  `save_history`: with `settings_location` `Some(loc)`, `settings::save_to(&loc.file(),
+  &self.settings)`, and the result is ignored. With `None`, nothing. It never opens a dialog and
+  never touches `bookmark_menu.error`. This is F17.7's "ignore the error" precedent (Q151).
+- **Settings OK (F30.2).** In `confirm_settings`, next to `new.bookmarks = ...`, set
+  `new.command_history = self.settings.command_history.clone()`.
+- **The cap on load (F30.2).** `from_toml_str` calls `enforce_cap` on the parsed value, so every
+  load path (startup, `load_from`, the F6.16 move check) sees at most 200 entries.
+- **Dispatch (F30).**
+  - `HistoryMenu`: if the popup is open, do nothing. Otherwise open
+    `HistoryMenu { highlighted: history_matches().last().copied(), query: command_line.clone() }`
+    and set `command_line_focus_request = true`.
+  - The other `History*` commands are ignored while no popup is open. Each starts with
+    `sync_history_filter()`.
+  - `HistoryOlder`/`HistoryNewer`: with `m = history_matches()` and `highlighted == Some(h)`,
+    find `h` in `m` and move to the previous/next element of `m`, if there is one. With `None`,
+    do nothing.
+  - `HistoryChoose`: with `Some(h)`, `choose_history(h)`. With `None`, nothing (the popup stays
+    open).
+  - `HistoryClose`: `close_history_menu()`.
+  - `sync_history_filter()`: if the popup is open and `menu.query != command_line`, set
+    `menu.query = command_line.clone()` and `menu.highlighted = history_matches().last().copied()`.
+  - `choose_history(i)`: ignored while a dialog is open. Take the popup (it closes). If `i` is in
+    range, set `command_line = commands[i].clone()` and `command_line_focus_request = true`.
+  - **Dispatch order** (5.2, 5.8, 5.10) gains one rule: if the history popup is open and `cmd`
+    is not a `History*` command, close the popup first. The existing rules already close the
+    drive menu and the bookmark popup for `HistoryMenu`, and this rule closes the history popup
+    for `DriveMenu(..)` and `BookmarkMenu`. So at most one of the three is open. The keyboard
+    never sends these across, but direct callers and tests can.
+  - `HistoryMenu` is not added to `is_blocked_in_share_list`, `is_quick_search_command`,
+    `is_drive_menu_command` or `is_bookmark_command`. Add an `is_history_command` for the new
+    rule.
+  - `begin_path_edit` (T71) also sets `history_menu = None` (F30.8).
+- **Keyboard (F30),** changing 5.10 "Keyboard (F24)":
+  1. Repeat pass: return (unchanged).
+  2. A modal dialog is open: Enter/Esc as before (unchanged).
+  3. The drive menu is open: unchanged. Ctrl+Up/Ctrl+Down are not in `map_drive_menu_key`, so
+     they are consumed and do nothing.
+  4. The bookmark popup is open: unchanged. Ctrl+Up/Ctrl+Down move the bookmark.
+  5. The path field has focus: unchanged. Ctrl+Up/Ctrl+Down stay with that field.
+  6. **Changed:** the history popup is open, **or** the command line has focus:
+     `handle_command_line_keyboard`. At the top of its per-event closure, after the existing
+     drive-menu and bookmark checks, add: if `state.history_menu.is_some()`, return
+     `history_menu_event(event, state)`. `history_menu_event`:
+     - a key press that `map_history_menu_key` maps: dispatch it and consume the event;
+     - otherwise, a key press that `map_command_line_key` maps (Tab, the F11 Ctrl keys,
+       Ctrl+Comma, Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1/Alt+F2): consume it and do nothing (F30.6);
+     - every other event (other key presses, key releases, `Text`, `Paste`, `Cut`, `Copy`,
+       `Ime`, pointer events) is left in the queue for the field's `TextEdit` (F30.5).
+     `map_command_line_key` now also maps Ctrl+Up/Ctrl+Down to `HistoryMenu`. When it opens the
+     popup partway through the batch, the rest of the batch goes through `history_menu_event`
+     (the check above). When `HistoryChoose` or `HistoryClose` closes the popup partway through,
+     the rest of the batch is handled by the ordinary command-line rules. Neither `HistoryChoose`
+     nor `HistoryClose` surrenders the field's focus.
+  7. The panels have focus (`handle_panel_keyboard`): Ctrl+Up/Ctrl+Down reach `map_key` through
+     the existing "all other cases" step (Ctrl is held, so they are never armed). With a search
+     open, `map_search_key` returns `None` for them, `map_key` gives `HistoryMenu`, and the
+     dispatch order closes the search. If the popup opens partway through the batch, the rest of
+     the batch goes through `history_menu_event`, which leaves typed text in the queue. The
+     field has focus by the time it is built (the focus request below), so that text reaches it.
+     An Alt key armed earlier in the batch is dropped when the history popup is open, as for the
+     other two popups.
+  8. `move_focus(FocusDirection::None)` stays.
+- **Frame order (F29, F30).** In `CommanderApp::frame`:
+  1. `handle_keyboard` (above).
+  2. **Focus request:** if `state.command_line_focus_request` is set, call
+     `command_line::focus_and_move_cursor_to_end(ctx, &state.command_line)` and clear the flag.
+  3. Next to the existing `drive_menu = None` / `bookmark_menu = None` while `dialog` is `Some`,
+     also set `history_menu = None` (F30.8).
+  4. On the frame the history popup opens (tracked by a new `history_menu_was_open`, like
+     `bookmark_menu_was_open`), call `egui::Popup::close_all(ctx)`.
+  5. Menu bar, job events, network results and the operations strip: unchanged.
+  6. **Visibility (F29.1):** `bar_visible = !state.command_line.is_empty() ||
+     state.history_menu.is_some() || ctx.memory(|m| m.has_focus(command_line_id()))`. Only when
+     it is true, show `egui::Panel::bottom("command_line")` exactly as today and keep the rect
+     `command_line::show` returns. When it is false, do not show the panel at all. The
+     `CentralPanel` built afterwards then gets that space by itself (F29.4). Do not add a
+     zero-height panel, a spacer or any other widget in its place.
+  7. **History popup** (only while `history_menu` is `Some`; the bar is then always visible):
+     - `state.sync_history_filter()`, since the `TextEdit` just edited `command_line`;
+     - `let out = command_line::history_popup(..)`, with `history_matches()`,
+       `menu.highlighted` and `just_opened` (no popup last frame);
+     - if `out.pressed_inside`, request focus for `command_line_id()` again. The `TextEdit`, built
+       just before, gave up its focus because of that press (2.30), and this keeps it (F30.8);
+     - if `out.choice` is `Some(i)`, call `state.choose_history(i)`, then do step 2's focus request
+       again, and `ctx.request_repaint()`, so the new text shows on the next frame;
+     - finally, if the popup is still open and the field does not have focus, call
+       `state.close_history_menu()` (F30.8). A press outside both the popup and the field has
+       already taken the focus away while the `TextEdit` was built.
+  8. The panels: unchanged, except for the scroll keys (below).
+  9. At the end, next to the other `*_was_open` flags, `history_menu_was_open =
+     state.history_menu.is_some()`.
+- **Scroll (F29.4).** `left_scroll_key` and `right_scroll_key` become
+  `Option<(PathBuf, usize, SortOrder, bool)>`, where the `bool` is this frame's `bar_visible`. A
+  change of visibility then scrolls the cursor row into view on that frame, as a re-sort does
+  (5.16 "Scroll"). The existing scroll call only scrolls when the row is not fully visible, so a
+  growing table area does not move the list.
+- **History popup (F30.4, T102).** `command_line::history_popup` draws it:
+  - `egui::Area::new(egui::Id::new("history_menu")).order(egui::Order::Foreground)
+    .pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(field_rect.left_top()).sizing_pass(just_opened)`,
+    with the content in `egui::Frame::popup(ui.style())`. The frame's outer width is
+    `field_rect.width()` (the inner width is that minus the frame's horizontal margins), as the
+    bookmark popup does with `list_rect`.
+  - Inside, top to bottom:
+    - the list: a `ScrollArea::vertical()` with `id_salt("history_menu_scroll")`.
+      `set_list_selection(ui.visuals_mut(), palette)` is the first statement of the list's own
+      `Ui` (5.7). The rows are in a `top_down_justified` layout, one
+      `ui.add(egui::Button::selectable(is_highlighted, text).truncate())` per entry of `matches`,
+      in `matches` order (oldest first). A row whose text is wider than the row
+      (`measure_text(..) > available_width - 2 * button_padding.x`, the bookmark popup's check)
+      gets `.on_hover_text(<full text>)`. The highlighted row calls `scroll_to_me(None)` whenever
+      it is not fully visible. With an empty `commands`, the `No commands yet.` label in
+      `muted_text` instead. With `commands` but no matches, `No matching commands.`;
+    - the hint line (F30.4), a wrapped label in `muted_text`.
+  - The scroll area's `max_height` is the smaller of: the height of
+    `HISTORY_POPUP_MAX_ROWS` (12) rows as egui lays them out (each row is
+    `max(interact_size.y, <body text height> + 2 * button_padding.y)` tall, plus
+    `item_spacing.y` between rows), and the room from `field_rect.top()` up to
+    `ctx.content_rect().top()`, minus the frame's vertical margins and the hint line's height
+    and gap (measured first, as the bookmark popup does with `wrapped_text_height`).
+  - **Keeping the bottom edge on the field.** A pivoted `Area` is placed using the size it had on
+    the previous frame. On a frame where the list gets shorter or longer, its bottom would be off
+    for one frame. After `show`, if `|area.rect.bottom() - field_rect.top()| > 0.5` and this is
+    not the sizing pass, call `ctx.request_discard("history popup resized")`. That reruns the
+    pass with the new size before anything is painted, as F13 does. If a theme change already
+    used the one repeat pass on that frame, the popup may be off for that one frame; this is
+    accepted.
+  - A click on a row sets `choice`. `pressed_inside` is true when a primary press started on
+    this frame and its press origin lies inside the area's rect. A click on the hint or on an
+    empty-list text does nothing.
+  - Nothing in the popup is a `TextEdit`. Nothing outside the list's `Ui` gets
+    `set_list_selection`.
+  - Constants, private: `HISTORY_HINT`, `NO_HISTORY_TEXT` (`No commands yet.`),
+    `NO_HISTORY_MATCH_TEXT` (`No matching commands.`) and `HISTORY_POPUP_MAX_ROWS` (12).
+- **`focus_and_move_cursor_to_end`.** It does not change. Its doc comment must stop saying that
+  the bar is built every frame. It now relies on F29.1's rule that a focused field is always
+  shown, so the field is built on the same frame as the request.
+- **Spacing invariant (F19.7).**
+  - F30 changes no `Style::spacing` field, margin, frame margin, panel, column, row or window
+    size. The popup is an overlay `Area`, so no rect moves when it opens, closes, or changes size
+    while the user types.
+  - F29 deliberately changes one thing (Q144): while the row is hidden, the `CentralPanel` gets
+    the space the command line's bottom panel would take, so the table areas and the status lines
+    reach further down by exactly that panel's height. This is the second deliberate exception to
+    F19.7, after F26's wider drive buttons (Q123). The command line's own look, height and
+    insides do not change when it is shown. No other rect changes.
+- **Test seam.**
+  - `settings.rs` unit tests and `tests/settings.rs`: pure, no egui.
+  - `tests/app.rs`: `AppState` with `settings_location` in a tempdir, `Command` values dispatched
+    directly, `command_line` set directly, and the recording launcher (5.8).
+  - `src/ui/keys.rs`: mapping tests.
+  - `src/ui/mod.rs`: headless `CommanderApp` frames with the existing `press`, `click_input` and
+    `text_rect` helpers, and the T51 layout helper for table-area rects. Read the command line's
+    panel rect for F29.4 through whatever the frame already records, or through a small
+    `#[cfg(test)]` accessor that `frame` fills.
+  - `src/ui/command_line.rs`: headless frames of `history_popup` on its own, with a fixed
+    `field_rect`.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -7863,6 +8513,198 @@ sit next to.
     - when the scroll bar appears and disappears, the marks stay next to their titles.
   - Deps: T97, T95.
 
+### Tasks for F29 (T99) and F30 (T100-T102)
+
+T98 is the highest done task. T52 (retired), T53, T55-T59 and T86-T89 stay reserved by
+`docs/UX_REVIEW.md`, so these start at T99. They build only on done tasks. T99, T101 (its
+`ui/keys.rs` part) and T102 touch `src/ui/**`, so they also need the ux-reviewer's approval. They
+go ahead on the assumptions in section 21 (Q143-Q155).
+
+Do them in the order listed. T99 is independent of F30. T100 is the storage and the recording,
+T101 the egui-free popup model and the keys, and T102 the screen.
+
+- [ ] T99 (F29): Hide the command-line row while it is empty and unfocused.
+  - `ui/mod.rs` (5.17 "Frame order" step 6 and "Scroll"): compute `bar_visible` after
+    `handle_keyboard`, as `!state.command_line.is_empty() || <field has focus>` (T102 adds the
+    history popup). Show `egui::Panel::bottom("command_line")` only when it is true. Add the
+    `bool` to both scroll keys. Update the F12.1 comment above the panel.
+  - `ui/command_line.rs`: the doc comment of `focus_and_move_cursor_to_end` (5.17). `show`'s
+    signature does not change in this task.
+  - No `AppState` change.
+  - Existing tests that change: a test that reads the command-line field's response or rect, or
+    that needs the row on screen, in a frame where the field is empty and has no focus, now finds
+    no field. Known ones are in `ui/mod.rs`: the control-radius test that reads the command-line
+    field's frame, and the two F19.7 rect tests that assert "the command-line field does not
+    move". Give each of them a non-empty `state.command_line` in its setup, which does not change
+    what it checks. Treat any other test that fails only because the row is hidden the same way,
+    and list every changed test in the report. Every other existing test must pass unchanged.
+  - New tests (headless `CommanderApp`, a tempdir with the subfolder `sub` in the left panel):
+    - every F29.6 example;
+    - fresh start: the prompt text is not painted, and no response for `command_line_id()` is
+      recorded on that pass;
+    - F29.4: with the row hidden and with it shown (text `x`, no focus), both table areas have
+      the same top, left and right, and their bottoms differ by the command line panel's height
+      (±1 px). The path headers, the drive combo (and, in buttons mode, the drive buttons) and the
+      column headers have identical rects;
+    - typing `c` on a fresh start: on that same frame the row is shown, the field has focus, its
+      text is `c`, and its `TextEditState` cursor is at 1 (this checks the focus request on a
+      field that was never built before, 2.30);
+    - Esc in a focused field with text: on that frame the text is empty and the row is hidden;
+    - the operations strip example of F29.6, with the strip made visible the way the existing
+      strip tests do;
+    - the 60-file scroll example of F29.6.
+  - Manual checks, recorded in the task report:
+    - start the app: no command line, and the panels reach the bottom (or the operations strip);
+    - type a command: the row appears at once, and the panels' bottom moves up by one row;
+    - Esc, a successful `cd`, and a click on a panel row with an empty field each hide it;
+    - with a long path (the prompt front-elided) and in all three built-in themes, the row looks
+      as before when it is shown;
+    - during a copy, the strip stays at the bottom whether the row is shown or hidden.
+  - Deps: none (T43 and T44 are done).
+- [ ] T100 (F30): History storage and recording.
+  - `settings.rs`: `COMMAND_HISTORY_CAP`, `CommandHistorySettings` with `record`, `enforce_cap`
+    and `matches`, `Settings::command_history`, and `enforce_cap` in `from_toml_str` (5.17).
+  - `app.rs`: `run_command_line` records and calls the private `save_history`
+    (5.17 "Recording and saving"). `confirm_settings` keeps the live history (5.17 "Settings OK").
+  - Tests:
+    - `settings.rs` unit tests:
+      - `record`: `  dir  ` is stored as `dir`; empty and whitespace-only give `false` and change
+        nothing; a new text is appended; an older duplicate moves to the end, with the list
+        otherwise in the same order; the newest entry again gives `false` and changes nothing;
+        `DIR` and `dir` are both kept (exact comparison); 200 entries plus a new one gives 200
+        with the oldest gone; recording an existing entry at 200 keeps 200 and drops nothing;
+      - `enforce_cap`: 250 entries keep the last 200 in order; 200 or fewer are unchanged;
+      - `matches`: every row of the F30.5 table on the example history, plus `ÄB` matching
+        `xäby` (Unicode lowercase);
+    - `tests/settings.rs`:
+      - the default is an empty list, and the default settings write the `[command_history]`
+        table;
+      - a round trip with `cd "C:\Program Files"`, `echo 'a' & dir` and `\\srv\share` keeps every
+        character and the order;
+      - a file without `[command_history]` loads an empty list;
+      - `commands = "x"` and `commands = [1]` make the file invalid;
+      - a file with 250 entries loads the newest 200 (`load_from`);
+    - `tests/app.rs`, with `settings_location` in a tempdir and the recording launcher (each case
+      also checks the file):
+      - `cd sub` (success), `cd nosuch` (the F12.8 dialog), bare `cd`, and `dir /b` with a
+        launcher that succeeds and one that fails (F21.6): each is recorded, newest last;
+      - an empty and a whitespace-only field record nothing and write no file;
+      - `  dir /b  ` after `dir /b` and `git status`: the list is `git status`, `dir /b`;
+      - `run_command_line` while a dialog is open records nothing;
+      - with `settings_location = None`: the command is recorded in `state.settings`, no dialog
+        opens, and the command is still handled;
+      - open Settings, run a command, `confirm_settings`: the command is in `state.settings` and
+        in the file; the same with a changed settings folder (the moved file holds it); Cancel
+        leaves the history unchanged.
+    - Existing tests that compare `state.settings` or the settings file after `run_command_line`
+      now also see the history. Adjust them to allow it and list each one in the report. Every
+      other existing test must pass unchanged.
+  - Deps: none (T76 and T63 are done).
+- [ ] T101 (F30): History popup model, commands and keys (the egui-free part).
+  - `command.rs`: the `History*` commands, with doc comments.
+  - `app.rs`: `HistoryMenu`, `history_menu`, `command_line_focus_request`, `history_matches`,
+    `sync_history_filter`, `choose_history`, `close_history_menu`, the 5.17 "Dispatch" rules, the
+    dispatch-order rule with `is_history_command`, `begin_path_edit` closing the popup, and
+    `run_command_line` closing it.
+  - `ui/keys.rs`: Ctrl+Up/Ctrl+Down in `map_key` and `map_command_line_key`, the new
+    `map_history_menu_key`, and the doc comments of all three.
+  - Existing test that changes (`ui/keys.rs`): `ctrl_arrow_up_gives_none` becomes
+    `ctrl_arrow_up_opens_the_history_popup`. It asserts `Some(Command::HistoryMenu)`, and that
+    the result is not `CursorUp`. Every other existing test must pass unchanged.
+  - Tests:
+    - `keys.rs` unit tests:
+      - Ctrl+Up and Ctrl+Down give `HistoryMenu` in `map_key` and `map_command_line_key`, also
+        with `CTRL | COMMAND`;
+      - Shift+Ctrl and Ctrl+Alt with Up/Down give `None` in `map_key`. Plain Up/Down still give
+        `CursorUp`/`CursorDown`, and Shift+Up/Down still give `SelectUp`/`SelectDown`;
+      - the full `map_history_menu_key` table, and `None` for Tab, Space, a letter, Home, End,
+        Insert, Delete, Backspace, Shift+Up, Alt+F1 and Ctrl+D;
+      - `map_drive_menu_key(ArrowUp, CTRL)` is still `None`, `map_bookmark_menu_key(ArrowUp,
+        CTRL)` is still `BookmarkMoveUp`, and `map_search_key(ArrowUp, CTRL)` is still `None`;
+    - `tests/app.rs`, with the example history in `state.settings.command_history`:
+      - `HistoryMenu` with an empty `command_line`: `highlighted == Some(4)`,
+        `query == ""`, and `command_line_focus_request` is set;
+      - `HistoryOlder` ×2 gives `Some(2)`; `HistoryNewer` gives `Some(3)`; `HistoryOlder` at the
+        oldest and `HistoryNewer` at the newest change nothing;
+      - `HistoryChoose` on `Some(3)`: the popup is closed, `command_line == "git log --oneline"`,
+        the focus request is set, the launcher recorded nothing, and the history is unchanged;
+      - with `command_line = "git"`: `HistoryMenu` gives `Some(3)`, and `HistoryOlder` ×2 gives
+        `Some(1)`. Then `command_line = "git s"` and `sync_history_filter()` give `Some(1)`, and
+        `command_line = "x"` gives `None`. `HistoryChoose`, `HistoryOlder` and `HistoryNewer`
+        then change nothing, and the popup stays open;
+      - an empty history: `HistoryMenu` opens with `None`, and `HistoryChoose` does nothing;
+      - the `History*` commands other than `HistoryMenu` are ignored while no popup is open, and
+        `HistoryMenu` while it is open changes nothing;
+      - `HistoryMenu` is ignored with `Dialog::MkDir` open; it closes a quick search and ends a
+        Shift sweep;
+      - `CursorDown` while the popup is open closes it first; `DriveMenu(Left)` and `BookmarkMenu`
+        close it, and `HistoryMenu` closes an open drive menu and bookmark popup;
+      - `begin_path_edit` closes it; `run_command_line` closes it;
+      - `choose_history` while a dialog is open does nothing; with an index out of range it only
+        closes the popup.
+  - Deps: T100.
+- [ ] T102 (F30): History popup on screen and keyboard routing.
+  - `ui/command_line.rs`: `show` returns the field's rect; `history_popup`,
+    `HistoryPopupOutput` and the constants (5.17 "History popup").
+  - `ui/mod.rs`: the 5.17 "Keyboard (F30)" steps (`history_menu_event`), and the 5.17 "Frame
+    order" steps 2, 3, 4, 6 (adding the popup to `bar_visible`), 7 and 9.
+  - Headless tests (`ui/mod.rs`, with the example history and `settings_location` in a tempdir;
+    `ui/command_line.rs` for the popup on its own):
+    - every F30.9 example that involves keys, clicks or the screen;
+    - Keys:
+      - a Ctrl+Up key event (`Modifiers::CTRL`, no text event) with the panels focused and the row
+        hidden: on that frame the row is shown, the field has focus, and the popup is open;
+        `state.search` stays `None`;
+      - Ctrl+Up followed by `Text("g")` in the same batch: the popup is open and the field holds
+        `g`;
+      - with the field focused and `abc` typed with the text cursor at 1, Ctrl+Up: the field
+        still holds `abc`, and the cursor is at 3;
+      - while open: Up/Down move the highlight and change neither the field nor the panel
+        cursor; Space and typed text go into the field; Backspace edits the field and does not
+        go up a folder; Delete does not delete files; F7 opens no dialog; Tab, Ctrl+PageUp,
+        Ctrl+D, Ctrl+F3 and Alt+F1 change nothing;
+      - Esc closes the popup, and the field keeps its text and focus; a second Esc clears it, and
+        the row is hidden;
+      - Enter on the highlighted entry: the field holds that entry with the text cursor at its
+        end, the popup is closed, and nothing was launched. A second Enter launches it.
+    - Rendering, for each built-in theme where colours are checked:
+      - the popup's bottom-left corner is the field's top-left corner, and its width is the
+        field's width (±1 px);
+      - rows in history order, newest at the bottom; the highlighted row painted in `on_accent`
+        on `accent`; the hint visible; `No commands yet.` and `No matching commands.` in their
+        cases;
+      - on the frame where typing changes the number of rows (from 5 to 2), the painted popup's
+        bottom is still on the field's top (±1 px);
+      - a command longer than the popup ends with `…`, and starts with the command's first
+        characters;
+      - with 40 entries, at most 12 rows are visible, the newest is visible when the popup opens,
+        and after 39 Ups the oldest is visible;
+      - in a window about 300 px tall with the row shown, the popup's top stays inside the
+        window, and the hint is visible.
+    - Mouse:
+      - a click on a row: the field holds that entry, the popup is closed, the field has focus,
+        and nothing was launched;
+      - a press on a row, then its release on a later frame: the popup stays open between the
+        two frames, and the release chooses the row (F30.8, the press-inside rule);
+      - a click on the hint keeps the popup open and the field focused;
+      - a click inside the field keeps the popup open;
+      - a click on a panel row closes the popup and moves the cursor.
+    - Closing: a close request in `RawInput` with the popup open opens the F17.3 dialog and leaves
+      `history_menu` as `None`.
+    - F19.7: with the popup open and closed (the field focused and holding `x` both times),
+      these rects are identical: both table areas, both path headers, the combo or the buttons,
+      and the command-line field.
+  - Manual checks, recorded in the task report:
+    - Ctrl+Up and Ctrl+Down from the panels and from the command line, in all three built-in
+      themes, with both panels active in turn;
+    - type to filter, choose with Enter and with a click, edit the text, then run it;
+    - restart the app: the history is the same;
+    - Windows does not take Ctrl+Up/Ctrl+Down (no virtual-desktop or IME shortcut fires), on a
+      US layout and on a Slovak or Czech layout (AltGr+Up does not open the popup);
+    - Alt+F4 with the popup open;
+    - a very long command: cut with `…`, and its tooltip shows it in full.
+  - Deps: T101, T99.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -9163,3 +10005,143 @@ assumptions.
   feedback they have. The scroll bar thumb keeps its hover colour (T48): it is a control's state,
   not a row highlight.
   *Alternative:* also remove hover feedback from those popups' entries and from the scroll bar.
+
+## 21. Open questions - F29 and F30
+
+SPEC items 29 and 30 were written after four questions to the user, which settled three things:
+the **whole** row hides, prompt and field together (a); the history **persists** across restarts
+(b); and choosing an entry **fills** the command line and does **not** run it (c). These are not
+open. Nothing below has been raised with the user. T99-T102 go ahead on these assumptions. Q143 is
+a fact found while analysing `reference/` and the code, not a choice (like Q96).
+
+- **Q143 - No artifacts, and Ctrl+Up/Ctrl+Down today.**
+  - `reference/` has nothing new and still no `notes.md`. The reference's command line is in no
+    screenshot.
+  - At commit 5d6963f, Ctrl+Up/Ctrl+Down mean nothing in the panels (`map_key`), in a quick
+    search or in the drive menu. In the bookmark popup they move an entry (F24.6). In the focused
+    command line and the path field they reach egui's `TextEdit`, which moves the text cursor to
+    the start or the end. F30 takes them over in the panels and the command line only.
+  - Nothing of F29 or F30 is implemented.
+- **Q144 - "Hidden" means gone, and the panels take the space.** The user decided that the whole
+  row hides (a), but not what happens to its space. *Assumption:* the row takes no space while
+  hidden, and both panels grow down by its height (F29.4). That is the point of hiding it, and it
+  is how the operations strip already behaves when hidden (F3.6). It is the second deliberate
+  exception to F19.7, after F26's drive buttons (Q123), and it is limited to the bottom edges of
+  the table areas and the status lines.
+  *Alternatives:*
+  - keep the row's space reserved and only leave it blank. Nothing would move, but nothing would
+    be decluttered either;
+  - collapse it to a thin strip that can be clicked to focus the command line.
+- **Q145 - What shows and hides the row.** SPEC: hidden when "empty and unfocused", appears "as
+  soon as the user starts typing". *Assumption:*
+  - "empty" means no characters at all. A field holding only spaces is not empty;
+  - focus also shows it, even with no text. A focused, empty field is visible, so the user sees
+    where the typing goes. Typing shows it on the same frame as the first character;
+  - while hidden there is nothing to click. Only typing (F12.2) and Ctrl+Up/Ctrl+Down (F30.3)
+    reach it;
+  - the rule is checked on every frame. Esc, an empty Enter and a successful command hide it at
+    once. A click elsewhere hides an empty row from the next frame, because the click is processed
+    while the field is drawn.
+  *Alternatives:*
+  - hide the row as soon as it is empty, even while it has focus. Esc-free deleting would then
+    make the field disappear under the user's cursor;
+  - treat whitespace-only text as empty;
+  - a key (for example Ctrl+L or Ctrl+Enter) that shows and focuses the empty command line
+    without opening the history.
+- **Q146 - Ctrl+Up/Ctrl+Down from the panels.** SPEC says "in the command line". *Assumption:*
+  the keys also work from the panels. They focus and show the command line and open the popup
+  in one step, so the user can recall a command without typing a character first. The keys are
+  free there (Q143), and otherwise a hidden, empty command line could not reach its own history
+  at all. With an empty history the popup still opens, showing `No commands yet.`, so the key
+  visibly works.
+  *Alternatives:* the keys work only while the command line has focus, and do nothing from the
+  panels; or from the panels they do nothing while the history is empty.
+- **Q147 - Moving the highlight does not change the field (no shell-style preview).**
+  *Assumption:* while the popup is open, Up/Down/Ctrl+Up/Ctrl+Down move the highlight in the
+  popup only. The field keeps the text the user typed, which is the filter. Enter or a click
+  puts the highlighted entry into the field (F30.7). The reasons:
+  - SPEC says "Selecting an entry (Enter or a click) fills the command line". If moving had
+    already filled it, selecting would do nothing;
+  - SPEC says typing "filters the shown list". If moving rewrote the field, the typed filter would
+    be lost, or the field would have to hold two texts at once (the filter and the preview);
+  - Esc can then simply close the popup and leave the user's own text, and no stash is needed;
+  - it works like the bookmark and drive popups: the highlight moves, Enter acts.
+  Recalling the last command is Ctrl+Up, Enter (fill), Enter (run): one key more than in a shell,
+  in exchange for the review step the user asked for (c).
+  *Alternative:* a shell-style preview (as in fish): each step puts the highlighted entry into
+  the field, the text typed before the first step is the filter and is stashed, and stepping
+  past the newest entry brings the stash back. Typing then edits the previewed entry and starts
+  a new filter from it.
+- **Q148 - Order, and what is highlighted first.** *Assumption:* the list is in history order
+  with the oldest entry at the top and the newest at the bottom, next to the field. Up (and
+  Ctrl+Up) moves up the screen, which is back in time, as in a shell. The popup opens with the
+  newest match highlighted, so the first Ctrl+Up shows the last command. The settings file keeps
+  the same order (oldest first), so a new command is appended and the oldest is dropped from the
+  front, like the bookmarks' "file order is screen order".
+  *Alternatives:* newest at the top (then Up would have to mean "newer", or the popup would
+  start with the highlight at the top, far from the field); most-recent-first in the file.
+- **Q149 - What is recorded, and duplicates.** *Assumption:*
+  - every submitted text that is not empty after trimming is recorded, trimmed, whether it is a
+    `cd` or a terminal command, and whether it succeeds or fails. A failed command is often the
+    one the user wants to fix and retry, and shells record it too. Bare `cd` is recorded as well,
+    because the rule is simpler with no exceptions;
+  - each text appears once. Submitting a text that is already in the list moves it to the newest
+    place. In a list meant for picking, repeated entries waste rows and the 200-entry cap;
+  - texts are compared exactly (`cd src` and `CD src` are different entries). Arguments can be
+    case-sensitive, so a case-insensitive comparison could merge different commands.
+  *Alternatives:*
+  - only skip an exact repeat of the newest entry, and keep older duplicates (bash's
+    `ignoredups`);
+  - keep every submission, duplicates included;
+  - record only commands that succeeded (a `cd` that navigated, a terminal that started).
+- **Q150 - The size cap.** *Assumption:* at most 200 entries, the oldest dropped first. The whole
+  settings file is saved on every command (Q151), so an unbounded list would make each save
+  slower and the file harder to read. 200 is more than the 12 visible rows by far, and the
+  filter makes a long list usable. A file with more entries (edited by hand) keeps the newest
+  200 when it is loaded. There is no setting for the cap.
+  *Alternatives:* 100 or 500; no cap; a cap setting in the `General` tab.
+- **Q151 - Saving, and save failures.** *Assumption:* the whole settings file is saved
+  synchronously after every change, like the bookmarks, so a crash right after a command loses
+  nothing. A failed save is silent: the entry stays for the session, and no dialog or message is
+  shown. A command is usually submitted with the popup closed, so there is no place for an inline
+  error like the bookmarks' (F24.7). An Error dialog after every command, for example while no
+  settings location exists (F6.9), would get in the way of every command. F17.7 ignores save
+  errors in the same way.
+  *Alternatives:* the F6.7 Error dialog on the first failure of a session; save only when the
+  app closes.
+- **Q152 - The filter.** *Assumption:* the field's whole text, literally, as a case-insensitive
+  substring (Unicode lowercase, as F8.4 compares). It is always a substring match, the F8
+  match-mode setting (prefix/substring/regex) does not apply, and there is no regex. Spaces are
+  kept, so `git l` matches `git log` but not `gitl`. The highlight goes to the newest match after
+  every change of the text.
+  *Alternatives:* use F8's mode setting here too; split the text into words and match each word
+  anywhere (`log git` would then match `git log`); fuzzy matching; keep the highlight on the same
+  entry when it still matches.
+- **Q153 - Keys while the popup is open.** *Assumption:*
+  - Enter with nothing highlighted (no match, or an empty history) does nothing, and the popup
+    stays open, as Enter does in an empty bookmark popup (F24.3). Esc and then Enter submits the
+    typed text;
+  - the keys that act on the panels from a focused command line (Tab, Ctrl+PageUp, Ctrl+PageDown,
+    Ctrl+\, Ctrl+, , Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1, Alt+F2) do nothing while the popup is open.
+    The popup is a short-lived search mode, and the bookmark popup also ignores every other key
+    (F24.3);
+  - Home/End stay with the field (its text cursor), because the field is still being edited.
+    PageUp/PageDown do nothing.
+  *Alternatives:* Enter with no match closes the popup and submits the typed text; Tab closes the
+  popup and switches panels; PageUp/PageDown move the highlight by a page; Home/End go to the
+  oldest/newest entry.
+- **Q154 - Place and size of the popup.** *Assumption:* directly above the field, exactly as wide
+  as the field (at least half of the window, Q57), so the prompt stays visible. At most 12 rows
+  are visible, so the popup covers only the bottom part of the panels.
+  *Alternatives:* as wide as the whole command-line row (starting above the prompt); as tall as
+  the room allows, like the bookmark popup; centred in the window.
+- **Q155 - Privacy and managing entries.** Every submitted command is saved in plain text in
+  `settings.toml`, including any password typed as part of a command (for example in a `net use`
+  command). *Assumption:* accepted, with no exclusions and no way to remove entries in the app.
+  The user can edit or delete the `[command_history]` table in the settings file. This keeps the
+  feature as small as SPEC asks.
+  *Alternatives:*
+  - commands that start with a space are not recorded (bash's `ignorespace`);
+  - Shift+Delete in the popup removes the highlighted entry;
+  - a `Clear history` button in the Settings window's `General` tab;
+  - a setting that turns the saving off (the history is then kept for the session only).
