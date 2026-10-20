@@ -466,3 +466,30 @@ commands." Use the same muted style and add no new control.
 
 - [ ] T105 (F30): Extend T103's Settings terminal-hint sentence to also mention that Ctrl+Up opens
   the command history, so the F30 popup can be discovered (after T102).
+
+### 20. In the history popup, and in the bookmark popup and drive menu as well, the mouse wheel and scroll bar cannot scroll the highlighted row out of view (Medium, non-blocking; found during T102's review)
+
+**What's wrong:** Found during T102's UX review. I ran the real app at 1000x600 with 27 history
+entries, so the popup showed 12 rows. With the newest entry highlighted, as it is when the popup
+opens, the mouse wheel over the list did nothing visible (`t102/run7/04_wheel_up.png`). Dragging
+the scroll bar thumb upwards did not move the list either (`05_drag_scrollbar.png`). The highlighted
+row calls `scroll_to_me(None)` on every frame (`src/ui/command_line.rs:311`; DESIGN.md 5.17 asks
+for this "whenever it is not fully visible"). As soon as a wheel step or a drag pushes the
+highlighted row out of view, the next frame scrolls it back. The bookmark popup
+(`src/ui/panel_view.rs:976`) and the drive menu (`src/ui/panel_view.rs:819`) do the same thing, so
+this is app-wide and was not introduced by T102. The history popup is just the first one where
+lists longer than 12 rows are normal (up to 200 entries, F30.1).
+
+**Why it matters:** A mouse user who wants an older command sees a scroll bar that does not work.
+They have to type to filter or press Up many times. Ignoring a scroll bar's drag is a broken
+affordance. It is not merely a missing feature.
+
+**Proposed fix:** Call `scroll_to_me` only on frames where the highlight actually changed: when
+the popup opens, on an Up/Down key, or when typing changes the filter. Do not call it on every
+frame. Wheel and scroll-bar scrolling then work freely until the next keyboard move, which brings
+the highlight back into view. Change the "whenever it is not fully visible" wording in 5.17 (and
+the matching wording for the bookmark popup and the drive menu) to match.
+
+- [ ] T106 (F30/F24/F20): Scroll a popup list to its highlighted row only on frames where the
+  highlight changes (opening, Up/Down, a filter change), not on every frame, so the mouse wheel
+  and scroll bar can scroll the history popup, the bookmark popup and the drive menu freely.
