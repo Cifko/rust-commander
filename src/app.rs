@@ -1550,6 +1550,17 @@ impl AppState {
         }
     }
 
+    /// F30.1/F30.2: saves `self.settings` at once after every command the
+    /// history gains. A failure (including no settings location, F6.9) is
+    /// silent (Q151, F17.7's precedent): the entry is still in the history
+    /// for this session, no Error dialog or message is shown, and the
+    /// result is simply dropped.
+    fn save_history(&mut self) {
+        if let Some(loc) = &self.settings_location {
+            let _ = settings::save_to(&loc.file(), &self.settings);
+        }
+    }
+
     /// `side`'s panel, read-only (the immutable twin of `panel_mut`).
     fn side_panel(&self, side: Side) -> &PanelState {
         match side {
@@ -2593,6 +2604,15 @@ impl AppState {
             return;
         }
 
+        // F30.1/F30.2: every submitted, non-empty-after-trim text is
+        // recorded before the command is handled - this covers `cd` and
+        // terminal commands alike, and successes and failures alike, since
+        // the handling below hasn't run yet. `record` itself ignores an
+        // empty or whitespace-only field.
+        if self.settings.command_history.record(&self.command_line) {
+            self.save_history();
+        }
+
         let arg = match cmdline::parse(&self.command_line) {
             CommandLine::Empty => return,
             CommandLine::Cd(None) => {
@@ -2948,6 +2968,11 @@ impl AppState {
         // popup itself, not shown anywhere in the Settings window) replaces
         // the draft's stale copy, so the draft can never undo a popup change.
         new.bookmarks = self.settings.bookmarks.clone();
+        // F30.2 "Settings OK": same reasoning as `bookmarks` above - the
+        // live history (kept up to date by `run_command_line`, not shown
+        // anywhere in the Settings window) replaces the draft's stale copy,
+        // so OK never undoes a command recorded while the window was open.
+        new.command_history = self.settings.command_history.clone();
 
         // Step 3 (F6.15): a changed settings folder moves the file.
         // `.clone()`s `self.settings_location` so the borrow doesn't outlive

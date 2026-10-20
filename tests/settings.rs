@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use commander::settings::{
     default_app_dir, from_toml_str, load_from, move_settings, parse_folder_text,
     read_location_file, same_folder, save_to, sync_location_file, to_toml_string, BookmarkSettings,
-    DriveSelector, GeneralSettings, LoadOutcome, LocationOutcome, MatchMode, PanelSettings,
-    ProgramSettings, QuickSearchSettings, Settings, SettingsLocation, LOCATION_FILE_NAME,
-    SETTINGS_FILE_NAME,
+    CommandHistorySettings, DriveSelector, GeneralSettings, LoadOutcome, LocationOutcome,
+    MatchMode, PanelSettings, ProgramSettings, QuickSearchSettings, Settings, SettingsLocation,
+    COMMAND_HISTORY_CAP, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -1138,4 +1138,139 @@ fn default_settings_write_the_bookmarks_table() {
     let text = to_toml_string(&Settings::default());
     assert!(text.contains("[bookmarks]"), "{text}");
     assert!(text.contains("paths = []"), "{text}");
+}
+
+// ---- T100 (F30, 5.17): the `[command_history]` table ----------------------
+
+/// F30.2: the default history list is empty.
+#[test]
+fn command_history_settings_default_is_empty_list() {
+    assert_eq!(
+        CommandHistorySettings::default().commands,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        Settings::default().command_history.commands,
+        Vec::<String>::new()
+    );
+}
+
+/// F30.2: a round trip through the settings file keeps every character
+/// (quotes, backslashes, the UNC prefix) and the exact order of the three
+/// example commands.
+#[test]
+fn command_history_round_trip_keeps_every_character_and_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    let settings = Settings {
+        command_history: CommandHistorySettings {
+            commands: vec![
+                r#"cd "C:\Program Files""#.to_string(),
+                "echo 'a' & dir".to_string(),
+                r"\\srv\share".to_string(),
+            ],
+        },
+        ..Default::default()
+    };
+
+    save_to(&path, &settings).expect("save_to");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(
+            loaded.command_history.commands,
+            settings.command_history.commands
+        ),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F6.6/F30.2: a file with no `[command_history]` section at all loads an
+/// empty list, not an error.
+#[test]
+fn file_without_command_history_table_loads_empty_list() {
+    let loaded = from_toml_str("[general]\nconfirm_exit = false\n").expect("valid file");
+    assert_eq!(loaded.command_history.commands, Vec::<String>::new());
+}
+
+/// 5.17: `commands = "x"` (a string instead of an array) makes the whole
+/// settings file invalid.
+#[test]
+fn command_history_commands_wrong_type_is_invalid() {
+    assert!(from_toml_str("[command_history]\ncommands = \"x\"\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[command_history]\ncommands = \"x\"\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// 5.17: `commands = [1]` (an array with a non-string element) also makes
+/// the whole settings file invalid.
+#[test]
+fn command_history_commands_wrong_element_type_is_invalid() {
+    assert!(from_toml_str("[command_history]\ncommands = [1]\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[command_history]\ncommands = [1]\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// F30.2: a file on disk with 250 entries loads only the newest 200, in
+/// order, through `load_from` (which goes through `from_toml_str`).
+#[test]
+fn file_with_250_entries_loads_the_newest_200() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    let commands: Vec<String> = (0..250).map(|i| i.to_string()).collect();
+    let settings = Settings {
+        command_history: CommandHistorySettings { commands },
+        ..Default::default()
+    };
+    // Serialize directly so the file on disk holds all 250 entries (`save_to`
+    // doesn't enforce the cap itself; only loading, via `from_toml_str`, does).
+    let text = toml::to_string_pretty(&settings).expect("serialize");
+    fs::write(&path, text).expect("write settings");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => {
+            assert_eq!(loaded.command_history.commands.len(), COMMAND_HISTORY_CAP);
+            assert_eq!(
+                loaded.command_history.commands.first(),
+                Some(&"50".to_string())
+            );
+            assert_eq!(
+                loaded.command_history.commands.last(),
+                Some(&"249".to_string())
+            );
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F30.2: the default settings, when written out, include the
+/// `[command_history]` table with an empty `commands` array.
+#[test]
+fn default_settings_write_the_command_history_table() {
+    let text = to_toml_string(&Settings::default());
+    assert!(text.contains("[command_history]"), "{text}");
+    assert!(text.contains("commands = []"), "{text}");
+}
+
+/// F30.2: "Entries are used as stored, so hand-edited duplicates or empty
+/// strings are kept and shown." Loading never deduplicates or filters the
+/// list - only `enforce_cap` (entry count) runs on load, nothing else.
+#[test]
+fn file_with_hand_edited_duplicates_and_empty_strings_loads_them_as_stored() {
+    let loaded = from_toml_str("[command_history]\ncommands = [\"dir\", \"\", \"dir\", \"dir\"]\n")
+        .expect("valid file");
+    assert_eq!(
+        loaded.command_history.commands,
+        vec![
+            "dir".to_string(),
+            String::new(),
+            "dir".to_string(),
+            "dir".to_string(),
+        ]
+    );
 }

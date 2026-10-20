@@ -8095,6 +8095,344 @@ fn run_command_line_cd_dotdot_after_cd_with_different_case_focuses_child_case_in
     );
 }
 
+// ---- T100 (F30): command-line history storage and recording -------------
+
+/// `f12_state` with `settings_location` pointing at a real tempdir, so
+/// `run_command_line`'s recording actually saves a file each test can read
+/// back with [`load_history`].
+fn history_state() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    SettingsLocation,
+    AppState,
+) {
+    let (root, right_dir, mut state) = f12_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    (root, right_dir, settings_dir, loc, state)
+}
+
+/// The `commands` list the settings file at `loc` actually holds (oldest
+/// first) - panics if the file can't be loaded, the same shape as the
+/// bookmark tests' `load_bookmarks`.
+fn load_history(loc: &SettingsLocation) -> Vec<String> {
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(settings) => settings.command_history.commands,
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F30.1/F30.2: a successful `cd`, a failing `cd` (the F12.8 error), bare
+/// `cd`, and a terminal command - both a launcher success and a launcher
+/// failure (F21.6) - are each recorded, newest last, in both
+/// `state.settings` and the file.
+#[test]
+fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
+    let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
+
+    state.command_line = "cd src".to_string();
+    state.run_command_line();
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec!["cd src".to_string()]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+
+    state.command_line = "cd nosuch".to_string();
+    state.run_command_line();
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "sanity: F12.8 error"
+    );
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec!["cd src".to_string(), "cd nosuch".to_string()]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+    state.dialog = None;
+
+    state.command_line = "  cd  ".to_string();
+    state.run_command_line();
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec![
+            "cd src".to_string(),
+            "cd nosuch".to_string(),
+            "cd".to_string(),
+        ]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+
+    // A terminal command whose launcher succeeds.
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    state.command_line = "dir /b".to_string();
+    state.run_command_line();
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec![
+            "cd src".to_string(),
+            "cd nosuch".to_string(),
+            "cd".to_string(),
+            "dir /b".to_string(),
+        ]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+
+    // A terminal command whose launcher fails (F21.6) is recorded too - the
+    // text is recorded before the command is handled (F30.1).
+    state.launcher = Box::new(RecordingLauncher {
+        requests,
+        result: Err("Cannot start \"cmd.exe\": not found".to_string()),
+    });
+    state.command_line = "git status".to_string();
+    state.run_command_line();
+    assert!(
+        matches!(state.dialog, Some(Dialog::Error { .. })),
+        "sanity: F21.6 error"
+    );
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec![
+            "cd src".to_string(),
+            "cd nosuch".to_string(),
+            "cd".to_string(),
+            "dir /b".to_string(),
+            "git status".to_string(),
+        ]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+}
+
+/// F30.1: Enter on an empty or whitespace-only field records nothing, and
+/// (F30.2) never writes a settings file at all.
+#[test]
+fn run_command_line_empty_or_whitespace_only_records_nothing_and_writes_no_file() {
+    let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
+
+    state.command_line = String::new();
+    state.run_command_line();
+    assert_eq!(
+        state.settings.command_history.commands,
+        Vec::<String>::new()
+    );
+    assert!(
+        !loc.file().exists(),
+        "an empty line must not write a settings file"
+    );
+
+    state.command_line = "   ".to_string();
+    state.run_command_line();
+    assert_eq!(
+        state.settings.command_history.commands,
+        Vec::<String>::new()
+    );
+    assert!(
+        !loc.file().exists(),
+        "a whitespace-only line must not write a settings file"
+    );
+}
+
+/// F30.1's "no duplicates" rule, driven through `run_command_line`: after
+/// `dir /b` then `git status`, submitting `  dir /b  ` (trimmed first) moves
+/// it to the newest position instead of appending a duplicate, leaving
+/// `git status`, `dir /b`.
+#[test]
+fn run_command_line_resubmitting_a_trimmed_duplicate_moves_it_to_the_newest_position() {
+    let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests,
+        result: Ok(()),
+    });
+
+    state.command_line = "dir /b".to_string();
+    state.run_command_line();
+    state.command_line = "git status".to_string();
+    state.run_command_line();
+    state.command_line = "  dir /b  ".to_string();
+    state.run_command_line();
+
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec!["git status".to_string(), "dir /b".to_string()]
+    );
+    assert_eq!(load_history(&loc), state.settings.command_history.commands);
+}
+
+/// `run_command_line` while a dialog is open (the existing guard at its top)
+/// records nothing - no change to `state.settings` and no file written.
+#[test]
+fn run_command_line_while_a_dialog_is_open_records_nothing() {
+    let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+    state.command_line = "dir /b".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(
+        state.settings.command_history.commands,
+        Vec::<String>::new()
+    );
+    assert!(!loc.file().exists());
+}
+
+/// F30.2's "a failed save is silent" (Q151), the no-location case (F6.9):
+/// the command is still recorded in `state.settings` for this session, no
+/// Error dialog opens, and the command is still handled as usual.
+#[test]
+fn run_command_line_with_no_settings_location_records_in_memory_only_and_still_handles_the_command()
+{
+    let (root, _right_dir, mut state) = f12_state();
+    assert!(
+        state.settings_location.is_none(),
+        "sanity: no settings_location configured"
+    );
+    state.command_line = "cd src".to_string();
+
+    state.run_command_line();
+
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec!["cd src".to_string()]
+    );
+    assert_eq!(state.left.path, root.path().join("proj").join("src"));
+    assert_eq!(state.command_line, "", "the cd is still handled");
+    assert!(
+        state.dialog.is_none(),
+        "a failed save must never open a dialog (Q151)"
+    );
+}
+
+/// F30.2's "a failed save is silent" (Q151), a genuine I/O-failure case
+/// rather than the no-location one above: `settings_location` is `Some`,
+/// but a regular file already sits exactly where `save_to` needs to create
+/// a directory (the same failure-injection idea
+/// `f17_7_a_settings_save_failure_never_blocks_the_close` uses). The command
+/// is still recorded in `state.settings` for this session, no Error dialog
+/// opens, no settings file is written, and the command is still handled.
+#[test]
+fn run_command_line_with_a_blocked_settings_folder_records_in_memory_only_and_stays_silent() {
+    let (root, _right_dir, mut state) = f12_state();
+    let outer = tempfile::tempdir().expect("tempdir");
+    let blocked_folder = outer.path().join("settings_folder");
+    std::fs::write(&blocked_folder, b"not a directory").expect("create blocking file");
+    let loc = SettingsLocation::in_app_dir(blocked_folder.clone());
+    state.settings_location = Some(loc.clone());
+
+    state.command_line = "cd src".to_string();
+    state.run_command_line();
+
+    assert!(
+        blocked_folder.is_file(),
+        "sanity: the blocking file must still be a plain file, not \
+         replaced by a directory"
+    );
+    assert!(
+        !loc.file().exists(),
+        "the save must have genuinely failed - no settings.toml should \
+         exist under the blocked folder"
+    );
+    assert_eq!(
+        state.settings.command_history.commands,
+        vec!["cd src".to_string()],
+        "the entry is still in the history for this session"
+    );
+    assert_eq!(state.left.path, root.path().join("proj").join("src"));
+    assert_eq!(state.command_line, "", "the cd is still handled");
+    assert!(
+        state.dialog.is_none(),
+        "a failed save must never open a dialog (Q151), even when the \
+         failure comes from a real I/O error rather than a missing location"
+    );
+}
+
+/// 5.17 "Settings OK": a command recorded while the Settings window was
+/// open is kept by OK, both in `state.settings` and in the saved file - the
+/// draft (which never shows history controls) cannot undo it.
+#[test]
+fn settings_ok_keeps_a_command_recorded_through_the_command_line_while_it_was_open() {
+    let (_left, _right, a, mut state) = f6_16_state();
+
+    state.dispatch(Command::OpenSettings);
+    state.command_line = "cd ..".to_string();
+    state.run_command_line();
+    let recorded = state.settings.command_history.commands.clone();
+    assert_eq!(recorded, vec!["cd ..".to_string()]);
+
+    state.confirm_settings();
+
+    assert_eq!(state.settings.command_history.commands, recorded);
+    match settings::load_from(&a.path().join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.command_history.commands, recorded),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// The same, when OK also moves the settings folder (F6.15/F6.16): the
+/// recorded command is in the moved file, not left behind in the old one.
+#[test]
+fn settings_ok_with_a_changed_folder_keeps_a_recorded_command_in_the_moved_file() {
+    let (_left, _right, _a, mut state) = f6_16_state();
+    let t = tempfile::tempdir().expect("tempdir");
+    let new_folder = t.path().join("sub");
+
+    state.dispatch(Command::OpenSettings);
+    state.command_line = "cd ..".to_string();
+    state.run_command_line();
+    let recorded = state.settings.command_history.commands.clone();
+    assert_eq!(recorded, vec!["cd ..".to_string()]);
+
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.folder_text = new_folder.display().to_string();
+    }
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "sanity: the move succeeded"
+    );
+    assert_eq!(state.settings.command_history.commands, recorded);
+    match settings::load_from(&new_folder.join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.command_history.commands, recorded),
+        other => panic!("expected the moved file to load back, got {other:?}"),
+    }
+}
+
+/// 5.17 "Settings OK": Cancel changes nothing - a command recorded before
+/// opening the window is still there afterwards, unaffected by anything
+/// done to the draft in between.
+#[test]
+fn cancel_settings_leaves_a_recorded_command_in_the_history_unchanged() {
+    let (_left, _right, a, mut state) = f6_16_state();
+    state.command_line = "cd ..".to_string();
+    state.run_command_line();
+    let recorded = state.settings.command_history.commands.clone();
+    assert_eq!(recorded, vec!["cd ..".to_string()]);
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.settings.quick_search.mode = MatchMode::Regex;
+    }
+    state.cancel_settings();
+
+    assert_eq!(
+        state.settings.command_history.commands, recorded,
+        "Cancel changes nothing"
+    );
+    match settings::load_from(&a.path().join("settings.toml")) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.command_history.commands, recorded),
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
 // ---- T60 (F20): drive menu model ---------------------------------------
 
 thread_local! {

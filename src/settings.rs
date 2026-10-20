@@ -177,6 +177,70 @@ impl BookmarkSettings {
     }
 }
 
+/// F30.1's cap on the number of history entries (Q150): "At most 200
+/// entries. When an addition makes it 201, the oldest entry is dropped."
+pub const COMMAND_HISTORY_CAP: usize = 200;
+
+/// The `[command_history]` section of the settings file (F30.2): the
+/// command line's history of submitted texts, oldest first and newest last.
+/// `#[serde(default)]` means a file missing this section entirely, or
+/// missing `commands` within it, loads with an empty list (F30.2: "The
+/// default is an empty list").
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandHistorySettings {
+    pub commands: Vec<String>,
+}
+
+impl CommandHistorySettings {
+    /// F30.1: records a submitted command-line text.
+    ///
+    /// Trims `text` first. An empty result changes nothing and returns
+    /// `false` (Enter on an empty or whitespace-only field records
+    /// nothing). A result exactly equal to the current newest entry also
+    /// changes nothing and returns `false` (submitting the newest entry
+    /// again is a no-op). Otherwise every existing entry equal to the
+    /// trimmed text is removed (so a duplicate moves to the newest
+    /// position instead of accumulating), the trimmed text is appended as
+    /// the newest entry, [`Self::enforce_cap`] runs, and this returns
+    /// `true`.
+    pub fn record(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.commands.last().map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        self.commands.retain(|c| c != trimmed);
+        self.commands.push(trimmed.to_string());
+        self.enforce_cap();
+        true
+    }
+
+    /// F30.2: drops entries from the front while there are more than
+    /// [`COMMAND_HISTORY_CAP`], keeping the newest ones in order.
+    pub fn enforce_cap(&mut self) {
+        if self.commands.len() > COMMAND_HISTORY_CAP {
+            let excess = self.commands.len() - COMMAND_HISTORY_CAP;
+            self.commands.drain(..excess);
+        }
+    }
+
+    /// F30.5: the indices (ascending, so oldest first) of the entries that
+    /// contain `query` anywhere in them, compared after `to_lowercase()` on
+    /// both sides (Unicode lowercase). An empty `query` matches every entry.
+    pub fn matches(&self, query: &str) -> Vec<usize> {
+        let needle = query.to_lowercase();
+        self.commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -187,8 +251,8 @@ impl BookmarkSettings {
 /// `theme` (F9, `ThemeSettings`) holds the `[theme]` section: the active
 /// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
 /// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds,
-/// `programs` (F21.8, F22.7) holds `[programs]`, and `bookmarks` (F24.7) holds
-/// `[bookmarks]`.
+/// `programs` (F21.8, F22.7) holds `[programs]`, `bookmarks` (F24.7) holds
+/// `[bookmarks]`, and `command_history` (F30.2) holds `[command_history]`.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -198,6 +262,7 @@ pub struct Settings {
     pub panels: PanelSettings,
     pub programs: ProgramSettings,
     pub bookmarks: BookmarkSettings,
+    pub command_history: CommandHistorySettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).
@@ -317,9 +382,15 @@ pub fn to_toml_string(settings: &Settings) -> String {
 /// Parses a TOML string into a `Settings` value (F6.6): missing keys take
 /// their default, unknown keys are ignored, and anything else that doesn't
 /// parse (malformed TOML, or a value serde rejects such as an invalid `mode`
-/// string) is an error carrying the parser's message.
+/// string) is an error carrying the parser's message. F30.2: the command
+/// history is capped at [`COMMAND_HISTORY_CAP`] here, so every load path
+/// (startup, [`load_from`], the F6.16 move check) sees at most that many
+/// entries, even when the file on disk holds more.
 pub fn from_toml_str(text: &str) -> Result<Settings, SettingsError> {
-    toml::from_str(text).map_err(|e| SettingsError::Parse(e.to_string()))
+    let mut settings: Settings =
+        toml::from_str(text).map_err(|e| SettingsError::Parse(e.to_string()))?;
+    settings.command_history.enforce_cap();
+    Ok(settings)
 }
 
 /// Loads `settings.toml` from `path` (F6.6). Distinguishes "the file does
@@ -932,5 +1003,183 @@ mod tests {
         assert_eq!(bookmarks.add(r"\\SRV\share\docs"), (0, false));
         assert_eq!(bookmarks.add(r"\\srv\share\docs\"), (0, false));
         assert_eq!(bookmarks.paths, vec![r"\\srv\share\docs".to_string()]);
+    }
+
+    // ---- T100 (F30): CommandHistorySettings's record/enforce_cap/matches -
+
+    fn example_history() -> CommandHistorySettings {
+        CommandHistorySettings {
+            commands: vec![
+                r"cd D:\Projects".to_string(),
+                "git status".to_string(),
+                "dir /b".to_string(),
+                "git log --oneline".to_string(),
+                "notepad todo.txt".to_string(),
+            ],
+        }
+    }
+
+    /// F30.1: `record` trims the text before storing it.
+    #[test]
+    fn record_trims_the_text() {
+        let mut history = CommandHistorySettings::default();
+        assert!(history.record("  dir  "));
+        assert_eq!(history.commands, vec!["dir".to_string()]);
+    }
+
+    /// F30.1: an empty or whitespace-only field records nothing.
+    #[test]
+    fn record_empty_or_whitespace_only_changes_nothing() {
+        let mut history = CommandHistorySettings::default();
+        assert!(!history.record(""));
+        assert!(!history.record("   "));
+        assert_eq!(history.commands, Vec::<String>::new());
+    }
+
+    /// F30.1: a new text is appended as the newest entry.
+    #[test]
+    fn record_appends_a_new_text() {
+        let mut history = CommandHistorySettings {
+            commands: vec!["dir /b".to_string()],
+        };
+        assert!(history.record("git status"));
+        assert_eq!(
+            history.commands,
+            vec!["dir /b".to_string(), "git status".to_string()]
+        );
+    }
+
+    /// F30.1: recording an existing, non-newest entry moves it to the end,
+    /// with the rest of the list in the same order.
+    #[test]
+    fn record_an_older_duplicate_moves_it_to_the_end() {
+        let mut history = CommandHistorySettings {
+            commands: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        };
+        assert!(history.record("a"));
+        assert_eq!(
+            history.commands,
+            vec!["b".to_string(), "c".to_string(), "a".to_string()]
+        );
+    }
+
+    /// F30.1: recording a text that appears more than once (not just
+    /// adjacent or at the end) removes every matching entry, not only the
+    /// first one found, before appending the newest copy.
+    #[test]
+    fn record_removes_every_matching_duplicate_not_just_the_first() {
+        let mut history = CommandHistorySettings {
+            commands: vec![
+                "a".to_string(),
+                "x".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+            ],
+        };
+        assert!(history.record("a"));
+        assert_eq!(
+            history.commands,
+            vec!["x".to_string(), "b".to_string(), "a".to_string()]
+        );
+    }
+
+    /// F30.1: recording the current newest entry again changes nothing.
+    #[test]
+    fn record_the_newest_entry_again_changes_nothing() {
+        let mut history = CommandHistorySettings {
+            commands: vec!["a".to_string(), "b".to_string()],
+        };
+        assert!(!history.record("b"));
+        assert_eq!(history.commands, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// F30.1: texts are compared exactly (case included), so `DIR` and
+    /// `dir` are both kept as separate entries.
+    #[test]
+    fn record_is_case_sensitive() {
+        let mut history = CommandHistorySettings {
+            commands: vec!["dir".to_string()],
+        };
+        assert!(history.record("DIR"));
+        assert_eq!(history.commands, vec!["dir".to_string(), "DIR".to_string()]);
+    }
+
+    /// F30.1: 200 entries plus a new one gives 200, with the oldest gone.
+    #[test]
+    fn record_past_the_cap_drops_the_oldest() {
+        let commands: Vec<String> = (0..COMMAND_HISTORY_CAP).map(|i| i.to_string()).collect();
+        let mut history = CommandHistorySettings { commands };
+        assert!(history.record("new"));
+        assert_eq!(history.commands.len(), COMMAND_HISTORY_CAP);
+        assert_eq!(history.commands.first(), Some(&"1".to_string()));
+        assert_eq!(history.commands.last(), Some(&"new".to_string()));
+    }
+
+    /// F30.1: recording an already-present entry while at the cap keeps the
+    /// length at the cap and drops nothing extra (the duplicate removal and
+    /// the single append cancel out).
+    #[test]
+    fn record_existing_entry_at_the_cap_keeps_the_cap() {
+        let commands: Vec<String> = (0..COMMAND_HISTORY_CAP).map(|i| i.to_string()).collect();
+        let mut history = CommandHistorySettings { commands };
+        assert!(history.record("0"));
+        assert_eq!(history.commands.len(), COMMAND_HISTORY_CAP);
+        assert_eq!(history.commands.first(), Some(&"1".to_string()));
+        assert_eq!(history.commands.last(), Some(&"0".to_string()));
+    }
+
+    /// F30.2: `enforce_cap` keeps the last 200 entries, in order, from a
+    /// list of 250.
+    #[test]
+    fn enforce_cap_keeps_the_newest_200_in_order() {
+        let commands: Vec<String> = (0..250).map(|i| i.to_string()).collect();
+        let mut history = CommandHistorySettings { commands };
+        history.enforce_cap();
+        assert_eq!(history.commands.len(), COMMAND_HISTORY_CAP);
+        assert_eq!(history.commands.first(), Some(&"50".to_string()));
+        assert_eq!(history.commands.last(), Some(&"249".to_string()));
+    }
+
+    /// F30.2: `enforce_cap` leaves a list at or under the cap unchanged.
+    #[test]
+    fn enforce_cap_leaves_a_short_list_unchanged() {
+        let mut history = CommandHistorySettings {
+            commands: vec!["a".to_string(), "b".to_string()],
+        };
+        history.enforce_cap();
+        assert_eq!(history.commands, vec!["a".to_string(), "b".to_string()]);
+
+        let commands: Vec<String> = (0..COMMAND_HISTORY_CAP).map(|i| i.to_string()).collect();
+        let mut history = CommandHistorySettings { commands };
+        let before = history.commands.clone();
+        history.enforce_cap();
+        assert_eq!(history.commands, before);
+    }
+
+    /// F30.5's examples table, on the example history (`cd D:\Projects`,
+    /// `git status`, `dir /b`, `git log --oneline`, `notepad todo.txt`,
+    /// oldest first).
+    #[test]
+    fn matches_follows_the_f30_5_examples_table() {
+        let history = example_history();
+        assert_eq!(history.matches(""), vec![0, 1, 2, 3, 4]);
+        assert_eq!(history.matches("git"), vec![1, 3]);
+        assert_eq!(history.matches("LOG"), vec![3]);
+        assert_eq!(history.matches("status"), vec![1]);
+        assert_eq!(history.matches("o"), vec![0, 3, 4]);
+        assert_eq!(history.matches("git l"), vec![3]);
+        assert_eq!(history.matches(r"d:\p"), vec![0]);
+        assert_eq!(history.matches("x"), vec![4]);
+        assert_eq!(history.matches("zz"), Vec::<usize>::new());
+    }
+
+    /// F30.5: the comparison lowercases both sides with Unicode rules, so
+    /// `ÄB` matches an entry holding `xäby`.
+    #[test]
+    fn matches_is_unicode_case_insensitive() {
+        let history = CommandHistorySettings {
+            commands: vec!["xäby".to_string()],
+        };
+        assert_eq!(history.matches("ÄB"), vec![0]);
     }
 }
