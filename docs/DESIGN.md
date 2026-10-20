@@ -8600,7 +8600,7 @@ T101 the egui-free popup model and the keys, and T102 the screen.
       now also see the history. Adjust them to allow it and list each one in the report. Every
       other existing test must pass unchanged.
   - Deps: none (T76 and T63 are done).
-- [ ] T101 (F30): History popup model, commands and keys (the egui-free part).
+- [x] T101 (F30): History popup model, commands and keys (the egui-free part).
   - `command.rs`: the `History*` commands, with doc comments.
   - `app.rs`: `HistoryMenu`, `history_menu`, `command_line_focus_request`, `history_matches`,
     `sync_history_filter`, `choose_history`, `close_history_menu`, the 5.17 "Dispatch" rules, the
