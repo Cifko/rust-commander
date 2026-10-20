@@ -44,8 +44,14 @@ pub struct CommanderApp {
     /// an index-unchanged re-sort wouldn't be seen as a change at all, so it
     /// would never re-trigger scrolling the cursor's row back into view,
     /// even though a sort just happened.
-    left_scroll_key: Option<(PathBuf, usize, SortOrder)>,
-    right_scroll_key: Option<(PathBuf, usize, SortOrder)>,
+    /// *Changed by F29 (T99):* this frame's command-line `bar_visible` also
+    /// joined the tuple (5.17 "Scroll"), for the same reason `SortOrder`
+    /// did - the row appearing or disappearing changes the table area's own
+    /// height (F29.4) without necessarily changing the cursor's index, and
+    /// that's exactly the case where the cursor row could end up cut off at
+    /// the shrinking edge and needs to be scrolled back into view.
+    left_scroll_key: Option<(PathBuf, usize, SortOrder, bool)>,
+    right_scroll_key: Option<(PathBuf, usize, SortOrder, bool)>,
     /// Number of frames, from launch, for which `ui` should keep requesting
     /// an immediate repaint. Works around `egui_extras::TableBuilder`'s
     /// per-id column-width state not having converged yet on the very first
@@ -108,6 +114,23 @@ pub struct CommanderApp {
     /// key that fell out of it. Empty in `new`, so the very first frame's
     /// list (if any) counts as "freshly read" too.
     drives_seen: Vec<PathBuf>,
+    /// F29/T99 test seam (5.17 "Test seam"): the command-line bottom panel's
+    /// own rect on the last frame it was shown, or `None` on a frame it
+    /// wasn't - there is no `egui::Id` a test could `ctx.read_response` for
+    /// the *panel* itself (unlike the field inside it, keyed by
+    /// `command_line::command_line_id()`), so `frame` fills this directly
+    /// from `egui::Panel::bottom`'s own returned response instead. Read-only
+    /// outside tests; nothing in `frame` branches on it.
+    #[cfg(test)]
+    command_line_panel_rect: Option<egui::Rect>,
+    /// F29/T99 test seam (5.17 "Test seam"), the operations strip's own
+    /// version of `command_line_panel_rect` just above: the strip's bottom
+    /// panel's own rect on the last frame it was shown, or `None` on a frame
+    /// it wasn't. Lets a test check F29.6's "the strip's rect is the same
+    /// with the row hidden and shown" by comparing the panel's own rect
+    /// directly, rather than only the position of text painted inside it.
+    #[cfg(test)]
+    ops_strip_panel_rect: Option<egui::Rect>,
 }
 
 impl CommanderApp {
@@ -129,6 +152,10 @@ impl CommanderApp {
             bookmark_menu_was_open: false,
             icons: IconCache::disabled(),
             drives_seen: Vec::new(),
+            #[cfg(test)]
+            command_line_panel_rect: None,
+            #[cfg(test)]
+            ops_strip_panel_rect: None,
         }
     }
 
@@ -361,9 +388,15 @@ impl CommanderApp {
         let now = Instant::now();
         if self.state.ops.is_visible(now) {
             let mut ops_action = None;
-            egui::Panel::bottom("ops_strip").show(ui, |ui| {
+            let _ops_panel_response = egui::Panel::bottom("ops_strip").show(ui, |ui| {
                 ops_action = ops_strip::show(ui, &self.state.ops, now, &palette);
             });
+            // Test seam (5.17 "Test seam"): see `ops_strip_panel_rect`'s own
+            // doc comment.
+            #[cfg(test)]
+            {
+                self.ops_strip_panel_rect = Some(_ops_panel_response.response.rect);
+            }
             match ops_action {
                 Some(ops_strip::OpsStripAction::Cancel(id)) => self.state.cancel_job(id),
                 Some(ops_strip::OpsStripAction::AnswerConflict(id, choice)) => {
@@ -375,11 +408,18 @@ impl CommanderApp {
                 Some(ops_strip::OpsStripAction::OpenQueue) => self.state.open_queue_window(),
                 None => {}
             }
-        } else if self.state.ops.finished.is_some() {
-            // A clean finish summary that has auto-hidden (F3.10) but is
-            // still sitting in `state.ops` - drop it now that it's no longer
-            // shown, so a later event doesn't make it flash back into view.
-            self.state.dismiss_finished_summary();
+        } else {
+            #[cfg(test)]
+            {
+                self.ops_strip_panel_rect = None;
+            }
+            if self.state.ops.finished.is_some() {
+                // A clean finish summary that has auto-hidden (F3.10) but is
+                // still sitting in `state.ops` - drop it now that it's no
+                // longer shown, so a later event doesn't make it flash back
+                // into view.
+                self.state.dismiss_finished_summary();
+            }
         }
         // F3.10's ~3s auto-hide needs a repaint to actually happen around
         // that time even if nothing else prompts one (mirrors
@@ -396,25 +436,54 @@ impl CommanderApp {
             ctx.request_repaint_after(remaining);
         }
 
-        // F12.1: the command line, always visible, below both panels and
-        // above the operations strip. Shown as another `egui::Panel::bottom`,
-        // added *after* the strip's own (above) so it docks against whatever
-        // the strip already left, one level in from the window's true bottom
-        // edge - `ops_strip::show`'s doc comment explains the same "shown
-        // first reserves space first" ordering this relies on. The active
-        // path is resolved to its F23.6 display form (a UNC path inside an
-        // open share) before the closure, since `command_line::show` also
-        // needs `&mut self.state.command_line`, and both can't be borrowed
-        // from `self.state` at once.
-        let command_line_prompt_path = self.state.display_path(&self.state.active_panel().path);
-        egui::Panel::bottom("command_line").show(ui, |ui| {
-            command_line::show(
-                ui,
-                &command_line_prompt_path,
-                &mut self.state.command_line,
-                &palette,
-            );
-        });
+        // F12.1, changed by F29.1 (T99): the command line, below both panels
+        // and above the operations strip, is now drawn only while it isn't
+        // both empty and unfocused (5.17 "Frame order" step 6) - `command_
+        // line_id()` (not a freshly-built response, since the field itself
+        // isn't built at all on a frame where this is `false`) is what
+        // `handle_keyboard`, above, already agreed with `ui/command_line.rs
+        // ::show` on. Checked after `handle_keyboard` so a key that just gave
+        // or took the field's focus (Esc/Enter clearing it and surrendering
+        // focus, F12.4; the first typed character requesting it,
+        // `command_line_started` above) already decides this very frame,
+        // matching F29.2/F29.3's examples exactly.
+        let bar_visible = !self.state.command_line.is_empty()
+            || ctx.memory(|m| m.has_focus(command_line::command_line_id()));
+        // Shown as another `egui::Panel::bottom`, added *after* the strip's
+        // own (above) so it docks against whatever the strip already left,
+        // one level in from the window's true bottom edge -
+        // `ops_strip::show`'s doc comment explains the same "shown first
+        // reserves space first" ordering this relies on. While `bar_visible`
+        // is `false` the panel isn't shown at all (the same "not shown at
+        // all, not shown-but-empty" treatment the operations strip above
+        // already gives F3.6, so the `CentralPanel` built below simply gets
+        // that space back by itself, F29.4) - no zero-height panel or spacer
+        // stands in for it. The active path is resolved to its F23.6 display
+        // form (a UNC path inside an open share) before the closure, since
+        // `command_line::show` also needs `&mut self.state.command_line`,
+        // and both can't be borrowed from `self.state` at once.
+        if bar_visible {
+            let command_line_prompt_path = self.state.display_path(&self.state.active_panel().path);
+            let _panel_response = egui::Panel::bottom("command_line").show(ui, |ui| {
+                command_line::show(
+                    ui,
+                    &command_line_prompt_path,
+                    &mut self.state.command_line,
+                    &palette,
+                );
+            });
+            // Test seam (5.17 "Test seam"): see `command_line_panel_rect`'s
+            // own doc comment.
+            #[cfg(test)]
+            {
+                self.command_line_panel_rect = Some(_panel_response.response.rect);
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.command_line_panel_rect = None;
+            }
+        }
 
         // F25.4 (5.12 "Wiring"): drains whatever the icon thread has
         // answered since the last frame, before either panel is drawn -
@@ -441,6 +510,7 @@ impl CommanderApp {
             self.state.left.path.clone(),
             self.state.left.cursor,
             self.state.left.sort_order(),
+            bar_visible,
         );
         let left_scroll = self.left_scroll_key.as_ref() != Some(&left_key);
         self.left_scroll_key = Some(left_key);
@@ -449,6 +519,7 @@ impl CommanderApp {
             self.state.right.path.clone(),
             self.state.right.cursor,
             self.state.right.sort_order(),
+            bar_visible,
         );
         let right_scroll = self.right_scroll_key.as_ref() != Some(&right_key);
         self.right_scroll_key = Some(right_key);
@@ -5256,6 +5327,962 @@ mod command_line_keyboard_tests {
     }
 }
 
+/// T99/F29: the command-line row (F12.1) is now drawn only on a frame where
+/// its field's text isn't empty or it has keyboard focus (F29.1-F29.3),
+/// with the panels taking the row's space while it is hidden (F29.4) -
+/// driven, unlike `command_line_keyboard_tests` above (which only exercises
+/// `handle_keyboard`/`command_line::show` directly), through the real
+/// [`CommanderApp::frame`] end to end, since F29.4's own table-area-height
+/// claim and F29.1's "is the panel even built at all" both need the whole
+/// frame, not just the field. Every example here uses a left (active) panel
+/// over a tempdir with the subfolder `sub` (F29.6's own setup).
+#[cfg(test)]
+mod command_line_visibility_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, JobMeta, RunningJob, Side};
+    use crate::jobs::{JobOutcome, JobQueue};
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use crate::settings::DriveSelector;
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A primary-button press and release at `pos`, as one frame's events.
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// One whole frame of `app` with `events`, at `size`.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output.
+    fn settle(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+        passes: usize,
+    ) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(frame(ctx, app, Vec::new(), size));
+        }
+        last.expect("at least one pass")
+    }
+
+    fn focus_command_line(ctx: &egui::Context) {
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring every other
+    /// module's own small `text_rect` helper in this file.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Every `Shape::Text` painted rect whose text is exactly `text`
+    /// (walking into `Shape::Vec` nesting) - unlike `text_rect` above, which
+    /// stops at the first match, this collects all of them: each column
+    /// header title is painted once per panel, so a loop that wants to
+    /// check both panels needs every match, not just the left one's.
+    fn text_rects(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    out.push(egui::Rect::from_min_size(
+                        text_shape.pos,
+                        text_shape.galley.size(),
+                    ));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, text, &mut out);
+        }
+        out
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => out.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// Every painted rect: each `Shape::Rect`'s rect and each text's own
+    /// painted rect (walking into `Shape::Vec` nesting) - mirrors every
+    /// other module's own `painted_rects` helper in this file.
+    fn painted_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.rect),
+                egui::Shape::Text(text_shape) => out.push(egui::Rect::from_min_size(
+                    text_shape.pos,
+                    text_shape.galley.size(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// `side`'s own table area rect: among the `list_background` fills, the
+    /// ones with the table area's own `CONTAINER_RADIUS` (not
+    /// `CONTROL_RADIUS`, the scrollbar track's own corner radius painted in
+    /// the same colour - `sort_shortcut_keyboard_tests::table_area_rect_at`'s
+    /// own doc comment explains this is needed once a panel actually has a
+    /// scrollbar), sorted left to right.
+    fn table_area_rect(shapes: &[egui::epaint::ClippedShape], side: Side) -> egui::Rect {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.fill == fill
+                        && rect_shape.corner_radius
+                            == egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let fill = super::test_palette().list_background;
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut rects);
+        }
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            rects.len(),
+            2,
+            "both panels' table areas should be painted, got {rects:?}"
+        );
+        match side {
+            Side::Left => rects[0],
+            Side::Right => rects[1],
+        }
+    }
+
+    /// A left panel over `left_dir` (with its own `sub` subfolder, active)
+    /// and a right panel over `right_dir`, in `mode`, with a fixed
+    /// `[C:\, D:\]` drive list so buttons mode has something to draw.
+    fn app_in(
+        left_dir: &std::path::Path,
+        right_dir: &std::path::Path,
+        mode: DriveSelector,
+    ) -> CommanderApp {
+        let left = PanelState::open(left_dir.to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings.panels.drive_selector = mode;
+        state.active = Side::Left;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        CommanderApp::new(state)
+    }
+
+    /// A tempdir pair for [`app_in`]: the left one has the `sub` subfolder
+    /// F29.6's own examples ask for.
+    fn tmp_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("sub")).unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        (left_dir, right_dir)
+    }
+
+    /// The exact `cd` prompt `command_line::show` paints for `path` (F12.1) -
+    /// used instead of a loose `ends_with('>')` check, since a directory
+    /// row's own `<DIR>` text (`panel_view.rs::row_size_text`) ends with `>`
+    /// too.
+    fn prompt_for(path: &std::path::Path) -> String {
+        format!("{}>", path.display())
+    }
+
+    /// F29.1: at startup (empty text, no focus) the row isn't drawn at
+    /// all - no prompt text among the painted shapes, and (since the field
+    /// itself was never built) no `Response` recorded for its id either,
+    /// unlike a merely-empty-but-still-built field.
+    #[test]
+    fn fresh_start_hides_the_row_and_records_no_field_response() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        let out = settle(&ctx, &mut app, SIZE, 1);
+
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            !texts.contains(&prompt_for(left_dir.path())),
+            "no cd prompt should be painted on a fresh start, got {texts:?}"
+        );
+        assert!(
+            ctx.read_response(command_line::command_line_id()).is_none(),
+            "the field must not have been built at all on a fresh start"
+        );
+        assert!(app.command_line_panel_rect.is_none());
+    }
+
+    /// F29.4's basic example: a fresh start's table areas reach further
+    /// down, by the row's own height, than a frame where it is shown (text
+    /// `x`, no focus) - the panels are given the row's space back while it
+    /// is hidden.
+    #[test]
+    fn fresh_start_table_areas_are_taller_than_with_the_row_shown() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        let hidden = settle(&ctx, &mut app, SIZE, 3);
+        let hidden_left = table_area_rect(&hidden.shapes, Side::Left);
+        let hidden_right = table_area_rect(&hidden.shapes, Side::Right);
+
+        app.state.command_line = "x".to_string();
+        let shown = settle(&ctx, &mut app, SIZE, 3);
+        let shown_left = table_area_rect(&shown.shapes, Side::Left);
+        let shown_right = table_area_rect(&shown.shapes, Side::Right);
+        let panel_height = app
+            .command_line_panel_rect
+            .expect("the panel's rect should have been recorded while shown")
+            .height();
+
+        for (hidden_rect, shown_rect) in [(hidden_left, shown_left), (hidden_right, shown_right)] {
+            assert!(
+                (hidden_rect.bottom() - shown_rect.bottom() - panel_height).abs() <= 1.0,
+                "hidden {hidden_rect:?} and shown {shown_rect:?} should differ \
+                 by the command-line panel's own height ({panel_height}) ±1px"
+            );
+        }
+    }
+
+    /// F29.4's full rule: besides each table area's bottom edge (checked
+    /// above), nothing above the tables - the menu bar, the path headers,
+    /// the drive combo/buttons and the column headers - moves at all between
+    /// the row hidden and shown. Run in both drive selector modes, as
+    /// `assert_rects_unchanged_by_the_menu`/`_popup` do above.
+    fn assert_nothing_above_the_tables_moves(mode: DriveSelector) {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), mode);
+        let ctx = egui::Context::default();
+
+        let hidden = settle(&ctx, &mut app, SIZE, 3);
+        let hidden_left = table_area_rect(&hidden.shapes, Side::Left);
+        let hidden_right = table_area_rect(&hidden.shapes, Side::Right);
+
+        app.state.command_line = "x".to_string();
+        let shown = settle(&ctx, &mut app, SIZE, 3);
+        let shown_left = table_area_rect(&shown.shapes, Side::Left);
+        let shown_right = table_area_rect(&shown.shapes, Side::Right);
+
+        assert!((hidden_left.top() - shown_left.top()).abs() <= 1.0);
+        assert!((hidden_left.left() - shown_left.left()).abs() <= 1.0);
+        assert!((hidden_left.right() - shown_left.right()).abs() <= 1.0);
+        assert!((hidden_right.top() - shown_right.top()).abs() <= 1.0);
+        assert!((hidden_right.left() - shown_right.left()).abs() <= 1.0);
+        assert!((hidden_right.right() - shown_right.right()).abs() <= 1.0);
+
+        let cutoff = hidden_left.top().min(hidden_right.top());
+        let above = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::Rect> {
+            painted_rects(shapes)
+                .into_iter()
+                .filter(|r| r.bottom() <= cutoff + 0.5)
+                .collect()
+        };
+        let hidden_above = above(&hidden.shapes);
+        let shown_above = above(&shown.shapes);
+        // A sanity check against this whole loop vacuously passing over an
+        // empty collection (the table area's own rect/fill, which includes
+        // the header row, sits right at the cutoff, so there should always
+        // be at least the menu bar and the path headers left above it).
+        assert!(
+            !hidden_above.is_empty() && !shown_above.is_empty(),
+            "the \"above the tables\" collection must not be empty, or this \
+             loop proves nothing"
+        );
+        let mut shown_above_remaining = shown_above.clone();
+        for rect in &hidden_above {
+            let at = shown_above_remaining
+                .iter()
+                .position(|r| r == rect)
+                .unwrap_or_else(|| {
+                    panic!("{rect:?} (above the tables, hidden) moved or vanished once shown")
+                });
+            shown_above_remaining.swap_remove(at);
+        }
+
+        // The cutoff above excludes the table area's own rect/fill, which
+        // includes the column-header row, so the headers' own painted text
+        // rects (T99's task description explicitly asks for these) are
+        // checked directly here instead. Each title is painted once per
+        // panel, so `text_rects` (not `text_rect`, which would only give
+        // the left panel's) collects both, sorted by x so the left and
+        // right panel's rects line up between the two frames.
+        let by_x = |a: &egui::Rect, b: &egui::Rect| a.left().partial_cmp(&b.left()).unwrap();
+        for title in ["Name", "Ext", "Size", "Date"] {
+            let mut hidden_titles = text_rects(&hidden.shapes, title);
+            let mut shown_titles = text_rects(&shown.shapes, title);
+            assert_eq!(
+                hidden_titles.len(),
+                2,
+                "the '{title}' column header should be painted once per \
+                 panel while hidden, got {hidden_titles:?}"
+            );
+            assert_eq!(
+                shown_titles.len(),
+                2,
+                "the '{title}' column header should be painted once per \
+                 panel while shown, got {shown_titles:?}"
+            );
+            hidden_titles.sort_by(by_x);
+            shown_titles.sort_by(by_x);
+            assert_eq!(
+                hidden_titles, shown_titles,
+                "the '{title}' column header's rects (one per panel) must \
+                 not move between the row hidden and shown"
+            );
+        }
+    }
+
+    #[test]
+    fn combo_mode_nothing_above_the_tables_moves_when_the_row_appears() {
+        assert_nothing_above_the_tables_moves(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_nothing_above_the_tables_moves_when_the_row_appears() {
+        assert_nothing_above_the_tables_moves(DriveSelector::Buttons);
+    }
+
+    /// F29.2/F29.6: typing `c` from a fresh start shows the row on that same
+    /// frame, focused, holding `c`, with the text cursor at 1 - the focus
+    /// request landing on a field that was never built before (2.30).
+    #[test]
+    fn typing_c_on_a_fresh_start_shows_the_row_focused_with_the_cursor_at_1() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        let mut events = vec![key_press(egui::Key::C, egui::Modifiers::NONE)];
+        events.push(egui::Event::Text("c".to_string()));
+        let out = frame(&ctx, &mut app, events, SIZE);
+
+        assert_eq!(app.state.command_line, "c");
+        assert!(
+            collect_texts(&out.shapes).iter().any(|t| t == "c"),
+            "the row should be shown with 'c' painted on this very frame"
+        );
+        assert!(has_command_line_focus(&ctx));
+        let state = egui::text_edit::TextEditState::load(&ctx, command_line::command_line_id())
+            .expect("the field's TextEditState should have been stored");
+        let range = state
+            .cursor
+            .char_range()
+            .expect("a cursor range should be set");
+        assert_eq!(range.primary, egui::text::CCursor::new(1));
+        assert_eq!(range.secondary, egui::text::CCursor::new(1));
+    }
+
+    /// F29.6: typing `c` then Backspace leaves the row shown, empty and
+    /// still focused (it still has focus) - then a click on a panel row
+    /// moves the cursor and only hides the row starting the *next* frame
+    /// (this frame still shows it, since `bar_visible` was decided from the
+    /// focus the field still had going into the frame - egui only surrenders
+    /// that focus once the field is actually rebuilt during this very
+    /// frame, which happens before the click's own row is even built, 2.30).
+    #[test]
+    fn backspace_keeps_the_empty_focused_row_then_a_click_hides_it_next_frame() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        // T99's own tests are the first in this file to click directly on a
+        // panel row's own `Label` text through a bare headless `Context` -
+        // `row_click_through_label_tests`' own doc comment explains why
+        // that needs this (the app-wide fix `main.rs` applies for real, but
+        // never runs here).
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::C, egui::Modifiers::NONE),
+                egui::Event::Text("c".to_string()),
+            ],
+            SIZE,
+        );
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Backspace, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(app.state.command_line, "");
+        assert!(has_command_line_focus(&ctx), "the field keeps its focus");
+        assert!(
+            app.command_line_panel_rect.is_some(),
+            "the row should still be shown on this frame"
+        );
+
+        let sub_rect = text_rect(&out.shapes, "[sub]").expect("the 'sub' row should be painted");
+        frame(&ctx, &mut app, click_events(sub_rect.center()), SIZE);
+        assert_eq!(
+            app.state.left.entries[app.state.left.cursor].name, "sub",
+            "the click should have moved the cursor onto that row"
+        );
+        assert!(
+            app.command_line_panel_rect.is_some(),
+            "the row stays shown for the frame the click itself lands on"
+        );
+        assert!(
+            !has_command_line_focus(&ctx),
+            "but the field has already surrendered its focus by the end of \
+             that same frame (2.30)"
+        );
+
+        let next = settle(&ctx, &mut app, SIZE, 1);
+        assert!(
+            !collect_texts(&next.shapes).contains(&prompt_for(left_dir.path())),
+            "the row must be hidden from the next frame on"
+        );
+        assert!(app.command_line_panel_rect.is_none());
+    }
+
+    /// F29.6: `cd sub`, Enter navigates into it and hides the row on that
+    /// same frame (F12.5/F12.7's success path clears the text and gives
+    /// focus back).
+    #[test]
+    fn cd_sub_enter_navigates_and_hides_the_row() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        app.state.command_line = "cd sub".to_string();
+        let ctx = egui::Context::default();
+        focus_command_line(&ctx);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(app.state.left.path, left_dir.path().join("sub"));
+        assert_eq!(app.state.command_line, "");
+        assert!(
+            !collect_texts(&out.shapes).contains(&prompt_for(&app.state.left.path)),
+            "the row should be hidden on the very frame the cd succeeds"
+        );
+        assert!(app.command_line_panel_rect.is_none());
+    }
+
+    /// F29.6: `cd nosuch`, Enter opens the Error dialog and keeps the text
+    /// shown (behind the dialog) - and it is still shown, without focus,
+    /// after OK closes the dialog (F12.8's failure path never clears the
+    /// text or touches focus beyond the Enter press's own surrender).
+    #[test]
+    fn cd_nosuch_enter_opens_the_error_dialog_and_keeps_the_text_shown_without_focus_after_ok() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        app.state.command_line = "cd nosuch".to_string();
+        let ctx = egui::Context::default();
+        focus_command_line(&ctx);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "a failed cd should open the Error dialog"
+        );
+        assert_eq!(app.state.command_line, "cd nosuch");
+        assert!(
+            collect_texts(&out.shapes).iter().any(|t| t == "cd nosuch"),
+            "the row must stay shown, with its text, behind the dialog"
+        );
+
+        let after_ok = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(app.state.dialog.is_none(), "OK should have closed it");
+        assert_eq!(app.state.command_line, "cd nosuch");
+        assert!(
+            collect_texts(&after_ok.shapes)
+                .iter()
+                .any(|t| t == "cd nosuch"),
+            "the row still shows 'cd nosuch' after OK"
+        );
+        assert!(!has_command_line_focus(&ctx), "without focus");
+    }
+
+    /// F29.6: typing `dir` and then clicking a panel row leaves the row
+    /// shown (its non-empty text alone keeps `bar_visible` true), without
+    /// focus.
+    #[test]
+    fn typing_dir_then_clicking_a_panel_row_keeps_the_row_shown_without_focus() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        // See `backspace_keeps_the_empty_focused_row_then_a_click_hides_it_
+        // next_frame`'s own comment on why this is needed to click a row's
+        // own text through a bare headless `Context`.
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::D, egui::Modifiers::NONE),
+                egui::Event::Text("d".to_string()),
+            ],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::I, egui::Modifiers::NONE),
+                egui::Event::Text("i".to_string()),
+            ],
+            SIZE,
+        );
+        let typed = frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::R, egui::Modifiers::NONE),
+                egui::Event::Text("r".to_string()),
+            ],
+            SIZE,
+        );
+        assert_eq!(app.state.command_line, "dir");
+
+        let sub_rect = text_rect(&typed.shapes, "[sub]").expect("the 'sub' row should be painted");
+        let _ = frame(&ctx, &mut app, click_events(sub_rect.center()), SIZE);
+
+        let next = settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.command_line, "dir", "the text stays");
+        assert!(
+            collect_texts(&next.shapes).iter().any(|t| t == "dir"),
+            "the row stays shown since the text is not empty"
+        );
+        assert!(!has_command_line_focus(&ctx), "but without focus");
+    }
+
+    /// F29.3/F29.6: Esc in a focused field with text clears it and gives
+    /// focus back on that very frame, hiding the row.
+    #[test]
+    fn esc_in_a_focused_field_with_text_hides_the_row() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        app.state.command_line = "c".to_string();
+        let ctx = egui::Context::default();
+        focus_command_line(&ctx);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(app.state.command_line, "");
+        assert!(
+            !has_command_line_focus(&ctx),
+            "Esc should have surrendered the field's focus"
+        );
+        assert!(
+            !collect_texts(&out.shapes).contains(&prompt_for(left_dir.path())),
+            "the row should be hidden on the same frame as the Esc"
+        );
+        assert!(app.command_line_panel_rect.is_none());
+    }
+
+    /// F29.3: Enter on a literally empty, focused field runs nothing
+    /// (`cmdline::parse` gives `CommandLine::Empty`, and `run_command_line`
+    /// returns without touching `command_line`), but `handle_keyboard`
+    /// unconditionally surrenders the field's focus on Enter regardless of
+    /// what was run - so with the text staying empty and the focus gone,
+    /// `bar_visible` is `false` and the row is hidden on that very frame.
+    #[test]
+    fn enter_on_an_empty_focused_field_gives_focus_back_and_hides_the_row() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        focus_command_line(&ctx);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+        assert!(
+            has_command_line_focus(&ctx),
+            "sanity: the field has focus going into the Enter press"
+        );
+
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(app.state.command_line, "");
+        assert!(
+            !has_command_line_focus(&ctx),
+            "Enter should always surrender the field's focus"
+        );
+        assert!(
+            !collect_texts(&out.shapes).contains(&prompt_for(left_dir.path())),
+            "the row should be hidden on the same frame as the Enter"
+        );
+        assert!(app.command_line_panel_rect.is_none());
+    }
+
+    /// F29.3: "a field holding only spaces keeps its text (F12.4), so that
+    /// row stays" - `cmdline::parse` treats whitespace-only text the same as
+    /// empty (`CommandLine::Empty`), so `run_command_line` leaves the spaces
+    /// untouched; Enter still surrenders focus unconditionally, but the row
+    /// stays shown (without focus) since the text is not empty.
+    #[test]
+    fn enter_on_a_whitespace_only_field_keeps_its_text_and_the_row_shown_without_focus() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        app.state.command_line = "   ".to_string();
+        let ctx = egui::Context::default();
+        focus_command_line(&ctx);
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(
+            app.state.command_line, "   ",
+            "the whitespace-only text must be left exactly as it was"
+        );
+        assert!(
+            !has_command_line_focus(&ctx),
+            "Enter should always surrender the field's focus"
+        );
+        assert!(
+            collect_texts(&out.shapes).iter().any(|t| t == "   "),
+            "the row must stay shown, with its whitespace text, since the \
+             field is not empty"
+        );
+        assert!(app.command_line_panel_rect.is_some());
+    }
+
+    /// F29.6: typing `c` then Tab switches the active panel but keeps the
+    /// command line's own focus (F12.3) - so the row stays shown, with `c`.
+    #[test]
+    fn tab_with_the_field_focused_switches_panels_and_keeps_the_row_shown_focused() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        let _ = settle(&ctx, &mut app, SIZE, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::C, egui::Modifiers::NONE),
+                egui::Event::Text("c".to_string()),
+            ],
+            SIZE,
+        );
+        let out = frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert_eq!(app.state.active, Side::Right);
+        assert_eq!(app.state.command_line, "c");
+        assert!(has_command_line_focus(&ctx));
+        assert!(
+            collect_texts(&out.shapes).iter().any(|t| t == "c"),
+            "the row stays shown with its text"
+        );
+    }
+
+    /// A job id from a throwaway `JobQueue`, the same way `spacing_invariant_
+    /// tests::fresh_job_id` builds one (`JobId`'s constructor is private to
+    /// `jobs`).
+    fn fresh_job_id() -> crate::jobs::JobId {
+        let queue = JobQueue::new(Box::new(|| {}));
+        queue.submit(Box::new(|_ctx| JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        }))
+    }
+
+    /// F29.6: with the operations strip shown (a running job), its own rect
+    /// is the same whether the command-line row is hidden or shown; while
+    /// the row is hidden the table areas end directly above the strip, with
+    /// no leftover row-sized gap (not merely "don't overlap it", which would
+    /// also hold if the hidden row's own space were left as an unused gap
+    /// above the strip); and while it is shown, the command-line panel
+    /// itself sits directly above the strip's own panel.
+    ///
+    /// Each table area's bottom edge sits a fixed distance above whatever
+    /// comes right after it (the status band, F1.14) - that distance is set
+    /// by the status band alone and does not change between the row hidden
+    /// and shown (`table_area_rect` only measures the inner list fill, not
+    /// the status band below it). So "no leftover gap" is checked by
+    /// comparing that fixed distance - from the table area's own bottom
+    /// edge to whatever panel/strip sits directly below the whole column -
+    /// between the hidden and shown frames, rather than against the
+    /// command-line panel's height directly, which would wrongly count the
+    /// status band's own, unrelated, height as part of it.
+    #[test]
+    fn operations_strip_rect_is_unchanged_and_tables_end_above_it_when_hidden() {
+        let (left_dir, right_dir) = tmp_pair();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        app.state.ops.running = Some(RunningJob {
+            id: fresh_job_id(),
+            meta: JobMeta {
+                kind: OpKind::Copy,
+                sources: vec![PathBuf::from("src")],
+                destination: None,
+            },
+            progress: None,
+        });
+        let ctx = egui::Context::default();
+
+        let hidden = settle(&ctx, &mut app, SIZE, 3);
+        let hidden_left = table_area_rect(&hidden.shapes, Side::Left);
+        let hidden_strip = text_rect(&hidden.shapes, "Copying")
+            .expect("the running job's 'Copying' verb should be painted");
+        let hidden_strip_panel_rect = app
+            .ops_strip_panel_rect
+            .expect("the strip's panel rect should be recorded while visible");
+        assert!(
+            app.command_line_panel_rect.is_none(),
+            "the row must actually be hidden on this frame for this test to \
+             prove anything"
+        );
+
+        app.state.command_line = "x".to_string();
+        let shown = settle(&ctx, &mut app, SIZE, 3);
+        let shown_left = table_area_rect(&shown.shapes, Side::Left);
+        let shown_strip = text_rect(&shown.shapes, "Copying")
+            .expect("the running job's 'Copying' verb should still be painted");
+        let shown_strip_panel_rect = app
+            .ops_strip_panel_rect
+            .expect("the strip's panel rect should still be recorded while visible");
+        let shown_command_line_rect = app
+            .command_line_panel_rect
+            .expect("the row must actually be shown on this frame for this test to prove anything");
+        let panel_h = shown_command_line_rect.height();
+
+        assert_eq!(
+            hidden_strip, shown_strip,
+            "the operations strip's own content must not move between the \
+             row hidden and shown"
+        );
+        assert_eq!(
+            hidden_strip_panel_rect, shown_strip_panel_rect,
+            "the operations strip's own panel rect must be identical \
+             between the row hidden and shown, not just its painted text"
+        );
+        assert!(
+            (hidden_left.bottom() - shown_left.bottom() - panel_h).abs() <= 1.0,
+            "the table area should be taller while hidden by exactly the \
+             command-line panel's own height ({panel_h}): hidden \
+             {hidden_left:?}, shown {shown_left:?}"
+        );
+        assert!(
+            (shown_command_line_rect.bottom() - shown_strip_panel_rect.top()).abs() <= 0.5,
+            "with the row shown, the command-line panel {shown_command_line_rect:?} \
+             should sit directly above the strip's own panel {shown_strip_panel_rect:?}"
+        );
+
+        // The fixed distance from each table area's own bottom edge to
+        // whatever sits directly below the whole column - the strip itself
+        // while hidden, the command-line panel while shown - must be the
+        // same in both frames. If hiding the row left its own space as an
+        // unused gap instead of giving it to the panels, the hidden distance
+        // would be `panel_h` larger than the shown one instead of equal.
+        let hidden_gap_below_the_table = hidden_strip_panel_rect.top() - hidden_left.bottom();
+        let shown_gap_below_the_table = shown_command_line_rect.top() - shown_left.bottom();
+        assert!(
+            (hidden_gap_below_the_table - shown_gap_below_the_table).abs() <= 1.0,
+            "with the row hidden, the gap below the table area \
+             ({hidden_gap_below_the_table}) must equal the same gap with the \
+             row shown ({shown_gap_below_the_table}), not be `panel_h` \
+             ({panel_h}) larger - a larger gap would mean the hidden row's \
+             own space was left unused instead of being given to the panels"
+        );
+    }
+
+    /// A left panel of 60 files (`f000.txt`-`f059.txt`, plus `..` at row 0,
+    /// and `sub`) - more than fit on one screen, so scrolling is actually
+    /// exercised - mirrors `sort_shortcut_keyboard_tests::panel_with_60_files`.
+    fn left_dir_with_60_files() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..60 {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        dir
+    }
+
+    /// F29.6's last example: with the cursor on the last row that is fully
+    /// visible while the row is hidden, typing `x` shows the row - and on
+    /// the next frame, the cursor row's text is painted inside the now
+    /// shorter table area (the same "scroll on a visibility change, like a
+    /// re-sort" rule 5.17 "Scroll" adds).
+    #[test]
+    fn typing_shows_the_row_and_scrolls_the_cursor_row_into_the_shorter_table_area() {
+        let left_dir = left_dir_with_60_files();
+        let right_dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        // Settle the table's column-width state and the initial
+        // scroll-to-cursor, the same reason other tests here run more than
+        // one pass before measuring anything.
+        let mut out = settle(&ctx, &mut app, SIZE, 5);
+
+        // Find the last fully-visible row's name by scanning the painted
+        // `fNNN` texts inside the (hidden-row) table area and taking the one
+        // with the greatest top, then move the cursor onto it.
+        let table = table_area_rect(&out.shapes, Side::Left);
+        let mut last_visible: Option<(String, egui::Rect)> = None;
+        for i in 0..60 {
+            let name = format!("f{i:03}");
+            if let Some(rect) = text_rect(&out.shapes, &name) {
+                if table.contains_rect(rect)
+                    && last_visible
+                        .as_ref()
+                        .map(|(_, r)| rect.top() > r.top())
+                        .unwrap_or(true)
+                {
+                    last_visible = Some((name, rect));
+                }
+            }
+        }
+        let (last_name, _) = last_visible.expect("at least one file row should be visible");
+        let cursor_index = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == format!("{last_name}.txt"))
+            .expect("the row should be a real entry");
+        app.state.left.cursor = cursor_index;
+        out = settle(&ctx, &mut app, SIZE, 3);
+        let table = table_area_rect(&out.shapes, Side::Left);
+        let cursor_rect = text_rect(&out.shapes, &last_name)
+            .expect("the cursor row should still be painted before typing");
+        assert!(
+            table.contains_rect(cursor_rect),
+            "sanity: the cursor row must be fully visible before typing"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::X, egui::Modifiers::NONE),
+                egui::Event::Text("x".to_string()),
+            ],
+            SIZE,
+        );
+
+        // The animated scroll needs a few passes to settle, as every other
+        // scroll test here does.
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let out = settle(&ctx, &mut app, SIZE, 1);
+            shapes = out.shapes;
+        }
+        let table = table_area_rect(&shapes, Side::Left);
+        let cursor_rect = text_rect(&shapes, &last_name)
+            .expect("the cursor row should still be painted once the scroll settles");
+        assert!(
+            table.contains_rect(cursor_rect),
+            "'{last_name}' ({cursor_rect:?}) should be painted inside the \
+             now-shorter table area ({table:?}) once the scroll settles"
+        );
+    }
+}
+
 /// T32/F13: drives the real [`CommanderApp::frame`] through a headless
 /// `egui::Context`, the exact end-to-end path DESIGN.md section 5.4's
 /// "Theme sync (F13)" describes - not just `ThemeSync`/`palette::apply_theme`
@@ -6971,6 +7998,10 @@ mod front_elision_tests {
     #[test]
     fn command_line_prompt_elides_and_follows_the_active_panel_after_tab() {
         let (_root, mut app) = app_with_long_sibling_paths();
+        // F29.1/T99: keeps the command-line row (and so its prompt, which
+        // this test reads) shown - a non-empty text does not change
+        // anything else this test checks.
+        app.state.command_line = "x".to_string();
         let ctx = egui::Context::default();
 
         let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
@@ -7208,6 +8239,10 @@ mod f23_screens_tests {
     fn header_and_prompt_show_the_unc_path_for_a_panel_in_a_share() {
         let (share_dir, _local_dir, mut app) = app_rig();
         mount_left_panel_in_the_share(&mut app, share_dir.path());
+        // F29.1/T99: keeps the command-line row (and so its prompt, which
+        // this test reads) shown - a non-empty text does not change
+        // anything else this test checks.
+        app.state.command_line = "x".to_string();
 
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
@@ -7899,6 +8934,10 @@ mod corner_radius_tests {
     #[test]
     fn menu_bar_settings_button_and_command_line_field_have_the_control_radius() {
         let (_dir, mut app) = app_over_one_dir();
+        // F29.1/T99: the row (and so the field whose frame this test reads)
+        // is only drawn while it isn't both empty and unfocused - a non-empty
+        // text keeps it shown without changing anything this test checks.
+        app.state.command_line = "x".to_string();
         let ctx = egui::Context::default();
 
         let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
@@ -9353,6 +10392,10 @@ mod drive_menu_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::File::create(dir.path().join("a.txt")).unwrap();
         let mut app = app_in(dir.path(), mode);
+        // F29.1/T99: keeps the command-line row (and so its field) shown, so
+        // this can still check it does not move - a non-empty text does not
+        // change anything else this test checks.
+        app.state.command_line = "x".to_string();
         let ctx = egui::Context::default();
 
         let closed = settle(&ctx, &mut app, SIZE, 3);
@@ -10666,6 +11709,10 @@ mod bookmark_menu_tests {
         std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
         let r_dir = tempfile::tempdir().unwrap();
         let (_settings_dir, _loc, mut app) = app_with_bookmarks(l_dir.path(), r_dir.path(), mode);
+        // F29.1/T99: keeps the command-line row (and so its field) shown, so
+        // this can still check it does not move - a non-empty text does not
+        // change anything else this test checks.
+        app.state.command_line = "x".to_string();
         let ctx = egui::Context::default();
 
         let closed = settle(&ctx, &mut app, SIZE, 3);

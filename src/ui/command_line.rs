@@ -122,10 +122,17 @@ pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &P
 /// Unlike `ui/dialogs.rs`'s `store_select_all` (used for a dialog field that
 /// can appear for the very first time mid-session, and so has to cover
 /// `egui`'s first-ever-open "sizing pass" wrinkle with both a pre- and a
-/// post-build request), the command line bar is built every single frame
-/// from app startup onward - there is no "first-ever open" here - so a
-/// single `request_focus` is enough for it to land on the very next frame,
-/// the first one that builds the field while it is focused.
+/// post-build request), a single `request_focus` is enough here, landing on
+/// the very next frame the field is built while focused. *Changed by F29
+/// (T99):* the bar is no longer built every single frame from app startup
+/// onward - `ui/mod.rs::frame` now only shows it while `bar_visible` holds
+/// (F29.1) - but this still works with no pre-build request of its own,
+/// because the one call site that reaches this function (`handle_keyboard`'s
+/// `command_line_started` case, F12.2) always does so on the very same frame
+/// that typed character makes `bar_visible` true (the field's own text, just
+/// appended to, is no longer empty), so the field is always built - for the
+/// very first time if it wasn't already shown - on this same frame, same as
+/// before (5.17 "Found in the code").
 pub fn focus_and_move_cursor_to_end(ctx: &egui::Context, text: &str) {
     let field_id = command_line_id();
     ctx.memory_mut(|m| m.request_focus(field_id));
