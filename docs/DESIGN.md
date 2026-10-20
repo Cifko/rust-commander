@@ -3728,7 +3728,7 @@ Acceptance criteria:
     | `o` | `cd D:\Projects`, `git log --oneline`, `notepad todo.txt` | `notepad todo.txt` |
     | `git l` | `git log --oneline` | `git log --oneline` |
     | `d:\p` | `cd D:\Projects` | `cd D:\Projects` |
-    | `x` | `No matching commands.` | none |
+    | `zz` | `No matching commands.` | none |
 - F30.6 **Keys while the popup is open** (main window):
   - Up and Ctrl+Up highlight the next older matching entry (the row above). Down and Ctrl+Down
     highlight the next newer one (the row below). They stop at the oldest and the newest entry
