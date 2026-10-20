@@ -15676,4 +15676,246 @@ mod history_menu_tests {
         assert_eq!(right_header_closed, right_header_open, "right path header");
         assert_eq!(field_closed, field_open, "command-line field");
     }
+
+    // ---- full-chain integration (T99+T100+T101+T102 together) ----
+
+    /// Full T99+T100+T101+T102 chain, through real UI frames, starting from
+    /// a genuinely *cold* app with no history at all - every other test in
+    /// this module pre-seeds `settings.command_history` with the F30
+    /// example history via `app_in`, which exercises each task's own
+    /// behaviour but never the hand-off between T100's recording and
+    /// T101/T102's popup starting from nothing. This confirms the whole
+    /// feature chain works together: Ctrl+Up on an empty, hidden row reveals
+    /// it, focuses the field and opens the popup showing "No commands yet."
+    /// in one action (F30.3's "it opens even when the history is empty");
+    /// three different commands are then typed and run one at a time, each
+    /// recorded in turn; Ctrl+Up again shows all three, oldest at the top
+    /// with the newest highlighted; a click chooses one; it is edited; and
+    /// running the edited text records it as a new, separate entry - with
+    /// the settings file matching at every step.
+    #[test]
+    fn cold_start_builds_history_then_chooses_edits_and_reruns_end_to_end() {
+        fn type_and_run(ctx: &egui::Context, app: &mut CommanderApp, text: &str) {
+            let events = text.chars().map(|c| text_event(&c.to_string())).collect();
+            frame(ctx, app, events, SIZE);
+            settle(ctx, app, SIZE, 1);
+            frame(
+                ctx,
+                app,
+                vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+                SIZE,
+            );
+            settle(ctx, app, SIZE, 1);
+        }
+
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::create_dir(l_dir.path().join("sub")).unwrap();
+        let (_settings_dir, loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands.clear();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(
+            app.command_line_panel_rect.is_none(),
+            "sanity: a cold app with no history starts with the row hidden"
+        );
+
+        // Ctrl+Up from the panels: reveals the row, focuses the field and
+        // opens the popup, showing the empty-history text, all in one
+        // action (F30.3).
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(
+            app.command_line_panel_rect.is_some(),
+            "the row should appear"
+        );
+        assert!(has_command_line_focus(&ctx), "the field should have focus");
+        assert!(popup_open(&app));
+        assert_eq!(highlighted(&app), None);
+        assert!(
+            texts_named(&out.shapes, NO_HISTORY)
+                .into_iter()
+                .any(|t| popup_area(&ctx).contains_rect(painted_rect(t))),
+            "a cold, empty history should show 'No commands yet.'"
+        );
+
+        // Esc closes the popup without disturbing the (still empty) field.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(!popup_open(&app));
+
+        // Type and run three different commands, built from nothing this
+        // session: a successful `cd`, and two terminal commands (F21).
+        type_and_run(&ctx, &mut app, "cd sub");
+        assert_eq!(app.state.left.path, l_dir.path().join("sub"));
+        assert_eq!(app.state.command_line, "");
+        assert_eq!(app.state.settings.command_history.commands, vec!["cd sub"]);
+
+        type_and_run(&ctx, &mut app, "dir /b");
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the terminal should have launched"
+        );
+        assert_eq!(
+            app.state.settings.command_history.commands,
+            vec!["cd sub", "dir /b"]
+        );
+
+        type_and_run(&ctx, &mut app, "git status");
+        assert_eq!(requests.borrow().len(), 2);
+        assert_eq!(
+            app.state.settings.command_history.commands,
+            vec!["cd sub", "dir /b", "git status"]
+        );
+
+        // Ctrl+Up again: the popup now shows all three, built from nothing
+        // this session, oldest at the top with the newest highlighted.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(popup_open(&app));
+        assert_eq!(highlighted(&app), Some(2), "git status is newest");
+        let mut ys = Vec::new();
+        for text in ["cd sub", "dir /b", "git status"] {
+            let rect = text_rect(&out.shapes, text)
+                .unwrap_or_else(|| panic!("row {text:?} should be painted"));
+            ys.push(rect.top());
+        }
+        let mut sorted = ys.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ys, sorted, "oldest at top, newest at bottom");
+
+        // Choose the middle entry (`dir /b`) with a click.
+        let row = text_rect(&out.shapes, "dir /b").expect("the row should be painted");
+        frame(&ctx, &mut app, click_events(row.center()), SIZE);
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "dir /b");
+        assert!(has_command_line_focus(&ctx));
+        assert!(cursor_at_end(&ctx, "dir /b"));
+
+        // Edit the chosen text, then run it - F30.7: "Nothing runs: the
+        // user can edit the text, and Enter then submits it as usual".
+        frame(
+            &ctx,
+            &mut app,
+            vec![text_event(" "), text_event("-"), text_event("s")],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.command_line, "dir /b -s");
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+
+        assert_eq!(requests.borrow().len(), 3, "the edited text should launch");
+        assert_eq!(app.state.command_line, "");
+        // The edited text is a new, distinct entry (not a duplicate of
+        // `dir /b`), appended as the newest - the original `dir /b` stays
+        // in place (F30.1's exact-text comparison).
+        assert_eq!(
+            app.state.settings.command_history.commands,
+            vec!["cd sub", "dir /b", "git status", "dir /b -s"]
+        );
+        match crate::settings::load_from(&loc.file()) {
+            crate::settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.command_history.commands,
+                app.state.settings.command_history.commands
+            ),
+            other => panic!("expected the settings file to load back, got {other:?}"),
+        }
+    }
+
+    /// A settings-file round trip specifically for the *popup's own
+    /// rendering*, not just the storage layer (`settings.rs`/
+    /// `tests/settings.rs` already cover `load_from` giving back the same
+    /// history T100's own way, and `cold_start_builds_history_then_...`
+    /// above already checks the *save* side through `load_from`). Writes a
+    /// real `settings.toml` holding the F30 example history to disk first,
+    /// then builds a brand new `AppState`/`CommanderApp` the way a real
+    /// restart would - loading that file back with `settings::load_from`
+    /// rather than assigning `command_history` directly in memory, unlike
+    /// every other test in this module (`app_in`'s own shortcut) - and
+    /// confirms the popup painted from that freshly-loaded state shows the
+    /// loaded commands, in history order, with the newest one highlighted.
+    #[test]
+    fn popup_shows_history_loaded_from_a_real_settings_file_after_a_simulated_restart() {
+        let (l_dir, r_dir) = tmp_pair();
+        let settings_dir = tempfile::tempdir().unwrap();
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+
+        // A previous session's save (T100): a real settings.toml on disk
+        // holding the example history.
+        let mut saved = crate::settings::Settings::default();
+        saved.command_history.commands = example_history();
+        crate::settings::save_to(&loc.file(), &saved).expect("save should succeed");
+
+        // A real app restart: load the file back from disk exactly as
+        // `main.rs` would at startup (F6.6).
+        let loaded = match crate::settings::load_from(&loc.file()) {
+            crate::settings::LoadOutcome::Loaded(settings) => settings,
+            other => panic!("expected the settings file to load back, got {other:?}"),
+        };
+        assert_eq!(
+            loaded.command_history.commands,
+            example_history(),
+            "sanity: the file round-trips at the storage layer"
+        );
+
+        let left = PanelState::open(l_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(r_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings = loaded;
+        state.settings_location = Some(loc);
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let mut app = CommanderApp::new(state);
+        let ctx = egui::Context::default();
+
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+
+        assert!(popup_open(&app));
+        assert_eq!(
+            highlighted(&app),
+            Some(4),
+            "the newest loaded entry (notepad todo.txt) should be highlighted"
+        );
+        let mut ys = Vec::new();
+        for text in example_history() {
+            let rect = text_rect(&out.shapes, &text).unwrap_or_else(|| {
+                panic!("row {text:?} (loaded from the settings file) should be painted")
+            });
+            ys.push(rect.top());
+        }
+        let mut sorted = ys.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            ys, sorted,
+            "rows should be oldest-at-top, newest-at-bottom even when the \
+             history came from a freshly-loaded settings file, not set in \
+             memory by a test helper"
+        );
+    }
 }
