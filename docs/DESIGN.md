@@ -8523,7 +8523,7 @@ go ahead on the assumptions in section 21 (Q143-Q155).
 Do them in the order listed. T99 is independent of F30. T100 is the storage and the recording,
 T101 the egui-free popup model and the keys, and T102 the screen.
 
-- [ ] T99 (F29): Hide the command-line row while it is empty and unfocused.
+- [x] T99 (F29): Hide the command-line row while it is empty and unfocused.
   - `ui/mod.rs` (5.17 "Frame order" step 6 and "Scroll"): compute `bar_visible` after
     `handle_keyboard`, as `!state.command_line.is_empty() || <field has focus>` (T102 adds the
     history popup). Show `egui::Panel::bottom("command_line")` only when it is true. Add the
