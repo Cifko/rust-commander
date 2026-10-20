@@ -14,7 +14,7 @@
 use eframe::egui;
 
 use crate::format::cd_prompt;
-use crate::ui::palette::{set_text_field_selection, Palette};
+use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette};
 use crate::ui::panel_view::measure_text;
 
 /// The command line's `TextEdit`'s stable id (F12.1-F12.4). Shared between
@@ -39,7 +39,17 @@ pub fn command_line_id() -> egui::Id {
 /// currently applied (F12.10, F9.1) with no extra plumbing here - except the
 /// field's own selection/focus-border/caret colours, which `palette` (T54,
 /// 5.7, Q59 revised) overrides on a scope around just that field.
-pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &Palette) {
+///
+/// Returns the `TextEdit`'s own response rect (5.17's interface comment:
+/// "now returns the field's rect"). *Changed by F30 (T102):* `ui/mod.rs`
+/// needs this as [`history_popup`]'s `field_rect` - the popup is anchored to
+/// it, not to the bar's own panel rect (which also contains the prompt).
+pub fn show(
+    ui: &mut egui::Ui,
+    active_path: &str,
+    text: &mut String,
+    palette: &Palette,
+) -> egui::Rect {
     ui.horizontal(|ui| {
         // T44/F12.1 (UX review finding 1): the prompt elides from the
         // *front* (keeping the closing `>` visible) instead of cutting the
@@ -107,9 +117,12 @@ pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &P
                         tab: false,
                         escape: true,
                     }),
-            );
-        });
-    });
+            )
+            .rect
+        })
+        .inner
+    })
+    .inner
 }
 
 /// Gives the command line's field keyboard focus and moves its text cursor
@@ -123,16 +136,14 @@ pub fn show(ui: &mut egui::Ui, active_path: &str, text: &mut String, palette: &P
 /// can appear for the very first time mid-session, and so has to cover
 /// `egui`'s first-ever-open "sizing pass" wrinkle with both a pre- and a
 /// post-build request), a single `request_focus` is enough here, landing on
-/// the very next frame the field is built while focused. *Changed by F29
-/// (T99):* the bar is no longer built every single frame from app startup
-/// onward - `ui/mod.rs::frame` now only shows it while `bar_visible` holds
-/// (F29.1) - but this still works with no pre-build request of its own,
-/// because the one call site that reaches this function (`handle_keyboard`'s
-/// `command_line_started` case, F12.2) always does so on the very same frame
-/// that typed character makes `bar_visible` true (the field's own text, just
-/// appended to, is no longer empty), so the field is always built - for the
-/// very first time if it wasn't already shown - on this same frame, same as
-/// before (5.17 "Found in the code").
+/// the very next frame the field is built while focused. It no longer needs
+/// a pre-build request of its own either: every caller (`apply_command_line_
+/// focus_request`, via F12.2's own typing case and F30.3/F30.7's history
+/// requests) only ever sets `command_line_focus_request` on a frame where
+/// `bar_visible` is already true by construction (F29.1: a focused field, or
+/// one whose text or history popup is non-empty, is always shown), so the
+/// field this call targets is always built - for the very first time if it
+/// wasn't already shown - on this same frame.
 pub fn focus_and_move_cursor_to_end(ctx: &egui::Context, text: &str) {
     let field_id = command_line_id();
     ctx.memory_mut(|m| m.request_focus(field_id));
@@ -142,6 +153,316 @@ pub fn focus_and_move_cursor_to_end(ctx: &egui::Context, text: &str) {
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::one(end)));
     state.store(ctx, field_id);
+}
+
+/// F30.4's hint line, below the history popup's list, wrapped to the popup's
+/// width.
+const HISTORY_HINT: &str =
+    "Up/Down: move · Enter: put in command line · Esc: close · Type to filter";
+
+/// F30.4's empty-history text, in `muted_text`, shown instead of any rows
+/// while `commands` is empty - nothing is highlighted then.
+const NO_HISTORY_TEXT: &str = "No commands yet.";
+
+/// F30.4's no-match text, in `muted_text`, shown instead of any rows while
+/// `commands` has entries but none of them match the field's current text -
+/// nothing is highlighted then either.
+const NO_HISTORY_MATCH_TEXT: &str = "No matching commands.";
+
+/// F30.4: at most this many rows are visible before the list scrolls.
+const HISTORY_POPUP_MAX_ROWS: usize = 12;
+
+/// [`history_popup`]'s own outcome for this frame (5.17 "History popup").
+/// Shaped differently from `ui/panel_view.rs`'s `drive_menu_popup`/
+/// `bookmark_menu_popup` (which each return a `(choice, dismissed)` pair
+/// built on `clicked_elsewhere`): F30.8 decides whether the popup stays open
+/// by whether the command-line field still has keyboard focus, not by a
+/// click-elsewhere check, so `ui/mod.rs` only needs `pressed_inside` here, to
+/// re-request that focus when a press inside the popup's own `Area` would
+/// otherwise have taken it away (2.30, F30.8's "does not take the focus away
+/// from the field").
+pub struct HistoryPopupOutput {
+    /// A clicked row: its index into `commands`.
+    pub choice: Option<usize>,
+    /// *Changed by the ux-reviewer's real-input fix round (bug 1):* true
+    /// while a mouse-button press that started inside the popup's painted
+    /// rect is still in progress, not just on the exact frame it started.
+    /// A real click's press and release routinely land on different frames
+    /// (the test suite's single-frame synthetic clicks were the exception,
+    /// not the rule) - egui's `TextEdit` surrenders the field's focus at the
+    /// *release* of *any* click (`any_click()`), via its default
+    /// `SurrenderFocusOn::Clicks`, not at the press, so a `pressed_inside`
+    /// that only ever looked at *this* frame's `primary_pressed()` was
+    /// already back to `false` by the time the release actually took the
+    /// focus away, and F30.8's "a press inside the popup ... does not take
+    /// the focus away from the field" (no button qualifier) silently broke
+    /// for every real click whose release fell on a later frame. See the
+    /// press-latch comment inside [`history_popup`] for the fix.
+    pub pressed_inside: bool,
+}
+
+/// [`history_popup`]'s own, `egui::Context`-only sibling of
+/// `ui/panel_view.rs::wrapped_text_height`: the height `text` would occupy
+/// wrapped to `wrap_width` in `font_id`, computed straight from `ctx` with no
+/// live `Ui` to measure with. `history_popup`'s up-front geometry block needs
+/// this *before* the `egui::Area` (and so before any `Ui`) exists - the whole
+/// point of that block being to compute the popup's final pixel size and
+/// position ahead of time, not infer them from whatever a `Ui` built this
+/// pass happens to measure.
+fn text_height(ctx: &egui::Context, text: &str, font_id: egui::FontId, wrap_width: f32) -> f32 {
+    ctx.fonts_mut(|f| {
+        f.layout(text.to_string(), font_id, egui::Color32::WHITE, wrap_width)
+            .size()
+            .y
+    })
+}
+
+/// F30.4 (T102): draws the history popup directly above the command-line
+/// field, as an overlay `egui::Area` (so no other rect in the window moves
+/// when it opens, closes or changes size while the user types, F19.7) - see
+/// DESIGN.md 5.17 "History popup" for the exact geometry this follows, the
+/// same shape `ui/panel_view.rs`'s `drive_menu_popup`/`bookmark_menu_popup`
+/// already use for the drive menu and the bookmark popup.
+///
+/// `commands` is `settings.command_history.commands` (oldest first, F30.2);
+/// `matches` is `AppState::history_matches()` (ascending indices into
+/// `commands`, F30.5); `highlighted`, when `Some`, is always one of
+/// `matches`. `just_opened` is true on the one frame the popup first
+/// appears this session (`ui/mod.rs` tracks this the same way it already
+/// does for the drive menu and the bookmark popup via their own
+/// `*_menu_was_open` fields) - this re-measures the popup instead of
+/// reusing a stale size left over from before it last closed.
+///
+/// Inside, top to bottom: a scrollable list, one row per entry of `matches`
+/// (oldest at the top, newest at the bottom, Q148), the highlighted one
+/// filled `accent` with `on_accent` text (5.7, via `set_list_selection`) and
+/// a hover tooltip when its text doesn't fit, or [`NO_HISTORY_TEXT`]/
+/// [`NO_HISTORY_MATCH_TEXT`] in `muted_text` with no rows to show; then
+/// [`HISTORY_HINT`] in `muted_text`, wrapped to the popup's width. The list
+/// never shows more than [`HISTORY_POPUP_MAX_ROWS`] rows at once, and never
+/// grows taller than the room between `field_rect`'s top and the top of the
+/// window's content area.
+pub fn history_popup(
+    ctx: &egui::Context,
+    field_rect: egui::Rect,
+    commands: &[String],
+    matches: &[usize],
+    highlighted: Option<usize>,
+    just_opened: bool,
+    palette: &Palette,
+) -> HistoryPopupOutput {
+    let id = egui::Id::new("history_menu");
+    let scroll_id = egui::Id::new("history_menu_scroll");
+    let press_latch_id = id.with("press_in_progress");
+    let content_top = ctx.content_rect().top();
+    let mut choice = None;
+
+    // MINOR 1 (both re-reviews, fix round 3): if the popup closed while a
+    // press that started inside it was still held down (e.g. Esc, or a key
+    // that triggers `HistoryChoose`, pressed while the mouse button is still
+    // down from a press on the hint/scroll-bar), `history_popup` never ran
+    // again to see the eventual release, so the latch below could be left
+    // `true` in `ctx.data` after the popup had already closed. The next time
+    // the popup reopens, that stale `true` would silently suppress the
+    // *first* genuinely-outside press's normal "field lost focus -> close
+    // popup" consequence (F30.8), making the reopened popup stick open.
+    // Clearing the latch on every fresh `just_opened` frame, before it is
+    // read for this frame's `pressed_inside`, means a stale latch from a
+    // previous, now-closed session can never leak into a new one.
+    if just_opened {
+        ctx.data_mut(|d| d.remove::<bool>(press_latch_id));
+    }
+
+    // Up-front geometry (5.17, the ux-reviewer's bug 2): the popup's final
+    // pixel size *and* position are computed explicitly here, before the
+    // `egui::Area` (and so before any `Ui` exists), from `ctx` alone -
+    // instead of letting the `ScrollArea` infer its own height from this
+    // pass's content (which can lag by more than one pass to converge) and
+    // letting the pivoted `Area` infer its position from `AreaState`'s own
+    // stored (possibly stale) size. `ctx.global_style()` mirrors `ui.style()`
+    // exactly here (nothing scopes a different style before this popup is
+    // built), so every quantity below matches what the real `Ui` built
+    // inside `Area::show`, later, lays out - letting the `ScrollArea` be told
+    // the answer up front rather than asked to find it.
+    let style = ctx.global_style();
+    let spacing = &style.spacing;
+    let frame = egui::Frame::popup(&style);
+    let margin = frame.total_margin().sum();
+    let font_id = egui::TextStyle::Body.resolve(&style);
+    let gap = spacing.item_spacing.y;
+    // F30.4: "exactly as wide as the field".
+    let wrap_width = (field_rect.width() - margin.x).max(0.0);
+    let hint_height = text_height(ctx, HISTORY_HINT, font_id.clone(), wrap_width);
+    let below_list = gap + hint_height;
+
+    // Each row is `max(interact_size.y, <body text height> + 2 * button
+    // padding)` tall (how `Button::selectable` sizes itself), with
+    // `item_spacing.y` between rows (5.17).
+    let body_text_height = ctx.fonts_mut(|f| f.row_height(&font_id));
+    let row_height = spacing
+        .interact_size
+        .y
+        .max(body_text_height + 2.0 * spacing.button_padding.y);
+    let visible_rows = matches.len().min(HISTORY_POPUP_MAX_ROWS);
+    let natural_list_height = if commands.is_empty() || matches.is_empty() {
+        let empty_text = if commands.is_empty() {
+            NO_HISTORY_TEXT
+        } else {
+            NO_HISTORY_MATCH_TEXT
+        };
+        text_height(ctx, empty_text, font_id.clone(), wrap_width)
+    } else {
+        visible_rows as f32 * row_height + visible_rows.saturating_sub(1) as f32 * gap
+    };
+    // Never taller than the room between the field's top and the top of the
+    // window's content area (F30.4), less the frame's own vertical margins
+    // and the hint line below the list.
+    let room = (field_rect.top() - content_top - margin.y - below_list).max(0.0);
+    let scroll_height = natural_list_height.min(room);
+    let total_height = margin.y + scroll_height + below_list;
+    // The `Area`'s own top-left corner, computed so that *this* frame's
+    // bottom edge - not a size `AreaState` happened to have stored from
+    // before - lands exactly on `field_rect.top()`.
+    let pos = field_rect.left_top() - egui::vec2(0.0, total_height);
+
+    let response = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        // `LEFT_TOP`, not `LEFT_BOTTOM`: `pos` above already *is* the area's
+        // top-left corner, computed from this frame's own `total_height` -
+        // a bottom-pivoted `Area` would instead re-derive its top-left from
+        // `AreaState`'s stored size via `pivot_pos - pivot_factor * size`,
+        // which is exactly the staleness this fix removes.
+        .pivot(egui::Align2::LEFT_TOP)
+        .fixed_pos(pos)
+        // `Area`'s own default `constrain(true)` would otherwise re-fit
+        // `state.rect()` - built from *this* frame's `pos` but last frame's
+        // *stored* size, since that stored size is only replaced after this
+        // whole pass finishes - against `ctx.content_rect()` itself, via
+        // `Context::constrain_window_rect_to_area`. On a frame the row count
+        // shrinks a lot, that stale (too-tall) rect can appear to overflow
+        // the content area even though *this* frame's real content
+        // (`total_height`, computed above) does not, pushing `pos` up and
+        // reintroducing the same staleness `LEFT_TOP`/`fixed_pos` was meant
+        // to remove. Our own `room` clamp above already guarantees
+        // `total_height` fits above `field_rect` without it, so this is
+        // simply turned off rather than relied on.
+        .constrain(false)
+        // Re-measure on the frame the popup opens, as `drive_menu_popup`/
+        // `bookmark_menu_popup` do, so it's never stuck at a stale size from
+        // a previous opening with a different number/width of rows. The
+        // up-front geometry block above already computes this frame's own
+        // correct size and position regardless of row count, so no other
+        // frame needs a sizing pass.
+        .sizing_pass(just_opened)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                // F30.4: "exactly as wide as the field" - an exact width
+                // (`ui.set_width`), like `bookmark_menu_popup`'s own
+                // `list_rect`, not just a minimum (unlike the drive menu's
+                // combo-only case).
+                ui.set_width(wrap_width);
+
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    // Forced to exactly `scroll_height`, computed above -
+                    // not left for the `ScrollArea` to infer from its own
+                    // content this pass (the ux-reviewer's bug 2).
+                    .max_height(scroll_height)
+                    .min_scrolled_height(scroll_height)
+                    .show(ui, |ui| {
+                        // 5.7/5.17: the first statement of the list's own
+                        // `Ui`, so the hint line below (built in the outer
+                        // `Ui`, after this `ScrollArea::show` returns) keeps
+                        // the default selection colours.
+                        set_list_selection(ui.visuals_mut(), palette);
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                            if commands.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(NO_HISTORY_TEXT).color(palette.muted_text),
+                                );
+                            } else if matches.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(NO_HISTORY_MATCH_TEXT)
+                                        .color(palette.muted_text),
+                                );
+                            } else {
+                                for &index in matches {
+                                    let Some(text) = commands.get(index) else {
+                                        continue;
+                                    };
+                                    let is_highlighted = Some(index) == highlighted;
+                                    let row_width = (ui.available_width()
+                                        - 2.0 * ui.spacing().button_padding.x)
+                                        .max(0.0);
+                                    let too_wide =
+                                        measure_text(ui, text, font_id.clone()) > row_width;
+                                    let entry = ui.add(
+                                        egui::Button::selectable(is_highlighted, text.as_str())
+                                            .truncate(),
+                                    );
+                                    let entry = if too_wide {
+                                        entry.on_hover_text(text)
+                                    } else {
+                                        entry
+                                    };
+                                    if is_highlighted {
+                                        entry.scroll_to_me(None);
+                                    }
+                                    if entry.clicked() {
+                                        choice = Some(index);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.label(egui::RichText::new(HISTORY_HINT).color(palette.muted_text));
+            });
+        });
+    let area_rect = response.response.rect;
+
+    // Bug 1 (the ux-reviewer's real-input fix round): a real click's press
+    // and release routinely land on *different* frames. `any_pressed()` is
+    // only true on the exact press frame, so a `pressed_inside` based on it
+    // alone goes back to `false` on every later frame - including the
+    // release frame, which is when egui's `TextEdit` (via its default
+    // `SurrenderFocusOn::Clicks`) actually surrenders the field's focus for
+    // a click outside what it considers "inside itself" (the popup's own
+    // hint/empty-state/scroll-bar area isn't part of the `TextEdit`). By
+    // then `pressed_inside` had already gone stale, so `ui/mod.rs` never
+    // re-requested the focus, and the "field lost focus -> close the popup"
+    // rule (F30.8) fired for a press that started squarely inside the popup.
+    // Latching "a press that started inside the popup is still in progress"
+    // across frames - cleared only once no button is down any more, not just
+    // on the press frame - fixes this: `ui/mod.rs` re-requests the field's
+    // focus on every frame the latch is set, including the release frame.
+    //
+    // MINOR 2 (code review, fix round 3): generalized from the primary
+    // button alone to *any* mouse button - `TextEdit` surrenders focus on
+    // `any_click()`, not just a primary-button one, and F30.8's "a press
+    // inside the popup ... does not close it" has no button qualifier
+    // either, so a right- or middle-click starting inside the popup must
+    // latch here too.
+    let press_started_inside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pos| area_rect.contains(pos))
+    });
+    let already_latched = ctx
+        .data(|d| d.get_temp::<bool>(press_latch_id))
+        .unwrap_or(false);
+    let pressed_inside = already_latched || press_started_inside;
+    if ctx.input(|i| !i.pointer.any_down()) {
+        // No button is down any more - the press/click cycle this latch was
+        // tracking (if any) is over, so start the next one fresh.
+        ctx.data_mut(|d| d.remove::<bool>(press_latch_id));
+    } else if pressed_inside {
+        ctx.data_mut(|d| d.insert_temp(press_latch_id, true));
+    }
+    HistoryPopupOutput {
+        choice,
+        pressed_inside,
+    }
 }
 
 #[cfg(test)]

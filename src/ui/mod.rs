@@ -102,6 +102,12 @@ pub struct CommanderApp {
     /// so `frame` can spot the frame the bookmark popup opens and call
     /// `Popup::close_all` then too (5.10 "A dialog closes the popup").
     bookmark_menu_was_open: bool,
+    /// F30/T102: `state.history_menu`'s own version of `drive_menu_was_open`
+    /// just above - whether it was `Some` at the end of the previous frame,
+    /// so `frame` can spot the frame the history popup opens and call
+    /// `Popup::close_all` then too (5.17 "Frame order" step 4), and compute
+    /// `history_popup`'s own `just_opened` the same way.
+    history_menu_was_open: bool,
     /// F25 (T84): the icon cache - `IconCache::disabled()` until
     /// `set_icon_provider` installs a real one (`main.rs`, Windows only,
     /// T85), so every test and every non-Windows build has icons off
@@ -150,6 +156,7 @@ impl CommanderApp {
             viewport_was_focused: None,
             drive_menu_was_open: false,
             bookmark_menu_was_open: false,
+            history_menu_was_open: false,
             icons: IconCache::disabled(),
             drives_seen: Vec::new(),
             #[cfg(test)]
@@ -309,6 +316,16 @@ impl CommanderApp {
 
         handle_keyboard(&ctx, &mut self.state);
 
+        // 5.17 "Frame order" step 2 (F30.3/F30.7): a command dispatched just
+        // above (most commonly `HistoryMenu`, opening the popup) may have
+        // asked for the field to be (re)focused with its cursor at the end -
+        // applied right here, so it's already in effect by the time
+        // `bar_visible`/the field itself are built further down this same
+        // frame (`apply_command_line_focus_request`'s own doc comment
+        // explains the second call site, inside the history-popup handling
+        // below).
+        apply_command_line_focus_request(&ctx, &mut self.state);
+
         // F20.5 (T61): a dialog closes the drive menu, with no change. This
         // runs after the close-request handling above, so the F17 close
         // confirmation closes it too, and before anything below draws the
@@ -329,6 +346,12 @@ impl CommanderApp {
         if self.state.dialog.is_some() {
             self.state.bookmark_menu = None;
         }
+        // 5.17 "Frame order" step 3 (F30.8): the history popup's own version
+        // of the two rules just above - a dialog closes it too, with no
+        // other change.
+        if self.state.dialog.is_some() {
+            self.state.history_menu = None;
+        }
         // F20.2 (T61): the frame a drive menu opens, close any open popup
         // (the drive combo list), as `close_stray_popups_on_dialog_open`
         // does for dialogs.
@@ -337,6 +360,15 @@ impl CommanderApp {
         }
         // 5.10: the frame the bookmark popup opens, same as just above.
         if self.state.bookmark_menu.is_some() && !self.bookmark_menu_was_open {
+            egui::Popup::close_all(&ctx);
+        }
+        // 5.17 "Frame order" step 4 (F30): the frame the history popup
+        // opens, same as the two just above - also kept as `history_popup`'s
+        // own `just_opened` below, the same re-measure-on-open signal the
+        // drive menu and the bookmark popup give their own popups.
+        let history_menu_just_opened =
+            self.state.history_menu.is_some() && !self.history_menu_was_open;
+        if history_menu_just_opened {
             egui::Popup::close_all(&ctx);
         }
 
@@ -436,18 +468,22 @@ impl CommanderApp {
             ctx.request_repaint_after(remaining);
         }
 
-        // F12.1, changed by F29.1 (T99): the command line, below both panels
-        // and above the operations strip, is now drawn only while it isn't
-        // both empty and unfocused (5.17 "Frame order" step 6) - `command_
-        // line_id()` (not a freshly-built response, since the field itself
-        // isn't built at all on a frame where this is `false`) is what
-        // `handle_keyboard`, above, already agreed with `ui/command_line.rs
-        // ::show` on. Checked after `handle_keyboard` so a key that just gave
-        // or took the field's focus (Esc/Enter clearing it and surrendering
-        // focus, F12.4; the first typed character requesting it,
-        // `command_line_started` above) already decides this very frame,
-        // matching F29.2/F29.3's examples exactly.
+        // F12.1, changed by F29.1 (T99) and F30 (T102): the command line,
+        // below both panels and above the operations strip, is now drawn
+        // only while it isn't both empty and unfocused, *or* the history
+        // popup is open (5.17 "Frame order" step 6 - T99 deliberately left
+        // the popup half out, since `history_menu` didn't exist yet) -
+        // `command_line_id()` (not a freshly-built response, since the
+        // field itself isn't built at all on a frame where this is `false`)
+        // is what `handle_keyboard`, above, already agreed with `ui/command_
+        // line.rs::show` on. Checked after `handle_keyboard` (and the focus
+        // request just above) so a key that just gave or took the field's
+        // focus (Esc/Enter clearing it and surrendering focus, F12.4; the
+        // first typed character requesting it, `command_line_started`
+        // above; `HistoryMenu`'s own focus request) already decides this
+        // very frame, matching F29.2/F29.3's and F30.3's examples exactly.
         let bar_visible = !self.state.command_line.is_empty()
+            || self.state.history_menu.is_some()
             || ctx.memory(|m| m.has_focus(command_line::command_line_id()));
         // Shown as another `egui::Panel::bottom`, added *after* the strip's
         // own (above) so it docks against whatever the strip already left,
@@ -464,19 +500,81 @@ impl CommanderApp {
         // and both can't be borrowed from `self.state` at once.
         if bar_visible {
             let command_line_prompt_path = self.state.display_path(&self.state.active_panel().path);
-            let _panel_response = egui::Panel::bottom("command_line").show(ui, |ui| {
+            let panel_response = egui::Panel::bottom("command_line").show(ui, |ui| {
                 command_line::show(
                     ui,
                     &command_line_prompt_path,
                     &mut self.state.command_line,
                     &palette,
-                );
+                )
             });
             // Test seam (5.17 "Test seam"): see `command_line_panel_rect`'s
             // own doc comment.
             #[cfg(test)]
             {
-                self.command_line_panel_rect = Some(_panel_response.response.rect);
+                self.command_line_panel_rect = Some(panel_response.response.rect);
+            }
+            // 5.17 "Frame order" step 7 (F30.4-F30.8, T102): only while the
+            // popup is open - the bar is always visible then, by the
+            // `bar_visible` rule just above.
+            if self.state.history_menu.is_some() {
+                let field_rect = panel_response.inner;
+                // The `TextEdit` just built above may have just edited
+                // `command_line` (typing filters the list, F30.5).
+                self.state.sync_history_filter();
+                let matches = self.state.history_matches();
+                let highlighted = self
+                    .state
+                    .history_menu
+                    .as_ref()
+                    .and_then(|menu| menu.highlighted);
+                let out = command_line::history_popup(
+                    &ctx,
+                    field_rect,
+                    &self.state.settings.command_history.commands,
+                    &matches,
+                    highlighted,
+                    history_menu_just_opened,
+                    &palette,
+                );
+                if out.pressed_inside
+                    && !ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+                {
+                    // The press that started inside the popup's `Area` just
+                    // took the field's focus away when the `TextEdit` above
+                    // was built (2.30) - take it right back, so F30.8's "a
+                    // press inside the popup ... does not take the focus
+                    // away from the field" holds. Only do this when the
+                    // field has actually lost focus: `request_focus` always
+                    // installs a fresh `EventFilter` (egui's default, which
+                    // doesn't capture Escape), clobbering the locked filter
+                    // `TextEdit` sets while it already has focus - otherwise
+                    // a held press would re-clobber that filter every frame,
+                    // and an Esc arriving mid-hold would then close the
+                    // field's focus along with the popup, contradicting
+                    // F30.6's "the field keeps its text and its focus" for a
+                    // non-empty field (found during T102's final review,
+                    // logged as Finding 21/T107 before this fix).
+                    ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+                }
+                if let Some(index) = out.choice {
+                    self.state.choose_history(index);
+                    // `choose_history` just set `command_line_focus_request`
+                    // again (it closed the popup, so step 2's own call,
+                    // earlier this frame, ran too soon to see it) - apply it
+                    // right away, so the chosen text and its end-of-text
+                    // cursor are already in effect before this frame ends.
+                    apply_command_line_focus_request(&ctx, &mut self.state);
+                    ctx.request_repaint();
+                }
+                // F30.8: a press outside both the popup and the field has
+                // already taken the focus away while the `TextEdit` above
+                // was built - closes the popup, with no other change.
+                if self.state.history_menu.is_some()
+                    && !ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+                {
+                    self.state.close_history_menu();
+                }
             }
         } else {
             #[cfg(test)]
@@ -796,6 +894,9 @@ impl CommanderApp {
         self.dialog_was_open = self.state.dialog.is_some();
         self.drive_menu_was_open = self.state.drive_menu.is_some();
         self.bookmark_menu_was_open = self.state.bookmark_menu.is_some();
+        // 5.17 "Frame order" step 9: `history_popup`'s own version of the
+        // two just above.
+        self.history_menu_was_open = self.state.history_menu.is_some();
 
         // F10/T35: Settings gets a real (or, on a backend/headless test
         // without multi-window support, egui's own `ViewportClass::
@@ -967,6 +1068,12 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // F23.2 (T71, 5.9 "Path field"): a new step before the command-line
         // branch - a path edit's own field, once it actually has focus,
         // takes Enter/Esc/Tab the same way the command line does below.
+        // 5.17 "Keyboard (F30)" step 6 (T102): the command-line branch's own
+        // condition grows an `||` - "the history popup is open, **or** the
+        // command line has focus" - since the popup can briefly outlive the
+        // field's own focus for part of a frame (closing it, F30.8) or
+        // precede it by one frame (opening it from the panels, F30.3; see
+        // that branch's own comment below).
         if state.drive_menu.is_some() {
             handle_drive_menu_keyboard(ctx, state);
         } else if state.bookmark_menu.is_some() {
@@ -977,7 +1084,20 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             .is_some_and(|edit| ctx.memory(|m| m.has_focus(panel_view::path_edit_id(edit.side))))
         {
             handle_path_edit_keyboard(ctx, state);
-        } else if ctx.memory(|m| m.has_focus(command_line::command_line_id())) {
+        } else if state.history_menu.is_some()
+            || ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+        {
+            // 5.17 "Keyboard (F30)" step 6 (T102): "the history popup is
+            // open, or the command line has focus" - on the frame the
+            // popup opens from the panels (no dialog, drive menu, bookmark
+            // popup or path edit; `Command::HistoryMenu` via the plain
+            // `map_key` arm, Ctrl held), the field doesn't have focus yet
+            // (the request below applies after this call returns), so that
+            // one frame is still `handle_panel_keyboard`'s own mid-batch
+            // check (5.17's step 7) - this branch is what every frame
+            // *after* that one takes instead, once the field's focus (and
+            // `history_menu`) both already carry over from before this call
+            // started.
             handle_command_line_keyboard(ctx, state);
         } else {
             handle_panel_keyboard(ctx, state);
@@ -1036,6 +1156,24 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+/// 5.17 "Frame order" step 2 (F30.3/F30.7): if `state.command_line_focus_
+/// request` is set, focuses the command-line field and moves its text
+/// cursor to the end of its current text (`command_line::focus_and_move_
+/// cursor_to_end`), then clears the flag - a no-op otherwise. `CommanderApp
+/// ::frame` calls this twice: once right after `handle_keyboard` (so a
+/// command dispatched there - `HistoryMenu` opening the popup, most
+/// commonly - already takes effect this same frame, before `bar_visible`
+/// and the field itself are built further down), and once more inside the
+/// history-popup's own handling, since `AppState::choose_history` can set
+/// the flag again partway through this same frame, after the first call
+/// already ran and so never saw it.
+fn apply_command_line_focus_request(ctx: &egui::Context, state: &mut AppState) {
+    if state.command_line_focus_request {
+        command_line::focus_and_move_cursor_to_end(ctx, &state.command_line);
+        state.command_line_focus_request = false;
+    }
+}
+
 /// `handle_keyboard`'s step 4 (DESIGN.md 5.4 "Keyboard (F10-F12)"): no
 /// dialog is open and the command line does not have focus - the pre-F12
 /// (5.2 "Keyboard (F6-F8)") keyboard handling, unchanged, plus one more
@@ -1076,6 +1214,11 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // so the rest of this frame's typing reaches the field instead of
     // `map_key`/quick search.
     let mut command_line_started = false;
+    // 5.17 "Keyboard (F30)" step 7/Finding 18 (T104): set by `history_menu_
+    // event` (see its own doc comment for why it's an out-param rather than
+    // an immediate `ctx.memory_mut` call from inside this closure) and
+    // applied once, after `ctx.input_mut` returns below.
+    let mut history_surrender_focus = false;
 
     ctx.input_mut(|input| {
         input.events.retain(|event| {
@@ -1093,6 +1236,19 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
             // the rest of the batch too.
             if state.bookmark_menu.is_some() {
                 return bookmark_menu_event(event, state);
+            }
+            // 5.17 "Keyboard (F30)" step 7 (T102): the history popup's own
+            // version of the two rules just above - `Command::HistoryMenu`
+            // (dispatched by the plain `map_key` arm below, Ctrl is held so
+            // it is never armed) may open the popup partway through this
+            // same batch, and then the rest of it goes through
+            // `history_menu_event` instead, which (unlike the two calls
+            // above) leaves typed text in the queue for the field (F30.5) -
+            // it already has focus by the time it is built, via the focus
+            // request `CommanderApp::frame` applies right after this call
+            // returns.
+            if state.history_menu.is_some() {
+                return history_menu_event(event, state, &mut history_surrender_focus);
             }
             match event {
                 egui::Event::Key {
@@ -1189,18 +1345,22 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
         });
     });
 
-    // T61/T78 (5.8 "Keyboard (F20-F22)" step 5, 5.10 "Keyboard (F24)" step 8):
-    // a key armed earlier in this batch is dropped when either popup opened
-    // after it (each takes every key), instead of starting a quick search on
-    // the way out.
-    if let Some(key) = armed.filter(|_| state.drive_menu.is_none() && state.bookmark_menu.is_none())
-    {
+    // T61/T78/T102 (5.8 "Keyboard (F20-F22)" step 5, 5.10 "Keyboard (F24)"
+    // step 8, 5.17 "Keyboard (F30)" step 7): a key armed earlier in this
+    // batch is dropped when any of the three popups opened after it (each
+    // takes every key), instead of starting a quick search on the way out.
+    if let Some(key) = armed.filter(|_| {
+        state.drive_menu.is_none() && state.bookmark_menu.is_none() && state.history_menu.is_none()
+    }) {
         if let Some(c) = keys::alt_fallback_char(key) {
             state.dispatch(Command::QuickSearchType(c));
         }
     }
     if command_line_started {
         command_line::focus_and_move_cursor_to_end(ctx, &state.command_line);
+    }
+    if history_surrender_focus {
+        ctx.memory_mut(|m| m.surrender_focus(command_line::command_line_id()));
     }
 }
 
@@ -1282,6 +1442,88 @@ fn bookmark_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
     popup_key_event(event, state, keys::map_bookmark_menu_key)
 }
 
+/// One event while the history popup is open (F30.6, 5.17 "Keyboard (F30)"
+/// step 6/7, T102) - unlike [`popup_key_event`] (shared by the drive menu
+/// and the bookmark popup, which each take *every* key and every typed
+/// character), the history popup leaves the field working as an ordinary
+/// text field (F30.5), so this has three outcomes instead of two:
+/// - a key press [`keys::map_history_menu_key`] maps (Up/Down/Ctrl+Up/
+///   Ctrl+Down/Enter/Esc) dispatches that command and is consumed;
+/// - otherwise, a key press [`keys::map_command_line_key`] would map (Tab,
+///   the F11 Ctrl keys, Ctrl+Comma, Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1/Alt+F2)
+///   is consumed too, but does nothing (F30.6: no panel switch, no
+///   navigation, no Settings, no bookmark popup, no sorting and no drive
+///   menu while the popup is open);
+/// - every other event (every other key press, every key release, `Text`,
+///   `Paste`, `Cut`, `Copy`, `Ime`, and pointer events) is left in the queue,
+///   for the field's own `TextEdit` to handle once it is built later this
+///   same frame (F30.5's typing/editing).
+///
+/// **Finding 18/T104 (ux-review follow-up logged after T101, deliberate
+/// deviation from 5.17's literal "Esc closes the popup, the field keeps its
+/// text and focus"):** when the chosen command is `HistoryClose` (Esc) *and*
+/// the field is already empty, this also sets `*surrender_focus`, so the
+/// caller surrenders the field's focus too, the same thing F12.4's ordinary
+/// "Esc on an empty field" does - merging the two into one keystroke instead
+/// of leaving F30.6's exact behaviour (close the popup, keep focus) in place
+/// for that case too. Rationale: with nothing left in the field for the user
+/// to act on, F30.6's own behaviour would otherwise mean a *second*,
+/// otherwise-pointless Esc is needed to get back to the panels - annoying on
+/// its own, and actively confusing after an accidental Ctrl+Up (e.g. a
+/// laptop keyboard's missing Fn key turning an intended Ctrl+PageUp into a
+/// Ctrl+Up that opens this popup instead) - the user's first instinct, one
+/// Esc, should fully undo that accident. A *non-empty* field keeps F30.6's
+/// exact behaviour (close the popup only): there is real text here the user
+/// may still want to edit or submit, so this Esc stays scoped to the popup,
+/// same as every other `History*` command.
+///
+/// `surrender_focus` is an out-param, not an immediate `ctx.memory_mut` call
+/// here, deliberately: this function (like [`drive_menu_event`]/
+/// [`bookmark_menu_event`]) is always called from inside the very
+/// `ctx.input_mut` closure whose events it is filtering, and `egui::Context`
+/// guards its whole `ContextImpl` (input *and* memory alike) behind one lock
+/// (`Context::write`) - a nested `ctx.memory_mut` call from in here would
+/// try to re-acquire that same lock and deadlock. The caller applies
+/// `*surrender_focus` afterwards, the same way `handle_command_line_
+/// keyboard`'s own `surrender_focus` local (for Enter/Esc) already does.
+fn history_menu_event(
+    event: &egui::Event,
+    state: &mut AppState,
+    surrender_focus: &mut bool,
+) -> bool {
+    if let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    {
+        let key = *key;
+        let modifiers = *modifiers;
+        if let Some(cmd) = keys::map_history_menu_key(key, modifiers) {
+            if cmd == Command::HistoryClose && state.command_line.is_empty() {
+                *surrender_focus = true;
+                // MINOR 6 (code review of T102): an earlier event in this
+                // very same batch (a `HistoryMenu`-dispatching Ctrl+Up, most
+                // commonly, from either caller - `handle_panel_keyboard` or
+                // `handle_command_line_keyboard`) may have already set this
+                // flag. Left set, `apply_command_line_focus_request` (called
+                // right after `handle_keyboard` returns, before the field is
+                // built) would re-focus the field this very frame, undoing
+                // the surrender just above and leaving the field re-focused
+                // and empty instead of Finding 18's fully-recovered panels.
+                state.command_line_focus_request = false;
+            }
+            state.dispatch(cmd);
+            return false;
+        }
+        if keys::map_command_line_key(key, modifiers).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Applies one panel's drive-menu outcome (T61, F20.4/F20.5): a clicked entry
 /// chooses that drive (which also closes the menu), otherwise a click outside
 /// the menu closes it. Both are no-ops when no menu is open.
@@ -1341,6 +1583,18 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
             // popup's, the same way as just above.
             if state.bookmark_menu.is_some() {
                 return bookmark_menu_event(event, state);
+            }
+            // 5.17 "Keyboard (F30)" step 6 (T102): the history popup's own
+            // version of the two rules just above - it is either already
+            // open when this function starts (the outer `handle_keyboard`
+            // dispatch, below, now also routes here while it is), or
+            // `map_command_line_key`'s own Ctrl+Up/Ctrl+Down (dispatched by
+            // the match below) may have just opened it partway through this
+            // same batch - either way, the rest of the batch (or, in the
+            // first case, all of it) goes through `history_menu_event`
+            // instead.
+            if state.history_menu.is_some() {
+                return history_menu_event(event, state, &mut surrender_focus);
             }
             match event {
                 egui::Event::Key {
@@ -13438,5 +13692,1988 @@ mod drive_icon_retain_tests {
         // must not have leaked into it.
         assert!(app.icons.get(&key).is_some());
         assert_eq!(new_calls.lock().expect("calls").as_slice(), [key]);
+    }
+}
+
+/// F30 (T102): the history popup drawn by `CommanderApp::frame` and its
+/// keyboard/mouse routing, driven through the real frame the same way
+/// `bookmark_menu_tests`/`drive_menu_tests` already do for the other two
+/// popups.
+#[cfg(test)]
+mod history_menu_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, Side};
+    use crate::launch::{LaunchRequest, Launcher};
+    use crate::panel::PanelState;
+    use crate::settings::{DriveSelector, SettingsLocation};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    /// [`HISTORY_HINT`](command_line)/[`NO_HISTORY_TEXT`](command_line)/
+    /// [`NO_HISTORY_MATCH_TEXT`](command_line)'s own literals
+    /// (`ui/command_line.rs`'s private constants), duplicated here the same
+    /// way `bookmark_menu_tests` duplicates `BOOKMARK_HINT`/`NO_BOOKMARKS`.
+    const HINT: &str = "Up/Down: move · Enter: put in command line · Esc: close · Type to filter";
+    const NO_HISTORY: &str = "No commands yet.";
+    const NO_MATCH: &str = "No matching commands.";
+
+    /// DESIGN.md's F30 "example history", oldest to newest: `cd D:\Projects`,
+    /// `git status`, `dir /b`, `git log --oneline`, `notepad todo.txt`.
+    fn example_history() -> Vec<String> {
+        vec![
+            "cd D:\\Projects".to_string(),
+            "git status".to_string(),
+            "dir /b".to_string(),
+            "git log --oneline".to_string(),
+            "notepad todo.txt".to_string(),
+        ]
+    }
+
+    /// The real Windows modifier combination a Ctrl+key event carries
+    /// (egui-winit mirrors ctrl into command on non-macOS platforms), the
+    /// same form `command_line_keyboard_tests::ctrl` pins.
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn text_event(text: &str) -> egui::Event {
+        egui::Event::Text(text.to_string())
+    }
+
+    fn press_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn release_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A primary-button press and release at `pos`, as one frame's events.
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![press_event(pos), release_event(pos)]
+    }
+
+    /// One whole frame of `app` with `events`, at `size`.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input, returning the last one's output.
+    fn settle(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+        passes: usize,
+    ) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..passes {
+            last = Some(frame(ctx, app, Vec::new(), size));
+        }
+        last.expect("at least one pass")
+    }
+
+    /// A `CommanderApp` with the left panel (active) in `l_dir` and the
+    /// right in `r_dir`, a fixed `[C:\, D:\]` drive list, `settings_location`
+    /// in a fresh tempdir, and `settings.command_history.commands` set to
+    /// the F30 example history.
+    fn app_in(
+        l_dir: &std::path::Path,
+        r_dir: &std::path::Path,
+        mode: DriveSelector,
+    ) -> (tempfile::TempDir, SettingsLocation, CommanderApp) {
+        let settings_dir = tempfile::tempdir().unwrap();
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+        let left = PanelState::open(l_dir.to_path_buf()).unwrap();
+        let right = PanelState::open(r_dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings_location = Some(loc.clone());
+        state.settings.panels.drive_selector = mode;
+        state.active = Side::Left;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        state.settings.command_history.commands = example_history();
+        (settings_dir, loc, CommanderApp::new(state))
+    }
+
+    fn tmp_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+    }
+
+    fn popup_open(app: &CommanderApp) -> bool {
+        app.state.history_menu.is_some()
+    }
+
+    fn highlighted(app: &CommanderApp) -> Option<usize> {
+        app.state
+            .history_menu
+            .as_ref()
+            .expect("the history popup should be open")
+            .highlighted
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    fn field_rect(ctx: &egui::Context) -> egui::Rect {
+        ctx.read_response(command_line::command_line_id())
+            .expect("the command-line field should have been painted")
+            .rect
+    }
+
+    fn cursor_at_end(ctx: &egui::Context, text: &str) -> bool {
+        let state = egui::text_edit::TextEditState::load(ctx, command_line::command_line_id())
+            .expect("the field's TextEditState should have been stored");
+        let expected = egui::text::CCursor::new(text.chars().count());
+        state
+            .cursor
+            .char_range()
+            .is_some_and(|range| range.primary == expected && range.secondary == expected)
+    }
+
+    /// The painted `Area` rect of the history popup.
+    fn popup_area(ctx: &egui::Context) -> egui::Rect {
+        ctx.memory(|m| m.area_rect(egui::Id::new("history_menu")))
+            .expect("the history popup should have been drawn")
+    }
+
+    fn collect_text_shapes<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+        match shape {
+            egui::Shape::Text(text_shape) => out.push(text_shape),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text_shapes(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Every painted text shape, in paint order.
+    fn text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::TextShape> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            collect_text_shapes(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn painted_rect(text: &egui::epaint::TextShape) -> egui::Rect {
+        egui::Rect::from_min_size(text.pos, text.galley.size())
+    }
+
+    /// The painted text shapes whose text is exactly `name`, in paint order.
+    fn texts_named<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        name: &str,
+    ) -> Vec<&'a egui::epaint::TextShape> {
+        text_shapes(shapes)
+            .into_iter()
+            .filter(|t| t.galley.job.text == name)
+            .collect()
+    }
+
+    /// The painted rect of the first text shape whose text is exactly `name`.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], name: &str) -> Option<egui::Rect> {
+        texts_named(shapes, name)
+            .into_iter()
+            .map(painted_rect)
+            .next()
+    }
+
+    /// The smallest painted `Shape::Rect` containing `inner`, with its fill -
+    /// mirrors `bookmark_menu_tests::tightest_rect_containing`.
+    fn tightest_rect_containing(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<(egui::Rect, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            inner: egui::Rect,
+            best: &mut Option<(egui::Rect, egui::Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.contains_rect(inner)
+                        && best.is_none_or(|(b, _)| candidate.area() < b.area())
+                    {
+                        *best = Some((candidate, rect_shape.fill));
+                    }
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, inner, best)),
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// `side`'s own table area rect: the `list_background`-filled rect with
+    /// the table area's own `CONTAINER_RADIUS` (mirrors `command_line_
+    /// visibility_tests::table_area_rect`, parameterized on `fill` so it
+    /// works for any theme, not just `test_palette()`'s fixed one).
+    fn table_area_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+        side: Side,
+    ) -> egui::Rect {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape.fill == fill
+                        && rect_shape.corner_radius
+                            == egui::CornerRadius::same(palette::CONTAINER_RADIUS) =>
+                {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut rects);
+        }
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        assert_eq!(
+            rects.len(),
+            2,
+            "both panels' table areas should be painted, got {rects:?}"
+        );
+        match side {
+            Side::Left => rects[0],
+            Side::Right => rects[1],
+        }
+    }
+
+    fn assert_close(actual: egui::Pos2, expected: egui::Pos2, what: &str) {
+        assert!(
+            (actual.x - expected.x).abs() <= 1.0 && (actual.y - expected.y).abs() <= 1.0,
+            "{what}: expected about {expected:?} (within 1px), got {actual:?}"
+        );
+    }
+
+    struct RecordingLauncher {
+        requests: Rc<RefCell<Vec<LaunchRequest>>>,
+    }
+    impl Launcher for RecordingLauncher {
+        fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+            self.requests.borrow_mut().push(request.clone());
+            Ok(())
+        }
+    }
+
+    /// Opens the popup directly through the model (`Command::HistoryMenu`),
+    /// the same shortcut `tests/app.rs`'s own T101 tests use - the keyboard
+    /// tests below drive the real key event instead; these are for the
+    /// mouse/rendering tests, which aren't about the opening key itself.
+    fn open_popup_directly(app: &mut CommanderApp) {
+        app.state.dispatch(Command::HistoryMenu);
+    }
+
+    // ---- F30.9 examples ----
+
+    /// F30.9's main, continued example: Ctrl+Up from the panels opens the
+    /// popup (row shown, field focused, all five listed, newest highlighted);
+    /// Up, Up highlights `dir /b`; Ctrl+Down highlights `git log --oneline`;
+    /// Enter puts it in the field (nothing launched); a second Enter launches
+    /// it, clears the field and hides the row, and records the history in
+    /// its new order.
+    #[test]
+    fn main_flow_ctrl_up_through_second_enter_launches_and_records() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(app.command_line_panel_rect.is_none(), "sanity: row hidden");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 2);
+
+        assert!(
+            app.command_line_panel_rect.is_some(),
+            "the row should appear"
+        );
+        assert!(has_command_line_focus(&ctx), "the field should have focus");
+        assert!(popup_open(&app));
+        assert_eq!(app.state.command_line, "");
+        assert_eq!(highlighted(&app), Some(4), "notepad todo.txt is newest");
+        assert!(app.state.search.is_none());
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(highlighted(&app), Some(2), "dir /b");
+        assert_eq!(
+            app.state.command_line, "",
+            "moving the highlight never edits the field"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, ctrl())],
+            SIZE,
+        );
+        assert_eq!(highlighted(&app), Some(3), "git log --oneline");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "git log --oneline");
+        assert!(has_command_line_focus(&ctx));
+        assert!(cursor_at_end(&ctx, "git log --oneline"));
+        assert!(requests.borrow().is_empty(), "nothing launched by choosing");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(requests.borrow().len(), 1, "the second Enter launches it");
+        assert_eq!(app.state.command_line, "");
+        assert!(app.command_line_panel_rect.is_none(), "the row hides again");
+        assert_eq!(
+            app.state.settings.command_history.commands,
+            vec![
+                "cd D:\\Projects",
+                "git status",
+                "dir /b",
+                "notepad todo.txt",
+                "git log --oneline",
+            ]
+        );
+        match crate::settings::load_from(&loc.file()) {
+            crate::settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.command_history.commands,
+                app.state.settings.command_history.commands
+            ),
+            other => panic!("expected the settings file to load back, got {other:?}"),
+        }
+    }
+
+    /// F30.9: typing `git` then Ctrl+Up filters to the two `git` entries with
+    /// the newest highlighted; typing ` s` narrows to `git status`; two
+    /// Backspaces widen back to both, with `git log --oneline` highlighted
+    /// again; typing `X` gives no match (Enter does nothing); Esc closes the
+    /// popup and the field holds `gitX` with focus.
+    #[test]
+    fn typing_filters_then_esc_closes_keeping_the_typed_text() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![text_event("g"), text_event("i"), text_event("t")],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.command_line, "git");
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(popup_open(&app));
+        assert_eq!(highlighted(&app), Some(3), "git log --oneline is newest");
+
+        frame(&ctx, &mut app, vec![text_event(" "), text_event("s")], SIZE);
+        assert_eq!(app.state.command_line, "git s");
+        assert_eq!(highlighted(&app), Some(1), "only git status matches");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Backspace, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Backspace, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(app.state.command_line, "git");
+        assert_eq!(highlighted(&app), Some(3));
+
+        frame(&ctx, &mut app, vec![text_event("X")], SIZE);
+        assert_eq!(app.state.command_line, "gitX");
+        assert_eq!(highlighted(&app), None);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            popup_open(&app),
+            "Enter with nothing highlighted does nothing"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "gitX");
+        assert!(
+            has_command_line_focus(&ctx),
+            "Esc on a non-empty field keeps focus"
+        );
+    }
+
+    /// F30.9: typing `dir` then Ctrl+Down opens the popup with the single
+    /// match (`dir /b`) highlighted, and a click on that row fills the field.
+    #[test]
+    fn typing_dir_ctrl_down_then_click_the_only_match() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![text_event("d"), text_event("i"), text_event("r")],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, ctrl())],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert_eq!(highlighted(&app), Some(2));
+
+        let row = text_rect(&out.shapes, "dir /b").expect("the only match should be painted");
+        frame(&ctx, &mut app, click_events(row.center()), SIZE);
+
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "dir /b");
+    }
+
+    /// F30.9: with the popup open, a click on a panel row closes it, moves
+    /// the cursor, and takes the field's focus away.
+    #[test]
+    fn click_on_a_panel_row_closes_the_popup_and_moves_the_cursor() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("zzz_target.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(popup_open(&app));
+
+        let row = text_rect(&out.shapes, "zzz_target").expect("the file's row should be painted");
+        // The row's own Name-cell text is only a few pixels wide ("zzz_
+        // target" stem) - click further right within the same row, as
+        // `drive_menu_tests`' own equivalent click does, so the press lands
+        // inside the row's clickable area rather than right at its text's
+        // own tight edge.
+        let click_pos = row.center() + egui::vec2(200.0, 0.0);
+        frame(&ctx, &mut app, click_events(click_pos), SIZE);
+
+        assert!(!popup_open(&app));
+        assert!(!has_command_line_focus(&ctx));
+        assert_eq!(
+            app.state.left.entries[app.state.left.cursor].name,
+            "zzz_target.txt"
+        );
+    }
+
+    /// F30.9: with the popup open, Tab, Ctrl+D and Alt+F1 change nothing and
+    /// the popup stays open.
+    #[test]
+    fn tab_ctrl_d_and_alt_f1_change_nothing_while_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        settle(&ctx, &mut app, SIZE, 1);
+        let active_before = app.state.active;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(&ctx, &mut app, vec![key_press(egui::Key::D, ctrl())], SIZE);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+            SIZE,
+        );
+
+        assert!(popup_open(&app));
+        assert_eq!(app.state.active, active_before, "Tab did not switch panels");
+        assert!(app.state.bookmark_menu.is_none(), "Ctrl+D opened nothing");
+        assert!(app.state.drive_menu.is_none(), "Alt+F1 opened nothing");
+    }
+
+    /// F30.9: with a quick search open, Ctrl+Up closes the search and opens
+    /// the popup.
+    #[test]
+    fn quick_search_open_ctrl_up_closes_search_and_opens_popup() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.dispatch(Command::QuickSearchType('a'));
+        assert!(app.state.search.is_some(), "sanity: search is open");
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+
+        assert!(app.state.search.is_none());
+        assert!(popup_open(&app));
+    }
+
+    /// F30.9: with the bookmark popup open, Ctrl+Up moves the highlighted
+    /// bookmark and does not open the history popup; with the drive menu
+    /// open, Ctrl+Up does nothing.
+    #[test]
+    fn ctrl_up_with_bookmark_popup_or_drive_menu_open_does_not_open_history() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(l_dir.path().display().to_string());
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(r_dir.path().display().to_string());
+        app.state.dispatch(Command::BookmarkMenu);
+        assert!(app.state.bookmark_menu.is_some());
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(app.state.history_menu.is_none());
+        assert!(app.state.bookmark_menu.is_some());
+
+        app.state.close_bookmark_menu();
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(app.state.drive_menu.is_some());
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(app.state.history_menu.is_none());
+    }
+
+    /// F30.9: with a modal dialog open (F7's MkDir), Ctrl+Up does nothing.
+    #[test]
+    fn ctrl_up_does_nothing_with_a_dialog_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.dispatch(Command::MkDir);
+        assert!(matches!(app.state.dialog, Some(Dialog::MkDir { .. })));
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+
+        assert!(app.state.history_menu.is_none());
+        assert!(matches!(app.state.dialog, Some(Dialog::MkDir { .. })));
+    }
+
+    /// F30.9: with the path field focused, Ctrl+Up opens nothing.
+    #[test]
+    fn ctrl_up_with_the_path_field_focused_opens_nothing() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.begin_path_edit(Side::Left);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(panel_view::path_edit_id(Side::Left)));
+        settle(&ctx, &mut app, SIZE, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+
+        assert!(app.state.history_menu.is_none());
+    }
+
+    /// F30.9: with an empty history, Ctrl+Up shows "No commands yet.", and
+    /// Enter, Up and Down do nothing.
+    #[test]
+    fn empty_history_shows_no_commands_yet_and_keys_do_nothing() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands.clear();
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(popup_open(&app));
+        assert_eq!(highlighted(&app), None);
+        assert!(texts_named(&out.shapes, NO_HISTORY)
+            .into_iter()
+            .any(|t| popup_area(&ctx).contains_rect(painted_rect(t))));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            popup_open(&app),
+            "none of these should close or choose anything"
+        );
+    }
+
+    // ---- keys ----
+
+    #[test]
+    fn ctrl_up_from_the_panels_opens_shows_focuses_and_search_stays_none() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(app.command_line_panel_rect.is_none());
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+
+        assert!(app.command_line_panel_rect.is_some());
+        assert!(has_command_line_focus(&ctx));
+        assert!(popup_open(&app));
+        assert!(app.state.search.is_none());
+    }
+
+    #[test]
+    fn ctrl_up_then_text_g_in_the_same_batch_opens_and_fills_the_field() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl()), text_event("g")],
+            SIZE,
+        );
+
+        assert!(popup_open(&app));
+        assert_eq!(app.state.command_line, "g");
+    }
+
+    /// 5.17 "Keyboard (F30)" step 7's own mid-batch check
+    /// (`handle_panel_keyboard`: "if `state.history_menu.is_some()`, return
+    /// `history_menu_event`"), covered directly: Ctrl+Up opens the popup,
+    /// and the plain ArrowUp right after it in the very same batch must
+    /// already reach the just-opened popup (moving the highlight) instead
+    /// of being dropped or misrouted to the panels (a mutation removing
+    /// this check still passes every other test, since `Text("g")` reaches
+    /// the field through the ordinary F12.2 typing path regardless).
+    #[test]
+    fn ctrl_up_then_arrow_up_in_the_same_batch_moves_the_highlight_into_the_just_opened_popup() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        let cursor_before = app.state.active_panel().cursor;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::ArrowUp, ctrl()),
+                key_press(egui::Key::ArrowUp, egui::Modifiers::NONE),
+            ],
+            SIZE,
+        );
+
+        assert!(popup_open(&app));
+        assert_eq!(
+            highlighted(&app),
+            Some(3),
+            "one step back from the newest (index 4) - the later ArrowUp \
+             must have already reached the popup this same batch"
+        );
+        assert_eq!(
+            app.state.active_panel().cursor,
+            cursor_before,
+            "the panel's own cursor must stay put"
+        );
+    }
+
+    /// Same mid-batch check, from the other direction it must guard against
+    /// (the "Alt-arming-drop-condition", M2): an Alt+letter key with no
+    /// following text event arms a quick search; Ctrl+Up right after it in
+    /// the same batch must still open the history popup, and the armed key
+    /// must be dropped rather than falling back to starting a quick search
+    /// once the batch ends (mirrors `alt_c_then_alt_f1_in_one_frame_opens_
+    /// the_menu_and_no_quick_search` in the drive-menu tests).
+    #[test]
+    fn alt_c_then_ctrl_up_in_one_batch_drops_the_armed_key_and_opens_the_popup() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::C, egui::Modifiers::ALT),
+                key_press(egui::Key::ArrowUp, ctrl()),
+            ],
+            SIZE,
+        );
+
+        assert!(popup_open(&app), "Ctrl+Up still opens the popup");
+        assert!(
+            app.state.search.is_none(),
+            "the armed Alt+C must not fall back to a quick search once the \
+             history popup has opened"
+        );
+    }
+
+    /// F30.3: with the field already focused and holding `abc` (cursor at
+    /// 1), Ctrl+Up keeps the text and moves the cursor to the end.
+    #[test]
+    fn ctrl_up_with_the_field_focused_moves_the_cursor_to_the_end() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        frame(
+            &ctx,
+            &mut app,
+            vec![text_event("a"), text_event("b"), text_event("c")],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.command_line, "abc");
+        let mut state =
+            egui::text_edit::TextEditState::load(&ctx, command_line::command_line_id()).unwrap();
+        let one = egui::text::CCursor::new(1);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(one)));
+        state.store(&ctx, command_line::command_line_id());
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+
+        assert_eq!(app.state.command_line, "abc");
+        assert!(cursor_at_end(&ctx, "abc"));
+    }
+
+    /// F30.6: while open, Up/Down move the highlight and touch neither the
+    /// field nor the active panel's cursor; Space and typed text go into the
+    /// field; Backspace edits the field (not `GoUp`); Delete does not delete
+    /// files; F7 opens no dialog; Tab/Ctrl+PageUp/Ctrl+D/Ctrl+F3/Alt+F1
+    /// change nothing.
+    #[test]
+    fn editing_keys_reach_the_field_and_navigation_keys_do_nothing_while_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        settle(&ctx, &mut app, SIZE, 1);
+        let cursor_before = app.state.left.cursor;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(app.state.command_line, "");
+        assert_eq!(app.state.left.cursor, cursor_before);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![text_event("x"), text_event(" "), text_event("y")],
+            SIZE,
+        );
+        assert_eq!(app.state.command_line, "x y");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Backspace, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(app.state.command_line, "x ");
+        assert_eq!(
+            app.state.left.path,
+            l_dir.path().to_path_buf(),
+            "Backspace must not go up"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Delete, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(l_dir.path().join("a.txt").exists());
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F7, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(app.state.dialog.is_none());
+
+        let active_before = app.state.active;
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::PageUp, ctrl())],
+            SIZE,
+        );
+        frame(&ctx, &mut app, vec![key_press(egui::Key::D, ctrl())], SIZE);
+        frame(&ctx, &mut app, vec![key_press(egui::Key::F3, ctrl())], SIZE);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+            SIZE,
+        );
+
+        assert!(popup_open(&app));
+        assert_eq!(app.state.active, active_before);
+        assert_eq!(app.state.left.path, l_dir.path().to_path_buf());
+        assert!(app.state.bookmark_menu.is_none());
+        assert!(app.state.drive_menu.is_none());
+    }
+
+    /// F30.6/F12.4: Esc on a non-empty field only closes the popup, keeping
+    /// the field's text and focus; a second Esc then clears the field (F12.4)
+    /// and hides the row.
+    #[test]
+    fn esc_on_a_non_empty_field_closes_popup_then_second_esc_clears_it() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut app, vec![text_event("x")], SIZE);
+        settle(&ctx, &mut app, SIZE, 1);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(popup_open(&app));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "x");
+        assert!(
+            has_command_line_focus(&ctx),
+            "F30.6: the field keeps its focus"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.command_line, "", "F12.4: a second Esc clears it");
+        assert!(app.command_line_panel_rect.is_none(), "the row hides again");
+    }
+
+    /// Finding 18/T104 (deliberate deviation): Esc on an *empty* field while
+    /// the popup is open closes the popup *and* gives focus back to the
+    /// panels in the same keystroke, so an accidental Ctrl+Up (e.g. a
+    /// missing Fn key turning Ctrl+PageUp into Ctrl+Up) only needs one Esc,
+    /// not two, to fully recover.
+    #[test]
+    fn esc_on_an_empty_field_closes_popup_and_releases_focus_in_one_step() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(
+            app.command_line_panel_rect.is_none(),
+            "sanity: row hidden, field empty"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(popup_open(&app));
+        assert!(has_command_line_focus(&ctx));
+        assert_eq!(app.state.command_line, "");
+
+        // MAJOR 3 (code review of T102): a settle pass here, before Esc, is
+        // load-bearing, not cosmetic - egui's own `TextEdit::event_filter`
+        // escape handling (`set_focus_lock_filter`) only applies once the
+        // field `had_focus_last_frame`, which needs one whole frame where
+        // the field is already focused to register. Sending Esc on the very
+        // same frame right after Ctrl+Up (with no settle in between) would
+        // let egui's own default Escape handling drop the field's focus on
+        // its own, passing this test even with Finding 18's own fix
+        // disabled (the reviewer confirmed this concretely).
+        settle(&ctx, &mut app, SIZE, 2);
+        assert!(popup_open(&app), "sanity: settling alone changes nothing");
+        assert!(has_command_line_focus(&ctx));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+
+        assert!(!popup_open(&app));
+        assert!(
+            !has_command_line_focus(&ctx),
+            "one Esc on an empty field should give focus back to the panels"
+        );
+        assert!(
+            app.command_line_panel_rect.is_none(),
+            "the row hides again, in one step"
+        );
+    }
+
+    /// F30.7: Enter on the highlighted entry fills the field (cursor at the
+    /// end), closes the popup and launches nothing; a second Enter launches
+    /// it.
+    #[test]
+    fn enter_chooses_then_a_second_enter_launches() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(highlighted(&app), Some(4));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "notepad todo.txt");
+        assert!(cursor_at_end(&ctx, "notepad todo.txt"));
+        assert!(requests.borrow().is_empty());
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(requests.borrow().len(), 1);
+    }
+
+    // ---- rendering ----
+
+    /// F30.4: the popup's bottom-left corner is the field's top-left corner,
+    /// and its width matches the field's, for every built-in theme.
+    #[test]
+    fn popup_bottom_left_and_width_match_the_field() {
+        for (name, _colors) in crate::theme::BUILTIN_THEMES {
+            let (l_dir, r_dir) = tmp_pair();
+            let (_settings_dir, _loc, mut app) =
+                app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+            app.state.settings.theme.active = name.to_string();
+            let theme = name;
+            let ctx = egui::Context::default();
+            open_popup_directly(&mut app);
+            settle(&ctx, &mut app, SIZE, 2);
+
+            let field = field_rect(&ctx);
+            let area = popup_area(&ctx);
+            assert_close(
+                area.left_bottom(),
+                field.left_top(),
+                "popup bottom-left vs field top-left",
+            );
+            assert!(
+                (area.width() - field.width()).abs() <= 1.0,
+                "popup width {} vs field width {} for {theme:?}",
+                area.width(),
+                field.width()
+            );
+        }
+    }
+
+    /// F30.4/Q148: rows are listed oldest at the top, newest at the bottom,
+    /// and the hint line is visible.
+    #[test]
+    fn rows_are_in_history_order_and_the_hint_is_visible() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+
+        let mut ys = Vec::new();
+        for text in example_history() {
+            let rect = text_rect(&out.shapes, &text)
+                .unwrap_or_else(|| panic!("row {text:?} should be painted"));
+            ys.push(rect.top());
+        }
+        let mut sorted = ys.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ys, sorted, "rows should be oldest-at-top, newest-at-bottom");
+        assert!(
+            text_rect(&out.shapes, HINT).is_some(),
+            "the hint line should be visible"
+        );
+    }
+
+    /// F30.4 (5.7): the highlighted row is filled `accent` with `on_accent`
+    /// text. `egui`'s own "selected" colour fades in over several frames
+    /// once a widget is first painted (the same transition `bookmark_menu_
+    /// tests::the_highlighted_entry_is_on_accent_over_accent` settles 30
+    /// passes for), so this settles well past that before reading colours.
+    #[test]
+    fn the_highlighted_row_is_on_accent_over_accent() {
+        for (name, _colors) in crate::theme::BUILTIN_THEMES {
+            let (l_dir, r_dir) = tmp_pair();
+            let (_settings_dir, _loc, mut app) =
+                app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+            app.state.settings.theme.active = name.to_string();
+            let ctx = egui::Context::default();
+            open_popup_directly(&mut app);
+            let out = settle(&ctx, &mut app, SIZE, 30);
+            let palette = palette::Palette::from(&app.state.current_theme());
+
+            let text = texts_named(&out.shapes, "notepad todo.txt")
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    panic!("the highlighted (newest) row should be painted for {name:?}")
+                });
+            let color = text.override_text_color.unwrap_or(text.fallback_color);
+            assert_eq!(color, palette.on_accent, "for theme {name:?}");
+            let (_, fill) = tightest_rect_containing(&out.shapes, painted_rect(text))
+                .unwrap_or_else(|| {
+                    panic!("the highlighted row's fill should be painted for {name:?}")
+                });
+            assert_eq!(fill, palette.accent, "for theme {name:?}");
+        }
+    }
+
+    /// F30.4: with an empty history, "No commands yet."; with entries but no
+    /// match, "No matching commands.".
+    #[test]
+    fn empty_states_show_their_own_text() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands.clear();
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(text_rect(&out.shapes, NO_HISTORY).is_some());
+
+        app.state.settings.command_history.commands = example_history();
+        app.state.command_line = "zz".to_string();
+        app.state.history_menu.as_mut().unwrap().query = "not yet synced".to_string();
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        assert!(text_rect(&out.shapes, NO_MATCH).is_some());
+    }
+
+    /// 5.17 "Keeping the bottom edge on the field": the popup's *painted*
+    /// content (not `ctx.memory`'s own `area_rect`, which `Prepared::end`
+    /// always re-centers on the pivot using the frame's just-measured size
+    /// by construction, whatever was actually painted - the reviewer's
+    /// MAJOR 1 finding) must already be at its final, correct position on
+    /// the very frame the row count changes, not just on a later, settled
+    /// frame. Checked via the hint line's own painted `text_rect`: capture
+    /// it on the frame the row count actually changes, then again after one
+    /// more, otherwise-idle settle pass (same row count, so that pass's own
+    /// placement is necessarily correct) - without T102's fix, the changing
+    /// frame paints the hint at the *previous* frame's (stale) position,
+    /// which differs from the settled one by several row heights; with the
+    /// fix, both already agree, within 1px. Checked in both directions:
+    /// shrinking (5 matches -> 2, typing `git`) and growing (2 -> 5, three
+    /// Backspaces back to an empty field).
+    #[test]
+    fn popup_bottom_stays_on_the_field_top_when_the_row_count_changes() {
+        // Shrinking: 5 matches -> 2. `max_passes` is pinned to 1 (the MAJOR
+        // fix, fix round 3): with the row-count-tracking `request_discard`
+        // fallback removed, the up-front geometry block plus `.constrain
+        // (false)` must already keep the popup correctly placed on the very
+        // frame the row count changes with *no* extra discard pass
+        // available at all - not just "within the one pass `request_discard`
+        // could still buy", simulating a frame where something else already
+        // spent the budget `Context::run`'s own default of 2 would
+        // otherwise leave.
+        {
+            let (l_dir, r_dir) = tmp_pair();
+            let (_settings_dir, _loc, mut app) =
+                app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            open_popup_directly(&mut app);
+            settle(&ctx, &mut app, SIZE, 2);
+            assert_eq!(highlighted(&app), Some(4));
+
+            let changed = frame(
+                &ctx,
+                &mut app,
+                vec![text_event("g"), text_event("i"), text_event("t")],
+                SIZE,
+            );
+            assert_eq!(app.state.command_line, "git");
+            assert_eq!(highlighted(&app), Some(3), "2 matches now (shrinking)");
+            let hint_changed = text_rect(&changed.shapes, HINT)
+                .expect("the hint should already be painted on the changing frame");
+
+            let settled = settle(&ctx, &mut app, SIZE, 1);
+            let hint_settled = text_rect(&settled.shapes, HINT)
+                .expect("the hint should be painted on the settled frame");
+
+            assert!(
+                (hint_changed.top() - hint_settled.top()).abs() <= 1.0
+                    && (hint_changed.bottom() - hint_settled.bottom()).abs() <= 1.0,
+                "shrinking: hint painted at {hint_changed:?} on the changing \
+                 frame, but the (correct) settled position is \
+                 {hint_settled:?} - the changing frame must already match it"
+            );
+        }
+
+        // Growing: 2 matches -> 5.
+        {
+            let (l_dir, r_dir) = tmp_pair();
+            let (_settings_dir, _loc, mut app) =
+                app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+            let ctx = egui::Context::default();
+            app.state.command_line = "git".to_string();
+            open_popup_directly(&mut app);
+            settle(&ctx, &mut app, SIZE, 2);
+            assert_eq!(highlighted(&app), Some(3), "2 matches to start (git)");
+
+            let changed = frame(
+                &ctx,
+                &mut app,
+                vec![
+                    key_press(egui::Key::Backspace, egui::Modifiers::NONE),
+                    key_press(egui::Key::Backspace, egui::Modifiers::NONE),
+                    key_press(egui::Key::Backspace, egui::Modifiers::NONE),
+                ],
+                SIZE,
+            );
+            assert_eq!(app.state.command_line, "");
+            assert_eq!(highlighted(&app), Some(4), "all 5 match now (growing)");
+            let hint_changed = text_rect(&changed.shapes, HINT)
+                .expect("the hint should already be painted on the changing frame");
+
+            let settled = settle(&ctx, &mut app, SIZE, 1);
+            let hint_settled = text_rect(&settled.shapes, HINT)
+                .expect("the hint should be painted on the settled frame");
+
+            assert!(
+                (hint_changed.top() - hint_settled.top()).abs() <= 1.0
+                    && (hint_changed.bottom() - hint_settled.bottom()).abs() <= 1.0,
+                "growing: hint painted at {hint_changed:?} on the changing \
+                 frame, but the (correct) settled position is \
+                 {hint_settled:?} - the changing frame must already match it"
+            );
+        }
+
+        // Growing: 0 matches ("No matching commands.") -> 5 (the ux-
+        // reviewer's bug 2: the empty-state case, not just a shrink between
+        // two non-empty row counts).
+        {
+            let (l_dir, r_dir) = tmp_pair();
+            let (_settings_dir, _loc, mut app) =
+                app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+            let ctx = egui::Context::default();
+            app.state.command_line = "zz".to_string();
+            open_popup_directly(&mut app);
+            let out = settle(&ctx, &mut app, SIZE, 2);
+            assert_eq!(highlighted(&app), None, "nothing matches `zz`");
+            assert!(
+                text_rect(&out.shapes, NO_MATCH).is_some(),
+                "sanity: starts on the empty-match state"
+            );
+
+            let changed = frame(
+                &ctx,
+                &mut app,
+                vec![
+                    key_press(egui::Key::Backspace, egui::Modifiers::NONE),
+                    key_press(egui::Key::Backspace, egui::Modifiers::NONE),
+                ],
+                SIZE,
+            );
+            assert_eq!(app.state.command_line, "");
+            assert_eq!(
+                highlighted(&app),
+                Some(4),
+                "all 5 match now (growing from 0)"
+            );
+            assert!(
+                text_rect(&changed.shapes, "notepad todo.txt").is_some(),
+                "the newest row should already be painted on the very frame \
+                 the list goes from empty to full"
+            );
+            let hint_changed = text_rect(&changed.shapes, HINT)
+                .expect("the hint should already be painted on the changing frame");
+
+            let settled = settle(&ctx, &mut app, SIZE, 1);
+            let hint_settled = text_rect(&settled.shapes, HINT)
+                .expect("the hint should be painted on the settled frame");
+
+            assert!(
+                (hint_changed.top() - hint_settled.top()).abs() <= 1.0
+                    && (hint_changed.bottom() - hint_settled.bottom()).abs() <= 1.0,
+                "growing from 0: hint painted at {hint_changed:?} on the \
+                 changing frame, but the (correct) settled position is \
+                 {hint_settled:?} - the changing frame must already match it"
+            );
+        }
+    }
+
+    /// F30.4: a command longer than the popup is cut with `…`, starting with
+    /// its own first characters, and its tooltip would show the full text
+    /// (checked here via the painted row's reconstructed, elided text -
+    /// manual hover verification is noted in the task report).
+    #[test]
+    fn a_long_command_is_truncated_with_an_ellipsis() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let long = "notepad ".to_string() + &"very-long-segment-".repeat(30) + "todo.txt";
+        app.state.settings.command_history.commands = vec![long.clone()];
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+
+        let painted = text_shapes(&out.shapes)
+            .into_iter()
+            .find(|t| t.galley.job.text == long)
+            .expect("the row's full (un-elided job) text should still be findable");
+        let row_text = painted.galley.rows[0].text();
+        assert!(
+            row_text.ends_with('…'),
+            "expected an ellipsis, got {row_text:?}"
+        );
+        assert!(
+            long.starts_with(row_text.trim_end_matches('…')),
+            "the visible prefix should match the command's own start"
+        );
+    }
+
+    /// F30.4: with 40 entries, at most 12 rows are visible at once, the
+    /// newest is visible when the popup opens, and the oldest is visible
+    /// after moving the highlight all the way up.
+    #[test]
+    fn forty_entries_scroll_at_most_12_rows_visible() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let commands: Vec<String> = (0..40).map(|i| format!("cmd {i:02}")).collect();
+        app.state.settings.command_history.commands = commands.clone();
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        // `ScrollArea`'s own smooth-scroll animation needs several settled
+        // frames, like the colour fade `the_highlighted_row_is_on_accent_
+        // over_accent` settles 30 passes for.
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        assert_eq!(highlighted(&app), Some(39));
+        assert!(
+            text_rect(&out.shapes, "cmd 39").is_some(),
+            "the newest should be visible when it opens"
+        );
+
+        let visible_rows = commands
+            .iter()
+            .filter(|c| text_rect(&out.shapes, c).is_some())
+            .count();
+        assert!(visible_rows <= 12, "got {visible_rows} visible rows");
+
+        for _ in 0..39 {
+            frame(
+                &ctx,
+                &mut app,
+                vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+                SIZE,
+            );
+        }
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        assert_eq!(highlighted(&app), Some(0));
+        assert!(
+            text_rect(&out.shapes, "cmd 00").is_some(),
+            "the oldest should be visible after 39 Ups"
+        );
+    }
+
+    /// F30.4: in a short window, the popup's top stays inside the window's
+    /// content area and the hint stays visible. MINOR 3 (code review, fix
+    /// round 3): with only 5 history entries and a ~300px window, the room
+    /// clamp never actually engages (there is enough room anyway), so this
+    /// used to pass even if `.min(room)` were deleted from the geometry
+    /// computation. 40 entries and a ~260px window (confirmed by the
+    /// reviewer to fail without the clamp) actually exercise it, and the
+    /// assertions now also check the popup's bottom stays glued to the
+    /// field's top (F30.4), not just that its top is in-bounds.
+    #[test]
+    fn short_window_clamps_the_popup_and_keeps_the_hint_visible() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let commands: Vec<String> = (0..40).map(|i| format!("cmd {i:02}")).collect();
+        app.state.settings.command_history.commands = commands;
+        let short: egui::Vec2 = egui::vec2(900.0, 260.0);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, short, 2);
+
+        let area = popup_area(&ctx);
+        let content_top = ctx.content_rect().top();
+        assert!(
+            area.top() >= content_top,
+            "the popup's top should stay inside the window's content area \
+             (>= {content_top}), got {area:?}"
+        );
+        let field = field_rect(&ctx);
+        assert!(
+            (area.bottom() - field.top()).abs() <= 1.0,
+            "the popup's bottom should stay glued to the field's top \
+             ({}), got {area:?}",
+            field.top()
+        );
+        assert!(
+            text_rect(&out.shapes, HINT).is_some(),
+            "the hint should stay visible"
+        );
+    }
+
+    // ---- mouse ----
+
+    /// A click on a row chooses it, closes the popup, keeps the field
+    /// focused, and launches nothing.
+    #[test]
+    fn click_on_a_row_chooses_it() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let row = text_rect(&out.shapes, "git status").expect("the row should be painted");
+
+        frame(&ctx, &mut app, click_events(row.center()), SIZE);
+
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "git status");
+        assert!(has_command_line_focus(&ctx));
+        assert!(requests.borrow().is_empty());
+    }
+
+    /// F30.8's press-inside rule: a press on a row, then its release on a
+    /// later frame, still chooses the row, and the popup stays open between
+    /// the two frames.
+    #[test]
+    fn press_then_a_later_release_still_chooses_the_row() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let row = text_rect(&out.shapes, "git status").expect("the row should be painted");
+
+        frame(&ctx, &mut app, vec![press_event(row.center())], SIZE);
+        assert!(
+            popup_open(&app),
+            "the popup should still be open between press and release"
+        );
+
+        frame(&ctx, &mut app, vec![release_event(row.center())], SIZE);
+
+        assert!(!popup_open(&app));
+        assert_eq!(app.state.command_line, "git status");
+    }
+
+    /// A click on the hint line keeps the popup open and the field focused -
+    /// the ux-reviewer's bug 1 (real click timing): the press and the
+    /// release are sent on *separate* frames, as a real click's always are
+    /// (unlike `click_events`' single-frame synthetic pair, which happens to
+    /// dodge the bug this guards against - see [`HistoryPopupOutput::
+    /// pressed_inside`]'s doc comment). The popup must stay open and the
+    /// field must keep its focus on *both* frames, including the release
+    /// one - that is exactly the frame egui's `TextEdit` would otherwise
+    /// have surrendered the field's focus on, via its default `SurrenderFocusOn::Clicks`.
+    #[test]
+    fn press_then_a_later_release_on_the_hint_keeps_the_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let hint = text_rect(&out.shapes, HINT).expect("the hint should be painted");
+
+        frame(&ctx, &mut app, vec![press_event(hint.center())], SIZE);
+        assert!(
+            popup_open(&app),
+            "the popup should still be open right after the press"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "and the field should still have focus right after the press"
+        );
+
+        frame(&ctx, &mut app, vec![release_event(hint.center())], SIZE);
+
+        assert!(
+            popup_open(&app),
+            "a press on the hint, released on a later frame, must not close \
+             the popup"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "nor take the field's focus away"
+        );
+    }
+
+    /// Same as above, but for the empty-state text ("No commands yet.") -
+    /// also real-timed (press and release on separate frames).
+    #[test]
+    fn press_then_a_later_release_on_the_empty_state_text_keeps_the_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands.clear();
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let empty_text =
+            text_rect(&out.shapes, NO_HISTORY).expect("the empty-state text should be painted");
+
+        frame(&ctx, &mut app, vec![press_event(empty_text.center())], SIZE);
+        assert!(
+            popup_open(&app),
+            "the popup should still be open right after the press"
+        );
+        assert!(has_command_line_focus(&ctx));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![release_event(empty_text.center())],
+            SIZE,
+        );
+
+        assert!(
+            popup_open(&app),
+            "a press on the empty-state text, released on a later frame, \
+             must not close the popup"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "nor take the field's focus away"
+        );
+    }
+
+    /// Same as above, but for the scroll bar's own track: a point inside the
+    /// popup's painted area that is neither a row (rows stop short of the
+    /// frame's own right margin) nor the hint line, in the margin strip
+    /// along the popup's right edge where a vertical scroll bar paints (40
+    /// entries, so the list actually scrolls).
+    #[test]
+    fn press_then_a_later_release_on_the_scroll_bar_track_keeps_the_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let commands: Vec<String> = (0..40).map(|i| format!("cmd {i:02}")).collect();
+        app.state.settings.command_history.commands = commands;
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 30);
+        let row = text_rect(&out.shapes, "cmd 39").expect("the newest row should be painted");
+        let area = popup_area(&ctx);
+        let track_pos = egui::pos2(area.right() - 2.0, row.center().y);
+        assert!(
+            !row.contains(track_pos),
+            "sanity: the chosen point must not be on the row itself, got \
+             row {row:?} and point {track_pos:?}"
+        );
+
+        frame(&ctx, &mut app, vec![press_event(track_pos)], SIZE);
+        assert!(
+            popup_open(&app),
+            "the popup should still be open right after the press"
+        );
+        assert!(has_command_line_focus(&ctx));
+
+        frame(&ctx, &mut app, vec![release_event(track_pos)], SIZE);
+
+        assert!(
+            popup_open(&app),
+            "a press on the scroll bar's track, released on a later frame, \
+             must not close the popup"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "nor take the field's focus away"
+        );
+    }
+
+    /// A click inside the field itself keeps the popup open.
+    #[test]
+    fn click_inside_the_field_keeps_the_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        settle(&ctx, &mut app, SIZE, 2);
+        let field = field_rect(&ctx);
+
+        frame(&ctx, &mut app, click_events(field.center()), SIZE);
+
+        assert!(popup_open(&app));
+    }
+
+    /// MINOR 1 (both re-reviews, fix round 3): a stale press latch must not
+    /// leak from one opening of the popup into the next. Repro: press and
+    /// hold inside the popup (on the hint), then Enter (while still held)
+    /// chooses the highlighted entry and closes the popup (F30.7) -
+    /// `history_popup` is gated on `history_menu.is_some()`, so it never
+    /// runs again to see the eventual release while the popup stays closed,
+    /// and the pre-fix latch (keyed off the exact release *event*, not "is a
+    /// button currently down") was left `true`. Release the button, reopen
+    /// the popup (Ctrl+Up), then click a panel row: without the fix, the
+    /// stale latch makes `ui/mod.rs` re-request the field's focus on that
+    /// click's frame (right after the `TextEdit` itself had already
+    /// surrendered it, since the click lands outside the popup), so the
+    /// popup incorrectly stays open and the field incorrectly keeps focus.
+    /// Enter/`HistoryChoose`, not Esc, is the closing action here: unlike
+    /// Esc, it isn't one of `egui::Memory::begin_pass`'s own specially
+    /// handled keys, so it can't be confounded by that separate, unrelated
+    /// timing wrinkle around a focused widget's `EventFilter` (see
+    /// `esc_on_an_empty_field_closes_popup_and_releases_focus_in_one_step`'s
+    /// own "MAJOR 3" comment) - this test is about the press latch only.
+    #[test]
+    fn a_stale_press_latch_does_not_leak_into_the_next_time_the_popup_opens() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("zzz_target.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let hint = text_rect(&out.shapes, HINT).expect("the hint should be painted");
+        assert_eq!(
+            highlighted(&app),
+            Some(4),
+            "sanity: notepad todo.txt (newest) is highlighted"
+        );
+
+        // Press inside the popup (on the hint) and hold.
+        frame(&ctx, &mut app, vec![press_event(hint.center())], SIZE);
+        assert!(popup_open(&app), "sanity: still open right after the press");
+        assert!(has_command_line_focus(&ctx));
+
+        // Enter, while still held, chooses the highlighted entry and closes
+        // the popup (F30.7) - the press's eventual release will have
+        // nowhere left to be seen by `history_popup`.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            !popup_open(&app),
+            "sanity: Enter chose and closed the popup"
+        );
+        assert_eq!(app.state.command_line, "notepad todo.txt");
+        assert!(
+            has_command_line_focus(&ctx),
+            "sanity: choosing keeps the field's focus (F30.7)"
+        );
+
+        // The button is released with the popup already closed.
+        frame(&ctx, &mut app, vec![release_event(hint.center())], SIZE);
+
+        // Reopen the popup.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+        );
+        assert!(popup_open(&app), "sanity: reopened");
+        let out = settle(&ctx, &mut app, SIZE, 2);
+
+        // The first genuinely-outside click must behave normally - closing
+        // the popup and moving the cursor, not stickily staying open.
+        let row = text_rect(&out.shapes, "zzz_target").expect("the file's row should be painted");
+        let click_pos = row.center() + egui::vec2(200.0, 0.0);
+        frame(&ctx, &mut app, click_events(click_pos), SIZE);
+
+        assert!(
+            !popup_open(&app),
+            "a stale press latch from the popup's previous, now-closed \
+             session must not keep the reopened popup stuck open"
+        );
+        assert!(!has_command_line_focus(&ctx), "nor keep the field focused");
+        assert_eq!(
+            app.state.left.entries[app.state.left.cursor].name, "zzz_target.txt",
+            "the click should still move the cursor, as any outside click \
+             normally does"
+        );
+    }
+
+    /// MINOR 2 (code review, fix round 3): `TextEdit` surrenders focus on
+    /// *any* click (`any_click()`), not just a primary-button one, and
+    /// F30.8's "a press inside the popup ... does not close it" has no
+    /// button qualifier - so a right-click landing on the hint while the
+    /// popup is open must latch (and so keep the popup open and the field
+    /// focused) exactly as a primary-button press does in
+    /// `press_then_a_later_release_on_the_hint_keeps_the_popup_open`.
+    #[test]
+    fn a_right_click_on_the_hint_keeps_the_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let hint = text_rect(&out.shapes, HINT).expect("the hint should be painted");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: hint.center(),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            SIZE,
+        );
+        assert!(
+            popup_open(&app),
+            "the popup should still be open right after the right-click press"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "and the field should still have focus right after the press"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: hint.center(),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            SIZE,
+        );
+
+        assert!(
+            popup_open(&app),
+            "a right-click on the hint, released on a later frame, must \
+             not close the popup"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "nor take the field's focus away"
+        );
+    }
+
+    /// Finding 21/T107 (found during T102's final review, fixed in the same
+    /// round rather than deferred, since the one-line fix was already
+    /// verified against the full suite): while a press that started inside
+    /// the popup is still held, the field's focus is only re-requested when
+    /// it has actually been lost - re-requesting unconditionally would
+    /// install a fresh, unlocked `EventFilter` on every held frame,
+    /// clobbering the locked filter `TextEdit` sets while focused and
+    /// letting a held-down Esc fall through to egui's own default
+    /// "Escape clears focus" handling, even for a non-empty field (F30.6
+    /// says a non-empty field keeps its text *and* its focus when the popup
+    /// closes).
+    #[test]
+    fn esc_while_a_press_is_held_inside_the_popup_keeps_the_fields_focus() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.command_line = "x".to_string();
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        let out = settle(&ctx, &mut app, SIZE, 2);
+        let hint = text_rect(&out.shapes, HINT).expect("the hint should be painted");
+
+        frame(&ctx, &mut app, vec![press_event(hint.center())], SIZE);
+        assert!(popup_open(&app));
+        assert!(has_command_line_focus(&ctx));
+
+        // A few idle frames while the button stays held, mimicking eframe's
+        // own automatic repaints - each one used to re-clobber the field's
+        // locked `EventFilter` before this fix.
+        settle(&ctx, &mut app, SIZE, 3);
+        assert!(popup_open(&app), "sanity: still held, still open");
+        assert!(has_command_line_focus(&ctx));
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(
+            !popup_open(&app),
+            "Esc should still close the popup while the press is held"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "but the field, which holds text, must keep its focus (F30.6) - \
+             not fall through to egui's own default Escape handling"
+        );
+        assert_eq!(app.state.command_line, "x", "and its text is unchanged");
+    }
+
+    // ---- closing ----
+
+    /// F17.3: a close request with the popup open opens the close
+    /// confirmation dialog and leaves `history_menu` `None`.
+    #[test]
+    fn a_close_request_opens_the_confirm_exit_dialog_and_closes_the_popup() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        open_popup_directly(&mut app);
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(popup_open(&app));
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(matches!(app.state.dialog, Some(Dialog::ConfirmExit { .. })));
+        assert!(app.state.history_menu.is_none());
+    }
+
+    // ---- F19.7 ----
+
+    /// F19.7: with the popup open and closed (the field focused and holding
+    /// `x` both times), the table areas, the path headers and the
+    /// command-line field all keep the same rects.
+    #[test]
+    fn popup_open_or_closed_does_not_move_any_other_rect() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "x".to_string();
+        settle(&ctx, &mut app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let closed = settle(&ctx, &mut app, SIZE, 1);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let left_table_closed =
+            table_area_rect(&closed.shapes, palette.list_background, Side::Left);
+        let right_table_closed =
+            table_area_rect(&closed.shapes, palette.list_background, Side::Right);
+        let left_header_closed = text_rect(
+            &closed.shapes,
+            &app.state.display_path(&app.state.left.path),
+        );
+        let right_header_closed = text_rect(
+            &closed.shapes,
+            &app.state.display_path(&app.state.right.path),
+        );
+        let field_closed = field_rect(&ctx);
+
+        open_popup_directly(&mut app);
+        let opened = settle(&ctx, &mut app, SIZE, 2);
+        assert!(popup_open(&app));
+        let left_table_open = table_area_rect(&opened.shapes, palette.list_background, Side::Left);
+        let right_table_open =
+            table_area_rect(&opened.shapes, palette.list_background, Side::Right);
+        let left_header_open = text_rect(
+            &opened.shapes,
+            &app.state.display_path(&app.state.left.path),
+        );
+        let right_header_open = text_rect(
+            &opened.shapes,
+            &app.state.display_path(&app.state.right.path),
+        );
+        let field_open = field_rect(&ctx);
+
+        assert_eq!(left_table_closed, left_table_open, "left table area");
+        assert_eq!(right_table_closed, right_table_open, "right table area");
+        assert_eq!(left_header_closed, left_header_open, "left path header");
+        assert_eq!(right_header_closed, right_header_open, "right path header");
+        assert_eq!(field_closed, field_open, "command-line field");
     }
 }
