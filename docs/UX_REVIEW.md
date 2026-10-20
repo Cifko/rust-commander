@@ -387,3 +387,26 @@ decision, not spelled out here.
 
 - [ ] T89 (F1/F25): Increase the Name column's minimum width when icons are shown, so narrow
   windows keep some of the name visible instead of only the icon and an ellipsis.
+
+### 17. With the command line hidden (F29), nothing on screen says how to get it back (Low, non-blocking follow-up to T99)
+
+**What's wrong:** Found during T99's UX review. I ran the real app at 1200x800 and 640x360. At
+startup the command-line row is now gone, with no prompt, no strip and nothing to click (F29.1,
+Q145). The only ways in are typing a printable character while a panel has focus (F12.2), and
+Ctrl+Up/Ctrl+Down once F30 lands. Users who know Total Commander expect typing to go to the
+command line, so it works for them. A new user has nothing that shows a command line exists. The
+Settings window's terminal hint still says "{command} is replaced by the text typed in the command
+line." (`src/ui/settings_view.rs:668`), which points to a field the user cannot see.
+
+**Why it matters:** The feature works as designed, and the user asked for the whole row to hide
+(SPEC item 29, settled answer (a)). This is a discoverability gap, not a defect. Because the user
+chose this, the fix should be a pointer to the command line, not a visible row.
+
+**Proposed fix:** Add one short sentence to the existing Settings terminal hint, for example
+"Start typing in a file panel to open the command line." It should use the same muted style and
+no new widget. Optionally, the designer could also adopt Q145's alternative of a dedicated key
+that shows and focuses the empty command line (Q145 suggests Ctrl+L or Ctrl+Enter). That would
+give keyboard users a way in that does not depend on typing a character first.
+
+- [ ] T103 (F29): Add one sentence to the Settings terminal hint saying that typing in a file panel
+  opens the hidden command line, so users can find it while the row is hidden (F29.1).
