@@ -6851,39 +6851,67 @@ Rules:
   change of visibility then scrolls the cursor row into view on that frame, as a re-sort does
   (5.16 "Scroll"). The existing scroll call only scrolls when the row is not fully visible, so a
   growing table area does not move the list.
-- **History popup (F30.4, T102).** `command_line::history_popup` draws it:
+- **History popup (F30.4, T102).** `command_line::history_popup` computes the popup's exact pixel
+  size and position *up front*, from `ctx` alone, before any `Ui` or `egui::Area` exists, and only
+  then draws it - revised during T102's review from an earlier draft that let the `ScrollArea`
+  infer its own height and the `Area` infer its position from a possibly-stale previous frame
+  (see "Why up-front geometry, not discard" below):
+  - Up front: frame margin (`egui::Frame::popup(&ctx.global_style())`'s `total_margin().sum()`),
+    the hint line's wrapped height (`wrap_width = field_rect.width() - margin.x`, F30.4's "exactly
+    as wide as the field"), each row's height (`max(interact_size.y, <body text height> + 2 *
+    button_padding.y)`, matching how `Button::selectable` sizes itself), `visible_rows =
+    matches.len().min(HISTORY_POPUP_MAX_ROWS)` (12), the list's natural height (`visible_rows *
+    row_height + (visible_rows - 1) * item_spacing.y`, or the empty-state label's own height when
+    `commands` or `matches` is empty), clamped to the room between `field_rect.top()` and
+    `ctx.content_rect().top()` minus the margins and the hint, giving `scroll_height` and the
+    popup's `total_height`.
   - `egui::Area::new(egui::Id::new("history_menu")).order(egui::Order::Foreground)
-    .pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(field_rect.left_top()).sizing_pass(just_opened)`,
-    with the content in `egui::Frame::popup(ui.style())`. The frame's outer width is
-    `field_rect.width()` (the inner width is that minus the frame's horizontal margins), as the
-    bookmark popup does with `list_rect`.
+    .pivot(egui::Align2::LEFT_TOP).fixed_pos(field_rect.left_top() - vec2(0, total_height))
+    .constrain(false).sizing_pass(just_opened)`, with the content in `egui::Frame::popup(ui.style())`
+    set to exactly `wrap_width` wide (`ui.set_width`).
   - Inside, top to bottom:
-    - the list: a `ScrollArea::vertical()` with `id_salt("history_menu_scroll")`.
-      `set_list_selection(ui.visuals_mut(), palette)` is the first statement of the list's own
-      `Ui` (5.7). The rows are in a `top_down_justified` layout, one
-      `ui.add(egui::Button::selectable(is_highlighted, text).truncate())` per entry of `matches`,
-      in `matches` order (oldest first). A row whose text is wider than the row
+    - the list: a `ScrollArea::vertical()` with `id_salt("history_menu_scroll")`, forced to exactly
+      `scroll_height` via both `.max_height()` and `.min_scrolled_height()` (not left to infer its
+      own height from this pass's content). `set_list_selection(ui.visuals_mut(), palette)` is the
+      first statement of the list's own `Ui` (5.7). The rows are in a `top_down_justified` layout,
+      one `ui.add(egui::Button::selectable(is_highlighted, text).truncate())` per entry of
+      `matches`, in `matches` order (oldest first). A row whose text is wider than the row
       (`measure_text(..) > available_width - 2 * button_padding.x`, the bookmark popup's check)
       gets `.on_hover_text(<full text>)`. The highlighted row calls `scroll_to_me(None)` whenever
-      it is not fully visible. With an empty `commands`, the `No commands yet.` label in
-      `muted_text` instead. With `commands` but no matches, `No matching commands.`;
+      it is not fully visible (Finding 20/T106: this fights the mouse wheel and the scroll bar,
+      logged as a non-blocking, app-wide follow-up, not fixed by T102). With an empty `commands`,
+      the `No commands yet.` label in `muted_text` instead. With `commands` but no matches,
+      `No matching commands.`;
     - the hint line (F30.4), a wrapped label in `muted_text`.
-  - The scroll area's `max_height` is the smaller of: the height of
-    `HISTORY_POPUP_MAX_ROWS` (12) rows as egui lays them out (each row is
-    `max(interact_size.y, <body text height> + 2 * button_padding.y)` tall, plus
-    `item_spacing.y` between rows), and the room from `field_rect.top()` up to
-    `ctx.content_rect().top()`, minus the frame's vertical margins and the hint line's height
-    and gap (measured first, as the bookmark popup does with `wrapped_text_height`).
-  - **Keeping the bottom edge on the field.** A pivoted `Area` is placed using the size it had on
-    the previous frame. On a frame where the list gets shorter or longer, its bottom would be off
-    for one frame. After `show`, if `|area.rect.bottom() - field_rect.top()| > 0.5` and this is
-    not the sizing pass, call `ctx.request_discard("history popup resized")`. That reruns the
-    pass with the new size before anything is painted, as F13 does. If a theme change already
-    used the one repeat pass on that frame, the popup may be off for that one frame; this is
-    accepted.
-  - A click on a row sets `choice`. `pressed_inside` is true when a primary press started on
-    this frame and its press origin lies inside the area's rect. A click on the hint or on an
-    empty-list text does nothing.
+  - **Why up-front geometry, not `request_discard`.** An earlier draft let the `ScrollArea` size
+    itself from this pass's content and the `Area` re-derive its position from `AreaState`'s
+    *previous* frame's stored size, with a `request_discard` on a bottom-edge mismatch to force one
+    repeat pass. Review found this insufficient: `Area::end`'s own response rect is always
+    re-centered on the *just-measured* size, so the mismatch it watched for could never actually
+    occur, and separately, a `ScrollArea`'s own internal height state can itself take more than one
+    frame to converge, so even a genuine repeat pass wasn't always enough - both together let the
+    popup visibly jump or cover the field for 1-3 frames on a real row-count change. Computing the
+    exact size and position before anything is built removes both staleness sources outright, so
+    no discard and no extra pass are needed; `.constrain(false)` removes a third one `Area`'s own
+    default `constrain(true)` would otherwise reintroduce (it re-fits using this frame's position
+    but *last* frame's *stored* size, since that's only replaced once the whole pass finishes), safe
+    here because the `room` clamp above already guarantees `total_height` fits without it.
+  - **`pressed_inside`.** A real click's press and release routinely land on different frames
+    (unlike a single synthetic test event). `pressed_inside` latches "a press that started inside
+    the popup's rect is still in progress" across every frame from the press through the release
+    (any mouse button, not just primary - `TextEdit` surrenders focus on any click, and F30.8 has
+    no button qualifier), not just the exact press frame, so `ui/mod.rs`'s focus-reclaiming logic
+    (5.17 "Frame order" step 7) also fires on the release frame, which is when `TextEdit`'s default
+    `SurrenderFocusOn::Clicks` actually takes the field's focus away. The latch is cleared whenever
+    no mouse button is down any more, and is also force-cleared on every fresh `just_opened` frame
+    (a popup that closed while a press inside it was still held, e.g. via Esc or `HistoryChoose`,
+    could otherwise leave a stale `true` that silently suppressed the *next* reopened popup's first
+    genuinely-outside press). `ui/mod.rs` only re-requests the field's focus for `pressed_inside`
+    when it has actually been lost (not unconditionally): `request_focus` always installs a fresh,
+    unlocked `EventFilter`, and doing this on every frame a press stays held would clobber the
+    locked filter `TextEdit` sets while already focused, letting a held-down Esc fall through to
+    egui's own default "Escape clears focus" handling even for a non-empty field.
+  - A click on a row sets `choice`. A click on the hint or on an empty-list text does nothing.
   - Nothing in the popup is a `TextEdit`. Nothing outside the list's `Ui` gets
     `set_list_selection`.
   - Constants, private: `HISTORY_HINT`, `NO_HISTORY_TEXT` (`No commands yet.`),
