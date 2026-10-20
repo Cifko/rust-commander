@@ -410,3 +410,59 @@ give keyboard users a way in that does not depend on typing a character first.
 
 - [ ] T103 (F29): Add one sentence to the Settings terminal hint saying that typing in a file panel
   opens the hidden command line, so users can find it while the row is hidden (F29.1).
+
+### 18. A stray Ctrl+Up/Ctrl+Down from the panels leaves the user stuck in an empty command line after Esc (Low-Medium, non-blocking follow-up to T101, best folded into T102)
+
+**What's wrong:** Found during T101's UX review of the F30 key mapping. Before T101, Ctrl+Up and
+Ctrl+Down did nothing in the panels (Q143). Now they open the history popup and move focus to the
+command line (F30.3, Q146). F30.6 says Esc only closes the popup: "The field keeps its text and its
+focus. A second Esc then clears the field (F12.4)." 5.17 "Keyboard (F30)" step 6 repeats this:
+"Neither `HistoryChoose` nor `HistoryClose` surrenders the field's focus." So a user who pressed
+the key by accident from a file panel needs **two** Esc presses to get back. After the first one,
+the arrow keys, Home/End, Space and Insert all go to an empty text field, and the file list
+ignores them. The row itself stays visible (F29.1 shows it while it has focus).
+
+This accident is likely. On many laptops PageUp/PageDown are Fn+Up/Fn+Down. F11's Ctrl+PageUp
+("go to parent") is then Ctrl+Fn+Up, so leaving out Fn gives exactly Ctrl+Up. That mistake used
+to do nothing. Now it moves the user out of the panels.
+
+**Why it matters:** Esc should get the user back to where they were, and here it does that only
+halfway. The popup disappears, but the user's next panel key does nothing because focus stayed in
+the field. That is surprising after an accident, and it lands on panel navigation, the most used
+keys in the app. When the field is empty, the second Esc does nothing but give focus back (F12.4
+clears an empty field), so needing two presses buys nothing.
+
+**Proposed fix:** While the popup is open, Esc on an **empty** field closes the popup **and** gives
+the field's focus back, just like F12.4's Esc. The row then hides again (F29.1), and the panels get
+the keys back on the next frame. Esc on a non-empty field keeps today's F30.6 rule: it closes only
+the popup and keeps the user's typed text and focus. This never loses text, and it is the same as
+pressing Esc twice. In code, it is one `surrender_focus = true` in `history_menu_event`'s Esc path
+when `state.command_line.is_empty()`. `AppState::close_history_menu` and `Command::HistoryClose`
+(T101) stay unchanged. T102 has not been built yet, so the cheapest way is to change the F30.6
+and 5.17 step-6 wording before T102 starts.
+
+- [ ] T104 (F30): While the history popup is open, make Esc on an empty command line close the
+  popup and also give the field's focus back (as F12.4's Esc does), so a stray Ctrl+Up/Ctrl+Down
+  from the panels is undone with one Esc. Esc on a non-empty field still only closes the popup
+  (F30.6).
+
+### 19. The Ctrl+Up/Ctrl+Down history shortcut is announced only inside the popup it opens (Low, non-blocking; extends Finding 17/T103 once T102 ships)
+
+**What's wrong:** Found during T101's UX review. Once T102 ships, the history popup's own hint line
+names its keys (F30.4). Nothing tells the user how to *open* it. The command-line row is hidden
+when empty (F29.1). There is no button, menu entry or hint that mentions Ctrl+Up/Ctrl+Down. The
+SPEC only asks for keys, so no mouse route is required. But a user who never presses these keys
+by chance will not learn that their command history exists, even though it is saved across
+restarts.
+
+**Why it matters:** F30's storage keeps working, but a user who cannot find the history gets no
+use from it. Finding 17/T103 already proposes one sentence in the Settings terminal hint that
+points to the hidden command line. Adding the shortcut to that same sentence fixes this gap with
+no new widget.
+
+**Proposed fix:** When T103 is built (or after T102 if T103 is already done), make the hint read,
+for example, "Start typing in a file panel to open the command line; Ctrl+Up shows earlier
+commands." Use the same muted style and add no new control.
+
+- [ ] T105 (F30): Extend T103's Settings terminal-hint sentence to also mention that Ctrl+Up opens
+  the command history, so the F30 popup can be discovered (after T102).
