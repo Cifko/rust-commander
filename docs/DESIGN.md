@@ -8561,7 +8561,7 @@ T101 the egui-free popup model and the keys, and T102 the screen.
       as before when it is shown;
     - during a copy, the strip stays at the bottom whether the row is shown or hidden.
   - Deps: none (T43 and T44 are done).
-- [ ] T100 (F30): History storage and recording.
+- [x] T100 (F30): History storage and recording.
   - `settings.rs`: `COMMAND_HISTORY_CAP`, `CommandHistorySettings` with `record`, `enforce_cap`
     and `matches`, `Settings::command_history`, and `enforce_cap` in `from_toml_str` (5.17).
   - `app.rs`: `run_command_line` records and calls the private `save_history`
