@@ -8630,7 +8630,7 @@ T101 the egui-free popup model and the keys, and T102 the screen.
         the focus request is set, the launcher recorded nothing, and the history is unchanged;
       - with `command_line = "git"`: `HistoryMenu` gives `Some(3)`, and `HistoryOlder` ×2 gives
         `Some(1)`. Then `command_line = "git s"` and `sync_history_filter()` give `Some(1)`, and
-        `command_line = "x"` gives `None`. `HistoryChoose`, `HistoryOlder` and `HistoryNewer`
+        `command_line = "zz"` gives `None`. `HistoryChoose`, `HistoryOlder` and `HistoryNewer`
         then change nothing, and the popup stays open;
       - an empty history: `HistoryMenu` opens with `None`, and `HistoryChoose` does nothing;
       - the `History*` commands other than `HistoryMenu` are ignored while no popup is open, and
