@@ -7,13 +7,14 @@ Source of truth for *what*: `SPEC.md`. This file is the source of truth for *how
 We are building a small desktop app in Rust, made for Windows first. (**Changed by F23:** it must
 also run on macOS and Linux, to the extent F23.12 describes, see Q81. **Decided by the user (Q81):** Windows first. This pass (T66-T72) is Windows-only, and the macOS and Linux work, F23.12 included, is a later pass, T73-T75.) It is a dual-panel
 ("orthodox") file manager modelled on the observed behavior of Total Commander, limited to
-thirty things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
+thirty-three things (items 6-9 were added in the second pass, see F6-F9, items 10-18 in the third
 pass, see F10-F18, item 19 in the fourth pass, see F19, items 20-22 in the fifth pass, see
 F20-F22, item 23 in the sixth pass, see F23, item 24 in the seventh pass, see F24, and item 25
 plus the server share list of item 23 in the eighth pass, see F25 and F23.14, and item 26 in
 the ninth pass, see F26, and in the tenth pass going up from a share root to its server's share
 list, F23.15, from the user's feedback on item 23, and in the eleventh pass items 27 and 28, see
-F27 and F28, and in the twelfth pass items 29 and 30, see F29 and F30):
+F27 and F28, and in the twelfth pass items 29 and 30, see F29 and F30, and in the thirteenth pass
+items 31-33, see F31-F33):
 
 1. Two side-by-side panels that list directories and files. You move the cursor with the arrow
    keys and switch the active panel with Tab.
@@ -97,6 +98,15 @@ F27 and F28, and in the twelfth pass items 29 and 30, see F29 and F30):
     field that lists the history, newest at the bottom. The arrows move the highlight, typing
     filters the list by substring, and Enter or a click puts the entry into the field without
     running it. From the panels, the same keys first show and focus the command line (F30).
+31. The Alt+F1/Alt+F2 drive menu shows a drive's volume label after its letter (`C: Data`). A
+    drive with no label shows `C:` as before. The drive combo box, its list and the drive buttons
+    do not change. Each label is read on a background thread when the menu opens (F31).
+32. In every dialog, Tab and Shift+Tab move the keyboard focus between the dialog's controls
+    (its fields, its checkbox and its buttons), in the order they appear, wrapping at both ends.
+    Enter on a focused button presses that button, so Tab to `No` and Enter means No (F32).
+33. The main window's position, size and maximized state are saved when the app exits and
+    restored at the next start, on the same monitor. If that monitor is no longer there, Windows
+    places the window as on a first start (F33).
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
@@ -126,6 +136,8 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   settings, and items 8 and 9 say their choices live there, so a settings file is added (F6.5).
   Only the settings listed in F6-F9 are stored. Panel paths, window size and anything else are
   still not persisted (Q17 stands). *(F17 and F18 add two more settings, see F17.6 and F18.1.)*
+  *(Changed by F33: the main window's position, size and maximized state are now saved, in
+  `[window]`. Panel paths and everything else are still not persisted.)*
 - Branding: the "Total Commander" name, its icons, and the "NOT REGISTERED" title must not be
   copied. The window title is our own (`Commander`).
 
@@ -156,6 +168,8 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   Q50).
 - The reference drive bar's extras: free space, volume label, and the `\` and `..` buttons next
   to the drive buttons (Q52).
+  *(Changed by F31: the Alt+F1/Alt+F2 drive menu shows volume labels. The combo box, its list
+  and the drive buttons still do not, and free space is still not shown anywhere.)*
 - Ctrl navigation keys other than Ctrl+PageUp, Ctrl+PageDown and Ctrl+\ (Q53).
 - A confirmation on Windows log-off or shutdown. F17 covers the window's close button, Alt+F4
   and Close from the taskbar (Q51).
@@ -191,6 +205,7 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - Volume labels, free space or icons in the drive menu (Q52 still stands; *changed by F26: the
   drive menu now shows each drive's icon, Q124*), and the drive menu
   from the Settings or Queue window.
+  *(Changed by F31: the drive menu now shows volume labels. Free space is still not shown.)*
 
 **Non-goals added with F23:**
 - Browsing the network: no list of servers, no list of domains or workgroups, no
@@ -242,6 +257,8 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 **Non-goals added with F26 (drive icons):**
 - Volume labels, free space, and the reference's lowercase letters. Drive labels stay `C:`, `D:`
   (Q52 stands).
+  *(Changed by F31: the drive menu shows volume labels, `C: Data`. The combo box, its list and
+  the drive buttons still show `C:`.)*
 - Icons for shares: a panel in a share shows `\\` in the combo with an empty icon slot (Q127).
 - Following device or media changes as they happen. There are no shell change notifications and
   no `WM_DEVICECHANGE`. A drive's icon is asked again only when a fresh drive list no longer
@@ -290,6 +307,21 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   secrets in them (Q155).
 - Importing or exporting history, including the reference app's or a shell's.
 - History, or a history popup, in the path field (F23.2) or in dialog fields.
+
+**Non-goals added with F31 (volume labels), F32 (dialog focus) and F33 (window geometry):**
+- Volume labels anywhere but the drive menu: not in the closed combo box, its list, the drive
+  buttons, the path header or the status line (SPEC item 31).
+- Changing a volume label, free space, file-system names, Explorer's display names
+  (`Local Disk (C:)`) and the share name of a mapped network drive (Q157, Q159).
+- Volume labels on macOS and Linux.
+- A Tab order other than the dialog's own on-screen order, access keys (Alt plus an underlined
+  letter) on dialog buttons, and Tab inside the drive menu, the bookmark popup, the history popup
+  or the operations strip's conflict prompt (Q160).
+- Remembering the Settings and Queue windows' position or size (Q42 and Q46 stand), the panel
+  split, column widths, fullscreen, or starting minimized.
+- A setting that turns the window saving off, saving the geometry while the app runs, and
+  per-monitor-ID bookkeeping or one geometry per monitor arrangement (Q166).
+- Window geometry on macOS and Linux in this pass.
 
 ## 2. Reference analysis
 
@@ -629,6 +661,8 @@ Not observed: the wording for several items or for directories, a permanent-dele
   a second Alt+F1 does) are assumptions (Q70).
 - Not copied from the reference: drive icons, volume labels and free space in the list (Q52
   still stands).
+  *(Changed by F31: the menu now shows volume labels, 2.31. Drive icons came with F26. Free
+  space is still not shown.)*
 - Q2 left out "Alt+F1/F2 drive menu". F20 reverses that.
 - **Found in the code (commit f26c72a):** `handle_panel_keyboard` arms a quick search on **every**
   Alt+key press except Alt+Space while no search is open, and consumes that key event (5.2
@@ -1146,6 +1180,127 @@ Not observed: the wording for several items or for directories, a permanent-dele
     row into view only when the key changes. A table area that becomes shorter (the row
     reappearing) changes no key today.
 
+### 2.31 Volume labels, Tab in dialogs and the main window's geometry (F31, F32, F33). Source: SPEC items 31-33 and our own code only
+
+- **SPEC item 31:** "When a drive has a volume label, show it next to the drive letter in the
+  Alt+F1/F2 drive menu (not in the drive combo box or drive buttons, which stay as they are)."
+- **SPEC item 32:** "In every dialog that has buttons, pressing Tab switches keyboard focus
+  between those buttons (and any other focusable controls already in the dialog), the same way it
+  already does in the few dialogs that have this today."
+- **SPEC item 33:** "The main window's position, size and maximized state are saved when the app
+  closes and restored the next time it opens - including which monitor it was on, for a
+  multi-monitor setup."
+- **No artifact.** `reference/` is unchanged (the five F1-F5 screenshots) and there is still no
+  `notes.md`. The only hint is f1-screenshot.png's drive bar, which shows the current drive's
+  label as `[Data]` next to the free space (2.17). Nothing shows the reference's Alt+F1 menu, its
+  dialogs' focus behaviour or its window handling. Everything below is our own design, recorded
+  in Q156-Q167. These three items have not had clarifying questions with the user (Q156).
+
+**Found in the code (commit 8ff826a) and in the pinned eframe/egui 0.36.2 and winit 0.30.13:**
+
+- **F31, the drive menu.**
+  - `drive_menu_popup` (`ui/panel_view.rs`) labels each entry with `drive_combo_label`, which is
+    `C:` for `C:\`, and draws it through `drive_entry` (F26's icon slot). The popup is an
+    `egui::Area` re-measured only on the frame it opens (`sizing_pass(just_opened)`). In combo
+    mode it is at least as wide as the combo box. An `Area`'s content `Ui` gets last frame's size
+    as its `max_rect`, and the `Area` takes the content's size at the end of each frame, so an
+    entry that becomes wider makes the menu wider from the next frame on, as long as its text
+    does not wrap.
+  - There is no volume-label code and no `GetVolumeInformationW` call. The only OS calls that
+    touch a drive are F26's icon lookups, which run on one thread per drive because a lookup can
+    hang on a mapped drive whose server went away or on slow media (2.26). `GetVolumeInformationW`
+    also reads the volume, so the same rule applies to it: never on the UI thread.
+  - `AppState::dispatch`'s `DriveMenu(side)` arm is the only place a menu opens or moves to the
+    other panel. It calls `refresh_drives()` (through `list_drives_fn`, which tests fake).
+    `AppState` already holds a `repaint` callback that background threads can call (`jobs`,
+    `net`).
+- **F32, dialogs and Tab.** The main window has six modal dialogs (`Dialog` in `app.rs`, drawn by
+  `ui/dialogs.rs`), plus the Settings window (F10), which is its own OS window with OK and Cancel.
+
+  | Dialog | Controls, in build order | Tab today | Focus when it opens |
+  |---|---|---|---|
+  | Error (F1.11, F10.6) | OK | not blocked; nothing is focused, so Tab focuses OK | nothing |
+  | Create directory (F2) | name field, OK, Cancel | works, no test | the field |
+  | Copy / Move (F3, F4) | target field, OK, Cancel | works, no test | the field |
+  | Delete (F5, F23.7) | Yes, No, Cancel | **blocked**: focus stays on Yes | Yes |
+  | Close, operation running (F17.2) | Yes, No | **blocked**: focus stays on No | No |
+  | Close, nothing running (F17.3) | `Don't ask again`, Yes, No | **blocked**: focus stays on Yes | Yes |
+  | Connect to server (F23.5) | User name, Password, OK, Cancel | works, specified in F23.5, tested | User name, or Password when the user name is filled |
+  | Settings window (F10, F14) | the tab row, the tab's controls, OK, Cancel | works, tested (T46's Tab-order fix) | nothing |
+
+  - **There is no shared Tab code.** Where Tab works, it is egui's own focus traversal:
+    `Memory`'s `begin_pass` turns an unconsumed Tab into `FocusDirection::Next` and Shift+Tab into
+    `Previous`. Focusable widgets are visited in the order they are built. A disabled widget
+    (OK while the name is empty, F2.4) is not focusable and is skipped. Next on the last widget
+    gives the first one, and Previous is applied, on the following frame. While an `egui::Modal`
+    is open, only widgets on its layer can take focus, so focus cannot leave the dialog. The
+    arrow keys move focus the same way, by direction, unless the focused widget uses them (a
+    text field keeps Left and Right).
+  - `handle_keyboard` cancels egui's focus move with `move_focus(FocusDirection::None)` only
+    while **no** dialog is open (that is how Tab switches panels instead, F1.9). While a dialog is
+    open it consumes only Enter and Esc. So in the "works" rows the generic egui mechanism already
+    applies, which is "the same way it already does" of SPEC item 32.
+  - The Delete and Close dialogs opt out on purpose. `confirm_modal_with_yes_id` and
+    `show_confirm_exit_with_ids` call `move_focus(FocusDirection::None)` themselves on every frame.
+    Their doc comments give the reason: `handle_keyboard` consumes Enter before any widget is
+    built and always maps it to the dialog's default button (`confirm_dialog`, or `cancel_dialog`
+    for F17.2), whatever has focus. If Tab could reach `No`, Enter would still delete.
+  - The same mismatch already exists where Tab works. egui presses a focused button on Enter or
+    Space (`Context`'s "fake primary click"), but Enter never reaches the widgets, so it is
+    always the default button. In the Create directory dialog today, Tab, Tab (Cancel) and Enter
+    creates the directory. Space is not consumed, so Space on a focused button does press it. The
+    Settings window consumes Enter the same way (except while one of its popups is open, F6.4).
+  - The Queue window (F16) is not a dialog. It consumes only Esc, so egui's Tab, Enter and Space
+    already work on its buttons. The drive menu, the bookmark popup and the history popup have no
+    buttons and take every key themselves. The operations strip's conflict prompt (F3.8) is part
+    of the main window, where Tab switches panels.
+- **F33, the main window.**
+  - `main.rs` passes `eframe::NativeOptions::default()`, so Windows picks the place and winit's
+    default size is used. Nothing saves or restores window geometry. Section 1's F6 non-goal
+    ("window size ... not persisted", Q17) changes with F33.
+  - The build uses eframe's default features: the `wgpu` renderer, no `glow`, no `persistence`.
+    `eframe::App::on_exit(&mut self)` (the non-`glow` signature) is still called once when the app
+    exits, after the last frame. `App::save` is not called without `persistence`.
+  - **eframe's own window persistence is not used.** With the `persistence` feature, eframe saves
+    an `egui_winit::WindowSettings` in its own `app.ron` file in its own storage folder. That
+    would mean `ron` as a new dependency, a second settings file that does not follow the
+    settings folder (F6.12), and egui's memory (area positions and more) persisted too unless
+    turned off. It also saves the window's *current* inner size, so a window closed maximized
+    restores with the maximized size as its normal size. Its monitor clamping is the one part
+    worth having, and F33.7 does the same job.
+  - `ctx.input(|i| i.viewport())` gives the root window's `ViewportInfo` every frame:
+    `outer_rect` (the frame, title bar included) and `inner_rect` (the client area) in points,
+    plus `maximized`, `minimized`, `fullscreen` and `native_pixels_per_point`. A point is a
+    physical pixel divided by `ctx.pixels_per_point()`, which is egui's zoom factor times the
+    window's current monitor scale. The rects are `None` while the window is minimized, and
+    eframe does not call `App::ui` at all while it is minimized (only `App::logic`).
+  - **How winit creates the window (Windows):** at `CW_USEDEFAULT`, which is on the primary
+    monitor or on the monitor the app was launched from. During `WM_CREATE` it applies the
+    requested inner size and outer position, converting both from logical pixels with the scale
+    of the monitor it was created on. Only after `CreateWindowExW` does it maximize the window. So
+    a requested size and position become the window's restore (normal) rectangle, and the window
+    then maximizes on the monitor that rectangle is on. That is the standard "save the normal
+    rectangle and a maximized flag" pattern, available through `ViewportBuilder::with_inner_size`,
+    `with_position` and `with_maximized`.
+  - The creation scale is not known before the window exists. When it differs from the scale of
+    the saved monitor, a logical position lands in the wrong physical place. After creation,
+    `ViewportCommand::OuterPosition(pos)` is converted to physical pixels with the window's
+    *current* `pixels_per_point`, so a saved physical position can be reached exactly.
+  - eframe clamps `NativeOptions::viewport.inner_size` to the largest monitor. Then it calls the
+    `NativeOptions::window_builder` hook (present in the `wgpu` build) with the final
+    `ViewportBuilder`, just before it creates the window. By then winit has created the event
+    loop, which makes the process per-monitor DPI aware, so Win32 monitor functions called in the
+    hook see physical coordinates.
+  - egui reports only the size of the window's current monitor, not where the monitors are. To
+    find out whether a saved position is on any connected monitor, F33 needs `MonitorFromRect`
+    from `user32`: one small function in a local `extern "system"` block, like the existing
+    `kernel32`, `mpr`, `shell32`, `user32`, `gdi32` and `ole32` blocks (Q83, Q119).
+- **Testing limits.** Headless `egui::Context` frames can feed any `ViewportInfo` through
+  `RawInput::viewports` and read the `ViewportCommand`s from `FullOutput::viewport_output`, so the
+  tracking, the saving and the first-frame correction are testable without a window. Creating
+  the real window, the size and position winit and Windows actually give it, maximizing,
+  monitors and their scales can only be checked by hand.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1333,6 +1488,25 @@ them, and nothing in this pass depends on them.
 (`serde`, `toml`). The popup uses `egui::Area` (with `pivot`), `Frame::popup`, `ScrollArea` and
 `Button::selectable(..).truncate()`, all in the pinned egui 0.36.2.
 
+**F31-F33 add no crates.**
+- **Volume labels (F31):** `GetVolumeInformationW` and `SetThreadErrorMode` from `kernel32`, in
+  a local `extern "system"` block in `fs/volume.rs`, behind `#[cfg(windows)]` (the Q83 and Q119
+  pattern; `kernel32` is already linked by `ops/copy.rs`). The lookups run on short-lived
+  `std::thread`s with `std::sync::mpsc` and `AppState`'s existing repaint callback.
+- **Dialog focus (F32):** egui 0.36.2's own focus traversal (2.31), `Memory::focused()`, and
+  egui's temporary data store (`ctx.data_mut(|d| d.insert_temp(..))`) for each frame's list of
+  dialog buttons.
+- **Window geometry (F33):**
+  - reading: `egui::ViewportInfo` through `ctx.input(|i| i.viewport())`, with
+    `Context::zoom_factor` and `Context::pixels_per_point`;
+  - restoring: `eframe::NativeOptions::viewport` (`inner_size`, `maximized`) and the
+    `NativeOptions::window_builder` hook (`ViewportBuilder::with_position`);
+  - correcting: `ViewportCommand::OuterPosition` and `ViewportCommand::Maximized`;
+  - saving: `eframe::App::on_exit(&mut self)` and the existing TOML settings file;
+  - the off-screen check: `MonitorFromRect` from `user32`, in a local `extern "system"` block in
+    `window_geometry.rs`, behind `#[cfg(windows)]`;
+  - eframe's `persistence` feature stays off (2.31).
+
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
 
@@ -1504,6 +1678,8 @@ Acceptance criteria:
   - one directory: `Do you really want to move the selected directory <name> to the recycle bin?`
   - several: `Do you really want to move the <N> selected items to the recycle bin?`
   With no target, nothing happens.
+  *(F32: Tab and Shift+Tab move the focus between Yes, No and Cancel, and Enter presses the
+  focused button. Yes is focused when the dialog opens, so Enter alone still means Yes.)*
 - F5.2 No, Cancel or Esc closes the dialog and nothing is deleted. (No and Cancel act the same;
   see Q10.)
 - F5.3 Yes queues a delete job in the operations strip (`Deleting`, progress = items done / total)
@@ -1558,6 +1734,8 @@ Acceptance criteria:
   Enter and Esc go to egui, so Esc only closes that popup and the dialog stays open. *(F10: this
   applies to Enter and Esc pressed in the Settings window. Keys pressed in the main window never
   reach Settings.)*
+  *(F32.7: when OK or Cancel has keyboard focus (reached with Tab), Enter presses that button, so
+  Enter on Cancel cancels. Anywhere else Enter is still OK.)*
 - F6.5 Storage: the settings file is `<settings folder>\settings.toml`. By default that is
   `%APPDATA%\Commander\settings.toml`. The folder is created on the first save. The format is
   TOML (schema in section 5.1). A save writes `settings.toml.tmp` in the same directory and then
@@ -2203,6 +2381,9 @@ Acceptance criteria:
   - in F17.2's dialog (operation in progress) the default is **No**, so Enter closes the dialog
     and the app keeps running;
   - in F17.3's dialog the default is Yes, as for every other dialog.
+  *(F32: Tab and Shift+Tab move the focus between the dialog's controls, and Enter presses the
+  focused button. "Default" above is the button focused when the dialog opens, and what Enter
+  does while no button has focus.)*
   No closes the dialog and the app keeps running unchanged. Yes closes the app. After F17.2's
   Yes, the running job is cancelled as in F3.9 (its partly written file is removed), and queued
   jobs never start. Completed files are kept.
@@ -2410,6 +2591,7 @@ Acceptance criteria:
   - It lists the local drives, read when the menu opens. This is the F1.15 list; in buttons mode
     `drives` is refreshed at the same time (F18.5). The drives are in drive-letter order and are
     labelled `C:`, `D:`, as in the combo box.
+    *(F31: a drive with a volume label is shown as `C: Data` in the menu, F31.2.)*
   - One entry is highlighted, the same way as the current item of an open drive combo: an
     `accent` fill with `on_accent` text (5.7). When the menu opens, that is the panel's current
     drive, or the first entry if the current drive is not listed.
@@ -3803,6 +3985,227 @@ Acceptance criteria:
   - With an empty history, Ctrl+Up shows `No commands yet.`, and Enter, Up and Down do nothing.
   - A fresh startup load of the settings file gives the same history in the same order.
 
+### F31 - Volume labels in the drive menu
+Each entry of the Alt+F1/Alt+F2 drive menu shows the drive's volume label after its letter.
+Source: 2.31. The judgment calls are Q157-Q159, and the mechanism is in 5.18.
+
+Acceptance criteria:
+- F31.1 **Where.** Only in the entries of the Alt+F1/Alt+F2 drive menu (F20). The closed drive
+  combo box, its open list and the drive buttons keep exactly their text (`C:`) and their rects,
+  and no label is ever read for them.
+- F31.2 **Text.** A drive whose volume has a label is shown as its letter label, one space and
+  the label: `C: Data`. A drive with no label is shown as `C:`, as today.
+  - The label is the one Windows reports for the drive's root (`GetVolumeInformationW`), the
+    label Explorer shows in the drive's Properties. Its case is kept.
+  - It is cleaned before use: control characters are removed, then leading and trailing
+    whitespace is trimmed (FAT volumes pad their labels with spaces). A label that is empty after
+    cleaning counts as no label.
+  - For a mapped network drive it is the label of the remote volume, which is often empty
+    (Q159).
+- F31.3 **Look.** Each entry stays one line of the same height. Its text is never wrapped or cut:
+  the menu is as wide as its widest entry (and in combo mode at least as wide as the combo box,
+  as before). The F26 icon comes before the whole text. The highlighted entry is drawn as before,
+  the whole text in `on_accent` on `accent`. The menu is an overlay, so nothing else moves when
+  it grows.
+- F31.4 **Responsiveness.**
+  - The UI thread never reads a label and never waits for one.
+  - Each listed drive is asked on its own background thread when the menu opens and when it
+    moves to the other panel (F20.3).
+  - While a drive's answer is pending, its entry shows that drive's last answer from this run,
+    or just `C:` if there is none. When the answer arrives, the window repaints without input,
+    and the menu grows if it needs to (from the next frame at the latest).
+  - A drive whose lookup takes long or never returns keeps its current text. Every other entry,
+    every key and every click keep working, and the app still exits at once.
+- F31.5 **Freshness.** The labels are asked again every time the menu opens, so a renamed volume
+  or a different USB stick under the same letter shows its new label the next time. A drive whose
+  previous lookup has not returned is not asked again until it does. When the menu opens, the
+  answers for drives that are not in its freshly read list are forgotten.
+- F31.6 **Failure.** A lookup that fails (drive not ready, access denied, any other error) means
+  no label. No error is shown and nothing is logged.
+- F31.7 **Nothing else changes.** F20.3's letter keys still choose by drive letter only: with
+  `C: Windows` listed and no `W:` drive, `W` does nothing. Enter, a click, Esc and every other
+  F20 rule are unchanged.
+- F31.8 **Platforms.** Windows only in this pass. On macOS and Linux, and in every test that does
+  not install a fake lookup, no label is read and every entry is `C:` as today.
+- F31.9 **Examples** (a fake drive list `C:\ D:\ E:\ F:\` and a fake lookup: `C:\` gives
+  `Windows`, `D:\` gives an empty text, `E:\` gives `  Backup  `, `F:\` blocks until released;
+  every call is recorded):
+  - Before any Alt+F1, in combo mode and in buttons mode, the lookup has not been called.
+  - Alt+F1: the lookup is called once for each of the four drives. Once C, D and E have
+    answered, the entries read `C: Windows`, `D:`, `E: Backup` and `F:`, and each is painted on
+    one line, in full.
+  - While F is blocked, Down and Down highlight `E: Backup`, `W` does nothing, and Esc closes the
+    menu.
+  - Alt+F1 again with F still blocked: C, D and E are asked again, F is not. That is 7 calls in
+    all. The entries show the earlier labels at once.
+  - With a fake that gives `Win11` for `C:\` and holds that answer: the entry still reads
+    `C: Windows` (from the earlier answer). After the release it reads `C: Win11`, with no
+    further input.
+  - The drive list becomes `C:\ D:\` and Alt+F1 opens: `E:\`'s answer is forgotten. The list
+    becomes `C:\ D:\ E:\` and Alt+F1 opens: `E:` shows just `E:` until E answers again.
+  - Alt+F1, then Alt+F2: the menu moves to the right panel, and every drive not pending is asked
+    again.
+  - The combo box text, its list items and the drive buttons read `C:`, `D:`, `E:`, `F:` before,
+    during and after all of this.
+  - In buttons mode the menu is at least as wide as `E: Backup` plus the entry's padding. In
+    combo mode it is at least as wide as the combo box.
+  - With no lookup installed, every F20 and F26 example gives the same result as before.
+
+### F32 - Tab moves between a dialog's controls, in every dialog
+Tab and Shift+Tab move the keyboard focus through every dialog's controls, the way they already
+do in the Connect to server dialog, and Enter presses the focused button. Source: 2.31. The
+judgment calls are Q160-Q162, and the mechanism is in 5.18.
+
+Acceptance criteria:
+- F32.1 **Which dialogs.** All six main-window dialogs and the Settings window. In each, the
+  controls in Tab order are:
+  - Error: OK;
+  - Create directory, Copy and Move: the text field, OK, Cancel;
+  - Delete (also the permanent delete of F23.7): Yes, No, Cancel;
+  - Close while an operation is running (F17.2): Yes, No;
+  - Close with nothing running (F17.3): `Don't ask again`, Yes, No;
+  - Connect to server: User name, Password, OK, Cancel;
+  - Settings: unchanged from T46 (the tab row, the selected tab's controls, OK, Cancel).
+  The Queue window, the drive menu, the bookmark and history popups and the operations strip are
+  not dialogs and do not change (Q160).
+- F32.2 **Tab and Shift+Tab.** Tab moves the focus to the next control in that order, and
+  Shift+Tab to the previous one.
+  - At the end they wrap: Tab on the last control focuses the first, and Shift+Tab on the first
+    focuses the last.
+  - A disabled control is skipped. So with an empty name in Create directory, Tab goes from the
+    field straight to Cancel.
+  - With nothing focused (for example after a click on the dialog's empty space), Tab focuses
+    the first control and Shift+Tab the last.
+  - The focus never leaves the dialog. Nothing behind it is focused, and the panels do not
+    switch (F1.9 applies only while no dialog is open).
+  - The move shows at once, also when egui applies it on the following frame (5.18).
+- F32.3 **Focus when a dialog opens** does not change: the field (Create directory, Copy, Move),
+  Yes (Delete, and Close with nothing running), No (Close while running), User name or Password
+  (Connect to server, F23.5), nothing (Error, Settings).
+- F32.4 **Enter presses the focused button.** While a dialog button has keyboard focus, Enter
+  does what a click on that button does: OK and Yes confirm, No and Cancel cancel. While a text
+  field, the checkbox or nothing has focus, Enter means the dialog's default button, as before
+  (F5.1, F6.4, F17.5): OK or Yes, or No in the Close dialog of F17.2. Enter in a text field still
+  does nothing while OK is disabled (F2.4, F23.5).
+- F32.5 **Space and Esc.** Space on a focused button presses it, and Space on the checkbox
+  toggles it (both as today). Esc means Cancel (or No) wherever the focus is.
+- F32.6 **The main window does not change.** With no dialog open, Tab switches panels and
+  nothing in the main window takes keyboard focus from Tab (F1.9, F6.1, F18.6).
+- F32.7 **The Settings window.** Tab and Shift+Tab work as today. With OK or Cancel focused,
+  Enter presses that button, so Enter on Cancel is the same as Cancel (F6.3). Anywhere else Enter
+  is OK, and the F6.4 popup exception stays.
+- F32.8 **Arrow keys.** In the Delete and Close dialogs the arrow keys may now move the focus
+  between the buttons, as egui already lets them do in the other dialogs. They never move it out
+  of the dialog. In a text field, Left and Right still move the text cursor (Q162).
+- F32.9 **Examples** (headless frames through `CommanderApp::frame`, a tempdir with `readme`, the
+  recording trash fake and the settings location in a tempdir):
+  - F7 on `readme`: the field is focused. Tab: OK. Tab: Cancel. Tab: the field. Shift+Tab:
+    Cancel. Enter: the dialog closes and no directory is created.
+  - F7 on `[..]` (empty name): Tab goes from the field to Cancel, and Tab again to the field.
+  - F8 on `readme`: Yes is focused. Tab: No. Enter: the dialog closes and nothing is deleted.
+    F8 again: Tab, Tab, Tab: Yes. Shift+Tab: Cancel. Space: the dialog closes and nothing is
+    deleted. F8 again: Tab, Shift+Tab, Enter: a delete job for `readme` is queued.
+  - F5 on `readme`: the field is focused. Tab: OK. Tab: Cancel. Enter: no job is queued.
+  - Close requested with a job queued: No is focused. Shift+Tab: Yes. Enter: the exit is
+    approved. With nothing running: Yes is focused. Shift+Tab: `Don't ask again`. Space: it is
+    ticked. Tab: Yes. Enter: `confirm_exit = false` is saved and the exit is approved. Again with
+    nothing running: Tab: No. Enter: the app keeps running and nothing is saved.
+  - Connect to server with the user name `bob`: Password is focused. Tab: OK. Tab: Cancel. Enter:
+    the dialog closes and no new connection is attempted. Tab ten more times from a fresh dialog:
+    the focus is always on one of its four controls.
+  - An Error dialog: Tab focuses OK. Tab again: still OK. Enter: it closes.
+  - Settings on the `General` tab: Tab until Cancel is focused, then Enter: the window closes and
+    the settings are unchanged. With the `On close` checkbox focused, Enter is OK.
+  - With no dialog open, Tab switches panels (the existing F1.9 tests).
+
+### F33 - The main window's position, size and maximized state are remembered
+Source: 2.31. The judgment calls are Q163-Q167, and the mechanism is in 5.18.
+
+Terms: **physical pixels** are the screen's own pixels in Windows desktop coordinates (the
+primary monitor's top-left is 0,0; other monitors can be at negative coordinates). **Logical
+pixels** are physical pixels divided by the monitor's scale (96 DPI = scale 1.0, Windows' "device
+independent pixels"). The **normal placement** is the window's position and size when it is
+neither maximized nor minimized; it is also where "Restore" returns a maximized window to.
+
+Acceptance criteria:
+- F33.1 **What is saved,** in the settings file's `[window]` table:
+  - `x`, `y`: the top-left corner of the window's frame (title bar included) in its normal
+    placement, in physical pixels;
+  - `width`, `height`: the size of the window's content area (inside the frame) in its normal
+    placement, in logical pixels;
+  - `dpi`: the DPI of the monitor the window was on in its normal placement (96 at 100 %, 144 at
+    150 %);
+  - `maximized`: whether the window was maximized.
+  The five placement values are the last normal placement seen in this run. If the window was
+  never in a normal placement during the run (it opened maximized and stayed so), the values
+  loaded at startup are kept. `maximized` is the state the window was last seen in while not
+  minimized. So closing a minimized window saves the state from before it was minimized.
+- F33.2 **When.** Once, when the app exits: after the F17 confirmation, with Alt+F4, the close
+  button, or Close from the taskbar. Nothing is saved while the app runs.
+  - The file is written only if a `[window]` value differs from what was loaded at startup.
+  - It is written like every other save: the whole file, `.tmp` then rename (F6.5).
+  - A failure is silent, and the app still exits (F17.7, Q151). With no settings location (F6.9)
+    nothing is written.
+  - Settings OK during the run never changes `[window]`. Moving the settings folder (F6.15)
+    moves it with the rest of the file.
+- F33.3 **Loading.** All `[window]` keys are optional. A value of the wrong type makes the file
+  invalid (F6.6). The normal placement is used only when all five values are present and in
+  range: `width` and `height` from 100 to 100000, `dpi` from 48 to 960, and `x` and `y` from
+  -1000000 to 1000000. Otherwise the window opens at the default size and place, as today, with
+  no error. `maximized` is used on its own either way.
+- F33.4 **Restoring a normal window.** The window opens on the monitor it was on, with its
+  content area `width` x `height` logical pixels and its frame's top-left at `x`,`y`. When every
+  monitor uses the same scale, it appears there directly, with no visible move.
+- F33.5 **Restoring a maximized window.** The window opens maximized on the monitor that holds
+  its saved normal placement. Restore (the title-bar button, or a double-click on the title bar)
+  then gives the saved normal placement.
+- F33.6 **Monitors with different scales.** Windows creates the window on the primary monitor or
+  on the monitor the app was launched from. When that monitor's scale differs from the saved
+  monitor's, the window can open in the wrong place. Then, on its first frame, it is moved to
+  `x`,`y` exactly, and maximized there again if it was saved maximized. One visible jump on such a
+  setup is accepted (Q165).
+- F33.7 **A monitor that is gone.** The saved placement is usable only if its **title-bar strip**
+  touches a connected monitor. The strip runs from `x` to `x + width x dpi / 96` and from `y` to
+  `y + 32 x dpi / 96`, in physical pixels. If it touches none (the monitor was disconnected, or
+  the arrangement or the resolution changed so that the place is off every screen):
+  - the saved position is not used, and Windows places the window as on a first start;
+  - the saved size is still used, limited to the size of the largest monitor;
+  - `maximized` still applies, on that monitor;
+  - there is no first-frame move.
+  A window that is only partly off-screen, with its title-bar strip still on a monitor, opens
+  where it was saved.
+- F33.8 **Scope.** Only the main window. The Settings and Queue windows open as before (Q42,
+  Q46). The app has no fullscreen command, so fullscreen is not handled. There is no setting and
+  nothing in the Settings window. Windows only in this pass: on macOS and Linux nothing is saved
+  or restored.
+- F33.9 **Examples.**
+  - Headless (5.18 "Test seam"): with the window reported normal, frame top-left at (1000, 100)
+    points, content 1264 x 800 points, scale 1.0, zoom 1.0, the exit writes `x = 1000`,
+    `y = 100`, `width = 1264`, `height = 800`, `dpi = 96`, `maximized = false`.
+  - The same at scale 1.5: frame top-left (800, 80) points and content 853.3 x 533.3 points give
+    `x = 1200`, `y = 120`, `width = 853`, `height = 533`, `dpi = 144`.
+  - Zoom 1.25 at scale 1.0: frame top-left (800, 80) points and content 1024 x 640 points give
+    `x = 1000`, `y = 100`, `width = 1280`, `height = 800`, `dpi = 96`.
+  - Normal as in the first example, then maximized on later frames: the exit writes the first
+    example's placement with `maximized = true`.
+  - Normal, then frames reported minimized with no rects: the exit writes the state from before.
+  - Reported exactly as loaded at startup: nothing is written (the file's bytes are unchanged).
+  - Saved `x = 3000, y = 200, width = 1200, height = 800, dpi = 96`: at startup the requested
+    content size is 1200 x 800, `maximized` is not requested, and the position (3000, 200) is
+    requested when the title-bar check accepts the strip from (3000, 200) to (4200, 232), and not
+    requested when it rejects it.
+  - First frame, saved normal at (3000, 200), the window reported at (2000, 133.3) points with
+    `pixels_per_point` 1.5 (that is (3000, 200) physical): no command. Reported at (2000, 200)
+    points with `pixels_per_point` 1.0: one `OuterPosition((3000, 200))`.
+  - First frame, saved maximized with the normal placement centred at (3600, 600) physical, the
+    window reported maximized with frame (0, 0)-(1920, 1040) points at `pixels_per_point` 1.0:
+    `Maximized(false)`, `OuterPosition((3000, 200))`, `Maximized(true)`, in that order. Reported
+    maximized at (1920, 0)-(3840, 1040): no command.
+  - Manual (T111): move the window to a second monitor, resize it, exit and start; maximize it
+    there, exit, start and Restore; disconnect that monitor (or move it in Display settings) and
+    start; monitors at 100 % and 150 %; close while minimized from the taskbar; exit through the
+    F17 confirmation.
+
 ## 5. Architecture
 
 ```
@@ -3961,6 +4364,8 @@ impl AppState {
   **before** it builds widgets, so egui never uses Tab for focus traversal. While a dialog is
   open, only the dialog gets input (Enter = OK/Yes, Esc = Cancel). *(Extended for F6-F8 in
   section 5.2 "Keyboard (F6-F8)", and for F10-F12 in section 5.4 "Keyboard (F10-F12)".)*
+  *(Changed by F32: while a dialog is open, Tab and Shift+Tab move the focus inside it, and Enter
+  on a focused button presses that button, see 5.18 "Dialog focus (F32)".)*
 - **Table layout:** `egui_extras::TableBuilder` with `Column::remainder()` for Name and
   `Column::exact(w)` for Ext/Size/Date. The widths are measured once from the font (F1.7). The
   scroll style must be **solid, not floating** (`ctx.style_mut(|s| s.spacing.scroll = ScrollStyle::solid())`)
@@ -6940,6 +7345,301 @@ Rules:
   - `src/ui/command_line.rs`: headless frames of `history_popup` on its own, with a fixed
     `field_rect`.
 
+### 5.18 Additions and rules for F31 (volume labels), F32 (dialog focus) and F33 (window geometry)
+
+No new crates (section 3). New and changed files (everything above stays in place):
+
+```
+src/
+  lib.rs              # + pub mod window_geometry;
+  fs/
+    mod.rs            # + pub mod volume;
+    volume.rs         # new (F31), egui-free: drive_key(), clean_label(), LabelLookup, VolumeLabels;
+                      #   #[cfg(windows)] system_volume_label() (kernel32)
+  window_geometry.rs  # new (F33): PxRect, title_bar_rect(), GeometryTracker, startup_size(),
+                      #   startup_position(), startup_fix(); #[cfg(windows)] rect_on_any_monitor() (user32)
+  settings.rs         # + WindowSettings ([window]), NormalPlacement, Settings::window
+  app.rs              # + DriveMenu::labels, AppState::volume_labels, set_volume_label_lookup(),
+                      #   poll_volume_labels(); DriveMenu dispatch refreshes the labels;
+                      #   + save_window_settings(); confirm_settings keeps the live [window]
+  main.rs             # + the label lookup (Windows); NativeOptions viewport + window_builder hook,
+                      #   set_window_tracker(), set_startup_fix() (Windows)
+  ui/
+    dialogs.rs        # + DialogButton, DialogButtons, main_dialog_scope(), focused_button(); every
+                      #   dialog registers its buttons; the two Tab blocks are removed
+    settings_view.rs  # registers OK/Cancel; Enter with Cancel focused cancels
+    panel_view.rs     # drive menu entries: drive_menu_text(), no wrapping
+    mod.rs            # poll_volume_labels each frame; handle_keyboard's dialog Enter/Tab rule;
+                      #   window tracker, startup fix, on_exit
+tests/
+  settings.rs  app.rs  # F31, F32 and F33 cases
+```
+
+Settings file schema addition (every key optional, F6.6; older files load with the defaults and
+open the window as before):
+
+```toml
+[window]
+x = 3000          # F33.1: frame top-left, physical pixels (normal placement)
+y = 200
+width = 1200      # content area, logical pixels
+height = 800
+dpi = 96          # 96 = 100 %
+maximized = false
+```
+
+(The default `WindowSettings` writes only `maximized = false`; absent values are not written.)
+
+Interfaces (programmers may add private helpers):
+
+```rust
+// fs/volume.rs (egui-free)
+/// F31: "C:\\" for `C:\`, `c:\`, `C:` and `c:/`; None for anything else. Implemented by taking
+/// the string out of `crate::icons::drive_icon_key`'s `IconKey::Drive`, so F26 and F31 agree.
+pub fn drive_key(root: &Path) -> Option<String>;
+/// F31.2: removes control characters, then trims whitespace; None if nothing is left.
+pub fn clean_label(raw: &str) -> Option<String>;
+/// Returns the raw label of a drive root, or None on failure. May block. Called only on a
+/// lookup thread, with a path whose `drive_key` is Some.
+pub type LabelLookup = std::sync::Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+pub struct VolumeLabels { /* private: lookup, repaint, answers, pending, channel */ }
+impl VolumeLabels {
+    pub fn disabled() -> Self;                                     // no lookup, no thread, no label
+    pub fn new(lookup: LabelLookup, repaint: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self;
+    pub fn is_enabled(&self) -> bool;
+    /// F31.4/F31.5: forget the answers of drives not in `drives`; start one lookup thread for
+    /// each listed drive that is not pending. Never blocks. No-op when disabled.
+    pub fn refresh(&mut self, drives: &[PathBuf]);
+    /// Takes every answer that has arrived, never blocking. true if at least one arrived.
+    pub fn poll(&mut self) -> bool;
+    pub fn label(&self, drive: &Path) -> Option<&str>;            // the cleaned, non-empty answer
+    pub fn waiting(&self) -> bool;                                 // tests: any lookup pending
+}
+#[cfg(windows)]
+pub fn system_volume_label(root: &Path) -> Option<String>;        // GetVolumeInformationW
+
+// app.rs
+pub struct DriveMenu { pub side: Side, pub drives: Vec<PathBuf>, pub highlighted: usize,
+                       pub labels: Vec<Option<String>> }          // F31: labels[i] is drives[i]'s
+pub struct AppState { /* ...existing... */ pub volume_labels: VolumeLabels } // disabled() in new()
+impl AppState {
+    pub fn set_volume_label_lookup(&mut self, lookup: LabelLookup); // VolumeLabels::new(lookup, repaint)
+    pub fn poll_volume_labels(&mut self);                           // F31.4, below
+    pub fn save_window_settings(&mut self, window: WindowSettings); // F33.2, below
+}
+
+// ui/dialogs.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogButton { Ok, Yes, No, Cancel }
+impl DialogButton { pub fn outcome(self) -> DialogOutcome; }       // Ok, Yes: Confirm. No, Cancel: Cancel
+/// The buttons one dialog (or the Settings window) built on one frame, in build order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DialogButtons(pub(crate) Vec<(egui::Id, DialogButton)>);
+impl DialogButtons {
+    pub(crate) fn push(&mut self, response: &egui::Response, button: DialogButton);
+    pub(crate) fn store(self, ctx: &egui::Context, scope: egui::Id); // ctx.data_mut(insert_temp)
+    pub(crate) fn load(ctx: &egui::Context, scope: egui::Id) -> Self; // empty when nothing stored
+}
+pub(crate) fn main_dialog_scope() -> egui::Id;                      // egui::Id::new("dialog_buttons")
+/// F32.4: the stored button of `scope` that has keyboard focus now, if any.
+pub(crate) fn focused_button(ctx: &egui::Context, scope: egui::Id) -> Option<DialogButton>;
+
+// ui/settings_view.rs
+pub(crate) fn settings_buttons_scope() -> egui::Id;                 // egui::Id::new("settings_buttons")
+
+// settings.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSettings {
+    #[serde(skip_serializing_if = "Option::is_none")] pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub dpi: Option<u32>,
+    pub maximized: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalPlacement { pub x: i32, pub y: i32, pub width: u32, pub height: u32, pub dpi: u32 }
+impl WindowSettings {
+    pub fn normal(&self) -> Option<NormalPlacement>;   // F33.3: all five present and in range
+    pub fn with_normal(self, p: NormalPlacement) -> Self;
+}
+#[serde(default)] pub struct Settings { /* ...existing... */ pub window: WindowSettings }
+
+// window_geometry.rs (uses egui types, draws nothing)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PxRect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+pub fn title_bar_rect(p: &NormalPlacement) -> PxRect;                 // F33.7
+pub struct GeometryTracker { /* private: current: WindowSettings */ }
+impl GeometryTracker {
+    pub fn new(loaded: WindowSettings) -> Self;
+    pub fn observe(&mut self, info: &egui::ViewportInfo, zoom_factor: f32); // F33.1, below
+    pub fn current(&self) -> WindowSettings;
+}
+pub fn startup_size(saved: &WindowSettings) -> Option<egui::Vec2>;   // F33.4: (width, height)
+pub fn startup_position(saved: &WindowSettings, on_screen: &dyn Fn(PxRect) -> bool)
+    -> Option<egui::Pos2>;                                            // F33.4, F33.7
+pub fn startup_fix(saved: &WindowSettings, info: &egui::ViewportInfo, pixels_per_point: f32,
+                   on_screen: &dyn Fn(PxRect) -> bool) -> Vec<egui::ViewportCommand>; // F33.6
+#[cfg(windows)]
+pub fn rect_on_any_monitor(rect: PxRect) -> bool;                     // MonitorFromRect
+
+// ui/mod.rs
+impl CommanderApp {
+    pub fn set_window_tracker(&mut self, loaded: WindowSettings);                 // T110
+    pub fn set_startup_fix(&mut self, saved: WindowSettings, on_screen: fn(PxRect) -> bool); // T111
+}
+impl eframe::App for CommanderApp { /* ui as before */ fn on_exit(&mut self); }  // F33.2
+```
+
+Rules:
+
+- **Volume labels (F31).**
+  - **Cache.** `VolumeLabels` keeps the cleaned answers by `drive_key` (absent = no label) and
+    the set of pending keys.
+    - `refresh(drives)`: compute the keys of `drives` (skipping a drive whose `drive_key` is
+      None). Remove every answer whose key is not among them. For each key that is not pending:
+      mark it pending and spawn `std::thread::Builder::new().name("volume-label".into())`. The
+      thread runs `let label = lookup(Path::new(&key)).as_deref().and_then(clean_label);`, sends
+      `(key, label)` and calls `repaint()`. A failed spawn unmarks the key, so the next opening
+      tries again. Threads are never joined; a hung lookup keeps its key pending, so it is never
+      asked twice and exit is not delayed (F31.4).
+    - `poll()`: `try_recv` until empty. For each `(key, label)`: unmark it, then store `Some`
+      labels and remove the answer for `None`. An answer is stored even if its drive was
+      forgotten meanwhile (as F26.5 does).
+    - `label(drive)`: the stored answer for `drive_key(drive)`.
+  - **Windows lookup.** `system_volume_label(root)`:
+    1. `drive_key(root)` must be Some; otherwise return None before any OS call (never a UNC or
+       a folder path).
+    2. Encode the key (`C:\`, with its trailing backslash, which `GetVolumeInformationW` needs)
+       as UTF-16 with a terminating NUL.
+    3. `SetThreadErrorMode(SEM_FAILCRITICALERRORS /* 0x0001 */, &mut old)`, so an empty drive
+       never shows a "There is no disk in the drive" system dialog. This affects only the
+       lookup thread.
+    4. `GetVolumeInformationW(root, buf.as_mut_ptr(), 261, null, null, null, null, 0)` with a
+       `[u16; 261]` buffer (`MAX_PATH + 1`). Then restore the old error mode.
+    5. A zero result gives None. Otherwise take the buffer up to its first NUL and return
+       `String::from_utf16_lossy` of it. The cache cleans it.
+    - The `extern "system"` block (`#[link(name = "kernel32")]`) is private to `fs/volume.rs`,
+      behind `#[cfg(windows)]`, with a `// SAFETY:` comment: the pointers are valid for the
+      call, the length matches the buffer, and the unused outputs may be null.
+  - **Dispatch.** In `DriveMenu(side)`, wherever a menu is opened (no menu open, or moving to
+    the other side), after the drive list is read: call `self.volume_labels.refresh(&drives)`
+    and set `labels` to `label(d)` for each drive, cloned. `poll_volume_labels()` calls `poll()`
+    and, if it returns true and a menu is open, sets the menu's `labels` again the same way.
+    Nothing else touches labels. Every existing `DriveMenu { .. }` literal (in `app.rs`,
+    `ui/panel_view.rs` tests and `tests/app.rs`) gains `labels: vec![None; drives.len()]`.
+  - **Frame.** `CommanderApp::frame` calls `self.state.poll_volume_labels()` once per frame,
+    before the panels are drawn (next to `self.icons.poll(&ctx)`).
+  - **Drawing.** In `drive_menu_popup`, the entry text is `drive_menu_text(&drive_combo_label(
+    Some(drive)), menu.labels.get(i).and_then(|l| l.as_deref()))`, where the private
+    `drive_menu_text(letter, None)` is `letter` and `drive_menu_text(letter, Some(l))` is
+    `format!("{letter} {l}")`. Right after `set_list_selection`, the area's `Ui` sets
+    `ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend)`, scoped to the menu, so an
+    entry is never wrapped or cut and a wider entry widens the menu from the next frame (2.31).
+    There is no extra sizing pass, so the menu never blinks when a label arrives. The combo,
+    its list and the buttons keep calling `drive_combo_label` alone.
+  - **Wiring.** `main.rs`, in a `#[cfg(windows)]` block after `new_with_repaint`:
+    `state.set_volume_label_lookup(Arc::new(|root: &Path| commander::fs::volume::system_volume_label(root)));`.
+- **Dialog focus (F32).**
+  - **Registering.** Every dialog function in `dialogs.rs` (`show_error`,
+    `text_input_modal_with_focus_snapshot`, `confirm_modal_with_yes_id`,
+    `show_confirm_exit_with_ids`, `credentials_with_focus_snapshot`) builds a `DialogButtons`,
+    `push`es each button's `Response` with its role as the button is built, and `store`s it under
+    `main_dialog_scope()` at the end of the call, every frame. Their signatures do not change.
+    The Settings window pushes OK and Cancel only from the real, interactive build of its bottom
+    bar (never from T46's invisible sizing build) and stores them under
+    `settings_buttons_scope()`.
+  - `focused_button(ctx, scope)`: `ctx.memory(|m| m.focused())`, looked up in
+    `DialogButtons::load(ctx, scope)`. The list is from the previous frame, which is what the
+    keyboard handling runs before. Stale entries cannot match: egui drops the focus of a widget
+    that was not built on the previous frame.
+  - **Tab.** `confirm_modal_with_yes_id` and `show_confirm_exit_with_ids` no longer call
+    `move_focus(FocusDirection::None)`. Nothing else is needed: egui's traversal then works in
+    every dialog (2.31). Their doc comments, and `show_confirm_delete`'s, are rewritten: Yes (or
+    No) is still focused when the dialog opens; Tab can move away; Enter follows the focus.
+  - **Keyboard,** changing 5.4 "Keyboard (F10-F12)" step 2 (a modal dialog is open):
+    1. If this frame's input has a Tab key press (with or without Shift), call
+       `ctx.request_repaint()`, so the move egui applies on the following frame (wrap-around,
+       and every Shift+Tab) appears without waiting for more input.
+    2. Consume Enter and Esc as before.
+    3. Enter: if `focused_button(ctx, main_dialog_scope())` is Some(b), call `confirm_dialog()`
+       for `b.outcome() == Confirm` and `cancel_dialog()` otherwise. If it is None, the existing
+       rule runs unchanged (`cancel_dialog()` for `ConfirmExit { in_progress: true, .. }`,
+       `confirm_dialog()` for everything else).
+    4. Esc: `cancel_dialog()`, unchanged. Tab is not consumed, and `move_focus` is not touched
+       here (step 5 of 5.4 still applies only while no dialog is open).
+  - **Settings window.** In `settings_view::show_window`, before Enter is consumed, read
+    `focused_button(&child_ctx, settings_buttons_scope())`. When Enter is consumed and that is
+    `Some(DialogButton::Cancel)`, the outcome is Cancel; otherwise Enter is OK as before.
+- **Window geometry (F33).**
+  - **`WindowSettings::normal()`** is Some only when `x`, `y`, `width`, `height` and `dpi` are
+    all Some, `100 <= width, height <= 100_000`, `48 <= dpi <= 960` and
+    `-1_000_000 <= x, y <= 1_000_000` (F33.3).
+  - **`title_bar_rect(p)`**: `left = x`, `top = y`, `right = x + round(width * dpi / 96)`,
+    `bottom = y + round(32 * dpi / 96)`, computed in `i64` and clamped into `i32`.
+  - **Tracking.** `GeometryTracker::observe(info, zoom)`, called by `CommanderApp::frame` on
+    pass 0 of every root frame with `ctx.input(|i| i.viewport().clone())` and
+    `ctx.zoom_factor()`:
+    1. `minimized == Some(true)`, `fullscreen == Some(true)` or `maximized == None`: change
+       nothing.
+    2. `maximized == Some(true)`: set `maximized = true` and keep the placement.
+    3. `maximized == Some(false)`: set `maximized = false`. If `outer_rect`, `inner_rect` and
+       `native_pixels_per_point` are all Some, with `ppp = zoom * native`, compute
+       `x = round(outer.min.x * ppp)`, `y = round(outer.min.y * ppp)`,
+       `width = round(inner.width() * zoom)`, `height = round(inner.height() * zoom)` and
+       `dpi = round(native * 96)`. Store them only if the result passes `normal()`; otherwise
+       keep the previous placement.
+  - **Saving.** `on_exit`: if a tracker is installed, call
+    `state.save_window_settings(tracker.current())`. `save_window_settings(w)`: if
+    `w == settings.window`, do nothing. Otherwise set `settings.window = w` and, when
+    `settings_location` is Some, `save_to` it and ignore an error (F17.7). `confirm_settings`
+    copies `self.settings.window` into the new settings, as it does for bookmarks and the
+    history, so OK can never undo it.
+  - **Restoring (main.rs, `#[cfg(windows)]`, before `run_native`).** With `saved =
+    settings.window` (loaded above it):
+    - `if let Some(size) = startup_size(&saved) { native_options.viewport.inner_size = Some(size) }`
+      (eframe then clamps it to the largest monitor);
+    - `if saved.maximized { native_options.viewport.maximized = Some(true) }`;
+    - `native_options.window_builder = Some(Box::new(move |b| match startup_position(&saved,
+      &rect_on_any_monitor) { Some(p) => b.with_position(p), None => b }))`. The hook runs after
+      the event loop exists, so the process is DPI aware there (2.31).
+    - The title is left to eframe (`run_native`'s `"Commander"`), as today.
+    - In the creation closure: `app.set_window_tracker(saved)` and
+      `app.set_startup_fix(saved, rect_on_any_monitor)`.
+  - **`startup_size(saved)`**: `normal()` mapped to `vec2(width, height)` (points equal logical
+    pixels at start, when the zoom is 1).
+  - **`startup_position(saved, on_screen)`**: `normal()` and `on_screen(title_bar_rect(p))`, then
+    `pos2(x * 96 / dpi, y * 96 / dpi)` (logical pixels at the saved scale, exact when the
+    creation scale is the same). Otherwise None.
+  - **`startup_fix(saved, info, ppp, on_screen)`**: returns no command if `normal()` is None, if
+    `on_screen(title_bar_rect(p))` is false, or if `info.outer_rect` or
+    `info.native_pixels_per_point` is None. Otherwise, with `target = pos2(x / ppp, y / ppp)`:
+    - not `saved.maximized`: if `|outer.min.x * ppp - x| > 2` or `|outer.min.y * ppp - y| > 2`,
+      return `[OuterPosition(target)]`;
+    - `saved.maximized`: let `c` be the centre of the normal placement in physical pixels,
+      `(x + width * dpi / 192, y + height * dpi / 192)`. If `info.maximized == Some(true)` and
+      `outer_rect * ppp`, expanded by 16 on every side, contains `c`, return nothing. Otherwise
+      return `[Maximized(false), OuterPosition(target), Maximized(true)]`.
+  - **The fix runs once.** `CommanderApp` keeps it as an `Option`. On pass 0 of the first root
+    frame, `take()` it, compute the commands with `ctx.pixels_per_point()`, and send each with
+    `ctx.send_viewport_cmd`. If that frame's info is incomplete, nothing is sent and nothing is
+    retried. With no fix installed (tests by default, other platforms), nothing happens.
+  - **Monitor check (Windows).** `rect_on_any_monitor(r)`: a private `#[link(name = "user32")]`
+    `extern "system"` block with `MonitorFromRect(lprc: *const Rect, flags: u32) -> *mut c_void`
+    and a `#[repr(C)] struct Rect { left, top, right, bottom: i32 }`; returns
+    `!MonitorFromRect(&rect, MONITOR_DEFAULTTONULL /* 0 */).is_null()`. `// SAFETY:` the pointer
+    is to a live local for the call. Its doc comment says it must only be called after the event
+    loop exists (the hook, or a frame); before that the process may not be DPI aware yet.
+  - **Test seam.** No test creates a window or calls `rect_on_any_monitor` except the one
+    Windows-only unit test in T111. Headless tests feed a `ViewportInfo` through
+    `raw_input.viewports.insert(egui::ViewportId::ROOT, info)`, call `CommanderApp::frame`, read
+    commands from `output.viewport_output[&egui::ViewportId::ROOT].commands`, and call
+    `eframe::App::on_exit(&mut app)` directly. `on_screen` is a closure or fn the test chooses.
+- **Spacing invariant (F19.7).** F31 changes only the drive menu overlay's width (it can grow to
+  fit a label, as F26.8 already lets it grow for icons). F32 and F33 draw nothing new. No
+  `Style::spacing` field, margin, panel, column or row size changes.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -8733,6 +9433,168 @@ T101 the egui-free popup model and the keys, and T102 the screen.
     - a very long command: cut with `…`, and its tooltip shows it in full.
   - Deps: T101, T99.
 
+### Tasks for F31 (T108), F32 (T109) and F33 (T110-T111)
+
+T102 is the highest done task, and T103-T107 stay reserved by `docs/UX_REVIEW.md`, so these
+start at T108. They build only on done tasks and on each other as listed. Every one of them
+touches `src/ui/**`, so each also needs the ux-reviewer's approval. They go ahead on the
+assumptions in section 22 (Q156-Q167). T108, T109 and T110 are independent of each other; do
+them in the order listed.
+
+- [ ] T108 (F31): Volume labels in the drive menu.
+  - `fs/volume.rs` (new) and `fs/mod.rs`: `drive_key`, `clean_label`, `LabelLookup`,
+    `VolumeLabels`, and the Windows `system_volume_label` (5.18 "Volume labels").
+  - `app.rs`: `DriveMenu::labels`, `AppState::volume_labels` (`disabled()` in `new` and
+    `new_with_repaint`), `set_volume_label_lookup`, `poll_volume_labels`, and the refresh in the
+    `DriveMenu(side)` dispatch.
+  - `ui/mod.rs`: `poll_volume_labels()` once per frame before the panels.
+  - `ui/panel_view.rs`: `drive_menu_text`, the menu's entries and its no-wrap style.
+  - `main.rs`: install the lookup on Windows.
+  - Existing tests that change: every `DriveMenu { .. }` literal gains
+    `labels: vec![None; <drive count>]`. Every other existing test, F20's and F26's included,
+    must pass unchanged.
+  - Tests:
+    - `fs/volume.rs` unit tests (every OS):
+      - `clean_label`: `Data` -> `Data`; `  Data  ` -> `Data`; `DATA` followed by seven spaces
+        -> `DATA`; `Da\tta` -> `Data`; `""`, `"   "` and `"\u{0}"` -> None; `Žilina 2` keeps its
+        characters;
+      - `drive_key`: `C:\`, `c:\`, `C:` and `c:/` -> `C:\`; a UNC root, `C:\Windows`, a
+        relative path and `1:\` -> None;
+      - `VolumeLabels` with a fake lookup (a map from root to raw text, a call log, and an
+        optional gate that blocks one chosen root until released), polling until
+        `!waiting()` with a deadline, never a fixed sleep:
+        - `disabled()`: `refresh` calls nothing, `label` is None, `waiting` is false;
+        - one `refresh` of four drives calls the lookup four times; `label` gives the cleaned
+          answers, and None for an empty or failed one; the repaint callback was called for
+          each answer;
+        - a second `refresh` while one drive is blocked asks only the other three again;
+        - `refresh` with a shorter list forgets the missing drive's answer; the same list again
+          forgets nothing;
+        - `refresh` and `poll` return at once while a lookup is blocked (each under 100 ms);
+        - `poll` returns false when nothing arrived and true when something did;
+        - an answer that arrives after its drive was forgotten is stored;
+    - Windows-only unit test: `system_volume_label` of `%SystemDrive%\` returns without a
+      panic (Some or None); for the first letter from `D` to `Z` not in `list_drives()` it
+      returns None (skip if every letter is used); for `\\srv\share\` it returns None without
+      an OS call;
+    - `tests/app.rs`, with a fake drive list and the fake lookup (no test chooses a fake drive,
+      since its root does not exist on disk):
+      - `DriveMenu(Left)`: `labels.len() == drives.len()`; after `poll_volume_labels` until
+        `C`, `D` and `E` have answered, the labels are `Some("Windows")`, None, `Some("Backup")`,
+        None (F still blocked);
+      - close and reopen: the earlier labels are in `labels` at once; the call count matches
+        F31.9;
+      - `DriveMenu(Left)` then `DriveMenu(Right)` refreshes again;
+      - with `C: Windows` listed and no `W:` drive, `DriveMenuLetter('W')` changes nothing and
+        the menu stays open (F31.7);
+      - with no lookup installed, `labels` is all None and nothing is called;
+    - headless UI tests (`ui/mod.rs`, F26's helpers for finding painted text):
+      - every F31.9 example that involves the screen;
+      - with a label longer than any drive letter: the highlighted entry is painted in
+        `on_accent` on `accent` in every built-in theme, and its text galley is one row with the
+        whole text (no `…`), inside the popup's frame rect, two frames after the answer;
+      - with drive icons on (F26's fake factory), the icon is still painted before the text;
+      - the closed combo's rect and text, and each drive button's rect and text, are identical
+        with the lookup installed and without it, before and after Alt+F1.
+  - Manual checks, recorded in the task report: drives with labels, a USB stick with no label
+    and one with a FAT label, an optical drive with a disc, a mapped network drive (also with
+    its server unreachable: the menu still opens at once and the other labels arrive), renaming
+    a volume in Explorer and reopening the menu, choosing a labelled drive with Enter and with
+    its letter, all three built-in themes, combo and buttons mode.
+  - Deps: none (T61 and T90-T93 are done).
+- [ ] T109 (F32): Tab and Shift+Tab in every dialog, and Enter on the focused button.
+  - `ui/dialogs.rs`: `DialogButton`, `DialogButtons`, `main_dialog_scope`, `focused_button`;
+    every dialog registers its buttons; the two `move_focus(FocusDirection::None)` calls are
+    removed; the doc comments are rewritten (5.18 "Dialog focus").
+  - `ui/mod.rs`: `handle_keyboard`'s dialog branch (5.18 "Keyboard").
+  - `ui/settings_view.rs`: `settings_buttons_scope`, the registration from the real bar build,
+    and the Enter rule.
+  - Every existing test must pass unchanged, the dialog focus tests (`dialog_focus_tests`, the
+    F17 focus tests, the Credentials Tab test) and T46's Tab-order test included. If a test
+    fails only because Enter now presses a focused non-default button that the test had focused
+    on purpose, list it in the report with the reason before changing it.
+  - Tests (headless frames through `CommanderApp::frame` unless noted; a Tab is a key press
+    event; after each Tab or Shift+Tab, one more idle frame runs before focus is checked):
+    - every F32.9 example;
+    - the focus is identified by id: the field ids already used by the existing tests, and the
+      button ids from `DialogButtons::load(ctx, main_dialog_scope())`;
+    - in each of the six dialogs, Tab pressed (number of controls + 1) times from the opening
+      focus returns to it, visiting the F32.1 order, and Shift+Tab visits it backwards;
+    - after 10 Tabs in each dialog, the focused id is always one of that dialog's controls,
+      and `state.active` has not changed;
+    - after enough idle frames that nothing else asks for a repaint (the dialog's fade-in and
+      the startup frames are over), a frame with a Tab press has a zero `repaint_delay` in
+      `FullOutput::viewport_output[ROOT]`, and an idle frame does not;
+    - Enter with nothing focused keeps the old rule: Close while running cancels, every other
+      dialog confirms;
+    - Credentials with an empty user name: Tab goes User name, Password, Cancel (OK disabled),
+      and Enter in a field does nothing;
+    - `DialogButton::outcome` for all four roles (unit test);
+    - Settings (its existing embedded-window test setup): Tab to Cancel, Enter: `cancel_settings`
+      ran (the window is closed and a draft change is dropped); Tab to OK, Enter: OK ran; with a
+      colour picker popup open, Enter still goes to egui (F6.4).
+  - Manual checks, recorded in the task report: each dialog with Tab, Shift+Tab, Enter and Space
+    on every control, in all three built-in themes (the focused button must be clearly visible
+    in each); the Delete dialog: Tab to No, Enter keeps the file; Alt+F4 with a dialog open.
+  - Deps: none (T20, T41, T46 and T70 are done).
+- [ ] T110 (F33): Track the main window's geometry and save it on exit.
+  - `settings.rs`: `WindowSettings`, `NormalPlacement`, `normal`, `with_normal`,
+    `Settings::window`.
+  - `window_geometry.rs` (new) and `lib.rs`: `PxRect`, `title_bar_rect`, `GeometryTracker`.
+  - `app.rs`: `save_window_settings`; `confirm_settings` keeps the live `[window]`.
+  - `ui/mod.rs`: `set_window_tracker`, `observe` on pass 0 of each root frame, `on_exit`.
+  - `main.rs`: `set_window_tracker(saved)` on Windows.
+  - Existing tests that compare whole `Settings` values or whole settings files now also see
+    the `[window]` table (`maximized = false` by default). Adjust them to allow it, and list each
+    one in the report. Every other existing test must pass unchanged.
+  - Tests:
+    - `settings.rs` and `tests/settings.rs`:
+      - the default writes `[window]` with only `maximized = false`;
+      - a round trip with every value set, including negative `x` and `y`;
+      - a file without `[window]`, and one with only `maximized = true`, load;
+      - `x = "a"`, `width = -5` and `maximized = 1` make the file invalid;
+      - `normal()`: Some for valid values and at each boundary (100, 100000, 48, 960,
+        ±1000000); None for each value just outside a boundary and for each missing value;
+    - `window_geometry.rs` unit tests: `title_bar_rect` at dpi 96 and 144, and its clamping at
+      the edges of `i32`; `observe` for every F33.9 headless example and step 1-3 case (minimized,
+      fullscreen, `maximized == None`, missing rects, a result outside `normal()`);
+    - `tests/app.rs`: `save_window_settings` with a changed value writes the file; with an equal
+      value writes nothing (the file stays absent); with no location writes nothing and opens no
+      dialog; with the location's folder path taken by a file, fails silently;
+      `confirm_settings` after `save_window_settings` keeps the new `[window]`;
+    - headless `CommanderApp` (`settings_location` in a tempdir): the F33.9 saving examples
+      through frames and `eframe::App::on_exit`; without `set_window_tracker`, `on_exit` writes
+      nothing.
+  - Manual checks, recorded in the task report: exit through the close button, Alt+F4 and the
+    F17 dialog, and from the taskbar while minimized; each time `settings.toml` holds the
+    expected `[window]` values.
+  - Deps: none (T41 is done).
+- [ ] T111 (F33): Restore the main window's geometry at start.
+  - `window_geometry.rs`: `startup_size`, `startup_position`, `startup_fix`, and the Windows
+    `rect_on_any_monitor`.
+  - `main.rs`: `NativeOptions` viewport size and maximized, the `window_builder` hook, and
+    `set_startup_fix` (5.18 "Restoring").
+  - `ui/mod.rs`: `set_startup_fix` and the once-only fix on the first root frame.
+  - Tests:
+    - `window_geometry.rs` unit tests (every OS):
+      - `startup_size`: Some((width, height)) for a valid placement, None otherwise;
+      - `startup_position`: the F33.9 example both ways; the rect passed to `on_screen` is
+        exactly `title_bar_rect` (recorded by the closure); at dpi 144, `x = 3000` gives
+        2000.0 points; None without a valid placement, and then `on_screen` is not called;
+      - `startup_fix`: every F33.9 first-frame example; a 2 px difference gives no command and
+        a 3 px one gives `OuterPosition`; nothing when `on_screen` rejects the strip, when the
+        rects or the scale are missing, or without a valid placement; saved maximized but
+        reported normal gives the three commands;
+    - Windows-only unit test: `rect_on_any_monitor` is true for (0, 0)-(100, 32), which the
+      primary monitor always contains, and false for (-1000000, -1000000)-(-999900, -999968);
+    - headless `CommanderApp`: with a fix installed and a mismatching `ViewportInfo` on the first
+      frame, that frame's output has the expected commands, and the second frame's has none;
+      with matching info, no command; with no fix installed, no command.
+  - Manual checks, recorded in the task report: the F33.9 manual list, plus a first start with
+    no `[window]` (the window opens as before T111) and a start with hand-edited out-of-range
+    values (default size and place, no error).
+  - Deps: T110.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -10173,3 +11035,119 @@ a fact found while analysing `reference/` and the code, not a choice (like Q96).
   - Shift+Delete in the popup removes the highlighted entry;
   - a `Clear history` button in the Settings window's `General` tab;
   - a setting that turns the saving off (the history is then kept for the session only).
+
+## 22. Open questions - F31, F32 and F33
+
+SPEC items 31-33 were locked in by the user together with items 29 and 30. The four questions
+the user answered before that batch were all about items 29 and 30, so nothing about items 31-33
+has been raised with the user. T108-T111 go ahead on these assumptions. Q156 is a fact found
+while analysing `reference/` and the code, not a choice.
+
+- **Q156 - No artifacts, and what exists today.** `reference/` has nothing new and still no
+  `notes.md`. Its only label is the `[Data]` in f1's drive bar. At commit 8ff826a there is no
+  volume-label code; Tab already moves the focus in five of the eight rows of 2.31's table (the
+  Error dialog's single OK included) and is blocked on purpose in the other three (Delete and
+  both Close dialogs); Enter always means the default button; and nothing saves or restores the
+  main window (2.31).
+- **Q157 - How a label is shown.** *Assumption:* `C: Data`: the letter label the menu already
+  uses, one space, then the label, in the entry's one colour. The letter stays first, so the
+  entries line up on the letters that F20.3's letter keys choose, and the text reads as "the
+  label next to the drive letter" of SPEC item 31. The label is trimmed and cleaned of control
+  characters, and an empty label shows `C:` alone.
+  *Alternatives:*
+  - Explorer's form, `Data (C:)`;
+  - the reference drive bar's brackets, `C: [Data]`;
+  - the label in `muted_text`, as a second part of the entry;
+  - Explorer's display name for every drive (`Local Disk (C:)` for a drive with no label), from
+    `SHGetFileInfoW` with `SHGFI_DISPLAYNAME`. That is not the volume label SPEC names.
+- **Q158 - When labels are read.** *Assumption:* on a background thread per drive, every time the
+  menu opens or moves to the other panel, showing the last answer from this run until the new one
+  arrives. Reading on the UI thread could freeze the app on an unreachable network drive or a
+  spinning-up disc, the same class of problem F26.4 solved for icons. Reading on every opening
+  keeps a renamed volume or a swapped USB stick correct, and is cheap. On a first opening the
+  entries can show `C:` for a moment and then gain their labels (the menu may widen once).
+  *Alternatives:*
+  - read each label once per run, like F26's icons (Q126), and accept stale labels after a
+    rename or a swap;
+  - read all labels synchronously when the menu opens, and accept the freeze risk;
+  - read labels at startup for every drive, before the menu is ever opened.
+- **Q159 - Network and other special drives.** *Assumption:* the label is whatever
+  `GetVolumeInformationW` reports for the drive root. For a mapped network drive that is the
+  remote volume's label, often empty or the server disk's own name, not the share name Explorer
+  shows (`share (\\server)`). `subst` drives report their underlying volume's label. A drive that
+  is not ready, or that fails, has no label.
+  *Alternative:* for a mapped network drive, show its UNC path or share name instead (needs
+  `WNetGetConnectionW`).
+- **Q160 - Which dialogs, and which already "have this today".** *Assumption:* "the few dialogs
+  that have this today" are the dialogs where nothing stops egui's own Tab traversal: Connect to
+  server (specified and tested in F23.5), Create directory, Copy and Move, plus the Settings
+  window. "Every dialog that has buttons" adds the Error, Delete and both Close dialogs; Delete
+  and Close only need their deliberate Tab block removed. The mechanism stays egui's own
+  traversal, which is already generic; what is new and shared is the button registry that Enter
+  uses (Q161). The Queue window is not a dialog and already works with Tab. The drive menu, the
+  bookmark and history popups and the operations strip's conflict prompt are not dialogs and
+  are not changed.
+  *Alternatives:* also make the conflict prompt's buttons reachable with Tab (Tab would then have
+  to stop switching panels while a prompt is shown); write our own Tab handling instead of
+  egui's.
+- **Q161 - Enter follows the focus.** SPEC asks only for Tab. *Assumption:* once Tab can reach
+  `No` or `Cancel`, Enter must press the focused button. Otherwise Tab to `No` and Enter in the
+  Delete dialog would still delete, which is exactly why that dialog blocked Tab, and Tab to
+  `Cancel` and Enter in Create directory would create the directory, as it does today (2.31).
+  This is the convention of Windows dialogs. Enter in a text field, on the checkbox or with
+  nothing focused still means the default button, as F2, F3, F5, F6.4 and F17.5 say, and every
+  dialog opens with its default button (or its field) focused, so Enter alone behaves as before.
+  The Settings window gets the same rule for OK and Cancel. **Settled by the user**: yes, Enter
+  should follow the focus, so Tab stays safe in the Delete and Close dialogs.
+  *Alternatives:*
+  - keep Enter on the default button and keep Tab blocked in Delete and Close (does not meet
+    SPEC item 32);
+  - allow Tab everywhere and keep Enter on the default button (Tab to `No`, Enter deletes);
+  - in the Settings window, leave Enter as OK even on a focused Cancel.
+- **Q162 - Details of the traversal.** *Assumption:* the order is the build order, which is the
+  on-screen order (top to bottom, then left to right); Shift+Tab goes backwards; both wrap; a
+  disabled OK is skipped; the Error dialog's single OK is not focused when it opens (as today),
+  so the first Tab focuses it. A consequence of using egui's traversal: the arrow keys can also
+  move the focus between buttons in the Delete and Close dialogs, as they already can in the
+  other dialogs, and Up/Down in a one-line field can move to the control above or below.
+  *Alternatives:* consume the arrow keys while a dialog is open, so only Tab moves the focus;
+  focus OK when the Error dialog opens.
+- **Q163 - What is saved for a maximized or minimized window.** *Assumption:* the standard
+  pattern: the normal (restored) placement plus a separate maximized flag. A window closed
+  maximized saves the normal placement it had before it was maximized, so Restore at the next
+  start gives a sensible window, not one the size of the screen. A window closed minimized saves
+  its state from before it was minimized. The position is stored in physical pixels and the size
+  in logical pixels, with the monitor's DPI, so each can be converted exactly whatever the
+  monitor's scale.
+  *Alternatives:* save the current outer rectangle even when maximized (eframe's own
+  persistence does this); save everything in egui points.
+- **Q164 - A saved place that is no longer on any monitor.** *Assumption:* the position is used
+  only if the window's title-bar strip touches a connected monitor, so the user can always reach
+  the window to move it. Otherwise Windows places it as on a first start, with the saved size
+  (limited to the largest monitor) and the saved maximized state. There is no per-monitor
+  identity: a position on a monitor that is still connected restores there, whatever changed
+  elsewhere.
+  *Alternatives:* move the window onto the nearest monitor, keeping its position as far as
+  possible (eframe's own clamping); require the whole window to be on one monitor; remember a
+  monitor id and its rectangle.
+- **Q165 - Monitors with different scales.** *Assumption:* the position given at creation is
+  converted with the scale of the monitor Windows creates the window on, which is not known in
+  advance. When that scale is the saved monitor's (every same-scale setup), the window opens in
+  place. Otherwise the first frame moves it exactly, and re-maximizes it on the right monitor if
+  needed, so one jump can be visible on mixed-scale setups.
+  *Alternatives:* create the window hidden and show it only after the move (eframe shows it after
+  its first frame, so this needs more control than eframe gives); use the Win32
+  `GetWindowPlacement`/`SetWindowPlacement` pair with the window handle (needs the window handle
+  through `raw-window-handle`, a new crate, and its own care with scale changes).
+- **Q166 - When it is saved, and what may overwrite.** *Assumption:* only when the app exits
+  (SPEC: "when the app closes"), only if a value changed, silently on failure. As with the
+  bookmarks and the history, a settings file that was invalid at startup (F6.6 then said it
+  would be overwritten) is overwritten with the current settings if the window was moved. There
+  is no setting to turn this off.
+  *Alternatives:* save every few seconds while the app runs; never write when the file was
+  invalid at startup; a `Remember window position` checkbox on the `General` tab.
+- **Q167 - Other windows and platforms.** *Assumption:* only the main window. The Settings and
+  Queue windows still open at their fixed default size wherever Windows puts them (Q42, Q46
+  stand). Windows only in this pass, like F25 and F26: on macOS and Linux nothing is installed,
+  so nothing is saved or restored (Wayland does not report window positions at all).
+  *Alternatives:* remember the Settings and Queue windows too; do the size part on every OS now.
