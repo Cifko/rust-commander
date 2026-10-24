@@ -493,3 +493,93 @@ the matching wording for the bookmark popup and the drive menu) to match.
 - [ ] T106 (F30/F24/F20): Scroll a popup list to its highlighted row only on frames where the
   highlight changes (opening, Up/Down, a filter change), not on every frame, so the mouse wheel
   and scroll bar can scroll the history popup, the bookmark popup and the drive menu freely.
+
+### 21. If Tab and Enter arrive in the same input batch, Enter still presses the button that was focused before the Tab, so the Delete dialog deletes (Low-Medium, non-blocking; found during T109's review, same family as Finding 9/T56)
+
+**What's wrong:** Found during T109's UX review, using the real app (debug build, 1000x600, Light).
+I opened F8 on a scratch file `readme` (Yes focused) and then injected Tab and Enter back to back
+with no gap between them. The file was deleted (moved to the Recycle Bin) in 2 of 3 runs. With a
+real gap between the two keys (2, 5, 10, 20 and 40 ms, sent with `keybd_event`) it was never
+deleted: Enter pressed No and the dialog closed. The cause is the same ordering problem as Finding 9.
+`handle_keyboard` (`src/ui/mod.rs:1160-1191`) consumes Enter and looks up
+`dialogs::focused_button` *before* this frame's widgets are built. egui applies this frame's Tab
+only while those widgets are built. If both keys are in one `RawInput` batch, Enter is resolved
+against the focus from *before* the Tab, which is Yes. F8 then Tab then Enter typed ahead while
+the UI thread is busy for one frame (a large or slow folder, a slow debug-build frame) hits the
+same case. In the permanent-delete variant (F23.7) the file cannot be recovered.
+
+**Why it matters:** This is not a regression. Before T109, Enter was always Yes, whatever had
+focus. But F32.4/Q161 exist so that "Tab to No, Enter" never deletes. A user who typed exactly that
+sequence, quickly, still loses the file. At normal typing speed on an idle app it never happened
+in testing, which is why this is not blocking.
+
+**Proposed fix:** In the dialog branch of `handle_keyboard`, look at this frame's events in order.
+If a Tab press (with or without Shift), or an arrow key that moves dialog focus (F32.8), comes
+before the Enter press, do not act on Enter in this frame. Consume it, set a "pending dialog Enter"
+flag on `CommanderApp`, call `request_repaint()`, and run the normal Enter rule (5.18 "Keyboard"
+step 3) at the start of the next frame. By then egui has applied the focus move. Do the same in
+`settings_view::show_window` for the Settings window. Add a headless test that puts Tab and Enter
+in one `RawInput` on the Delete dialog and checks that nothing is deleted. This fits naturally
+with T56's reordering of the same function, if T56 is adopted.
+
+- [ ] T112 (F32): Make Enter in a dialog (and in the Settings window) respect a Tab/Shift+Tab or
+  focus-moving arrow key that arrived earlier in the same input batch: defer that Enter to the next
+  frame so it presses the newly focused button. Add a same-batch Tab+Enter headless test on the
+  Delete dialog (nothing is deleted).
+
+### 22. In the Settings window, keyboard focus on the selected tab (`General` when it opens) is invisible (Low, pre-existing since T46; noticed during T109's review)
+
+**What's wrong:** In the real Settings window (Light), the first Tab gives keyboard focus to the
+tab row's selected entry, `General`. Nothing on screen changes. I sampled the pixels of
+`General`'s edge at x=40, y=39-43 before and after that Tab: `4C6FEF` both times. egui draws the
+focus stroke in the same `accent` colour as the selected tab's fill, so the contrast is 0. The
+next Tab (`Panels`, not selected) shows the usual ring (`4C6FEF` on a `CDCAC3` fill). The tab row
+is built with `selectable_label` at `src/ui/settings_view.rs:486`. Every other Tab stop in the
+window and in all dialogs shows a visible ring in all three built-in themes.
+
+**Why it matters:** A keyboard user who presses Tab once in Settings sees nothing move. They
+cannot tell whether Tab works or where the focus went. If they press Space or Enter next, they do
+not know what will be activated. F32 makes Tab navigation part of every dialog, so this is the one
+Tab stop in the app with no visible focus.
+
+**Proposed fix:** When the selected tab has keyboard focus, draw a ring that contrasts with its
+fill. For example, paint a second stroke 2 px outside the pill in `text` (or `on_accent` inset by
+1 px) when `response.has_focus()` and the tab is selected. Keep the existing look for an
+unfocused selected tab and for focused unselected tabs.
+
+- [ ] T113 (F14/F32): Make keyboard focus visible on the Settings window's selected tab (the
+  `General` pill when the window opens) in all three built-in themes. Use a focus stroke that
+  contrasts with the `accent` fill, for example an outer ring 2 px outside the pill.
+
+### 23. A Tab that wraps around, followed by Enter in the same input batch, resolves against no focus instead of the control Tab wrapped to (Low, non-blocking; found during T109's final review)
+
+**What's wrong:** F32's Tab/Shift+Tab mechanism defers an Enter that follows a same-batch Tab to
+the next frame, so it can resolve against the post-Tab focus rather than stale pre-Tab focus
+(Finding 21/T112's fix). This correctly handles an ordinary Tab (one that moves focus to the next
+control) and a Shift+Tab (which egui applies in `Focus::begin_pass`, before the next frame's own
+widgets are built). It does not handle a plain Tab that *wraps around* - pressed on the LAST
+control of a dialog. In that case egui sets `focused_widget = None` and a `give_to_next` flag for
+that frame; no widget is actually focused again until the FIRST control is built on the next
+frame, by which point the deferred Enter has already been resolved against `None`, falling back to
+the dialog's hardcoded default button instead of the one Tab wrapped to.
+
+Reproduced: in the Close-while-a-job-is-running dialog (`Yes`, `No`, with `No` focused by
+default), one input batch of `[Tab, Enter]` wraps focus past `No` back to `Yes` - but the deferred
+Enter resolves against `None` and falls back to the default (`No`), so the exit is **not**
+approved even though the user's Tab+Enter meant Yes. Every OTHER dialog's first control happens to
+already be its default action, so this is the only dialog where the gap is visible.
+
+**Why it matters:** this fails in the safe direction - the app simply doesn't do what a wrapping
+Tab+Enter asked for, never the reverse (it can't cause an unwanted delete or an unwanted exit). It
+is also pre-existing since Finding 21/T112's original fix, not introduced by T109's later rounds.
+
+**Proposed fix:** track why an Enter was deferred (a wrapping Tab specifically, vs. an ordinary
+Tab/Shift+Tab/arrow). When the countdown reaches 0 for a wrapping Tab and
+`ctx.memory(|m| m.focused())` is still `None`, wait one more frame before resolving, instead of
+falling back to the default immediately.
+
+- [ ] T114 (F32): Give a same-batch wrapping-Tab-then-Enter one extra deferred frame before
+  falling back to the dialog's default button, so it resolves against the control Tab wrapped to
+  instead of no focus. Add a regression test using the Close-while-running dialog (No focused,
+  `[Tab, Enter]` wraps to Yes, exit should be approved) and an Error-dialog Tab+Enter sanity check
+  (OK -> OK, unaffected since it has only one control).
