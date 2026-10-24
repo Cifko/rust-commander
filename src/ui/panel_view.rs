@@ -788,6 +788,11 @@ fn drive_menu_popup(
         .sizing_pass(just_opened)
         .show(ctx, |ui| {
             set_list_selection(ui.visuals_mut(), palette);
+            // F31.3/5.18 "Drawing": a label is never wrapped or cut, and a
+            // wider entry (once its label arrives) widens the menu from the
+            // next frame - scoped to this popup's own `Ui` only, not the
+            // combo's list or any other menu.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let frame = egui::Frame::popup(ui.style());
             // The room below the anchor, less the popup frame's own vertical
             // margins, so the whole popup stays inside the window.
@@ -807,12 +812,14 @@ fn drive_menu_popup(
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                             for (index, drive) in menu.drives.iter().enumerate() {
                                 let is_highlighted = index == menu.highlighted;
-                                let label = drive_combo_label(Some(drive));
+                                let letter = drive_combo_label(Some(drive));
+                                let label = menu.labels.get(index).and_then(|l| l.as_deref());
+                                let text = drive_menu_text(&letter, label);
                                 let entry = drive_entry(
                                     ui,
                                     is_highlighted,
                                     Some(drive),
-                                    label,
+                                    text,
                                     icons.as_deref_mut(),
                                 );
                                 if is_highlighted {
@@ -1831,6 +1838,17 @@ fn drive_combo_label(drive: Option<&Path>) -> String {
     match drive.and_then(|d| d.to_str()) {
         Some(text) => text.trim_end_matches(['\\', '/']).to_string(),
         None => "?".to_string(),
+    }
+}
+
+/// F31.2/5.18 "Drawing": the drive menu entry's own text - `letter` alone
+/// with no label, or `"{letter} {label}"` with one (`C: Data`). Private: only
+/// [`drive_menu_popup`] uses this - the combo box, its list and the drive
+/// buttons keep calling [`drive_combo_label`] alone (F31.1).
+fn drive_menu_text(letter: &str, label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{letter} {label}"),
+        None => letter.to_string(),
     }
 }
 
@@ -7792,6 +7810,7 @@ mod tests {
                 PathBuf::from(r"E:\"),
             ],
             highlighted: 0,
+            labels: vec![None; 3],
         };
 
         let mut images = HashMap::new();
@@ -7902,6 +7921,106 @@ mod tests {
         );
     }
 
+    /// T108/F31.3: with drive icons on *and* volume labels set, the icon is
+    /// still painted before the entry's whole text (`"C: Windows"`, not just
+    /// `"C:"`) - a label only changes the text passed to the same
+    /// `drive_entry` widget F26 already draws the icon slot into, so the two
+    /// never swap order.
+    #[test]
+    fn drive_menu_entries_with_labels_still_show_their_icons_before_the_label_text() {
+        let (_dir, panel) = panel_on_drive_c();
+        let menu = DriveMenu {
+            side: Side::Left,
+            drives: vec![
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"D:\"),
+                PathBuf::from(r"E:\"),
+            ],
+            highlighted: 0,
+            labels: vec![
+                Some("Windows".to_string()),
+                None,
+                Some("Backup".to_string()),
+            ],
+        };
+
+        let mut images = HashMap::new();
+        images.insert(
+            drive_key_for('C'),
+            FakeIconProvider::solid_color([10, 20, 30]),
+        );
+        images.insert(
+            drive_key_for('D'),
+            FakeIconProvider::solid_color([40, 50, 60]),
+        );
+        images.insert(
+            drive_key_for('E'),
+            FakeIconProvider::solid_color([70, 80, 90]),
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let (mut cache, _calls) = drive_icon_cache(&ctx, images);
+        let palette = Palette::from(&LIGHT);
+        let shown_path = panel.path.display().to_string();
+
+        let mut call = 0;
+        let (shapes, colors) = settle_drive_icons(&ctx, &mut cache, |ctx, cache| {
+            call += 1;
+            let mut input = windowed_input();
+            input.time = Some(f64::from(call) * 2.0);
+            ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(300.0, 400.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: Some(&menu),
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &shown_path,
+                            path_edit: None,
+                            palette: &palette,
+                            icons: Some(cache),
+                        },
+                    );
+                });
+            })
+        });
+
+        for (letter, label, rgb) in [
+            ('C', "C: Windows", [10u8, 20, 30]),
+            ('D', "D:", [40, 50, 60]),
+            ('E', "E: Backup", [70, 80, 90]),
+        ] {
+            let text = *text_rects(&shapes, label)
+                .last()
+                .unwrap_or_else(|| panic!("{label} entry should be painted"));
+            let (_, id) =
+                nearest_drive_mesh(&shapes, egui::pos2(text.left() - 4.0, text.center().y))
+                    .unwrap_or_else(|| {
+                        panic!("{letter}'s icon should be painted before its label text")
+                    });
+            let actual = colors
+                .get(&id)
+                .unwrap_or_else(|| panic!("{letter}'s icon texture's colour was never recorded"));
+            assert_eq!(
+                *actual,
+                egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                "{letter}'s menu entry should show its own drive's colour, \
+                 with its icon still before its (now longer) label text"
+            );
+        }
+    }
+
     /// Renders the Alt+F1/F2 drive menu (`menu`, over `panel`) to a settled
     /// state - enough fade-in passes (2.26) for the highlighted entry's
     /// `accent` fill to be fully opaque, and, with `icons` on, for every
@@ -7985,6 +8104,7 @@ mod tests {
             side: Side::Left,
             drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
             highlighted: 0,
+            labels: vec![None; 2],
         };
         let palette = Palette::from(&LIGHT);
         let shown_path = panel.path.display().to_string();
@@ -8029,6 +8149,87 @@ mod tests {
             (c_frame_on.height() - c_frame_off.height()).abs() <= 0.5,
             "a drive-menu entry's height must be unchanged by drive icons \
              (F26.8): off {c_frame_off:?}, on {c_frame_on:?}"
+        );
+    }
+
+    /// T108/F31.3: a label longer than any drive letter is never wrapped or
+    /// cut (one row, the whole text), stays inside the popup's own frame
+    /// rect, and widens the menu compared to the same list with no labels.
+    #[test]
+    fn drive_menu_long_label_is_never_wrapped_and_widens_the_menu() {
+        fn find_text_shape<'a>(
+            shapes: &'a [egui::epaint::ClippedShape],
+            text: &str,
+        ) -> Option<&'a egui::epaint::TextShape> {
+            fn walk<'a>(
+                shape: &'a egui::Shape,
+                text: &str,
+                out: &mut Option<&'a egui::epaint::TextShape>,
+            ) {
+                match shape {
+                    egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                        *out = Some(text_shape);
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+                    _ => {}
+                }
+            }
+            let mut out = None;
+            for clipped in shapes {
+                walk(&clipped.shape, text, &mut out);
+            }
+            out
+        }
+
+        let (_dir, panel) = panel_on_drive_c();
+        let long_label = "A Very Long Volume Label Indeed For Testing No Wrap";
+        let menu_short = DriveMenu {
+            side: Side::Left,
+            drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+            highlighted: 0,
+            labels: vec![None, None],
+        };
+        let menu_long = DriveMenu {
+            labels: vec![Some(long_label.to_string()), None],
+            ..menu_short.clone()
+        };
+        let palette = Palette::from(&LIGHT);
+        let shown_path = panel.path.display().to_string();
+
+        let ctx_short = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx_short, &LIGHT);
+        let (_shapes_short, _fill_short) =
+            render_drive_menu_settled(&ctx_short, &panel, &menu_short, &palette, &shown_path, None);
+        let area_short = ctx_short
+            .memory(|m| m.area_rect(egui::Id::new("drive_menu_left")))
+            .expect("the popup should have been drawn (short)");
+
+        let ctx_long = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx_long, &LIGHT);
+        let (shapes_long, _fill_long) =
+            render_drive_menu_settled(&ctx_long, &panel, &menu_long, &palette, &shown_path, None);
+        let area_long = ctx_long
+            .memory(|m| m.area_rect(egui::Id::new("drive_menu_left")))
+            .expect("the popup should have been drawn (long)");
+
+        let expected_text = format!("C: {long_label}");
+        let text = find_text_shape(&shapes_long, &expected_text).unwrap_or_else(|| {
+            panic!("the whole label {expected_text:?} should be painted, not wrapped or cut")
+        });
+        assert_eq!(
+            text.galley.rows.len(),
+            1,
+            "a long label must still render on a single line"
+        );
+        let text_rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+
+        assert!(
+            area_long.width() > area_short.width(),
+            "a wider entry should widen the menu: short {area_short:?}, long {area_long:?}"
+        );
+        assert!(
+            area_long.contains_rect(text_rect),
+            "the label {text_rect:?} should stay inside the popup's own frame rect {area_long:?}"
         );
     }
 

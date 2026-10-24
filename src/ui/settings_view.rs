@@ -72,7 +72,9 @@ use eframe::egui;
 use crate::app::{AppState, SettingsDraft, SettingsTab};
 use crate::settings::{self, DriveSelector, MatchMode, SettingsLocation};
 use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_THEME_NAME};
-use crate::ui::dialogs::{dialog_button_row, DialogOutcome};
+use crate::ui::dialogs::{
+    dialog_button_row, focused_button, DialogButton, DialogButtons, DialogOutcome,
+};
 use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette, ThemeSync};
 
 /// DESIGN.md section 5.4 "Windows": shows the Settings window as an egui
@@ -155,6 +157,44 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
         // `Dialog::Settings` checked this before any of this frame's own
         // widgets are built.
         let popup_open = egui::Popup::is_any_open(&child_ctx);
+
+        // 3rd T109 fix round (F32.7), mirroring Finding 21/T112's fix for
+        // the main dialogs (`ui/mod.rs::handle_keyboard`'s own `enter_
+        // follows_focus_move`): whether this frame's event list already has
+        // a Tab/Shift+Tab before a plain Enter, in that one `RawInput`
+        // batch - egui only applies that focus move once this frame's own
+        // widgets are built below, so resolving an Enter that follows one
+        // right now would still read `settings_focus` (below) from the
+        // *previous*, stale focus. Read-only (like `handle_keyboard`'s own
+        // check), so it does not stop egui's own `begin_pass` from seeing
+        // the Tab. Unlike the main dialogs (F32.8), the Settings window has
+        // no arrow-key focus-move exception, so only Tab/Shift+Tab are
+        // checked here. Left `false` while a popup is open, same as `enter`/
+        // `esc` below - F6.4 already leaves Enter for egui there, so there
+        // is nothing of this window's own to defer.
+        let enter_follows_focus_move = !popup_open
+            && child_ctx.input(|input| {
+                for event in &input.events {
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        continue;
+                    };
+                    match key {
+                        egui::Key::Tab if !modifiers.any() || modifiers.shift_only() => {
+                            return true
+                        }
+                        egui::Key::Enter if !modifiers.any() => return false,
+                        _ => {}
+                    }
+                }
+                false
+            });
+
         let (enter, esc) = if popup_open {
             (false, false)
         } else {
@@ -165,6 +205,39 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
                 )
             })
         };
+
+        // F32.7/5.18 "Dialog focus": while OK or Cancel has keyboard focus,
+        // Enter does what a click on it does rather than always meaning OK -
+        // looked up here, before this frame's own widgets (and so this
+        // frame's own Tab handling) are built below, against the buttons
+        // `show_content_with_ids` registered on the *previous* frame (via
+        // `settings_buttons_scope`, the Settings window's own equivalent of
+        // `dialogs::main_dialog_scope`) - exactly mirroring
+        // `ui/mod.rs::handle_keyboard`'s own dialog-open branch, which reads
+        // `dialogs::focused_button` before that frame's own `dialogs::show`
+        // call too. With neither focused (a text field, the tab row, a
+        // colour button or nothing at all), Enter still means OK, as before.
+        let settings_focus = focused_button(&child_ctx, settings_buttons_scope());
+
+        // 3rd T109 fix round: resolve an Enter deferred by *this same
+        // function*, on an earlier frame, because that frame's own Tab was
+        // seen (above) right before its Enter in the same batch - mirroring
+        // `ui/mod.rs::handle_keyboard`'s own `pending_dialog_enter`/
+        // `resolve_dialog_enter`. By now (the next frame to reach here at
+        // all) egui has applied that move while building last frame's
+        // widgets, so `settings_focus` just above already reflects the
+        // real, settled focus rather than the stale one from before the
+        // move. Resolved here, before this frame's own content is even
+        // built below - there is no real click to compete with yet, since
+        // `draw_content` (and so `button_outcome`) only runs further down.
+        if state.settings_pending_enter {
+            state.settings_pending_enter = false;
+            if settings_focus == Some(DialogButton::Cancel) {
+                state.cancel_settings();
+            } else {
+                state.confirm_settings();
+            }
+        }
 
         // The `EmbeddedWindow` fallback (F10.9 - also what a headless
         // `egui::Context::default()` always hits, since `embed_viewports()`
@@ -204,7 +277,27 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
 
         let outcome = button_outcome.or({
             if enter {
-                Some(DialogOutcome::Confirm)
+                if enter_follows_focus_move {
+                    // 3rd T109 fix round: do not resolve this Enter against
+                    // `settings_focus` now - the Tab/Shift+Tab seen earlier
+                    // in this very batch has not been applied yet (egui
+                    // only applies it once this frame's widgets, built
+                    // above, are actually visited), so the answer would
+                    // still be the button focused *before* it. Consumed
+                    // (so egui's own "fake primary click" on whatever
+                    // currently has focus never also fires), deferred to
+                    // the top of the next frame's call instead (`state.
+                    // settings_pending_enter` above), with a repaint
+                    // requested so that frame isn't held up waiting on more
+                    // input.
+                    state.settings_pending_enter = true;
+                    child_ctx.request_repaint();
+                    None
+                } else if settings_focus == Some(DialogButton::Cancel) {
+                    Some(DialogOutcome::Cancel)
+                } else {
+                    Some(DialogOutcome::Confirm)
+                }
             } else if esc || close_clicked {
                 Some(DialogOutcome::Cancel)
             } else {
@@ -392,7 +485,28 @@ fn show_content_with_ids(
         None
     };
 
+    // F32.7/5.18 "Dialog focus": registered only here, against the real,
+    // interactive build's own `Response`s - never from the invisible
+    // `sizing_pass` build above that only measures `bar_height` (its own
+    // `Response`s are discarded there, and its widgets are disabled, so they
+    // could never hold focus anyway). `settings_view::show_window` reads
+    // this on the *next* frame, before that frame's own call here
+    // re-registers it.
+    let mut buttons = DialogButtons::default();
+    buttons.push(&ok_response, DialogButton::Ok);
+    buttons.push(&cancel_response, DialogButton::Cancel);
+    buttons.store(ui.ctx(), settings_buttons_scope());
+
     (outcome, ok_response.id, general_checkbox_id)
+}
+
+/// F32 (5.18 "Dialog focus"): the `egui::Id` [`DialogButtons`] (`ui/
+/// dialogs.rs`) is stored/loaded under for the Settings window's own OK and
+/// Cancel - a separate scope from `dialogs::main_dialog_scope`, since the
+/// Settings window is its own window, not one of the six main-window
+/// dialogs.
+pub(crate) fn settings_buttons_scope() -> egui::Id {
+    egui::Id::new("settings_buttons")
 }
 
 /// The bottom bar's actual content (F6.2's error line, hidden when empty,

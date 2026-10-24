@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
+use crate::fs::volume::{LabelLookup, VolumeLabels};
 use crate::fs::{is_root, list_drives, read_dir, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
 use crate::launch::{self, LaunchRequest, Launcher};
@@ -409,6 +410,13 @@ pub struct DriveMenu {
     pub side: Side,
     pub drives: Vec<PathBuf>,
     pub highlighted: usize,
+    /// F31: `labels[i]` is `drives[i]`'s cleaned volume label, if the lookup
+    /// (`AppState::volume_labels`) already has an answer for it - `None`
+    /// while pending, on failure, or when no lookup is installed (F31.8).
+    /// Set by `AppState`'s `DriveMenu(side)` dispatch when the menu opens or
+    /// moves to the other panel, and refreshed again by `poll_volume_labels`
+    /// whenever a fresh answer arrives while the menu stays open.
+    pub labels: Vec<Option<String>>,
 }
 
 /// F24's bookmark popup (`AppState::bookmark_menu`): `Some` exactly while it
@@ -568,6 +576,11 @@ pub struct AppState {
     /// F20: `Some` exactly while a drive menu is open (at most one at a
     /// time). `AppState::new`/`new_with_repaint` leave this `None`.
     pub drive_menu: Option<DriveMenu>,
+    /// F31's volume-label cache (5.18 "Volume labels"): `VolumeLabels::
+    /// disabled()` in `AppState::new`/`new_with_repaint` (F31.8), so every
+    /// test and every non-Windows build reads no label; `main.rs` installs
+    /// the real Windows lookup via `set_volume_label_lookup`.
+    pub volume_labels: VolumeLabels,
     /// F24: `Some` exactly while the bookmark popup is open. At most one of
     /// `drive_menu` and this is ever `Some` (5.10 "Dispatch": each closes the
     /// other). `AppState::new`/`new_with_repaint` leave this `None`.
@@ -619,6 +632,74 @@ pub struct AppState {
     /// `queue_focus_request` already have. `AppState::new`/
     /// `new_with_repaint` leave this `false`.
     pub command_line_focus_request: bool,
+    /// Finding 21/T112 (F32.4): set by `ui/mod.rs::handle_keyboard`'s
+    /// dialog-open branch when this frame's Enter key press is preceded, in
+    /// the very same input batch, by a Tab/Shift+Tab or a focus-moving
+    /// arrow key (F32.8) - egui only applies that move once this frame's
+    /// widgets are built, so `dialogs::focused_button` would still answer
+    /// with the *previous* focus if read right now. The Enter is consumed
+    /// but not acted on; this flag instead makes the very next frame's call
+    /// resolve it first thing, against the focus egui actually settled on
+    /// by then. `AppState::new`/`new_with_repaint` leave this `false`.
+    ///
+    /// Later review round (3rd T109 fix round): a dialog can also close
+    /// through some *other* path while this is still `true` - e.g. a Space
+    /// key in the very same batch that presses the just-Tab-focused button
+    /// directly, closing the dialog via `confirm_dialog`/`cancel_dialog`
+    /// before the deferred Enter above is ever resolved against it. Left
+    /// set, the flag would otherwise survive with no dialog open at all and
+    /// then misapply - with no key pressed - to whatever dialog happens to
+    /// open next, confirming or cancelling it on its very first idle frame.
+    /// `confirm_dialog`/`cancel_dialog` therefore both clear this themselves,
+    /// on every outcome path (including a no-op "OK disabled" return), as
+    /// does `ui/mod.rs::handle_keyboard` itself, defensively, on every frame
+    /// no dialog is open - so it can never leak from one dialog's lifetime
+    /// into another's. `replace_dialog` (4th T109 fix round, below) clears
+    /// it too, so a dialog swap made from *outside* this mechanism (e.g.
+    /// `on_close_requested`) can never leave it set for a dialog it was
+    /// never actually deferred against.
+    ///
+    /// 4th T109 fix round (F32.2/5.18 "Keyboard" step 1, reviewer MINOR 4): a
+    /// `u8` rather than a `bool` - the number of `ui/mod.rs::handle_keyboard`
+    /// calls (each one frame) still left to wait before the deferred Enter
+    /// is resolved, `0` meaning nothing is pending. `handle_keyboard`
+    /// decrements this once per call and only resolves once it reaches `0`.
+    ///
+    /// Every key this is set for (a plain Tab, a Shift+Tab, or a
+    /// focus-moving arrow key, F32.8) sets this to `1`: egui applies that
+    /// key's focus move while *this* frame's own `Ui` is built, so it has
+    /// already landed by the top of the very next call, regardless of which
+    /// key it was. (5th T109 fix round, reviewer MAJOR 2: a 4th-round fix
+    /// briefly set this to `2` for Shift+Tab specifically, on the mistaken
+    /// premise - re-derived from egui 0.36.2's own source, `memory/mod.rs`,
+    /// and found wrong - that its move lands one frame later than a plain
+    /// Tab's, the way a *wrap-around* Tab's does. In fact `egui::Memory::
+    /// Focus::begin_pass` applies a pending `id_next_frame` - which a
+    /// Shift+Tab sets exactly the same way a plain Tab does - before that
+    /// next frame's own `App::ui` ever runs, so it has already landed by
+    /// the time `handle_keyboard` is called at the top of it; there is
+    /// nothing "following" left to wait for. Keeping Shift+Tab's wait at
+    /// `2` left a *second* deferred Enter's resolution exposed to whatever
+    /// focus happened to exist by the time it actually ran, one frame later
+    /// than intended, if the user typed anything else - e.g. another Tab -
+    /// in the one intervening frame; reverted to `1`, same as every other
+    /// key here.)
+    pub pending_dialog_enter: u8,
+    /// 3rd T109 fix round (F32.7): the Settings window's own equivalent of
+    /// `pending_dialog_enter` above - same reason (a Tab/Shift+Tab in the
+    /// same input batch as an Enter, before egui has applied the move) and
+    /// same shape, but scoped to `ui/settings_view.rs::show_window`'s own
+    /// separate viewport/`InputState` rather than the main dialogs' shared
+    /// one. Set when that frame's Enter is deferred because it follows a
+    /// Tab/Shift+Tab in the very same batch; resolved against `settings_
+    /// focus` at the top of the very next call, before that call's own
+    /// events are read, exactly mirroring `handle_keyboard`'s dialog-open
+    /// branch. `confirm_settings`/`cancel_settings` both clear it themselves
+    /// on every outcome path, and `show_window` clears it defensively
+    /// whenever the window isn't open at all, so it can never leak from one
+    /// Settings session into a later one. `AppState::new`/`new_with_repaint`
+    /// leave this `false`.
+    pub settings_pending_enter: bool,
     /// F21/F22: starts external programs (5.8 "Launching"). `new`/
     /// `new_with_repaint` install a private `NoLauncher` that refuses every
     /// request, the same safe-default pattern as `trasher_factory`, so a test
@@ -894,6 +975,7 @@ impl AppState {
             drives: Vec::new(),
             list_drives_fn: list_drives,
             drive_menu: None,
+            volume_labels: VolumeLabels::disabled(),
             bookmark_menu: None,
             history_menu: None,
             queue_window: false,
@@ -901,6 +983,8 @@ impl AppState {
             exit_approved: false,
             command_line: String::new(),
             command_line_focus_request: false,
+            pending_dialog_enter: 0,
+            settings_pending_enter: false,
             launcher: Box::new(NoLauncher),
             net_backend: Arc::new(NoNetBackend),
             mounts: Mounts::default(),
@@ -1100,7 +1184,7 @@ impl AppState {
                     .filter(|entry| entry.kind != EntryKind::Parent)
                     .map(|entry| entry.display_name().to_string())
                     .unwrap_or_default();
-                self.dialog = Some(Dialog::MkDir { text, error: None });
+                self.replace_dialog(Dialog::MkDir { text, error: None });
             }
             // F3.1: opens the Copy confirm dialog for the active panel's
             // targets (F1.13 - "F5 with no target does nothing" is exactly
@@ -1127,7 +1211,7 @@ impl AppState {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
                         let text = transfer_prefill(&other_display, &sources, single_kind);
-                        self.dialog = Some(Dialog::Transfer {
+                        self.replace_dialog(Dialog::Transfer {
                             kind: OpKind::Copy,
                             sources,
                             text,
@@ -1156,7 +1240,7 @@ impl AppState {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
                         let text = transfer_prefill(&other_display, &sources, single_kind);
-                        self.dialog = Some(Dialog::Transfer {
+                        self.replace_dialog(Dialog::Transfer {
                             kind: OpKind::Move,
                             sources,
                             text,
@@ -1189,7 +1273,7 @@ impl AppState {
                     } else {
                         confirm_delete_message(&sources, is_directory)
                     };
-                    self.dialog = Some(Dialog::ConfirmDelete {
+                    self.replace_dialog(Dialog::ConfirmDelete {
                         sources,
                         message,
                         permanent,
@@ -1518,6 +1602,10 @@ impl AppState {
     /// highlights the entry for `side`'s current drive, or the first entry if
     /// that drive is not listed. If no drives are found, no menu is open
     /// afterwards: any menu already open on the other side is closed too.
+    /// F31: also refreshes `volume_labels` for the freshly read list and
+    /// fills the menu's own `labels` from whatever answers are already
+    /// known - this is the only place a menu opens or moves to the other
+    /// panel (5.18 "Dispatch").
     fn open_drive_menu(&mut self, side: Side) {
         self.refresh_drives();
         if self.drives.is_empty() {
@@ -1531,11 +1619,47 @@ impl AppState {
                     .position(|drive| same_folder(drive, &root))
             })
             .unwrap_or(0);
+        self.volume_labels.refresh(&self.drives);
+        let labels = self
+            .drives
+            .iter()
+            .map(|d| self.volume_labels.label(d).map(str::to_string))
+            .collect();
         self.drive_menu = Some(DriveMenu {
             side,
             drives: self.drives.clone(),
             highlighted,
+            labels,
         });
+    }
+
+    /// F31: installs the real volume-label lookup, backed by `self.repaint`
+    /// (`VolumeLabels::new`). `main.rs` calls this with
+    /// `fs::volume::system_volume_label` on Windows only, mirroring
+    /// `set_icon_provider`'s own wiring; every test and every non-Windows
+    /// build keeps `volume_labels` at its `disabled()` default (F31.8).
+    pub fn set_volume_label_lookup(&mut self, lookup: LabelLookup) {
+        self.volume_labels = VolumeLabels::new(lookup, self.repaint.clone());
+    }
+
+    /// F31.4: drains whatever `volume_labels`' lookup threads have answered
+    /// since the last call. If anything arrived and a drive menu is open,
+    /// its `labels` are set again from the now-current answers, so the
+    /// window repaints with the new text without any input (the menu itself
+    /// grows, if it needs to, from the next frame - `ui/panel_view.rs`'s own
+    /// no-wrap/no-extra-sizing-pass rule, 5.18 "Drawing"). Called once per
+    /// frame, before the panels (`ui/mod.rs`).
+    pub fn poll_volume_labels(&mut self) {
+        if !self.volume_labels.poll() {
+            return;
+        }
+        if let Some(menu) = &mut self.drive_menu {
+            menu.labels = menu
+                .drives
+                .iter()
+                .map(|d| self.volume_labels.label(d).map(str::to_string))
+                .collect();
+        }
     }
 
     /// F20.4: chooses `drives[index]` of the open drive menu. The menu closes
@@ -2311,7 +2435,7 @@ impl AppState {
                                 let user = self
                                     .credentials_user_prefill(pending.creds.as_ref(), &server_key);
                                 let error = credentials_retry_error(pending.creds.as_ref(), reason);
-                                self.dialog = Some(Dialog::Credentials {
+                                self.replace_dialog(Dialog::Credentials {
                                     side: result.side,
                                     target: UncTarget::Path(unc.clone()),
                                     user,
@@ -2346,7 +2470,7 @@ impl AppState {
                                 let user = self
                                     .credentials_user_prefill(pending.creds.as_ref(), &server_key);
                                 let error = credentials_retry_error(pending.creds.as_ref(), reason);
-                                self.dialog = Some(Dialog::Credentials {
+                                self.replace_dialog(Dialog::Credentials {
                                     side: result.side,
                                     target: UncTarget::Server(server.clone()),
                                     user,
@@ -2840,6 +2964,37 @@ impl AppState {
         }
     }
 
+    /// 4th T109 fix round (F32): the one place `self.dialog` is ever
+    /// assigned a *new* `Some(..)` value, whether that overwrites `None`
+    /// (a fresh open) or an already-open, *different* dialog (a same-frame
+    /// swap, e.g. `on_close_requested`'s own "drop whatever dialog is open,
+    /// show `ConfirmExit` instead", F17.8). Clearing `pending_dialog_enter`
+    /// and setting the field are therefore one unconditional step, not two
+    /// separate statements repeated at every call site, so a future dialog-
+    /// opening path that goes through here can never reintroduce the
+    /// stale-deferred-Enter half of the bug class a swap creates (see
+    /// `pending_dialog_enter`'s own doc comment for why that half matters).
+    ///
+    /// This only closes half of that bug class. The stale `dialogs::
+    /// DialogButtons` entry `ctx.data` holds for `dialogs::main_dialog_
+    /// scope()` is the other half: `dialogs::focused_button` must never
+    /// answer with it once the dialog it was registered for has been
+    /// replaced, but discarding it needs `egui::Context`, which `AppState`
+    /// does not have access to. `ui/mod.rs::frame`'s own `discard_stale_
+    /// dialog_buttons_on_swap` does that half instead, immediately after
+    /// the one call that can reach this function from *outside* `handle_
+    /// keyboard` within the same frame (`on_close_requested`, today); see
+    /// its own doc comment. A swap made from *inside* `handle_keyboard`
+    /// (`confirm_dialog`'s/`cancel_dialog`'s own internal ones, both below)
+    /// needs no such clearing: the newly swapped-in dialog's own buttons
+    /// are registered when it draws, later in the very same frame, before
+    /// `focused_button` is read again (on the next frame, by which time
+    /// they are already correct).
+    fn replace_dialog(&mut self, dialog: Dialog) {
+        self.pending_dialog_enter = 0;
+        self.dialog = Some(dialog);
+    }
+
     /// OK / Yes on the current dialog. A no-op if none is open. For
     /// `Dialog::MkDir`, this mirrors F2.4 ("empty or whitespace-only name
     /// leaves OK disabled, and Enter does nothing"): confirming does
@@ -2852,6 +3007,23 @@ impl AppState {
     /// On failure (F2.6) the dialog stays open with the error message and
     /// whatever the user typed, so they can fix it and retry.
     pub fn confirm_dialog(&mut self) {
+        // 3rd T109 fix round (see `pending_dialog_enter`'s own doc comment):
+        // cleared here, unconditionally, before anything below runs - even
+        // on a no-op "OK disabled" return - so a Tab+Enter pair deferred by
+        // `ui/mod.rs::handle_keyboard` earlier in *this* dialog's lifetime
+        // can never survive this call to misapply to a later one.
+        //
+        // 4th T109 fix round: mutation-tested against `stale_pending_enter_
+        // does_not_leak_into_an_error_dialog_swapped_in_by_confirm_dialog`
+        // (`ui/mod.rs`) - removing *only* this clear does not fail it,
+        // since `replace_dialog`'s own clear (`open_next_pending_error`
+        // below goes through it) already saves that one scenario on its
+        // own; removing *both* together does. Kept anyway, as the
+        // documented, locally-obvious guarantee at this function's own call
+        // sites, rather than relying on a reader tracing every exit path
+        // through `replace_dialog`/`handle_keyboard`'s own defensive clear
+        // to confirm the same thing holds.
+        self.pending_dialog_enter = 0;
         match &self.dialog {
             Some(Dialog::MkDir { text, .. }) => {
                 if !mkdir_ok_enabled(text) {
@@ -2878,7 +3050,7 @@ impl AppState {
                             .and_then(|n| n.to_str())
                             .map(str::to_string);
                         if let Err(message) = self.refresh_side(self.active, new_name) {
-                            self.dialog = Some(Dialog::Error { message });
+                            self.replace_dialog(Dialog::Error { message });
                         }
                     }
                     Err(e) => {
@@ -3046,7 +3218,7 @@ impl AppState {
                     return;
                 };
                 if !credentials_ok_enabled(&user) {
-                    self.dialog = Some(Dialog::Credentials {
+                    self.replace_dialog(Dialog::Credentials {
                         side,
                         target,
                         user,
@@ -3090,6 +3262,16 @@ impl AppState {
     /// (F2.3: "Esc or Cancel closes the dialog without touching the file
     /// system") and never has side effects.
     pub fn cancel_dialog(&mut self) {
+        // 3rd T109 fix round: see the matching comment at the top of
+        // `confirm_dialog`, and `pending_dialog_enter`'s own doc comment.
+        // Cleared before `open_next_pending_error` below can swap in a new
+        // `Dialog::Error` from the queue, so that freshly opened dialog
+        // never inherits a stale pending Enter left over from this one.
+        // (4th T109 fix round: now redundant with `replace_dialog`'s own
+        // clear for that specific swap, and with `handle_keyboard`'s
+        // defensive `dialog.is_none()` clear otherwise - see `confirm_
+        // dialog`'s matching comment. Kept for the same reason.)
+        self.pending_dialog_enter = 0;
         self.dialog = None;
         // See the matching comment in `confirm_dialog` (5.4 "Errors from
         // windows", F10.6).
@@ -3111,6 +3293,11 @@ impl AppState {
     /// both regardless of whichever tab was selected when OK was clicked, so
     /// the offending section is what the user sees the error line next to.
     pub fn confirm_settings(&mut self) {
+        // 3rd T109 fix round (see `settings_pending_enter`'s own doc
+        // comment): cleared here, unconditionally, before anything below
+        // runs (even the "window isn't open" no-op return) - mirroring
+        // `confirm_dialog`'s own `pending_dialog_enter` clear.
+        self.settings_pending_enter = false;
         let Some(draft) = &self.settings_window else {
             return;
         };
@@ -3228,6 +3415,9 @@ impl AppState {
     /// drops the draft, leaving the current settings and everything on disk
     /// untouched. A no-op if the window isn't open.
     pub fn cancel_settings(&mut self) {
+        // 3rd T109 fix round: see the matching comment at the top of
+        // `confirm_settings`, and `settings_pending_enter`'s own doc comment.
+        self.settings_pending_enter = false;
         self.settings_window = None;
     }
 
@@ -3237,10 +3427,12 @@ impl AppState {
     /// `confirm_dialog`/`cancel_dialog` leave `dialog == None` (5.4 "Errors
     /// from windows"). This is the only place that pushes to
     /// `pending_errors`, and the only place `confirm_settings` opens an error
-    /// through - never `self.dialog = Some(Dialog::Error { .. })` directly.
+    /// through - every path that actually opens `Dialog::Error` (here and
+    /// `open_next_pending_error` below) goes through `replace_dialog`, never
+    /// a raw `self.dialog = Some(Dialog::Error { .. })`.
     pub fn show_error(&mut self, message: String) {
         if self.dialog.is_none() {
-            self.dialog = Some(Dialog::Error { message });
+            self.replace_dialog(Dialog::Error { message });
         } else {
             self.pending_errors.push_back(message);
         }
@@ -3250,10 +3442,19 @@ impl AppState {
     /// `confirm_dialog`/`cancel_dialog` whenever they leave `dialog == None`,
     /// per DESIGN.md 5.4 "Errors from windows". A no-op when `pending_errors`
     /// is empty.
+    ///
+    /// 4th T109 fix round: goes through `replace_dialog` like every other
+    /// assignment to `self.dialog`, even though `dialog` is always `None`
+    /// right before this runs (both call sites set it to `None` themselves
+    /// just before calling this) - from `ui/mod.rs::handle_keyboard`'s
+    /// perspective the dialog this leaves open can still look like a same-
+    /// frame *swap* of whatever was open when that call started (no frame
+    /// boundary separates the two), so `pending_dialog_enter` must be
+    /// cleared here exactly as it would be for any other swap.
     fn open_next_pending_error(&mut self) {
         if self.dialog.is_none() {
             if let Some(message) = self.pending_errors.pop_front() {
-                self.dialog = Some(Dialog::Error { message });
+                self.replace_dialog(Dialog::Error { message });
             }
         }
     }
@@ -3324,11 +3525,18 @@ impl AppState {
     /// - An operation is in progress (F17.1): F17.8 drops whatever *other*
     ///   modal dialog might currently be open, the same way Esc would (no
     ///   side effects - `MkDir`'s typed text, a `Transfer`'s target field,
-    ///   ... are simply discarded, nothing is created/moved/deleted) - by
-    ///   overwriting `self.dialog` outright rather than routing through
-    ///   `cancel_dialog` (which would also, wrongly, pop a queued F10.6 error
-    ///   into the slot this is about to fill) - and opens F17.2's
-    ///   always-ask dialog. `Wait`.
+    ///   ... are simply discarded, nothing is created/moved/deleted) - via
+    ///   `replace_dialog` rather than routing through `cancel_dialog` (which
+    ///   would also, wrongly, pop a queued F10.6 error into the slot this is
+    ///   about to fill) - and opens F17.2's always-ask dialog. `Wait`.
+    ///
+    /// 4th T109 fix round (F32): both swaps below go through `replace_
+    /// dialog`, so `pending_dialog_enter` can never survive into the
+    /// `Dialog::ConfirmExit` this leaves open - but that alone is not the
+    /// whole fix for a dialog this is replacing: see `ui/mod.rs::frame`'s
+    /// `discard_stale_dialog_buttons_on_swap`, called right after this
+    /// function, for the other half (the stale `dialogs::DialogButtons`
+    /// entry `ctx.data` still holds for whatever was open before).
     /// - Otherwise, `settings.general.confirm_exit` (F17.6) decides between
     ///   F17.3's dialog (`Wait`) and closing at once with no dialog at all
     ///   (F17.4: `exit_approved = true`, `Close`).
@@ -3340,14 +3548,14 @@ impl AppState {
             return CloseDecision::Wait;
         }
         if self.has_work_in_progress() {
-            self.dialog = Some(Dialog::ConfirmExit {
+            self.replace_dialog(Dialog::ConfirmExit {
                 in_progress: true,
                 dont_ask: false,
             });
             return CloseDecision::Wait;
         }
         if self.settings.general.confirm_exit {
-            self.dialog = Some(Dialog::ConfirmExit {
+            self.replace_dialog(Dialog::ConfirmExit {
                 in_progress: false,
                 dont_ask: false,
             });

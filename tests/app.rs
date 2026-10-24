@@ -15,7 +15,7 @@ use std::process::Command as ProcessCommand;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use commander::app::{
@@ -8983,6 +8983,7 @@ fn drive_menu_opens_highlighting_the_current_drive_without_moving_anything() {
             side: Side::Left,
             drives: vec![missing, root],
             highlighted: 1,
+            labels: vec![None, None],
         }),
         "the entry for the panel's current drive is highlighted"
     );
@@ -9263,6 +9264,327 @@ fn dispatching_another_command_while_the_menu_is_open_closes_it_first() {
 
     assert!(state.drive_menu.is_none(), "the menu closes first");
     assert_eq!(state.left.cursor, 1, "then CursorDown runs as usual");
+}
+
+// ---- T108 (F31): volume labels in the drive menu ---------------------------
+
+/// F31.9's own four-drive example: `C:\` -> `Windows`, `D:\` -> empty (no
+/// label after cleaning), `E:\` -> `  Backup  ` (cleaned to `Backup`), `F:\`
+/// blocks on `gate` until released, then answers `Win11`. Every call is
+/// recorded in `calls`, before any blocking, regardless of which drive it is
+/// for.
+fn f31_volume_lookup(
+    calls: Arc<Mutex<Vec<PathBuf>>>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+) -> commander::fs::volume::LabelLookup {
+    Arc::new(move |root: &Path| {
+        calls.lock().expect("calls").push(root.to_path_buf());
+        let text = root.to_str().unwrap_or("").to_ascii_uppercase();
+        if text == "F:\\" {
+            let (is_open, condvar) = &*gate;
+            let mut open = is_open.lock().expect("gate");
+            while !*open {
+                open = condvar.wait(open).expect("gate wait");
+            }
+        }
+        match text.as_str() {
+            "C:\\" => Some("Windows".to_string()),
+            "D:\\" => Some(String::new()),
+            "E:\\" => Some("  Backup  ".to_string()),
+            "F:\\" => Some("Win11".to_string()),
+            _ => None,
+        }
+    })
+}
+
+/// [`f31_state`]'s return type: the state itself, both tempdirs (kept alive
+/// for as long as the state needs real, existing panel paths), the fake
+/// lookup's call log and F:\'s gate.
+type F31State = (
+    AppState,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Arc<Mutex<Vec<PathBuf>>>,
+    Arc<(Mutex<bool>, Condvar)>,
+);
+
+/// An `AppState` with two distinct tempdir panels, the fake drive list
+/// `C:\ D:\ E:\ F:\` (F31.9) and [`f31_volume_lookup`] installed. Returns the
+/// call log and F:\'s gate too.
+fn f31_state() -> F31State {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.list_drives_fn = fake_list_drives;
+    set_fake_drives(vec![
+        PathBuf::from(r"C:\"),
+        PathBuf::from(r"D:\"),
+        PathBuf::from(r"E:\"),
+        PathBuf::from(r"F:\"),
+    ]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    state.set_volume_label_lookup(f31_volume_lookup(calls.clone(), gate.clone()));
+    (state, left_dir, right_dir, calls, gate)
+}
+
+/// Calls `state.poll_volume_labels()` in a loop until `pred` is true, or
+/// panics once `deadline` has passed - never a fixed sleep (the F25/F26 test
+/// seam's own approach).
+fn poll_volume_labels_until(
+    state: &mut AppState,
+    deadline: Duration,
+    mut pred: impl FnMut(&AppState) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        state.poll_volume_labels();
+        if pred(state) {
+            return;
+        }
+        if start.elapsed() > deadline {
+            panic!("condition not met within {deadline:?}");
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Waits (with `deadline`, never a fixed sleep) until `calls` holds at least
+/// `target` entries, then returns its length - as a plain `usize`, read while
+/// the lock is held and released immediately, so a later failing `assert_eq`
+/// on that value can never panic while the `Mutex` is still locked (which
+/// would otherwise poison it for every other lookup thread still using it).
+fn wait_for_calls(calls: &Arc<Mutex<Vec<PathBuf>>>, target: usize, deadline: Duration) -> usize {
+    let start = Instant::now();
+    loop {
+        let len = calls.lock().expect("calls").len();
+        if len >= target {
+            return len;
+        }
+        if start.elapsed() > deadline {
+            panic!("expected at least {target} calls, got {len} within {deadline:?}");
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// [`f31_state`]'s own setup, but with a counting `repaint` installed
+/// directly via the public `AppState::volume_labels` field (not
+/// `set_volume_label_lookup`'s real one), so a test can wait until a
+/// specific number of answers have genuinely landed before acting -
+/// `repaint` only fires once an answer is actually sent (`VolumeLabels::
+/// refresh`'s spawned thread calls it only after `tx.send` succeeds), so
+/// counting it is a reliable proxy for "this many drives have answered",
+/// unlike checking any one specific drive's label (`D:`'s own answer is
+/// always `None`, so its label can never tell "D: has answered" apart
+/// from "D: has not been asked yet").
+fn f31_state_with_repaint_count() -> (F31State, Arc<AtomicUsize>) {
+    let (left_dir, right_dir, mut state) = two_panel_state();
+    state.list_drives_fn = fake_list_drives;
+    set_fake_drives(vec![
+        PathBuf::from(r"C:\"),
+        PathBuf::from(r"D:\"),
+        PathBuf::from(r"E:\"),
+        PathBuf::from(r"F:\"),
+    ]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    state.volume_labels = commander::fs::volume::VolumeLabels::new(
+        f31_volume_lookup(calls.clone(), gate.clone()),
+        repaint,
+    );
+    ((state, left_dir, right_dir, calls, gate), count)
+}
+
+/// Waits (with `deadline`, never a fixed sleep) until `count` reaches at
+/// least `target` - the same approach `wait_for_calls` is for the call log,
+/// here for a repaint counter instead.
+fn wait_until_repaint_count(count: &Arc<AtomicUsize>, target: usize, deadline: Duration) {
+    let start = Instant::now();
+    while count.load(Ordering::SeqCst) < target {
+        if start.elapsed() > deadline {
+            panic!(
+                "count only reached {} of {target} within {deadline:?}",
+                count.load(Ordering::SeqCst)
+            );
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn drive_menu_labels_fill_in_as_answers_arrive_while_one_drive_stays_pending() {
+    let (mut state, _left_dir, _right_dir, calls, _gate) = f31_state();
+    let before = calls.lock().expect("calls").len();
+    assert_eq!(before, 0, "the lookup has not been called before Alt+F1");
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let menu = state.drive_menu.as_ref().expect("menu open");
+    assert_eq!(menu.labels.len(), menu.drives.len());
+
+    // Every one of the four lookups is called (F's call happens too - it
+    // just blocks before answering), then C and E answer.
+    let after = wait_for_calls(&calls, 4, Duration::from_secs(5));
+    poll_volume_labels_until(&mut state, Duration::from_secs(5), |state| {
+        let menu = state.drive_menu.as_ref().expect("menu open");
+        menu.labels[0].is_some() && menu.labels[2].is_some()
+    });
+
+    let menu = state.drive_menu.as_ref().expect("menu open");
+    assert_eq!(
+        menu.labels,
+        vec![
+            Some("Windows".to_string()),
+            None,
+            Some("Backup".to_string()),
+            None,
+        ],
+        "F: is still pending, so it stays at None"
+    );
+    assert_eq!(after, 4);
+}
+
+#[test]
+fn drive_menu_close_and_reopen_shows_earlier_labels_at_once_and_call_count_matches_f31_9() {
+    let ((mut state, _left_dir, _right_dir, calls, _gate), repaint_count) =
+        f31_state_with_repaint_count();
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let after_first_open = wait_for_calls(&calls, 4, Duration::from_secs(5));
+    assert_eq!(after_first_open, 4);
+    // Wait until C, D and E have all genuinely sent their answers (3
+    // repaints - F stays blocked and never repaints) before closing and
+    // reopening the menu: checking specific drives' labels instead could
+    // race against D:'s own in-flight call, since D:'s answer is `None`
+    // either way, before it has answered and after.
+    wait_until_repaint_count(&repaint_count, 3, Duration::from_secs(5));
+    state.poll_volume_labels();
+
+    state.dispatch(Command::DriveMenuClose);
+    assert!(state.drive_menu.is_none());
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let menu = state.drive_menu.as_ref().expect("the menu reopens at once");
+    assert_eq!(
+        menu.labels,
+        vec![
+            Some("Windows".to_string()),
+            None,
+            Some("Backup".to_string()),
+            None,
+        ],
+        "the earlier labels are in `labels` at once, with no polling"
+    );
+
+    // F31.9: "That is 7 calls in all" - C, D and E asked again, F not. The
+    // second `refresh` already happened (synchronously) inside the dispatch
+    // above; only the background threads' own calls still need polling.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after_reopen = loop {
+        let len = calls.lock().expect("calls").len();
+        if len >= after_first_open + 3 {
+            break len;
+        }
+        state.poll_volume_labels();
+        if Instant::now() > deadline {
+            panic!(
+                "expected {} calls total, got {len} within the deadline",
+                after_first_open + 3
+            );
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(
+        after_reopen,
+        after_first_open + 3,
+        "C, D and E asked again; F: is not"
+    );
+}
+
+#[test]
+fn drive_menu_moving_to_the_other_panel_refreshes_the_labels_again() {
+    let ((mut state, _left_dir, _right_dir, calls, _gate), repaint_count) =
+        f31_state_with_repaint_count();
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let after_left = wait_for_calls(&calls, 4, Duration::from_secs(5));
+    assert_eq!(after_left, 4);
+    // Wait until C, D and E have all genuinely sent their answers (3
+    // repaints) before moving the menu to the other panel - see the
+    // close-and-reopen test above for why checking specific drives'
+    // labels instead would race.
+    wait_until_repaint_count(&repaint_count, 3, Duration::from_secs(5));
+    state.poll_volume_labels();
+
+    state.dispatch(Command::DriveMenu(Side::Right));
+    assert_eq!(
+        state.drive_menu.as_ref().map(|menu| menu.side),
+        Some(Side::Right),
+        "the menu moved to the right panel"
+    );
+
+    // C:, D: and E: are asked again (F: is still pending from the first
+    // open, so it is not) - exactly 3 more calls, not just "at least 3".
+    let after_right = wait_for_calls(&calls, after_left + 3, Duration::from_secs(5));
+    assert_eq!(
+        after_right,
+        after_left + 3,
+        "C, D and E asked again; F: is not"
+    );
+}
+
+#[test]
+fn drive_menu_letter_still_matches_by_letter_only_not_by_label() {
+    let (mut state, _left_dir, _right_dir, _calls, _gate) = f31_state();
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+    poll_volume_labels_until(&mut state, Duration::from_secs(5), |state| {
+        state.drive_menu.as_ref().expect("menu open").labels[0].is_some()
+    });
+    let c_label = state.drive_menu.as_ref().expect("menu open").labels[0].clone();
+    assert_eq!(
+        c_label,
+        Some("Windows".to_string()),
+        "C: is listed with its Windows label"
+    );
+    let highlighted_before = state.drive_menu.as_ref().expect("menu open").highlighted;
+
+    // F31.7: there is no W: drive, so `W` must do nothing - it must not
+    // match C:'s label text either.
+    state.dispatch(Command::DriveMenuLetter('W'));
+
+    assert!(state.drive_menu.is_some(), "the menu stays open");
+    let highlighted_after = state.drive_menu.as_ref().expect("menu open").highlighted;
+    assert_eq!(
+        highlighted_after, highlighted_before,
+        "nothing else changed"
+    );
+    assert_eq!(state.active, Side::Left, "no drive was chosen");
+}
+
+#[test]
+fn drive_menu_with_no_lookup_installed_has_all_none_labels_and_calls_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.list_drives_fn = fake_list_drives;
+    set_fake_drives(vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]);
+    assert!(!state.volume_labels.is_enabled());
+
+    state.dispatch(Command::DriveMenu(Side::Left));
+
+    let menu = state.drive_menu.as_ref().expect("menu open");
+    assert_eq!(menu.labels, vec![None, None]);
+
+    for _ in 0..5 {
+        state.poll_volume_labels();
+    }
+    assert_eq!(
+        state.drive_menu.as_ref().expect("menu open").labels,
+        vec![None, None],
+        "with no lookup installed, nothing ever arrives"
+    );
 }
 
 // ---- T64 (F22): F3 views and F4 edits the cursor's file --------------------

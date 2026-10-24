@@ -89,6 +89,108 @@ pub enum DialogOutcome {
     Cancel,
 }
 
+/// F32 (5.18 "Dialog focus"): the role a dialog's button plays, so Enter can
+/// be mapped to whichever one actually has keyboard focus rather than always
+/// to the dialog's own default. Every dialog-drawing function below
+/// registers each button it builds (via [`DialogButtons::push`]) under one
+/// of these four roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogButton {
+    Ok,
+    Yes,
+    No,
+    Cancel,
+}
+
+impl DialogButton {
+    /// F32.4: OK and Yes confirm, No and Cancel cancel - the same mapping
+    /// [`DialogOutcome`] already gives each button's *click*, just reachable
+    /// from a button's *role* alone (so `ui/mod.rs::handle_keyboard` can
+    /// apply it to whichever button Enter finds focused, without rebuilding
+    /// the dialog to see which one was clicked).
+    pub fn outcome(self) -> DialogOutcome {
+        match self {
+            DialogButton::Ok | DialogButton::Yes => DialogOutcome::Confirm,
+            DialogButton::No | DialogButton::Cancel => DialogOutcome::Cancel,
+        }
+    }
+}
+
+/// The buttons one dialog (or the Settings window) built on one frame, in
+/// build order - F32.1's Tab order for a dialog's buttons specifically (a
+/// text field or checkbox built alongside them, e.g. `text_input_modal`'s
+/// field, is a Tab stop too, but has no [`DialogButton`] role to register).
+/// Stored every frame under a fixed `egui::Id` ([`main_dialog_scope`] or
+/// `settings_view::settings_buttons_scope`) so [`focused_button`] can look
+/// the *previous* frame's focused widget up by id on the frame after -
+/// `ui/mod.rs::handle_keyboard`'s dialog-open branch runs before this frame's
+/// own `dialogs::show`/`settings_view::show_window` call ever rebuilds the
+/// list, so "previous frame" is exactly what it sees (5.18 "Dialog focus").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DialogButtons(pub(crate) Vec<(egui::Id, DialogButton)>);
+
+impl DialogButtons {
+    /// Records `response`'s id under `button`'s role, in the order this is
+    /// called - called once per button, right after it is built, by every
+    /// dialog-drawing function below.
+    pub(crate) fn push(&mut self, response: &egui::Response, button: DialogButton) {
+        self.0.push((response.id, button));
+    }
+
+    /// Stores `self` under `scope`, replacing whatever was stored there on
+    /// the previous frame - called once, at the end of every dialog-drawing
+    /// function, every frame (not only when something changed).
+    pub(crate) fn store(self, ctx: &egui::Context, scope: egui::Id) {
+        ctx.data_mut(|d| d.insert_temp(scope, self));
+    }
+
+    /// The list stored under `scope`, or an empty one if nothing was ever
+    /// stored there (e.g. no dialog has opened yet this run).
+    pub(crate) fn load(ctx: &egui::Context, scope: egui::Id) -> Self {
+        ctx.data(|d| d.get_temp(scope)).unwrap_or_default()
+    }
+}
+
+/// The `egui::Id` [`DialogButtons`] is stored/loaded under for the six
+/// main-window dialogs (`ui/dialogs.rs`). The Settings window uses its own
+/// `settings_view::settings_buttons_scope` instead, since it is a separate
+/// window with its own OK/Cancel (5.18 "Dialog focus").
+pub(crate) fn main_dialog_scope() -> egui::Id {
+    egui::Id::new("dialog_buttons")
+}
+
+/// F32.4: the stored button of `scope` that has keyboard focus right now, if
+/// any - `None` either because nothing is focused or because whatever is
+/// focused isn't one of `scope`'s registered buttons (a text field, a
+/// checkbox, or nothing at all). `ctx.memory(|m| m.focused())` reflects the
+/// end of the *previous* frame's pass at the point this is called (egui
+/// resolves a pending Tab move as widgets are built, not before). `scope`'s
+/// stored list was also written on that previous frame, so it can still
+/// answer correctly: a widget not rebuilt since can't hold focus either, so
+/// a stale id in the list could never actually match.
+pub(crate) fn focused_button(ctx: &egui::Context, scope: egui::Id) -> Option<DialogButton> {
+    let focused = ctx.memory(|m| m.focused())?;
+    DialogButtons::load(ctx, scope)
+        .0
+        .into_iter()
+        .find(|(id, _)| *id == focused)
+        .map(|(_, button)| button)
+}
+
+/// T109 (F32.4): `DialogButton::outcome` for all four roles.
+#[cfg(test)]
+mod dialog_button_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_maps_ok_and_yes_to_confirm_no_and_cancel_to_cancel() {
+        assert_eq!(DialogButton::Ok.outcome(), DialogOutcome::Confirm);
+        assert_eq!(DialogButton::Yes.outcome(), DialogOutcome::Confirm);
+        assert_eq!(DialogButton::No.outcome(), DialogOutcome::Cancel);
+        assert_eq!(DialogButton::Cancel.outcome(), DialogOutcome::Cancel);
+    }
+}
+
 /// Renders `dialog` as a modal overlay on `ctx`, returning what the user did
 /// with it this frame (if anything). Called by `ui/mod.rs` after the panels,
 /// so it paints on top of them; `egui::Modal`'s foreground ordering and
@@ -165,6 +267,7 @@ pub fn show(
 /// (in `palette.error_text`, F9.1) and a single OK button that closes it.
 fn show_error(ctx: &egui::Context, message: &str, palette: &Palette) -> Option<DialogOutcome> {
     let mut outcome = None;
+    let mut buttons = DialogButtons::default();
     egui::Modal::new(egui::Id::new("error_dialog"))
         .frame(modal_frame(ctx))
         .show(ctx, |ui| {
@@ -173,11 +276,14 @@ fn show_error(ctx: &egui::Context, message: &str, palette: &Palette) -> Option<D
             ui.separator();
             ui.colored_label(palette.error_text, message);
             dialog_button_row(ui, |ui| {
-                if ui.button("OK").clicked() {
+                let ok_response = ui.button("OK");
+                buttons.push(&ok_response, DialogButton::Ok);
+                if ok_response.clicked() {
                     outcome = Some(DialogOutcome::Confirm);
                 }
             });
         });
+    buttons.store(ctx, main_dialog_scope());
     outcome
 }
 
@@ -375,6 +481,7 @@ fn text_input_modal_with_focus_snapshot(
     } = params;
     let mut outcome = None;
     let mut focused_at_build = false;
+    let mut buttons = DialogButtons::default();
     let field_id = id.with("text_field");
     if just_opened {
         // See this function's doc comment for why this (also) happens
@@ -419,17 +526,19 @@ fn text_input_modal_with_focus_snapshot(
             }
 
             dialog_button_row(ui, |ui| {
-                if ui
-                    .add_enabled(ok_enabled, egui::Button::new("OK"))
-                    .clicked()
-                {
+                let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
+                buttons.push(&ok_response, DialogButton::Ok);
+                if ok_response.clicked() {
                     outcome = Some(DialogOutcome::Confirm);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel_response = ui.button("Cancel");
+                buttons.push(&cancel_response, DialogButton::Cancel);
+                if cancel_response.clicked() {
                     outcome = Some(DialogOutcome::Cancel);
                 }
             });
         });
+    buttons.store(ctx, main_dialog_scope());
     (outcome, focused_at_build)
 }
 
@@ -456,14 +565,14 @@ fn store_select_all(ctx: &egui::Context, field_id: egui::Id, text: &str) {
 /// (`AppState::confirm_dialog`'s `Dialog::ConfirmDelete` arm), No/Cancel/Esc
 /// close the dialog with nothing deleted (F5.2, via
 /// `AppState::cancel_dialog`, which `ui/mod.rs` calls for any
-/// [`DialogOutcome::Cancel`], the same as every other dialog). Yes being the
-/// default button with Enter = Yes (F5.1) is enforced two ways: structurally,
-/// `ui/mod.rs::handle_keyboard` consumes Enter for *any* open dialog and
-/// calls `AppState::confirm_dialog` directly, without reading which widget
-/// has egui focus; and visually/functionally, [`confirm_modal`] focuses Yes
-/// the frame this dialog opens and keeps Tab from moving focus off it for as
-/// long as it stays open, so a user can never Tab onto "No" and have Enter
-/// still mean "Yes" behind their back.
+/// [`DialogOutcome::Cancel`], the same as every other dialog). Yes is still
+/// the button focused when the dialog opens (F32.3, unchanged from before
+/// F32), but - unlike before F32 - Tab and Shift+Tab can now move that focus
+/// to No or Cancel and back (`confirm_modal`'s own doc comment), and Enter
+/// then follows wherever focus actually is: `ui/mod.rs::handle_keyboard`
+/// reads the focused button's own role (via `dialogs::focused_button`) and
+/// maps Enter to *that* button's outcome, not unconditionally to "confirm" -
+/// so Tab to "No", Enter now correctly keeps the file (F32.4, F32.9).
 fn show_confirm_delete(
     ctx: &egui::Context,
     message: &str,
@@ -503,14 +612,22 @@ fn show_confirm_delete(
 /// on the frame after. The pre-build request (via `ui.next_auto_id()`,
 /// peeking the id Yes's own `id = ui.next_auto_id()` will use, before it's
 /// built) covers exactly that case, since a frame that isn't disabled has
-/// nothing left to revert it. On every frame this modal is shown, Tab is blocked from
-/// moving focus elsewhere (`egui::Context::begin_pass` decides whether Tab
-/// should move focus before this function ever runs, so, as in
-/// `ui/mod.rs::handle_keyboard`, that pending move has to be explicitly
-/// cleared here rather than merely not acted on). This is what stops a user
-/// tabbing onto "No" and having Enter - which `ui/mod.rs::handle_keyboard`
-/// always maps to "confirm" - proceed with the delete anyway: focus simply
-/// never leaves Yes while this dialog is open.
+/// nothing left to revert it.
+///
+/// **F32 (dialog focus):** once opened focused on Yes, Tab and Shift+Tab can
+/// now move that focus to No, Cancel and back - this function no longer
+/// cancels egui's own Tab traversal the way it used to (there is nothing
+/// left here that blocks it; see `ui/dialogs.rs`'s module-level 5.18 "Dialog
+/// focus" notes and `main_dialog_scope`/`focused_button`). Enter follows
+/// focus rather than always meaning "confirm": every button built above is
+/// registered (via [`DialogButtons::push`]) and stored under
+/// [`main_dialog_scope`], and `ui/mod.rs::handle_keyboard` reads whichever
+/// one is actually focused to decide what Enter does, falling back to "Yes"
+/// only while nothing registered here has focus (e.g. a frame before this
+/// dialog has ever been focused at all). So Tab onto "No", Enter now
+/// correctly does not delete (F32.4, F32.9) - unlike before F32, when Enter
+/// always meant "confirm" regardless of where Tab had been blocked from
+/// reaching.
 pub fn confirm_modal(
     ctx: &egui::Context,
     id: egui::Id,
@@ -543,15 +660,10 @@ pub(crate) fn confirm_modal_with_yes_id(
     message: &str,
     just_opened: bool,
 ) -> (Option<DialogOutcome>, egui::Id, bool) {
-    // Cancels whatever focus-move `begin_pass` decided from this frame's Tab
-    // key event, before any of this modal's widgets are built below - see
-    // this function's doc comment and `ui/mod.rs::handle_keyboard`'s own use
-    // of the same call for the panels.
-    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-
     let mut outcome = None;
     let mut yes_id = id;
     let mut focused_at_build = false;
+    let mut buttons = DialogButtons::default();
     egui::Modal::new(id)
         .frame(modal_frame(ctx))
         .show(ctx, |ui| {
@@ -580,17 +692,23 @@ pub(crate) fn confirm_modal_with_yes_id(
                     // first-ever-open half of that fix.
                     yes_response.request_focus();
                 }
+                buttons.push(&yes_response, DialogButton::Yes);
                 if yes_response.clicked() {
                     outcome = Some(DialogOutcome::Confirm);
                 }
-                if ui.button("No").clicked() {
+                let no_response = ui.button("No");
+                buttons.push(&no_response, DialogButton::No);
+                if no_response.clicked() {
                     outcome = Some(DialogOutcome::Cancel);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel_response = ui.button("Cancel");
+                buttons.push(&cancel_response, DialogButton::Cancel);
+                if cancel_response.clicked() {
                     outcome = Some(DialogOutcome::Cancel);
                 }
             });
         });
+    buttons.store(ctx, main_dialog_scope());
     (outcome, yes_id, focused_at_build)
 }
 
@@ -603,14 +721,22 @@ pub(crate) fn confirm_modal_with_yes_id(
 /// [`confirm_modal`], there is no Cancel button (F17.2/F17.3 both only ever
 /// show Yes and No) and the default/focused button depends on `in_progress`
 /// (F17.5) rather than always being Yes: No while an operation is in
-/// progress, Yes otherwise - focus is fixed to that one button for as long as
-/// the dialog stays open, the same before-and-after `request_focus`/Tab-
-/// blocking technique [`confirm_modal_with_yes_id`] uses for Yes, applied to
-/// whichever button is this dialog's own default. `ui/mod.rs::handle_keyboard`'s
-/// `ConfirmExit { in_progress: true, .. }` Enter exception (5.4 "Keyboard
-/// (F10-F12)" step 2) is what keeps Enter and this dialog's focused button in
-/// agreement; `AppState::confirm_dialog`/`cancel_dialog` (not this function)
-/// decide what Yes/No actually do (5.4 "Close handling" step 3).
+/// progress, Yes otherwise - given keyboard focus with the same
+/// before-and-after `request_focus` technique [`confirm_modal_with_yes_id`]
+/// uses for Yes, applied to whichever button is this dialog's own default.
+///
+/// **F32 (dialog focus):** that focus is only where it starts, not where
+/// Tab/Shift+Tab must keep it - both can now move it to the other button and
+/// back (`confirm_modal`'s own doc comment explains why in full for the
+/// sibling Yes/No/Cancel modal; the same reasoning applies here). Enter
+/// follows whichever button is actually focused: both are registered (via
+/// [`DialogButtons::push`]) and stored under [`main_dialog_scope`], and
+/// `ui/mod.rs::handle_keyboard` reads that to decide what Enter does, only
+/// falling back to `in_progress`'s own default (`AppState::cancel_dialog`
+/// for `in_progress: true`, `confirm_dialog` otherwise) while nothing
+/// registered here has focus. `AppState::confirm_dialog`/`cancel_dialog`
+/// (not this function) decide what Yes/No actually do (5.4 "Close handling"
+/// step 3).
 fn show_confirm_exit(
     ctx: &egui::Context,
     in_progress: bool,
@@ -634,15 +760,11 @@ pub(crate) fn show_confirm_exit_with_ids(
     dont_ask: &mut bool,
     just_opened: bool,
 ) -> (Option<DialogOutcome>, egui::Id, egui::Id) {
-    // See `confirm_modal_with_yes_id`'s doc comment: cancels whatever
-    // focus-move `begin_pass` decided from this frame's Tab key event, before
-    // any of this modal's widgets are built below.
-    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-
     let message = confirm_exit_message(in_progress);
     let mut outcome = None;
     let mut yes_id = egui::Id::new("confirm_exit_dialog").with("yes");
     let mut no_id = egui::Id::new("confirm_exit_dialog").with("no");
+    let mut buttons = DialogButtons::default();
     egui::Modal::new(egui::Id::new("confirm_exit_dialog"))
         .frame(modal_frame(ctx))
         .show(ctx, |ui| {
@@ -678,6 +800,7 @@ pub(crate) fn show_confirm_exit_with_ids(
                     // full.
                     yes_response.request_focus();
                 }
+                buttons.push(&yes_response, DialogButton::Yes);
                 if yes_response.clicked() {
                     outcome = Some(DialogOutcome::Confirm);
                 }
@@ -690,11 +813,13 @@ pub(crate) fn show_confirm_exit_with_ids(
                 if just_opened && in_progress {
                     no_response.request_focus();
                 }
+                buttons.push(&no_response, DialogButton::No);
                 if no_response.clicked() {
                     outcome = Some(DialogOutcome::Cancel);
                 }
             });
         });
+    buttons.store(ctx, main_dialog_scope());
     (outcome, yes_id, no_id)
 }
 
@@ -789,6 +914,7 @@ pub(crate) fn credentials_with_focus_snapshot(
     let mut outcome = None;
     let mut user_focused_at_build = false;
     let mut password_focused_at_build = false;
+    let mut buttons = DialogButtons::default();
     egui::Modal::new(egui::Id::new("credentials_dialog"))
         .frame(modal_frame(ctx))
         .show(ctx, |ui| {
@@ -833,17 +959,19 @@ pub(crate) fn credentials_with_focus_snapshot(
                 ui.colored_label(palette.error_text, message);
             }
             dialog_button_row(ui, |ui| {
-                if ui
-                    .add_enabled(ok_enabled, egui::Button::new("OK"))
-                    .clicked()
-                {
+                let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
+                buttons.push(&ok_response, DialogButton::Ok);
+                if ok_response.clicked() {
                     outcome = Some(DialogOutcome::Confirm);
                 }
-                if ui.button("Cancel").clicked() {
+                let cancel_response = ui.button("Cancel");
+                buttons.push(&cancel_response, DialogButton::Cancel);
+                if cancel_response.clicked() {
                     outcome = Some(DialogOutcome::Cancel);
                 }
             });
         });
+    buttons.store(ctx, main_dialog_scope());
     (outcome, user_focused_at_build, password_focused_at_build)
 }
 

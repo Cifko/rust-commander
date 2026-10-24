@@ -284,6 +284,15 @@ impl CommanderApp {
         let confirm_exit_open_before =
             matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }));
         if ctx.current_pass_index() == 0 && ctx.input(|i| i.viewport().close_requested()) {
+            // 4th T109 fix round (F32, reviewer MAJOR): snapshotted right
+            // before `on_close_requested` runs, since that call is the only
+            // place able to *swap* `self.dialog` for a different one from
+            // outside `handle_keyboard`/this same frame's own dialog-button
+            // clicks, before `handle_keyboard` (below) can read `dialogs::
+            // focused_button` against it - see `discard_stale_dialog_
+            // buttons_on_swap`'s own doc comment, called right after this
+            // match, for why that matters here specifically.
+            let dialog_before_close_request = self.state.dialog.clone();
             match self.state.on_close_requested() {
                 CloseDecision::Wait => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -298,6 +307,7 @@ impl CommanderApp {
                     }
                 }
             }
+            discard_stale_dialog_buttons_on_swap(&ctx, &self.state, &dialog_before_close_request);
         }
         if !confirm_exit_open_before
             && matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }))
@@ -588,6 +598,12 @@ impl CommanderApp {
         // the same "drain background results, then render" ordering the job
         // queue and net reads above already use.
         self.icons.poll(&ctx);
+
+        // F31.4 (5.18 "Frame"): drains whatever `volume_labels`' lookup
+        // threads have answered since the last frame, and refreshes the
+        // open drive menu's own `labels` if anything arrived - same spot,
+        // same reason as `self.icons.poll(&ctx)` just above.
+        self.state.poll_volume_labels();
 
         // F26.5/T91 (5.13 "Retain triggers", 2): a changed `state.drives`
         // means a freshly read drive list has arrived (buttons mode at
@@ -913,6 +929,13 @@ impl CommanderApp {
         // is what closes the native window.
         if self.state.settings_window.is_some() {
             settings_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
+        } else {
+            // 3rd T109 fix round (see `AppState::settings_pending_enter`'s
+            // own doc comment): the same defensive clear `handle_keyboard`
+            // does for `pending_dialog_enter` whenever no dialog is open,
+            // mirrored here for whenever the Settings window isn't - so a
+            // stale flag can never survive into a later Settings session.
+            self.state.settings_pending_enter = false;
         }
 
         // F16/T40: the Queue window, following exactly the same shape as
@@ -1052,6 +1075,14 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         }
     }
     if state.dialog.is_none() {
+        // 3rd T109 fix round (see `AppState::pending_dialog_enter`'s own
+        // doc comment): a second, defensive line of clearing it, on every
+        // frame no dialog is open at all - so even if some path through
+        // `confirm_dialog`/`cancel_dialog` were ever missed, a stale flag
+        // still could not survive into a frame with no dialog to resolve it
+        // against, and so could never leak forward into whatever dialog
+        // opens next.
+        state.pending_dialog_enter = 0;
         // F12.3/5.4 "Keyboard (F10-F12)" step 3 vs step 4: which of the two
         // branches below applies this frame depends on whether the command
         // line's own field already has focus - checked once, up front, since
@@ -1127,6 +1158,109 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // can no longer be the dialog open here - no other dialog ever opens
         // an egui popup of its own, so every dialog left in `Dialog` always
         // wants Enter/Esc as OK/Cancel.
+
+        // Finding 21/T112: an Enter deferred by *this same function*, on an
+        // earlier frame, because that frame's input batch had a Tab/
+        // Shift+Tab or a focus-moving arrow key (F32.8) before the Enter -
+        // see the bottom of this branch. By now (the next frame to reach
+        // here at all) egui has applied that move while building last
+        // frame's widgets, so `resolve_dialog_enter` below sees the real,
+        // settled focus instead of the stale one from before the move.
+        // Resolved first, and before this frame's own events are even read,
+        // so a fresh Tab/Enter pair typed into this same frame (vanishingly
+        // unlikely, but possible if a repaint is slow to land) is still
+        // handled in order, as its own, independent case below.
+        //
+        // 4th T109 fix round (reviewer MINOR 4, `pending_dialog_enter`'s own
+        // doc comment): decremented once per call, resolved only once it
+        // reaches `0`. Every focus-moving key this mechanism defers for
+        // (plain Tab, Shift+Tab, the arrows) needs exactly one more call:
+        // egui applies the move while building the *same* frame's own `Ui`
+        // the key was read on (`egui::Memory::Focus::begin_pass` resolves
+        // and applies `id_next_frame` before that frame's widgets are ever
+        // visited - 5th T109 fix round, reviewer MAJOR 2, re-derived from
+        // egui 0.36.2's own source, `memory/mod.rs`), so it has already
+        // landed by the top of the very next call either way. (A 4th-round
+        // fix round briefly started this countdown at `2` for Shift+Tab
+        // specifically, on the mistaken premise that its move lands one
+        // frame later than a plain Tab's; it does not - reverted.)
+        if state.pending_dialog_enter > 0 {
+            state.pending_dialog_enter -= 1;
+            if state.pending_dialog_enter == 0 {
+                resolve_dialog_enter(ctx, state);
+            }
+        }
+
+        // F32.2/5.18 "Keyboard" step 1: a Tab (or Shift+Tab) key press this
+        // frame means egui's own focus-move traversal will only actually
+        // apply once this frame's `Ui` is built (wrap-around on the last/
+        // first control, and every Shift+Tab, in particular are resolved as
+        // widgets are visited, not before) - request a repaint so that move
+        // shows up without waiting for more input. Read-only: this does not
+        // consume the event, so egui's own `begin_pass` still sees it.
+        let tab_pressed = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if tab_pressed {
+            ctx.request_repaint();
+        }
+
+        // Finding 21/T112: whether this same frame's event list already has
+        // a Tab/Shift+Tab or an arrow key that moves dialog focus (F32.8)
+        // *before* an Enter key press, in that order, within the one
+        // `RawInput` batch. Mirrors egui 0.36.2's own `Memory::Focus::
+        // begin_pass` key/modifier match (`memory/mod.rs`) so this agrees
+        // with whatever egui itself is about to treat as a focus move -
+        // read-only, like `tab_pressed` above. If Enter never appears, or
+        // nothing moves focus before it, this is `None` and Enter (below)
+        // is resolved immediately, exactly as before this fix.
+        //
+        // 4th T109 fix round (reviewer MINOR 4): `Some` now carries how many
+        // frames (`pending_dialog_enter`) the deferred Enter must wait - `1`
+        // for every key this mechanism defers for (a plain Tab, a
+        // Shift+Tab, or an arrow key): egui applies that move while *this*
+        // frame's own `Ui` is built, so it has already landed by the top of
+        // the very next call regardless of which one it was (5th T109 fix
+        // round, reviewer MAJOR 2: a Shift+Tab is not special-cased to wait
+        // `2` here any more - see `pending_dialog_enter`'s own doc comment
+        // for why the premise behind that used to be wrong).
+        let defer_enter_frames: Option<u8> = ctx.input(|input| {
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                match key {
+                    egui::Key::Tab if modifiers.shift_only() || !modifiers.any() => return Some(1),
+                    egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+                    | egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight
+                        if !modifiers.any() =>
+                    {
+                        return Some(1);
+                    }
+                    egui::Key::Enter if !modifiers.any() => return None,
+                    _ => {}
+                }
+            }
+            None
+        });
+
         let (enter, esc) = ctx.input_mut(|input| {
             (
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
@@ -1134,25 +1268,118 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             )
         });
         if enter {
-            // 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
-            // (F17.5): `Dialog::ConfirmExit { in_progress: true, .. }` is the
-            // one dialog whose default button is No, not Yes - Enter must
-            // agree with the button that's actually focused, so this calls
-            // `cancel_dialog` instead of the usual `confirm_dialog`.
-            if matches!(
-                state.dialog,
-                Some(Dialog::ConfirmExit {
-                    in_progress: true,
-                    ..
-                })
-            ) {
-                state.cancel_dialog();
+            if let Some(frames) = defer_enter_frames {
+                // Finding 21/T112: do not resolve this Enter against
+                // `focused_button` now - the move that was seen earlier in
+                // this very batch has not been applied yet (above), so the
+                // answer would still be the button focused *before* it.
+                // Consumed (so egui's own "fake primary click" on whatever
+                // currently has focus never also fires), deferred for
+                // `frames` more calls instead, and a repaint is requested so
+                // that frame isn't held up waiting on more input (the bug
+                // needs this, since the two keys already arrived together
+                // with nothing further to prompt a frame).
+                state.pending_dialog_enter = frames;
+                ctx.request_repaint();
             } else {
-                state.confirm_dialog();
+                resolve_dialog_enter(ctx, state);
             }
         } else if esc {
             state.cancel_dialog();
         }
+    }
+}
+
+/// F32.4/5.18 "Keyboard" step 3: while a dialog button has keyboard focus,
+/// Enter does what a click on it does - looked up via `dialogs::
+/// focused_button`, against the buttons the dialog itself registered the
+/// previous frame. Only while nothing registered there is focused (a text
+/// field, the checkbox, or nothing at all) does the old rule still apply
+/// unchanged: 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
+/// (F17.5), `Dialog::ConfirmExit { in_progress: true, .. }` is the one
+/// dialog whose default button is No, not Yes. Shared by `handle_keyboard`'s
+/// dialog-open branch between the ordinary, immediate case and the Finding
+/// 21/T112 deferred case (a pending Enter from an earlier frame, resolved at
+/// the top of this one), so the two can never drift apart.
+fn resolve_dialog_enter(ctx: &egui::Context, state: &mut AppState) {
+    if let Some(button) = dialogs::focused_button(ctx, dialogs::main_dialog_scope()) {
+        match button.outcome() {
+            dialogs::DialogOutcome::Confirm => state.confirm_dialog(),
+            dialogs::DialogOutcome::Cancel => state.cancel_dialog(),
+        }
+    } else if matches!(
+        state.dialog,
+        Some(Dialog::ConfirmExit {
+            in_progress: true,
+            ..
+        })
+    ) {
+        state.cancel_dialog();
+    } else {
+        state.confirm_dialog();
+    }
+}
+
+/// 4th T109 fix round (F32, reviewer MAJOR): the `egui::Context` half of
+/// `AppState::replace_dialog`'s chokepoint (see its own doc comment) -
+/// clears the stale `dialogs::DialogButtons` entry `ctx.data` holds for
+/// `dialogs::main_dialog_scope()` whenever `state.dialog` is `Some` *now*
+/// and differs from `before` (a snapshot of `state.dialog` taken right
+/// before a call that can replace it from *outside* `handle_keyboard`,
+/// within this same frame) - a same-frame swap of one dialog for a
+/// different one (`Some -> Some(different)`), or a fresh open that follows
+/// a dialog which closed through some *other*, untracked path (`None ->
+/// Some`, 5th T109 fix round below) - but not a plain close (`Some ->
+/// None`) or "unchanged" (F17.8's "already open" case).
+///
+/// Without this, `dialogs::focused_button`, read by `handle_keyboard` later
+/// in this very same frame (which runs before the newly swapped-in/opened
+/// dialog is ever drawn, so nothing has re-registered its own buttons yet,
+/// and before egui's own focus tracking has had a chance to notice the
+/// previously-focused widget wasn't rebuilt - that only happens once this
+/// frame's own `Ui` is actually built), could still answer with a button
+/// that belonged to a dialog that is no longer the one open now: for
+/// example a close request swapping a `ConfirmDelete` (Yes focused by
+/// default) for `Dialog::ConfirmExit { in_progress: true, .. }` (No is the
+/// right default, F17.5) in the same frame as an Enter - reading the stale
+/// list would still answer `Yes`, approving the exit outright with a job
+/// running, bypassing F17.2/F17.5 entirely.
+///
+/// `AppState::on_close_requested` is the only call reachable this way
+/// today: it runs here, in `CommanderApp::frame`, *before* `handle_keyboard`
+/// ever runs this same frame. A swap made from *inside* `handle_keyboard`
+/// instead (`confirm_dialog`'s own `Dialog::MkDir` refresh-error-to-
+/// `Dialog::Error` swap, or `cancel_dialog`'s/`confirm_dialog`'s own
+/// `open_next_pending_error` swap) needs no such clearing: the newly
+/// swapped-in dialog's own buttons are registered when it draws, later in
+/// the very same frame, before `focused_button` is ever read again (next
+/// frame, by which time they are already correct) - `AppState::
+/// pending_dialog_enter` being cleared by `replace_dialog` is the only part
+/// of the fix those sites actually need.
+///
+/// 5th T109 fix round (reviewer MAJOR 1): `before.is_some() &&` used to
+/// guard this too, on the theory that `before` is `None` only for an
+/// ordinary fresh open with nothing stale left behind. That missed a real
+/// case: a dialog can close through a path that never goes through this
+/// same close-request snapshot at all - e.g. a Space press on its own
+/// already-focused button, resolved inside that dialog's own draw call,
+/// later in the frame it happened on - leaving `state.dialog` at `None`
+/// (so `before.is_some()` is false, this frame) while its `DialogButtons`
+/// entry from that same draw is still sitting in `ctx.data`, never cleared.
+/// On the very next frame that opens a *fresh* dialog (`before` is `None`
+/// again, now accurately), that stale entry is still there to be
+/// misread - exactly the scenario the new `close_confirmation_tests`
+/// regression test below reproduces. Dropping the `before.is_some()` guard
+/// means every frame that opens a dialog it hadn't already recorded as
+/// open discards whatever `ctx.data` still holds first, regardless of why
+/// `before` reads `None`.
+fn discard_stale_dialog_buttons_on_swap(
+    ctx: &egui::Context,
+    state: &AppState,
+    before: &Option<Dialog>,
+) {
+    if state.dialog.is_some() && *before != state.dialog {
+        ctx.data_mut(|d| d.remove::<dialogs::DialogButtons>(dialogs::main_dialog_scope()));
     }
 }
 
@@ -2316,6 +2543,1712 @@ mod dialog_focus_tests {
     }
 }
 
+/// T109 (F32): Tab and Shift+Tab move keyboard focus through every main-
+/// window dialog's controls (not just the handful that already worked before
+/// F32), and Enter presses whichever button is actually focused rather than
+/// always the dialog's own default. Every test here drives the real
+/// `CommanderApp::frame` (so `handle_keyboard`, `dialogs::show` and egui's
+/// own focus traversal all run exactly as they do for a real key press), and
+/// identifies focus by `egui::Id` - the field ids `dialog_focus_tests` above
+/// already uses, and the button ids `dialogs::DialogButtons::load` reports
+/// under `dialogs::main_dialog_scope()` - never merely "something is
+/// focused".
+#[cfg(test)]
+mod dialog_tab_order_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog};
+    use crate::net::{parse_unc, Credentials, Mount, NetBackend, NetError, ShareName, UncTarget};
+    use crate::ops::delete::Trasher;
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use crate::ui::dialogs::{self, DialogButton};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    /// A `NetBackend` that only counts how many times `connect` is called -
+    /// enough to prove F32.9's Credentials example ("Enter: the dialog
+    /// closes and no new connection is attempted") without needing
+    /// `AppState::net_pending` itself, which is private to `crate::app` and
+    /// so not readable from this module. Always refuses, like
+    /// `NoNetBackend`, so a bug that *did* attempt a connection could never
+    /// be mistaken for success either.
+    #[derive(Clone, Default)]
+    struct ConnectCounter(Arc<AtomicUsize>);
+
+    impl ConnectCounter {
+        fn calls(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl NetBackend for ConnectCounter {
+        fn connect(
+            &self,
+            _share: &ShareName,
+            _creds: Option<&Credentials>,
+        ) -> Result<Mount, NetError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(NetError::Other("test backend refuses".to_string()))
+        }
+
+        fn disconnect(&self, _mount: &Mount) {}
+    }
+
+    /// A gate's shared state: closed (`false`) by default.
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+    /// A gate, closed by default: `GatedTrasher::trash` blocks until
+    /// [`open_gate`] is called. Used so a test can check `AppState::ops`
+    /// right after Enter submits a delete job without a race against the
+    /// job's own background worker thread already finishing it (the
+    /// default `trasher_factory` "refuses" a trash at once, F23's own
+    /// `default_trasher_factory_refuses_instead_of_using_system_trash` -
+    /// fast enough that `Started` and `Finished` could both already have
+    /// been polled by the time the test's own assertion runs, moving the
+    /// job out of both `queued` and `running` before this test ever gets to
+    /// look).
+    struct GatedTrasher {
+        gate: Gate,
+    }
+
+    impl Trasher for GatedTrasher {
+        fn trash(&self, _path: &std::path::Path) -> Result<(), String> {
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().expect("gate lock");
+            while !*open {
+                open = cvar.wait(open).expect("gate wait");
+            }
+            Ok(())
+        }
+    }
+
+    /// A closed gate and a `trasher_factory`-compatible closure that hands
+    /// out a fresh [`GatedTrasher`] sharing it, for `AppState::
+    /// trasher_factory`.
+    fn gated_trasher_factory() -> (Gate, Box<dyn Fn() -> Box<dyn Trasher>>) {
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let factory_gate = gate.clone();
+        let factory: Box<dyn Fn() -> Box<dyn Trasher>> = Box::new(move || {
+            Box::new(GatedTrasher {
+                gate: factory_gate.clone(),
+            }) as Box<dyn Trasher>
+        });
+        (gate, factory)
+    }
+
+    fn open_gate(gate: &Gate) {
+        let (lock, cvar) = &**gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+
+    /// Opens its gate unconditionally on drop - including when unwinding
+    /// out of a panic, not just on a normal return. Every test that uses
+    /// [`GatedTrasher`] declares one of these (`gate_guard`, right below)
+    /// textually AFTER its `app`/`AppState` value, so Rust's reverse-
+    /// declaration-order drop runs this guard's `drop` BEFORE `AppState`'s
+    /// own (`JobQueue::drop`, `src/jobs.rs`, which joins the delete job's
+    /// background worker thread): without this, an assertion panicking
+    /// before the test's own explicit `open_gate` call would leave that
+    /// worker blocked forever on the gate's condvar, and `AppState::drop`
+    /// joining it would then hang the whole test binary - turning a real
+    /// regression into a hang instead of a clean failure. Opening an
+    /// already-open gate again (the normal, non-panic path, where the
+    /// test's own `open_gate` call already ran) is harmless, so this is
+    /// always safe to have alongside those explicit calls, not only
+    /// instead of them.
+    struct GateGuard(Gate);
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            open_gate(&self.0);
+        }
+    }
+
+    fn gate_guard(gate: &Gate) -> GateGuard {
+        GateGuard(gate.clone())
+    }
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// A tempdir with one real file (`readme`), two panels open on it, and a
+    /// fresh `CommanderApp` - the standard test seam this task's own
+    /// description calls for.
+    fn app_rig() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readme"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    fn frame(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut input = windowed_input();
+        input.events = events;
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn idle(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(app, ctx, Vec::new())
+    }
+
+    /// A Tab (or Shift+Tab) key-press frame, followed by one more idle frame
+    /// before returning - this task's own test list: "after each Tab or
+    /// Shift+Tab, one more idle frame runs before focus is checked", since
+    /// F32.2 says the move "shows at once, also when egui applies it on the
+    /// following frame".
+    fn tab(app: &mut CommanderApp, ctx: &egui::Context, shift: bool) -> egui::FullOutput {
+        let modifiers = if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        let _ = frame(app, ctx, vec![key_event(egui::Key::Tab, modifiers)]);
+        idle(app, ctx)
+    }
+
+    fn enter(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn space(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        frame(
+            app,
+            ctx,
+            vec![key_event(egui::Key::Space, egui::Modifiers::NONE)],
+        )
+    }
+
+    fn focused(ctx: &egui::Context) -> Option<egui::Id> {
+        ctx.memory(|m| m.focused())
+    }
+
+    /// Two frames past setting `app.state.dialog`: the frame the dialog is
+    /// freshly set on is also egui's own disabled "sizing pass" for a
+    /// brand-new modal id (`dialog_focus_tests`' own module doc comment), so
+    /// the field/button a dialog focuses on open only actually shows
+    /// focused by the frame after that.
+    fn open_and_settle(app: &mut CommanderApp, ctx: &egui::Context) {
+        let _ = idle(app, ctx);
+        let _ = idle(app, ctx);
+    }
+
+    /// The id of the registered button with role `button`, among whatever
+    /// `scope` had stored as of the last frame - panics if none matches,
+    /// since every test calling this already knows the dialog it just
+    /// rendered registers one.
+    fn button_id(ctx: &egui::Context, scope: egui::Id, button: DialogButton) -> egui::Id {
+        dialogs::DialogButtons::load(ctx, scope)
+            .0
+            .into_iter()
+            .find(|(_, b)| *b == button)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no {button:?} button registered under {scope:?}"))
+    }
+
+    fn ok_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, dialogs::main_dialog_scope(), DialogButton::Ok)
+    }
+
+    fn cancel_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, dialogs::main_dialog_scope(), DialogButton::Cancel)
+    }
+
+    fn yes_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, dialogs::main_dialog_scope(), DialogButton::Yes)
+    }
+
+    fn no_id(ctx: &egui::Context) -> egui::Id {
+        button_id(ctx, dialogs::main_dialog_scope(), DialogButton::No)
+    }
+
+    /// F32.2: starting from whatever is already focused (`order[0]`),
+    /// pressing Tab `order.len()` times visits `order[1..]` in turn and
+    /// returns to `order[0]` - the F32.1 order, wrapped - and pressing
+    /// Shift+Tab the same number of times from the same start visits them
+    /// in reverse.
+    fn assert_full_tab_cycle(app: &mut CommanderApp, ctx: &egui::Context, order: &[egui::Id]) {
+        assert_eq!(
+            focused(ctx),
+            Some(order[0]),
+            "sanity: should already be focused on order[0]"
+        );
+        let n = order.len();
+        for step in 1..=n {
+            let _ = tab(app, ctx, false);
+            assert_eq!(
+                focused(ctx),
+                Some(order[step % n]),
+                "tab #{step} should focus order[{}]",
+                step % n
+            );
+        }
+        for step in 1..=n {
+            let _ = tab(app, ctx, true);
+            assert_eq!(
+                focused(ctx),
+                Some(order[(n - step) % n]),
+                "shift+tab #{step} should focus order[{}]",
+                (n - step) % n
+            );
+        }
+    }
+
+    /// F32.2: after 10 Tabs, focus is always one of `allowed`'s ids, and the
+    /// active panel (`AppState::active`, F1.9's panel-switch shortcut) never
+    /// changed - Tab never leaves the dialog and never falls through to the
+    /// main window's own Tab handling.
+    fn assert_ten_tabs_stay_within(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        allowed: &[egui::Id],
+    ) {
+        let active_before = app.state.active;
+        for i in 0..10 {
+            let _ = tab(app, ctx, false);
+            let current = focused(ctx);
+            assert!(
+                current.is_some_and(|id| allowed.contains(&id)),
+                "tab #{i}: focus should stay within the dialog's own controls, got {current:?}"
+            );
+        }
+        assert_eq!(
+            app.state.active, active_before,
+            "the active panel must not change while a dialog is open (F1.9 applies only \
+             while no dialog is open)"
+        );
+    }
+
+    /// Finding 1 (MAJOR) follow-up: proves `GateGuard` actually prevents the
+    /// hang the reviewer found by mutation-testing `focused_button` (forcing
+    /// it to always return `None` made a real assertion below fail before
+    /// ever reaching that test's own `open_gate` call, leaving the delete
+    /// job's worker thread permanently blocked and `AppState::drop` unable
+    /// to join it). `std::panic::catch_unwind` stands in for that assertion
+    /// failure: a deliberate panic, reached only once the worker has
+    /// actually started running the gated delete job (so it really is
+    /// blocked on the still-closed gate by then, not merely still queued -
+    /// `run_job`, `src/jobs.rs`, sends `JobEvent::Started` before ever
+    /// calling into the trasher, so `ops.running` becoming `Some` here means
+    /// the worker is already committed to that call), unwinds through this
+    /// closure's own `app`/`GateGuard` locals exactly as a real failed
+    /// assertion would. If `GateGuard` does its job, the gate ends up open
+    /// once the closure below returns (checked directly against `gate`,
+    /// which outlives it) - and, just as importantly, this test actually
+    /// *finishes* at all, rather than hanging forever in `AppState::drop`
+    /// trying to join a worker that would otherwise never unblock.
+    #[test]
+    fn gate_guard_opens_the_gate_even_if_the_test_panics_before_its_own_open_gate_call() {
+        let (gate, factory) = gated_trasher_factory();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (dir, mut app) = app_rig();
+            let readme = dir.path().join("readme");
+            let ctx = egui::Context::default();
+            app.state.trasher_factory = factory;
+            // Declared after `app`, exactly like every real `GatedTrasher`
+            // test in this module - this is what must open `gate` once this
+            // closure unwinds.
+            let _gate_guard = gate_guard(&gate);
+
+            app.state.dialog = Some(Dialog::ConfirmDelete {
+                sources: vec![readme.clone()],
+                message: "Delete readme?".to_string(),
+                permanent: false,
+            });
+            open_and_settle(&mut app, &ctx);
+            assert_eq!(
+                focused(&ctx),
+                Some(yes_id(&ctx)),
+                "sanity: Yes should be focused when Delete opens"
+            );
+            let _ = enter(&mut app, &ctx);
+
+            // Waits for the worker to actually dequeue and start the job,
+            // not merely sit in the queue, before panicking below.
+            let mut started = false;
+            for _ in 0..500 {
+                let _ = idle(&mut app, &ctx);
+                if app.state.ops.running.is_some() {
+                    started = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(started, "sanity: the delete job should have started");
+
+            // The deliberate panic standing in for a real, early assertion
+            // failure (the reviewer's own repro: forcing `focused_button` to
+            // always return `None`).
+            panic!("deliberate early panic, standing in for a real assertion failure");
+        }));
+
+        assert!(
+            panicked.is_err(),
+            "sanity: the closure above should have panicked"
+        );
+        let (lock, _cvar) = &*gate;
+        assert!(
+            *lock.lock().expect("gate lock"),
+            "GateGuard::drop should have opened the gate while unwinding, \
+             even though the panic above happened before any explicit \
+             open_gate call"
+        );
+    }
+
+    // ---- F32.9 examples ----
+
+    /// "F7 on `readme`: the field is focused. Tab: OK. Tab: Cancel. Tab: the
+    /// field. Shift+Tab: Cancel. Enter: the dialog closes and no directory
+    /// is created."
+    #[test]
+    fn f7_mkdir_on_readme_tab_cycle_and_shift_tab_then_enter_cancels() {
+        let (dir, mut app) = app_rig();
+        app.state.left.move_cursor(1); // onto `readme`
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: "readme".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "the field should be focused when F7 opens"
+        );
+
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "Tab from the field should focus OK"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Tab from OK should focus Cancel"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "Tab from Cancel should wrap to the field"
+        );
+        let _ = tab(&mut app, &ctx, true);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Shift+Tab from the field should focus Cancel"
+        );
+
+        let entries_before = std::fs::read_dir(dir.path()).unwrap().count();
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        let entries_after = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(
+            entries_before, entries_after,
+            "no directory should have been created"
+        );
+    }
+
+    /// "F7 on `[..]` (empty name): Tab goes from the field to Cancel, and
+    /// Tab again to the field."
+    #[test]
+    fn f7_mkdir_on_dotdot_empty_name_skips_disabled_ok() {
+        let (_dir, mut app) = app_rig();
+        // The cursor starts on `..` (index 0), so F2.1's prefill leaves the
+        // field empty - `mkdir_ok_enabled` then disables OK.
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(focused(&ctx), Some(field_id));
+
+        let cancel = cancel_id(&ctx);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Tab from the field should skip the disabled OK and focus Cancel"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "Tab from Cancel should wrap to the field"
+        );
+    }
+
+    /// "F8 on `readme`: Yes is focused. Tab: No. Enter: the dialog closes
+    /// and nothing is deleted. F8 again: Tab, Tab, Tab: Yes. Shift+Tab:
+    /// Cancel. Space: the dialog closes and nothing is deleted. F8 again:
+    /// Tab, Shift+Tab, Enter: a delete job for `readme` is queued."
+    #[test]
+    fn f8_delete_dialog_full_f32_9_example() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+        // See `GatedTrasher`'s own doc comment: blocks the final part's
+        // delete job so the assertion right after Enter can't race its
+        // background worker thread.
+        let (gate, factory) = gated_trasher_factory();
+        // See `GateGuard`'s own doc comment: declared after `app`, so it
+        // drops (opening the gate) before `app` does, even if an assertion
+        // below panics first.
+        let _gate_guard = gate_guard(&gate);
+        app.state.trasher_factory = factory;
+        let open_delete = |app: &mut CommanderApp| {
+            app.state.dialog = Some(Dialog::ConfirmDelete {
+                sources: vec![readme.clone()],
+                message: "Delete readme?".to_string(),
+                permanent: false,
+            });
+        };
+
+        open_delete(&mut app);
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        let no = no_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(no), "Tab from Yes should focus No");
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "Tab to No, Enter must not queue a delete job"
+        );
+        assert!(readme.exists(), "nothing should have been deleted");
+
+        // "F8 again" - a repeat open of the same "confirm_delete_dialog"
+        // modal id skips egui's sizing pass, so Yes is focused immediately,
+        // with no extra settle frame needed (`dialog_focus_tests`'
+        // `f8_delete_dialog_focuses_yes_immediately_on_a_repeat_open`).
+        open_delete(&mut app);
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(yes));
+
+        let _ = tab(&mut app, &ctx, false);
+        let _ = tab(&mut app, &ctx, false);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "three Tabs from Yes should wrap back to Yes"
+        );
+        let _ = tab(&mut app, &ctx, true);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Shift+Tab from Yes should focus Cancel"
+        );
+        let _ = space(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Space on the focused Cancel should have closed the dialog"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "Space on Cancel must not queue a delete job"
+        );
+        assert!(readme.exists(), "nothing should have been deleted");
+
+        // "F8 again": Tab, Shift+Tab, Enter.
+        open_delete(&mut app);
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(yes));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(no));
+        let _ = tab(&mut app, &ctx, true);
+        assert_eq!(focused(&ctx), Some(yes));
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        let queued_delete =
+            app.state.ops.queued.iter().any(|(_, meta)| {
+                meta.kind == OpKind::Delete && meta.sources == vec![readme.clone()]
+            }) || app.state.ops.running.as_ref().is_some_and(|r| {
+                r.meta.kind == OpKind::Delete && r.meta.sources == vec![readme.clone()]
+            });
+        assert!(
+            queued_delete,
+            "Tab, Shift+Tab, Enter should have queued a delete job for readme"
+        );
+
+        // Let the gated job finish so its worker thread isn't left hanging
+        // once this test ends.
+        open_gate(&gate);
+    }
+
+    /// Finding 21/T112 regression: Tab and Enter land in the very *same*
+    /// input batch/frame (no gap at all, unlike every other test in this
+    /// module, which always gives Tab its own frame via the `tab` helper
+    /// before pressing Enter in a later one). Before the fix, `handle_
+    /// keyboard` read `focused_button` against the stale, pre-Tab focus
+    /// (Yes) within that same call, so Enter confirmed the delete - in the
+    /// real app this deleted the file outright (Finding 21's own repro, F8
+    /// then Tab then Enter sent back to back). With the fix, that Enter is
+    /// deferred (`AppState::pending_dialog_enter`) rather than resolved
+    /// against stale focus: right after the combined frame, the dialog
+    /// must still be open and the file must still exist (not merely "not
+    /// deleted yet" - no delete job may be queued/running either). One more
+    /// idle frame lets the fix resolve the deferred Enter against the by-
+    /// then-correct focus (No, exactly as the normal, separate-frames case
+    /// below resolves it) - after that frame, the dialog must be closed via
+    /// No/Cancel's outcome and the file must still exist.
+    #[test]
+    fn same_batch_tab_then_enter_on_delete_dialog_does_not_delete() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+        let (gate, factory) = gated_trasher_factory();
+        // See `GateGuard`'s own doc comment: declared after `app`, so it
+        // drops (opening the gate) before `app` does, even if an assertion
+        // below panics first.
+        let _gate_guard = gate_guard(&gate);
+        app.state.trasher_factory = factory;
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        let no = no_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        // One single frame carries both the Tab and the Enter key presses,
+        // in that order, in one `RawInput` batch - the exact scenario
+        // Finding 21 describes, with zero gap between the two keys.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the combined Tab+Enter frame must not resolve Enter against the \
+             stale pre-Tab focus - the dialog must still be open"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "the combined Tab+Enter frame must not queue a delete job"
+        );
+        assert!(
+            readme.exists(),
+            "the combined Tab+Enter frame must not delete readme"
+        );
+        // The dialog's widgets were still built this same frame (it never
+        // closed), so egui's own Tab traversal already moved focus to No by
+        // now - within the same pass as the Tab event itself (wrap-around
+        // is the only case that needs an extra frame, per the `tab`
+        // helper's own doc comment); this is what the deferred Enter below
+        // will be resolved against.
+        assert_eq!(
+            focused(&ctx),
+            Some(no),
+            "the Tab from the combined frame should already have moved focus to No"
+        );
+
+        // The deferred Enter resolves at the start of the next frame. Once
+        // it closes the dialog, this frame builds no dialog widgets at all,
+        // so `focused(&ctx)` stops being meaningful here (egui's own "dead
+        // man's switch" clears it once `no`'s id isn't built again this
+        // frame) - the three assertions below are what actually matters.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should close the dialog, following No"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "the deferred Enter (following No) must not queue a delete job"
+        );
+        assert!(readme.exists(), "nothing should ever have been deleted");
+
+        open_gate(&gate);
+    }
+
+    /// Reviewer finding, 5th T109 fix round (MAJOR 2, correcting the 4th
+    /// round's own MINOR 4 fix): egui applies a Shift+Tab's focus move - like
+    /// a plain Tab's - while building the *very next* frame's `Ui`, not the
+    /// one after that; `egui::Memory::Focus::begin_pass` resolves and applies
+    /// a pending `id_next_frame` (set the same way by both keys) before that
+    /// next frame's own `App::ui` ever runs, so `handle_keyboard`, called at
+    /// the top of it, already sees the settled focus. A deferred Enter that
+    /// follows a same-batch Shift+Tab therefore only needs to wait one frame,
+    /// exactly like a plain Tab's - not one frame longer, as a previous round
+    /// mistakenly assumed. Shift+Tab from Yes wraps backward to Cancel
+    /// (F32.1's order for Delete is Yes, No, Cancel); the deferred Enter must
+    /// end up resolved against Cancel (closing the dialog, no delete), never
+    /// against the stale, pre-move Yes (which would have queued one).
+    #[test]
+    fn same_batch_shift_tab_then_enter_on_delete_dialog_resolves_against_cancel_one_frame_later() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+        let (gate, factory) = gated_trasher_factory();
+        let _gate_guard = gate_guard(&gate);
+        app.state.trasher_factory = factory;
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        // One single frame carries both the Shift+Tab and the Enter key
+        // presses, in that order, in one `RawInput` batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the combined Shift+Tab+Enter frame must not resolve Enter at \
+             all yet - the dialog must still be open"
+        );
+        // Egui has not applied the Shift+Tab's move while building this same
+        // frame's widgets - focus is still Yes.
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "the Shift+Tab from the combined frame should not have moved \
+             focus yet - egui only applies it on the following frame"
+        );
+
+        // One idle frame: egui's own `begin_pass` applies the Shift+Tab's
+        // move before this frame's `Ui` is built at all, so by the time
+        // `handle_keyboard` runs (at the very top of it) focus has already
+        // landed on Cancel - the deferred Enter, resolved first thing this
+        // same call, is therefore resolved against it right here, one frame
+        // after the combined batch, exactly like a plain Tab's.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should close the dialog, following Cancel, \
+             one frame after the combined Shift+Tab+Enter batch"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "the deferred Enter (following Cancel) must not queue a \
+             delete job"
+        );
+        assert!(readme.exists(), "nothing should ever have been deleted");
+
+        open_gate(&gate);
+    }
+
+    /// Reviewer finding, 5th T109 fix round (MAJOR 2): the regression a
+    /// previous round's own "give Shift+Tab 2 frames" fix introduced. With
+    /// that 2-frame wait, the deferred Enter from a same-batch Shift+Tab (Yes
+    /// -> Cancel intended) would still be pending one frame later - and a
+    /// plain Tab typed by the user in that very next, intervening frame
+    /// (moving focus again, Cancel -> Yes, wrapping forward) would apply
+    /// *first*; the still-pending deferred Enter then resolved on the frame
+    /// after *that* against whatever focus existed by then (Yes again), not
+    /// against the Cancel the user actually intended when they pressed
+    /// Enter. Concretely, that queued a delete job the user meant to cancel.
+    /// With the fix (every deferred key waits exactly one frame), the
+    /// Shift+Tab+Enter batch's deferred Enter is already resolved - against
+    /// Cancel, closing the dialog - by the time the later, separate Tab is
+    /// ever read, so that Tab finds no open dialog left to act on at all.
+    #[test]
+    fn shift_tab_enter_then_a_later_plain_tab_does_not_misapply_the_deferred_enter() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+        let (gate, factory) = gated_trasher_factory();
+        let _gate_guard = gate_guard(&gate);
+        app.state.trasher_factory = factory;
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        // One single frame carries both the Shift+Tab and the Enter key
+        // presses (Yes -> Cancel intended, then confirm/cancel whichever
+        // ends up focused).
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the combined Shift+Tab+Enter frame must not resolve Enter yet"
+        );
+
+        // A *separate*, later frame with a plain Tab - unrelated to the
+        // deferred Enter above, from the user's point of view. If the
+        // deferred Enter had not already resolved (the 2-frame-wait
+        // regression), this Tab's own focus move would land first and the
+        // still-pending Enter would misapply against whatever focus this
+        // Tab leaves behind instead of the Cancel the user actually meant.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+
+        // A few more idle frames for good measure - nothing left pending
+        // should ever fire later either.
+        for _ in 0..3 {
+            let _ = idle(&mut app, &ctx);
+        }
+
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter must have already resolved (against Cancel) \
+             by the time the later Tab was processed - the dialog should be \
+             closed by now either way"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "no delete job may have been queued - the deferred Enter must \
+             have resolved against Cancel, not against whatever focus the \
+             later Tab left behind"
+        );
+        assert!(readme.exists(), "nothing should ever have been deleted");
+
+        open_gate(&gate);
+    }
+
+    /// Reviewer finding, 3rd T109 fix round: a stale `AppState::
+    /// pending_dialog_enter`, left `true` by the Finding 21/T112 fix above,
+    /// must not survive the dialog it was deferred *for* and leak into a
+    /// later, unrelated one. Here the very same combined input batch that
+    /// defers the Enter (Tab then Enter) also carries a third key, Space -
+    /// which presses the just-Tab-focused No *directly* (egui applies Tab's
+    /// focus move while this frame's own widgets are built, before Space is
+    /// read by them), closing the dialog via that click, not via the
+    /// deferred Enter, which is therefore never actually resolved against
+    /// *this* dialog at all. Before this round's fix, nothing cleared the
+    /// flag when the dialog closed this way, so it survived into the next
+    /// frame with `dialog == None`, and from there into whatever dialog
+    /// happened to open afterwards - a fresh `ConfirmDelete` here - silently
+    /// confirming (Yes is its default focus) on that dialog's very first
+    /// idle frame, with no key pressed by the user at all.
+    #[test]
+    fn stale_pending_enter_from_a_space_closed_dialog_does_not_leak_into_the_next_one() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+        let (gate, factory) = gated_trasher_factory();
+        // See `GateGuard`'s own doc comment: declared after `app`, so it
+        // drops (opening the gate) before `app` does, even if an assertion
+        // below panics first.
+        let _gate_guard = gate_guard(&gate);
+        app.state.trasher_factory = factory;
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        // One single frame/input batch: Tab (moves focus to No), Enter
+        // (deferred, per the T112 fix, since it follows the Tab in this same
+        // batch) and Space (presses the by-then-focused No directly).
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                key_event(egui::Key::Space, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "Space on the newly Tab-focused No should have closed the dialog \
+             itself, not the deferred Enter"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "closing via Space on No must not queue a delete job"
+        );
+        assert!(readme.exists(), "nothing should have been deleted yet");
+
+        // A few idle frames with no dialog open at all - if the stale
+        // pending Enter survived this far, there is nothing yet for it to
+        // misapply to; this must stay a quiet no-op.
+        for _ in 0..3 {
+            let _ = idle(&mut app, &ctx);
+        }
+        assert!(app.state.dialog.is_none());
+        assert!(readme.exists());
+
+        // A later, unrelated Delete dialog opens - no key pressed for it at
+        // all yet.
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes_id(&ctx)),
+            "Yes should be focused when the new Delete dialog opens"
+        );
+
+        // One more idle frame - exactly where the pre-fix bug resolved the
+        // leaked flag against Yes, confirming the delete with no key pressed
+        // at all.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_some(),
+            "the new dialog must not resolve on its own - a stale pending \
+             Enter must not have leaked forward from the previous dialog"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "the new dialog must not have queued a delete with no key pressed"
+        );
+        assert!(readme.exists());
+
+        // The new dialog still works normally: a real Enter (Yes is still
+        // focused) confirms it for real.
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "a real Enter on the new dialog should close it"
+        );
+        let queued_delete =
+            app.state.ops.queued.iter().any(|(_, meta)| {
+                meta.kind == OpKind::Delete && meta.sources == vec![readme.clone()]
+            }) || app.state.ops.running.as_ref().is_some_and(|r| {
+                r.meta.kind == OpKind::Delete && r.meta.sources == vec![readme.clone()]
+            });
+        assert!(
+            queued_delete,
+            "a real Enter on the new dialog should queue a delete job for readme"
+        );
+
+        open_gate(&gate);
+    }
+
+    /// Reviewer finding, 3rd T109 fix round, item 3: `AppState::cancel_
+    /// dialog`'s own `open_next_pending_error` (5.4 "Errors from windows",
+    /// F10.6) swaps a freshly queued `Dialog::Error` in *within the same
+    /// call*, with no frame boundary at all between the old dialog closing
+    /// and the new one opening - unlike the test above, `state.dialog` is
+    /// never actually `None` on any frame edge here, so `handle_keyboard`'s
+    /// own defensive `state.dialog.is_none()` clear can never run between
+    /// the two dialogs either. `cancel_dialog` clearing `pending_dialog_
+    /// enter` itself, *before* this swap, stops a stale flag (left pending
+    /// by the very same Tab+Enter+Space batch as the test above) from
+    /// immediately resolving the brand new Error dialog's `OK` with no key
+    /// pressed at all, on its very next idle frame. (4th T109 fix round:
+    /// `AppState::replace_dialog`'s own clear, which `open_next_pending_
+    /// error` now goes through, independently covers this same scenario
+    /// too - the two are mutually redundant here, as the sibling `stale_
+    /// pending_enter_does_not_leak_into_an_error_dialog_swapped_in_by_
+    /// confirm_dialog` test below's own doc comment explains for the
+    /// `confirm_dialog` counterpart. `cancel_dialog`'s clear is kept
+    /// regardless, for the same reason that one is.)
+    #[test]
+    fn stale_pending_enter_does_not_leak_into_an_error_dialog_swapped_in_by_cancel_dialog() {
+        let (dir, mut app) = app_rig();
+        let readme = dir.path().join("readme");
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused when Delete opens"
+        );
+
+        // Queued while the Delete dialog is open (F10.6): `show_error` sees
+        // `dialog.is_some()`, so this goes to `pending_errors` rather than
+        // opening at once.
+        app.state.show_error("boom".to_string());
+        assert!(
+            app.state.dialog.is_some(),
+            "sanity: the error should be queued, not opened yet"
+        );
+
+        // The same combined batch as the test above: Tab moves focus to No,
+        // Enter is deferred, and Space presses the now-focused No directly -
+        // `cancel_dialog` closes the Delete dialog and, in the very same
+        // call, swaps the queued error in via `open_next_pending_error`.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                key_event(egui::Key::Space, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "the queued error should have opened in the very same frame \
+             Delete closed, with no `dialog.is_none()` frame in between"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "closing Delete via Space on No must not queue a delete job"
+        );
+        assert!(readme.exists());
+
+        // A few idle frames - if the stale pending Enter had leaked into the
+        // swapped-in Error dialog, this is where the pre-fix bug resolved
+        // it, closing the dialog with no key pressed at all.
+        for _ in 0..3 {
+            let _ = idle(&mut app, &ctx);
+        }
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "the Error dialog must stay open on its own - a stale pending \
+             Enter from the Delete dialog it replaced must not have leaked \
+             forward and silently confirmed it"
+        );
+
+        // It still works normally: a real Enter closes it for real.
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "a real Enter on the Error dialog should close it"
+        );
+    }
+
+    /// Reviewer finding, 4th T109 fix round (MINOR 2): the `Dialog::Transfer`
+    /// counterpart of the `ConfirmDelete` test above - this time Space
+    /// presses the Tab-focused OK, which *confirms* the copy (not Cancel),
+    /// closing `Dialog::Transfer` via `confirm_dialog` and, in the very same
+    /// call, swapping a queued F10.6 error in via `open_next_pending_error`.
+    /// Mutation-tested against both `confirm_dialog`'s own unconditional
+    /// `pending_dialog_enter` clear *and* `AppState::replace_dialog`'s own
+    /// (`open_next_pending_error` goes through it): removing either one
+    /// alone still passes, since the other now independently covers this
+    /// exact scenario (the 4th round's centralized chokepoint made them
+    /// redundant with each other here); removing *both* together fails it,
+    /// confirming the mechanism as a whole still does real work, even
+    /// though neither single clear is this scenario's sole protection any
+    /// longer the way it was before `replace_dialog` existed.
+    #[test]
+    fn stale_pending_enter_does_not_leak_into_an_error_dialog_swapped_in_by_confirm_dialog() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        std::fs::create_dir(dir.path().join("dest")).unwrap();
+
+        app.state.dialog = Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![dir.path().join("readme")],
+            text: "dest".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("transfer_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should be focused when Copy opens"
+        );
+
+        // Queued while Transfer is open (F10.6): `show_error` sees
+        // `dialog.is_some()`, so this goes to `pending_errors` rather than
+        // opening at once.
+        app.state.show_error("boom".to_string());
+        assert!(
+            app.state.dialog.is_some(),
+            "sanity: the error should be queued, not opened yet"
+        );
+
+        // The same combined batch shape as the test above: Tab moves focus
+        // to OK, Enter is deferred, and Space presses the now-focused OK
+        // directly - `confirm_dialog` resolves the (valid) destination,
+        // submits the copy job, closes Transfer and, in the very same call,
+        // swaps the queued error in via `open_next_pending_error`.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                key_event(egui::Key::Space, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "the queued error should have opened in the very same frame \
+             Transfer closed, with no `dialog.is_none()` frame in between, \
+             got {:?}",
+            app.state.dialog
+        );
+
+        // A few idle frames - if the stale pending Enter had leaked into
+        // the swapped-in Error dialog, this is where the pre-fix bug would
+        // have resolved it, closing the dialog with no key pressed at all.
+        for _ in 0..3 {
+            let _ = idle(&mut app, &ctx);
+        }
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::Error { .. })),
+            "the Error dialog must stay open on its own - a stale pending \
+             Enter from the Transfer dialog it replaced must not have \
+             leaked forward and silently confirmed it"
+        );
+
+        // It still works normally: a real Enter closes it for real.
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "a real Enter on the Error dialog should close it"
+        );
+    }
+
+    /// "F5 on `readme`: the field is focused. Tab: OK. Tab: Cancel. Enter:
+    /// no job is queued."
+    #[test]
+    fn f5_copy_on_readme_tab_to_cancel_then_enter_queues_nothing() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![dir.path().join("readme")],
+            text: "dest".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("transfer_dialog").with("text_field");
+        assert_eq!(focused(&ctx), Some(field_id));
+
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(ok));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(cancel));
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        assert!(
+            app.state.ops.queued.is_empty() && app.state.ops.running.is_none(),
+            "Tab to Cancel, Enter must not queue a copy job"
+        );
+    }
+
+    /// "Close requested with a job queued: No is focused. Shift+Tab: Yes.
+    /// Enter: the exit is approved." Driven by directly setting
+    /// `Dialog::ConfirmExit { in_progress: true, .. }` - F17.5's focus rule
+    /// depends only on `in_progress`, not on whether a job is actually
+    /// running (`ui/dialogs.rs::show_confirm_exit_with_ids`), so this is the
+    /// same dialog a real close request with work in progress would open
+    /// (`close_confirmation_tests` above already covers that wiring).
+    #[test]
+    fn close_in_progress_shift_tab_to_yes_enter_approves_exit() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: true,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let no = no_id(&ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(no),
+            "No should be focused while an operation is running"
+        );
+
+        let _ = tab(&mut app, &ctx, true);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Shift+Tab from No should focus Yes"
+        );
+
+        let _ = enter(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            app.state.exit_approved,
+            "Enter on the focused Yes should approve the exit"
+        );
+    }
+
+    /// "With nothing running: Yes is focused. Shift+Tab: `Don't ask again`.
+    /// Space: it is ticked. Tab: Yes. Enter: `confirm_exit = false` is saved
+    /// and the exit is approved."
+    #[test]
+    fn close_nothing_running_checkbox_tick_and_enter_saves_and_approves() {
+        let (_dir, mut app) = app_rig();
+        let app_dir = tempfile::tempdir().unwrap();
+        app.state.settings_location = Some(crate::settings::SettingsLocation::in_app_dir(
+            app_dir.path().to_path_buf(),
+        ));
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: false,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Yes should be focused with nothing running"
+        );
+
+        let _ = tab(&mut app, &ctx, true);
+        let checkbox = focused(&ctx).expect("Shift+Tab from Yes should focus the checkbox");
+        assert_ne!(checkbox, yes);
+
+        let _ = space(&mut app, &ctx);
+        match &app.state.dialog {
+            Some(Dialog::ConfirmExit { dont_ask: true, .. }) => {}
+            other => panic!("Space on the checkbox should have ticked it, got {other:?}"),
+        }
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "Tab from the checkbox should focus Yes"
+        );
+
+        let _ = enter(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            app.state.exit_approved,
+            "Enter on the focused Yes should approve the exit"
+        );
+        assert!(
+            !app.state.settings.general.confirm_exit,
+            "ticking the checkbox then Enter/Yes should have saved confirm_exit = false"
+        );
+        match crate::settings::load_from(&app.state.settings_location.as_ref().unwrap().file()) {
+            crate::settings::LoadOutcome::Loaded(saved) => {
+                assert!(
+                    !saved.general.confirm_exit,
+                    "the saved file should reflect confirm_exit = false"
+                );
+            }
+            other => panic!("expected the settings file to have been saved, got {other:?}"),
+        }
+    }
+
+    /// "Again with nothing running: Tab: No. Enter: the app keeps running
+    /// and nothing is saved."
+    #[test]
+    fn close_nothing_running_tab_to_no_enter_keeps_running_and_saves_nothing() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: false,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        let no = no_id(&ctx);
+        assert_eq!(focused(&ctx), Some(yes));
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(no), "Tab from Yes should focus No");
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+        assert!(
+            !app.state.exit_approved,
+            "Enter on the focused No must not approve the exit"
+        );
+        assert!(
+            app.state.settings.general.confirm_exit,
+            "nothing should have been saved - confirm_exit stays at its default"
+        );
+    }
+
+    /// "Connect to server with the user name `bob`: Password is focused.
+    /// Tab: OK. Tab: Cancel. Enter: the dialog closes and no new connection
+    /// is attempted. Tab ten more times from a fresh dialog: the focus is
+    /// always on one of its four controls."
+    #[test]
+    fn credentials_with_bob_tab_cycle_and_ten_more_tabs_stay_within_four_controls() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        // See `ConnectCounter`'s own doc comment: proves "no new connection
+        // is attempted" below, not merely "the dialog closed" (which Cancel
+        // and OK would both do).
+        let connect_counter = ConnectCounter::default();
+        app.state.net_backend = Arc::new(connect_counter.clone());
+
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: "bob".to_string(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let user_id = egui::Id::new("credentials_dialog").with("user");
+        let password_id = egui::Id::new("credentials_dialog").with("password");
+        assert_eq!(
+            focused(&ctx),
+            Some(password_id),
+            "Password should be focused when the user name is already filled in"
+        );
+
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(ok));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(cancel));
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter on the focused Cancel should have closed the dialog"
+        );
+        // `start_open`'s own connection attempt (`AppState::start_read`)
+        // runs on a background worker thread, so a regression that ran OK
+        // instead of Cancel might not have incremented `connect_counter`
+        // yet right after `enter` returns - a few idle frames (with a short
+        // sleep between them so that worker gets a chance to run) give such
+        // a regression a real chance to show up before this asserts it
+        // never did.
+        for _ in 0..20 {
+            let _ = idle(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            connect_counter.calls(),
+            0,
+            "Enter on the focused Cancel must not attempt a new connection"
+        );
+
+        // A fresh dialog, then the full four-control cycle check plus ten
+        // more Tabs.
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: "bob".to_string(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+        assert_full_tab_cycle(&mut app, &ctx, &[password_id, ok, cancel, user_id]);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &[password_id, ok, cancel, user_id]);
+    }
+
+    /// "Credentials with an empty user name: Tab goes User name, Password,
+    /// Cancel (OK disabled), and Enter in a field does nothing."
+    #[test]
+    fn credentials_with_empty_user_name_tab_order_skips_disabled_ok() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let user_id = egui::Id::new("credentials_dialog").with("user");
+        let password_id = egui::Id::new("credentials_dialog").with("password");
+        let cancel = cancel_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(user_id),
+            "User name should be focused while it is empty"
+        );
+
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(password_id));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "Tab from Password should skip the disabled OK"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(user_id),
+            "Tab from Cancel should wrap to User name"
+        );
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_some(),
+            "Enter in a field with OK disabled must leave the dialog open"
+        );
+    }
+
+    /// "An Error dialog: Tab focuses OK. Tab again: still OK. Enter: it
+    /// closes."
+    #[test]
+    fn error_dialog_tab_focuses_ok_and_stays_there() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::Error {
+            message: "boom".to_string(),
+        });
+        open_and_settle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            None,
+            "F32.3: nothing is focused when an Error dialog opens"
+        );
+
+        let ok = ok_id(&ctx);
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(ok));
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "Tab again should still focus the only control, OK"
+        );
+
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the dialog"
+        );
+    }
+
+    // ---- The full-cycle/wrap-around and ten-tabs checks, for every main
+    // dialog that has more than one focusable control on its own (Error has
+    // only one, already covered above). ----
+
+    #[test]
+    fn mkdir_dialog_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::MkDir {
+            text: "readme".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        let order = [field_id, ok_id(&ctx), cancel_id(&ctx)];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+        drop(dir);
+    }
+
+    #[test]
+    fn transfer_dialog_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![dir.path().join("readme")],
+            text: "dest".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("transfer_dialog").with("text_field");
+        let order = [field_id, ok_id(&ctx), cancel_id(&ctx)];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+    }
+
+    #[test]
+    fn delete_dialog_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![dir.path().join("readme")],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let order = [yes_id(&ctx), no_id(&ctx), cancel_id(&ctx)];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+    }
+
+    #[test]
+    fn close_in_progress_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: true,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let order = [no_id(&ctx), yes_id(&ctx)];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+    }
+
+    #[test]
+    fn close_nothing_running_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: false,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        let no = no_id(&ctx);
+        // The checkbox has no fixed id (it isn't a `DialogButton`) - find it
+        // by moving focus there and back, the same rotation
+        // `assert_full_tab_cycle` would apply starting from Yes.
+        let _ = tab(&mut app, &ctx, true);
+        let checkbox = focused(&ctx).expect("Shift+Tab from Yes should focus the checkbox");
+        let _ = tab(&mut app, &ctx, false);
+        assert_eq!(focused(&ctx), Some(yes), "sanity: back on Yes");
+
+        let order = [yes, no, checkbox];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+    }
+
+    #[test]
+    fn credentials_dialog_full_tab_cycle_and_ten_tabs_stay_within_its_controls() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: "bob".to_string(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let user_id = egui::Id::new("credentials_dialog").with("user");
+        let password_id = egui::Id::new("credentials_dialog").with("password");
+        let order = [password_id, ok_id(&ctx), cancel_id(&ctx), user_id];
+        assert_full_tab_cycle(&mut app, &ctx, &order);
+        assert_ten_tabs_stay_within(&mut app, &ctx, &order);
+    }
+
+    /// 5.18 "Keyboard" step 3's fallback: with nothing registered under
+    /// `dialogs::main_dialog_scope()` focused, Enter still follows the old
+    /// default rule - a brand-new `egui::Context` has never run a pass when
+    /// the dialog is set directly (no prior frame ever requested focus on
+    /// anything), so `ctx.memory(|m| m.focused())` is `None` the one frame
+    /// `handle_keyboard` reads it, before `dialogs::show` (later, same
+    /// frame) ever requests focus on the dialog's own default button.
+    #[test]
+    fn enter_with_nothing_focused_keeps_the_old_default_rule() {
+        {
+            let (_dir, mut app) = app_rig();
+            let ctx = egui::Context::default();
+            app.state.dialog = Some(Dialog::ConfirmExit {
+                in_progress: true,
+                dont_ask: false,
+            });
+            let _ = enter(&mut app, &ctx);
+            assert!(
+                app.state.dialog.is_none(),
+                "Enter should have closed the dialog"
+            );
+            assert!(
+                !app.state.exit_approved,
+                "the old default (No while an operation is running) must still apply"
+            );
+        }
+        {
+            let (dir, mut app) = app_rig();
+            let readme = dir.path().join("readme");
+            let ctx = egui::Context::default();
+            // See `GatedTrasher`'s own doc comment: blocks the job so this
+            // check can't race its background worker thread.
+            let (gate, factory) = gated_trasher_factory();
+            // See `GateGuard`'s own doc comment: declared after `app`, so it
+            // drops (opening the gate) before `app` does, even if an
+            // assertion below panics first.
+            let _gate_guard = gate_guard(&gate);
+            app.state.trasher_factory = factory;
+            app.state.dialog = Some(Dialog::ConfirmDelete {
+                sources: vec![readme.clone()],
+                message: "Delete readme?".to_string(),
+                permanent: false,
+            });
+            let _ = enter(&mut app, &ctx);
+            assert!(
+                app.state.dialog.is_none(),
+                "Enter should have closed the dialog"
+            );
+            let queued_delete = app
+                .state
+                .ops
+                .queued
+                .iter()
+                .any(|(_, meta)| meta.kind == OpKind::Delete)
+                || app
+                    .state
+                    .ops
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.meta.kind == OpKind::Delete);
+            assert!(
+                queued_delete,
+                "the old default (confirm) must still apply to every other dialog"
+            );
+            open_gate(&gate);
+        }
+    }
+
+    /// F32.2: a Tab (or Shift+Tab) key press while a dialog is open asks for
+    /// an immediate repaint, so the move egui applies (wrap-around, and
+    /// every Shift+Tab) shows up without waiting for more input; an idle
+    /// frame does not. Settled well past the modal's own fade-in
+    /// (`Style::animation_time`, 0.2s default) and `CommanderApp::
+    /// startup_frames` (3 frames) first, so neither is still asking for its
+    /// own repaint by the time the checks below run.
+    #[test]
+    fn tab_press_while_a_dialog_is_open_requests_an_immediate_repaint() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::Error {
+            message: "boom".to_string(),
+        });
+
+        for i in 0..6 {
+            let mut input = windowed_input();
+            input.time = Some(f64::from(i) * 0.5);
+            let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        let mut idle_input = windowed_input();
+        idle_input.time = Some(10.0);
+        let mut idle_out = ctx.run_ui(idle_input, |ui| app.frame(ui));
+        idle_out.textures_delta.clear();
+        let idle_delay = idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            idle_delay > Duration::ZERO,
+            "an idle frame should not ask for an immediate repaint, got {idle_delay:?}"
+        );
+
+        let mut tab_input = windowed_input();
+        tab_input.time = Some(10.1);
+        tab_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut tab_out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        tab_out.textures_delta.clear();
+        let tab_delay = tab_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            tab_delay,
+            Duration::ZERO,
+            "a Tab press while a dialog is open should request an immediate repaint"
+        );
+    }
+}
+
 /// F6.1/F10 (T23, changed by T34): drives the real `handle_keyboard` (not
 /// `AppState::dispatch` directly) through a headless `egui::Context`, the
 /// same way `dialog_focus_tests` above does, to check the whole path end to
@@ -2961,6 +4894,508 @@ mod settings_window_tests {
             "F6.4: Esc must be left for an open popup, not close the \
              Settings window, while one is open"
         );
+    }
+
+    /// Renders `settings_view::show_window` directly, bypassing
+    /// `CommanderApp::frame`/`handle_keyboard` entirely - see
+    /// `settings_focus_tests` below for why its own F32 tests need this
+    /// instead of the full pipeline every other test in this module uses.
+    fn render_window(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut palette::ThemeSync,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, |_ui| {
+            settings_view::show_window(ctx, state, theme_sync);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn settings_rig(
+        tab: crate::app::SettingsTab,
+    ) -> (tempfile::TempDir, AppState, palette::ThemeSync) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        let mut draft_settings = state.settings.clone();
+        // An observable edit, the same way `ok_click_saves_settings_and_
+        // closes_the_window` above uses a quick-search-mode change, so OK
+        // and Cancel can be told apart by more than just the window closing.
+        draft_settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        state.settings_window = Some(Box::new(crate::app::SettingsDraft {
+            settings: draft_settings,
+            selected: crate::theme::ThemeSel::System,
+            folder_text: String::new(),
+            error: None,
+            tab,
+        }));
+        (dir, state, palette::ThemeSync::new())
+    }
+
+    fn settings_button_id(ctx: &egui::Context, role: dialogs::DialogButton) -> egui::Id {
+        dialogs::DialogButtons::load(ctx, settings_view::settings_buttons_scope())
+            .0
+            .into_iter()
+            .find(|(_, b)| *b == role)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no {role:?} registered under settings_buttons_scope()"))
+    }
+
+    /// T109 (F32.7): "Settings on the `General` tab: Tab until Cancel is
+    /// focused, then Enter: the window closes and the settings are
+    /// unchanged. With the `On close` checkbox focused, Enter is OK."
+    ///
+    /// Driven directly through `settings_view::show_window`
+    /// ([`render_window`]), not the full `CommanderApp::frame`/`handle_
+    /// keyboard` pipeline every other test in this module uses: under the
+    /// headless `ViewportClass::EmbeddedWindow` fallback every test here
+    /// runs on, Settings' content shares the *same* `InputState` as the
+    /// root viewport (`settings_viewport_isolation_tests`' own module doc
+    /// comment) - a plain Enter sent through the full pipeline is consumed
+    /// first by `handle_keyboard`'s ordinary panel handling (`Command::
+    /// Enter`, mapped by `map_key`), so `show_window`'s own Enter handling
+    /// would never even see it that way. Cancel's (and the checkbox's) focus
+    /// is forced directly, the same way T46's own `layout_tests::
+    /// tab_from_the_general_checkbox_moves_focus_to_ok` forces the
+    /// checkbox's, rather than relying on real Tab presses: this harness's
+    /// own `egui::Window` chrome (the `EmbeddedWindow` fallback's title bar)
+    /// is a real, extra Tab stop ahead of Settings' own controls that a true
+    /// separate OS window would never have, so a literal Tab-press count
+    /// here would not mean anything comparable to the real app.
+    #[cfg(test)]
+    mod settings_focus_tests {
+        use super::*;
+
+        #[test]
+        fn cancel_focused_enter_cancels_without_changing_settings() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let original_settings = state.settings.clone();
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let cancel = settings_button_id(&ctx, dialogs::DialogButton::Cancel);
+            ctx.memory_mut(|m| m.request_focus(cancel));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(cancel),
+                "sanity: Cancel should be focused"
+            );
+
+            let mut enter_input = windowed_input();
+            enter_input
+                .events
+                .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, enter_input);
+
+            assert!(
+                state.settings_window.is_none(),
+                "Enter on the focused Cancel should have closed the window"
+            );
+            assert_eq!(
+                state.settings, original_settings,
+                "Cancel must drop the edited draft, unlike OK"
+            );
+        }
+
+        #[test]
+        fn checkbox_focused_enter_runs_ok() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            // With no settings location (`settings_rig` sets none), `General`'s
+            // `Settings file` section is a single disabled field - so the `On
+            // close` checkbox (`show_close_confirmation_section`, built right
+            // before it) is the last *focusable* control before the bottom
+            // bar. Forcing focus onto OK and then Shift+Tab-ing once reaches
+            // it directly, the same "force, don't rely on a real click"
+            // technique this module's own doc comment explains (a checkbox's
+            // `Response` doesn't request focus on click the way a `TextEdit`
+            // does, so clicking it does not actually focus it).
+            let ok = settings_button_id(&ctx, dialogs::DialogButton::Ok);
+            ctx.memory_mut(|m| m.request_focus(ok));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(ok),
+                "sanity: OK should be focused"
+            );
+
+            let mut shift_tab_input = windowed_input();
+            shift_tab_input.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            });
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, shift_tab_input);
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let checkbox = ctx
+                .memory(|m| m.focused())
+                .expect("Shift+Tab from OK should focus the On close checkbox");
+            assert_ne!(checkbox, ok, "sanity: the checkbox isn't OK itself");
+
+            let mut enter_input = windowed_input();
+            enter_input
+                .events
+                .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, enter_input);
+
+            assert!(
+                state.settings_window.is_none(),
+                "Enter with the checkbox (not Cancel) focused should have run OK"
+            );
+            assert_eq!(
+                state.settings.quick_search.mode,
+                crate::settings::MatchMode::Regex,
+                "OK should have saved the edited draft"
+            );
+        }
+
+        /// Reviewer finding, 3rd T109 fix round (F32.7 MINOR): the Settings
+        /// window had the exact same stale-focus Enter race Finding 21/T112
+        /// fixed for the main dialogs (`ui/mod.rs::handle_keyboard`), just
+        /// never patched here - Tab and Enter landing in the very same
+        /// input batch used to resolve Enter against the *pre-Tab* focus
+        /// (OK), running OK's action (saving the edited draft) even though
+        /// Tab had already moved focus to Cancel this same frame. OK is
+        /// forced focused directly (this module's own doc comment explains
+        /// why a real Tab-from-scratch count isn't used), then one single
+        /// `render_window` call carries a real Tab press followed by a real
+        /// Enter press, in that order, in one `RawInput` batch - mirroring
+        /// `ui::dialog_tab_order_tests::same_batch_tab_then_enter_on_delete_
+        /// dialog_does_not_delete`'s own combined-frame technique for the
+        /// main dialogs.
+        #[test]
+        fn same_batch_tab_then_enter_defers_and_resolves_against_cancel_not_ok() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let original_settings = state.settings.clone();
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let ok = settings_button_id(&ctx, dialogs::DialogButton::Ok);
+            ctx.memory_mut(|m| m.request_focus(ok));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(ok),
+                "sanity: OK should be focused"
+            );
+
+            // One single `RawInput` batch carries both the Tab and the
+            // Enter key presses, in that order - the exact scenario the
+            // reviewer described, with zero gap between the two keys.
+            let mut combined_input = windowed_input();
+            combined_input
+                .events
+                .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+            combined_input
+                .events
+                .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, combined_input);
+
+            assert!(
+                state.settings_window.is_some(),
+                "the combined Tab+Enter frame must not resolve Enter against \
+                 the stale pre-Tab focus (OK) - the window must still be open"
+            );
+            assert_eq!(
+                state.settings, original_settings,
+                "the combined Tab+Enter frame must not have run OK's action \
+                 (saved the edited draft) either"
+            );
+            let cancel = settings_button_id(&ctx, dialogs::DialogButton::Cancel);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(cancel),
+                "the Tab from the combined frame should already have moved \
+                 focus to Cancel"
+            );
+
+            // The deferred Enter resolves at the start of the next frame,
+            // against the by-then-settled focus (Cancel).
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert!(
+                state.settings_window.is_none(),
+                "the deferred Enter should close the window, following Cancel"
+            );
+            assert_eq!(
+                state.settings, original_settings,
+                "Cancel must drop the edited draft, unlike OK"
+            );
+        }
+
+        /// Reviewer finding, 4th T109 fix round (MINOR 3): `settings_pending_
+        /// enter`'s own doc comment says `cancel_settings`/`confirm_settings`
+        /// both clear it "on every outcome path", but had no test proving
+        /// that clear specifically matters - this one mutation-tests it,
+        /// mirroring `ui::dialog_tab_order_tests::stale_pending_enter_from_a_
+        /// space_closed_dialog_does_not_leak_into_the_next_one`'s own
+        /// technique. OK is forced focused, then one combined batch (Tab to
+        /// Cancel, Enter deferred since Tab precedes it, Space pressing the
+        /// now Tab-focused Cancel directly) closes the window via Cancel in
+        /// the very same `render_window` call the deferral was set up in -
+        /// since every test in this module drives `show_window` directly,
+        /// bypassing `CommanderApp::frame` entirely, there is no other,
+        /// separate "window isn't open" defensive clear (`ui/mod.rs::frame`'s
+        /// own, right next to its `settings_view::show_window` call) that
+        /// could paper over a missing clear here, unlike some of the main-
+        /// dialog equivalents. A later, unrelated Settings session is then
+        /// opened with no key pressed for it at all; without `cancel_
+        /// settings`'s own clear, the leftover deferred flag would resolve
+        /// against whatever this stale session left focused/registered,
+        /// closing the brand new session on its very first frame.
+        #[test]
+        fn stale_settings_pending_enter_from_a_space_closed_window_does_not_leak_into_a_later_session(
+        ) {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let ok = settings_button_id(&ctx, dialogs::DialogButton::Ok);
+            ctx.memory_mut(|m| m.request_focus(ok));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(ok),
+                "sanity: OK should be focused"
+            );
+
+            // One single `RawInput` batch carries the Tab, Enter and Space
+            // key presses, in that order - Tab moves focus to Cancel (the
+            // move applies within this same pass, like a main dialog's
+            // plain Tab), Enter is deferred since Tab precedes it, and Space
+            // presses the now-focused Cancel directly.
+            let mut combined_input = windowed_input();
+            combined_input
+                .events
+                .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+            combined_input
+                .events
+                .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+            combined_input
+                .events
+                .push(key_event(egui::Key::Space, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, combined_input);
+
+            assert!(
+                state.settings_window.is_none(),
+                "Space on the newly Tab-focused Cancel should have closed \
+                 the window itself, not the deferred Enter"
+            );
+
+            // A later, unrelated Settings session opens - no key pressed for
+            // it at all yet.
+            let mut draft_settings = state.settings.clone();
+            draft_settings.quick_search.mode = crate::settings::MatchMode::Regex;
+            state.settings_window = Some(Box::new(crate::app::SettingsDraft {
+                settings: draft_settings,
+                selected: crate::theme::ThemeSel::System,
+                folder_text: String::new(),
+                error: None,
+                tab: crate::app::SettingsTab::General,
+            }));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            assert!(
+                state.settings_window.is_some(),
+                "the new session must not resolve on its own - a stale \
+                 pending Enter must not have leaked forward from the \
+                 previous session"
+            );
+
+            // It still works normally: a real Esc closes it for real.
+            let mut esc_input = windowed_input();
+            esc_input
+                .events
+                .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, esc_input);
+            assert!(
+                state.settings_window.is_none(),
+                "a real Esc on the new session should close it"
+            );
+        }
+
+        /// F6.4, extended to Enter (`esc_does_not_close_settings_while_a_
+        /// popup_is_open` above already covers Esc): with a popup left open
+        /// going into this frame, Enter is left for the popup, not run OK -
+        /// checked here through the direct `show_window` harness (not the
+        /// full pipeline), since that is the only way this frame's Enter
+        /// ever reaches `show_window`'s own popup-aware consumption at all
+        /// (see this module's own doc comment).
+        #[test]
+        fn enter_does_not_run_ok_while_a_popup_is_open() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let original_settings = state.settings.clone();
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            egui::Popup::open_id(&ctx, egui::Id::new("settings_popup_stand_in"));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "sanity: the stand-in popup should still be open"
+            );
+
+            let mut enter_input = windowed_input();
+            enter_input
+                .events
+                .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, enter_input);
+
+            assert!(
+                state.settings_window.is_some(),
+                "F6.4: Enter must be left for an open popup, not run OK, while one is open"
+            );
+            assert_eq!(
+                state.settings, original_settings,
+                "OK must not have run while the popup was open"
+            );
+        }
+
+        /// T109 (F32.7) reviewer finding: every test above drives
+        /// `settings_view::show_window` directly (`render_window`),
+        /// bypassing `CommanderApp::frame`/`handle_keyboard` and real Tab
+        /// key presses entirely (this module's own doc comment explains
+        /// why, for the `EmbeddedWindow` fallback every other test in this
+        /// file uses). This test instead borrows `settings_viewport_
+        /// isolation_tests::install_real_immediate_viewports`'s own
+        /// technique (a real, separate `ViewportClass::Immediate` viewport,
+        /// not sharing `InputState` with the root), so Tab and Enter can be
+        /// sent as real key events through the *full* production pipeline
+        /// and still land on Settings' own input - proving F32.7's "Tab to
+        /// Cancel, Enter cancels" case end to end, not merely through
+        /// `show_window` in isolation.
+        #[test]
+        fn real_viewport_tab_to_cancel_then_enter_cancels_through_the_full_pipeline() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+
+            ctx.set_embed_viewports(false);
+            let next_child_events: Rc<RefCell<Vec<egui::Event>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let cancel_focused: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+            let renderer_events = Rc::clone(&next_child_events);
+            let renderer_cancel_focused = Rc::clone(&cancel_focused);
+            egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+                let egui::ImmediateViewport {
+                    ids,
+                    builder: _,
+                    mut viewport_ui_cb,
+                } = immediate_viewport;
+                let mut input = egui::RawInput {
+                    viewport_id: ids.this,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(560.0, 640.0),
+                    )),
+                    focused: true,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .insert(ids.this, egui::ViewportInfo::default());
+                input.events = renderer_events.borrow_mut().drain(..).collect();
+                let mut out = ctx.run_ui(input, |ui| {
+                    viewport_ui_cb(ui);
+                    // Still inside the Settings viewport's own pass here -
+                    // `Context::end_pass` only pops the viewport stack back
+                    // to the root after this closure returns - so this
+                    // reads Settings' own focus (via its own `DialogButtons`
+                    // registration, built this same pass), not the root's.
+                    let focus =
+                        dialogs::focused_button(ui.ctx(), settings_view::settings_buttons_scope());
+                    *renderer_cancel_focused.borrow_mut() =
+                        focus == Some(dialogs::DialogButton::Cancel);
+                });
+                out.textures_delta.clear();
+            });
+
+            // Opens Settings through the real Ctrl+, shortcut, then warms up
+            // the viewport (an `egui::Window`/viewport's first pass is a
+            // disabled sizing pass), the same way `settings_viewport_
+            // isolation_tests::open_settings` does.
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let mut raw_input = windowed_input();
+            raw_input.events.push(key_event(
+                egui::Key::Comma,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            ));
+            let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            assert!(
+                app.state.settings_window.is_some(),
+                "Ctrl+, should have opened the Settings window"
+            );
+            next_child_events.borrow_mut().clear();
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+
+            let original_settings = app.state.settings.clone();
+            {
+                let draft = app
+                    .state
+                    .settings_window
+                    .as_deref_mut()
+                    .expect("the Settings window should still be open");
+                draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+            }
+
+            // Real Tab presses, sent only to the Settings viewport's own
+            // input, until Cancel is focused - bounded well past any
+            // plausible control count so a regression that breaks the Tab
+            // cycle fails loudly instead of looping forever.
+            let mut reached_cancel = false;
+            for _ in 0..30 {
+                *next_child_events.borrow_mut() =
+                    vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)];
+                let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+                out.textures_delta.clear();
+                if *cancel_focused.borrow() {
+                    reached_cancel = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_cancel,
+                "real Tab presses sent to the Settings viewport should eventually focus Cancel"
+            );
+
+            *next_child_events.borrow_mut() =
+                vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)];
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+
+            assert!(
+                app.state.settings_window.is_none(),
+                "Enter on the focused Cancel, sent through the real Settings \
+                 viewport's own input, should have closed the window"
+            );
+            assert_eq!(
+                app.state.settings, original_settings,
+                "Cancel must drop the edited draft, unlike OK"
+            );
+        }
     }
 }
 
@@ -8062,6 +10497,325 @@ mod close_confirmation_tests {
 
         let _ = gate_tx.send(());
     }
+
+    /// Reviewer finding, 4th T109 fix round (MAJOR), repro variant 2 ("no
+    /// deferral needed at all"): `Dialog::ConfirmDelete` is open with Yes
+    /// focused by default (F32.3) - untouched by any Tab - and a job is
+    /// running. A close request and an Enter key press land in the very
+    /// same `RawInput` batch: `on_close_requested` swaps `ConfirmDelete` for
+    /// `Dialog::ConfirmExit { in_progress: true, .. }` (F17.2's "always ask",
+    /// No is the right default per F17.5) *before* `handle_keyboard` ever
+    /// runs this same frame - the newly swapped-in dialog has not been drawn
+    /// yet, so nothing has re-registered its own buttons into `ctx.data`.
+    /// Before this round's fix, `dialogs::focused_button` still read the
+    /// stale `DialogButtons` list `ConfirmDelete` stored there (and the
+    /// still-focused Yes), so the Enter wrongly resolved as Confirm -
+    /// approving the exit outright with a job running, bypassing F17.2/
+    /// F17.5 entirely. `discard_stale_dialog_buttons_on_swap` must leave
+    /// `focused_button` with nothing to match, falling back to the hard-
+    /// coded `Dialog::ConfirmExit { in_progress: true, .. }` default (No):
+    /// Enter closes the dialog without approving the exit or deleting
+    /// anything.
+    #[test]
+    fn close_request_and_enter_in_one_batch_replacing_confirm_delete_does_not_approve_exit() {
+        let (dir, mut app) = app_over_one_dir();
+        let readme = dir.path().join("a.txt");
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        app.state.submit_job(
+            job_meta(OpKind::Copy),
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+        let start = Instant::now();
+        while app.state.ops.running.is_none() {
+            let events = app.state.jobs.poll();
+            app.state.on_job_events(events);
+            if app.state.ops.running.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the job to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete a.txt?".to_string(),
+            permanent: false,
+        });
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(dialogs::DialogButton::Yes),
+            "sanity: Yes should be focused when Delete opens"
+        );
+
+        let mut combined = close_request_input();
+        combined.events.push(key_event(egui::Key::Enter));
+        let mut out = ctx.run_ui(combined, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have closed the swapped-in ConfirmExit dialog \
+             (F17.2's default is No), got {:?}",
+            app.state.dialog
+        );
+        assert!(
+            !app.state.exit_approved,
+            "F17.5: Enter must mean No while a job is running, not approve \
+             the exit - the dialog that was open before the swap (Yes \
+             focused) must never leak its own answer into the new one"
+        );
+        assert!(
+            app.state.ops.running.is_some(),
+            "the job must still be running - nothing here may cancel it"
+        );
+        assert!(readme.exists(), "nothing should have been deleted");
+
+        let _ = gate_tx.send(());
+    }
+
+    /// Reviewer finding, 5th T109 fix round (MAJOR 1): `discard_stale_
+    /// dialog_buttons_on_swap`'s old `before.is_some() && ...` guard missed
+    /// a `None -> Some` transition. `Dialog::ConfirmDelete` opens with Yes
+    /// focused by default (untouched by any Tab); a lone Space press, in a
+    /// frame with no close request at all, presses that still-focused Yes
+    /// directly - resolved inside `ConfirmDelete`'s own draw call, which
+    /// runs later in the frame than the close-request handling block (and
+    /// so never goes through `discard_stale_dialog_buttons_on_swap` at
+    /// all) - closing the dialog via `confirm_dialog` (queuing a delete,
+    /// which stays queued behind the already-running job below and so
+    /// never actually reaches the `NoTrasher` it would otherwise error
+    /// against). `state.dialog` is `None` by the end of that frame, but the
+    /// `DialogButtons` entry `ConfirmDelete`'s draw stored in `ctx.data`
+    /// this same frame - Yes marked focused - is left untouched; nothing
+    /// about closing this way clears it.
+    ///
+    /// The *next* frame carries a close request and an Enter in the same
+    /// batch. `on_close_requested` sees the job below still running and
+    /// swaps the (already-`None`) dialog for a brand new `Dialog::
+    /// ConfirmExit { in_progress: true, .. }` (F17.2/F17.5's default is
+    /// No) - a `None -> Some` transition, so `before.is_some()` was false
+    /// and the old guard left the stale, Yes-focused `DialogButtons` entry
+    /// in place. `handle_keyboard`'s Enter, resolved the same frame (no
+    /// Tab/arrow precedes it in this batch, so nothing defers it), then
+    /// read `dialogs::focused_button` against that stale entry and found
+    /// `Yes` still "focused" there - wrongly resolving as `Confirm` and
+    /// approving the exit outright with a job running, bypassing F17.2/
+    /// F17.5 entirely. With the fix (dropping `before.is_some()`), this
+    /// frame's fresh `None -> Some` open discards the stale entry too, so
+    /// `focused_button` finds nothing to match and falls back to `Dialog::
+    /// ConfirmExit { in_progress: true, .. }`'s hard-coded default, No:
+    /// Enter must merely close the dialog, never approve the exit.
+    #[test]
+    fn space_closed_confirm_delete_then_close_request_and_enter_next_frame_does_not_approve_exit() {
+        let (dir, mut app) = app_over_one_dir();
+        let readme = dir.path().join("a.txt");
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        app.state.submit_job(
+            job_meta(OpKind::Copy),
+            Box::new(move |_ctx| {
+                let _ = gate_rx.recv();
+                JobOutcome {
+                    cancelled: false,
+                    errors: Vec::new(),
+                    completed: Vec::new(),
+                }
+            }),
+        );
+        let start = Instant::now();
+        while app.state.ops.running.is_none() {
+            let events = app.state.jobs.poll();
+            app.state.on_job_events(events);
+            if app.state.ops.running.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for the job to start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ctx = egui::Context::default();
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete a.txt?".to_string(),
+            permanent: false,
+        });
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(dialogs::DialogButton::Yes),
+            "sanity: Yes should be focused when Delete opens"
+        );
+
+        // A lone Space, no close request this frame: presses the
+        // already-focused Yes directly, closing the dialog outright.
+        let mut space_input = windowed_input();
+        space_input.events.push(key_event(egui::Key::Space));
+        let mut out = ctx.run_ui(space_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.dialog.is_none(),
+            "Space on the already-focused Yes should have closed the \
+             dialog, got {:?}",
+            app.state.dialog
+        );
+        assert!(readme.exists(), "the queued delete must not have run yet");
+
+        // The *next* frame: a close request and an Enter in the same batch.
+        // `on_close_requested` opens a brand-new `ConfirmExit` from `None`
+        // (not a same-dialog swap) - exactly the transition the old
+        // `before.is_some()` guard let through unprotected.
+        let mut combined = close_request_input();
+        combined.events.push(key_event(egui::Key::Enter));
+        let mut out = ctx.run_ui(combined, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.state.exit_approved,
+            "F17.5: Enter must mean No while a job is running, not approve \
+             the exit - a `DialogButtons` entry left over from the Space- \
+             closed Delete dialog must never leak its own answer into a \
+             freshly-opened one"
+        );
+        assert!(
+            app.state.ops.running.is_some(),
+            "the job must still be running - nothing here may cancel it"
+        );
+
+        let _ = gate_tx.send(());
+    }
+
+    /// Reviewer finding, 4th T109 fix round (MAJOR), repro variant 1
+    /// ("Tab+Enter+Space+close-request in sequence across frames"): unlike
+    /// the same-frame variant above, here the deferred-Enter mechanism
+    /// (`AppState::pending_dialog_enter`) is itself what must not leak
+    /// across the swap. `Dialog::ConfirmDelete` is open; Tab (Yes -> No,
+    /// F32.2) and Enter land in one batch, deferring the Enter
+    /// (`pending_dialog_enter`'s own doc comment) - the dialog is still
+    /// open, unresolved, when a *separate*, later frame delivers a close
+    /// request with nothing in progress (`confirm_exit` at its F17.6
+    /// default): `on_close_requested` swaps `ConfirmDelete` for `Dialog::
+    /// ConfirmExit { in_progress: false, .. }` (F17.3's "always ask", Yes is
+    /// the right default). Before this round's fix, `on_close_requested`
+    /// never cleared `pending_dialog_enter` at all, so the leftover deferred
+    /// Enter would resolve on this very same frame, *before* the swapped-in
+    /// dialog has even drawn itself once, let alone been given a real Space,
+    /// approving the exit with no new key pressed on `Dialog::ConfirmExit`
+    /// at all. `AppState::replace_dialog` must clear it, so the swapped-in
+    /// dialog starts clean and only resolves once a real Space is sent to
+    /// its own, by-then-focused Yes.
+    #[test]
+    fn deferred_tab_enter_on_confirm_delete_then_close_request_does_not_auto_approve_exit() {
+        let (dir, mut app) = app_over_one_dir();
+        let readme = dir.path().join("a.txt");
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![readme.clone()],
+            message: "Delete a.txt?".to_string(),
+            permanent: false,
+        });
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(dialogs::DialogButton::Yes),
+            "sanity: Yes should be focused when Delete opens"
+        );
+
+        // One single frame carries both the Tab and the Enter key presses -
+        // Tab moves focus to No within this same pass (a plain, non-
+        // wrapping Tab), and the Enter that follows it in the same batch is
+        // deferred rather than resolved now.
+        let mut combined = windowed_input();
+        combined.events.push(key_event(egui::Key::Tab));
+        combined.events.push(key_event(egui::Key::Enter));
+        let mut out = ctx.run_ui(combined, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::ConfirmDelete { .. })),
+            "the combined Tab+Enter frame must not resolve Enter yet - the \
+             dialog must still be open, got {:?}",
+            app.state.dialog
+        );
+
+        // A *separate*, later frame: a close request alone, with nothing in
+        // progress - `on_close_requested` swaps ConfirmDelete for F17.3's
+        // dialog outright.
+        let mut out = ctx.run_ui(close_request_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: false,
+                    ..
+                })
+            ),
+            "a close request should have replaced ConfirmDelete with \
+             F17.3's dialog, got {:?}",
+            app.state.dialog
+        );
+        assert!(
+            !app.state.exit_approved,
+            "the swapped-in dialog must wait for a real answer, not \
+             self-resolve from the leftover deferred Enter"
+        );
+        assert!(readme.exists(), "nothing should have been deleted");
+
+        // One more frame past the swap, exactly like `f17_8_close_request_
+        // replacing_mkdir_still_focuses_yes_when_nothing_in_progress` - a
+        // brand-new modal id's own disabled sizing-pass frame.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        let (yes_id, _no_id) = confirm_exit_focus_ids(&ctx, &app.state);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(yes_id),
+            "F17.5: Yes should be focused while nothing is in progress"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the dialog must still be waiting for a real answer after this \
+             idle frame too"
+        );
+
+        // A real Space, on the now correctly-focused Yes, approves the exit
+        // for real.
+        let mut space_input = windowed_input();
+        space_input.events.push(key_event(egui::Key::Space));
+        let mut out = ctx.run_ui(space_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.dialog.is_none(),
+            "a real Space on Yes should have closed the dialog"
+        );
+        assert!(
+            app.state.exit_approved,
+            "a real Space on Yes should approve the exit"
+        );
+    }
 }
 
 /// T44/F1.9, F12.1 (UX review finding 1): the path headers and the `cd`
@@ -9459,11 +12213,15 @@ mod spacing_invariant_tests {
 mod drive_menu_tests {
     use super::*;
     use crate::app::{AppState, Dialog, Side};
+    use crate::fs::volume::{LabelLookup, VolumeLabels};
     use crate::panel::PanelState;
     use crate::settings::DriveSelector;
     use crate::ui::panel_view::drive_root;
     use std::cell::RefCell;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
@@ -10687,6 +13445,587 @@ mod drive_menu_tests {
     #[test]
     fn buttons_mode_no_rect_moves_when_the_menu_opens() {
         assert_rects_unchanged_by_the_menu(DriveSelector::Buttons);
+    }
+
+    // ---- T108 (F31): volume labels -----------------------------------
+
+    /// F31.9's own four-drive example: `C:\` -> `Windows`, `D:\` -> empty
+    /// (no label after cleaning), `E:\` -> `  Backup  ` (cleaned to
+    /// `Backup`), `F:\` blocks on `gate` until released, then answers
+    /// `Win11`. Every call is recorded in `calls`, before any blocking -
+    /// matching F31.9's wording ("the lookup is called once for each of the
+    /// four drives").
+    fn f31_lookup(
+        calls: Arc<Mutex<Vec<PathBuf>>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    ) -> LabelLookup {
+        Arc::new(move |root: &Path| {
+            calls.lock().expect("calls").push(root.to_path_buf());
+            let text = root.to_str().unwrap_or("").to_ascii_uppercase();
+            if text == "F:\\" {
+                let (is_open, condvar) = &*gate;
+                let mut open = is_open.lock().expect("gate");
+                while !*open {
+                    open = condvar.wait(open).expect("gate wait");
+                }
+            }
+            match text.as_str() {
+                "C:\\" => Some("Windows".to_string()),
+                "D:\\" => Some(String::new()),
+                "E:\\" => Some("  Backup  ".to_string()),
+                "F:\\" => Some("Win11".to_string()),
+                _ => None,
+            }
+        })
+    }
+
+    /// A `CommanderApp` with both panels on `dir`, the fake drive list
+    /// `C:\ D:\ E:\ F:\` (F31.9) and `lookup` installed as the real
+    /// volume-label lookup.
+    fn app_with_labels(dir: &Path, mode: DriveSelector, lookup: LabelLookup) -> CommanderApp {
+        set_fake_drives(vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"E:\"),
+            PathBuf::from(r"F:\"),
+        ]);
+        let left = PanelState::open(dir.to_path_buf()).unwrap();
+        let right = PanelState::open(dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.list_drives_fn = fake_list_drives;
+        state.settings.panels.drive_selector = mode;
+        state.set_volume_label_lookup(lookup);
+        CommanderApp::new(state)
+    }
+
+    /// [`app_with_labels`]'s own setup, but with a counting `repaint`
+    /// installed directly via the public `AppState::volume_labels` field
+    /// (rather than `set_volume_label_lookup`'s real one), so a test can
+    /// wait for a specific number of answers to have genuinely landed - the
+    /// fake lookup's `repaint` only fires once an answer is actually sent
+    /// (`VolumeLabels::refresh`'s spawned thread calls it only after
+    /// `tx.send` succeeds), so counting it is a reliable proxy for "this
+    /// many drives have answered", unlike checking any one specific drive's
+    /// label (which may still be `None` only because that drive has no
+    /// label to begin with, as `D:` never does in [`f31_lookup`]).
+    fn app_with_labels_and_repaint_count(
+        dir: &Path,
+        mode: DriveSelector,
+        lookup: LabelLookup,
+    ) -> (CommanderApp, Arc<AtomicUsize>) {
+        set_fake_drives(vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"E:\"),
+            PathBuf::from(r"F:\"),
+        ]);
+        let left = PanelState::open(dir.to_path_buf()).unwrap();
+        let right = PanelState::open(dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.list_drives_fn = fake_list_drives;
+        state.settings.panels.drive_selector = mode;
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        state.volume_labels = VolumeLabels::new(lookup, repaint);
+        (CommanderApp::new(state), count)
+    }
+
+    /// [`app_with_labels`]'s own fixed `C:\ D:\ E:\ F:\` drive list, but
+    /// with no lookup installed at all (`AppState::new`'s own
+    /// `VolumeLabels::disabled()` default) - so
+    /// [`selector_identical_with_and_without_labels`] can compare every
+    /// drive's selector/button, not just `C:`'s, against
+    /// [`app_with_labels`]'s own identical list, rather than [`app_in`]'s
+    /// different one (which only ever shares `C:` with it).
+    fn app_with_fixed_drives_and_no_labels(dir: &Path, mode: DriveSelector) -> CommanderApp {
+        set_fake_drives(vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"E:\"),
+            PathBuf::from(r"F:\"),
+        ]);
+        let left = PanelState::open(dir.to_path_buf()).unwrap();
+        let right = PanelState::open(dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.list_drives_fn = fake_list_drives;
+        state.settings.panels.drive_selector = mode;
+        CommanderApp::new(state)
+    }
+
+    /// Runs frames (no input) until `pred(app)` is true, or panics once
+    /// `deadline` has passed - never a fixed sleep (the same test-seam
+    /// approach `IconCache`'s own tests use).
+    fn settle_until(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        size: egui::Vec2,
+        deadline: Duration,
+        mut pred: impl FnMut(&CommanderApp) -> bool,
+    ) -> egui::FullOutput {
+        let start = Instant::now();
+        loop {
+            let out = frame(ctx, app, Vec::new(), size);
+            if pred(app) {
+                return out;
+            }
+            if start.elapsed() > deadline {
+                panic!("condition not met within {deadline:?}");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn combo_mode_f31_9_example_on_screen() {
+        f31_9_example_on_screen(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_mode_f31_9_example_on_screen() {
+        f31_9_example_on_screen(DriveSelector::Buttons);
+    }
+
+    /// F31.9's whole worked example, on screen: before any Alt+F1 the
+    /// lookup has not been called; once open, every entry reads its letter
+    /// plus its label (or just the letter, pending or with no label); while
+    /// `F:` is blocked the menu keeps working (Down/Down, `W`, Esc); and
+    /// reopening with `F:` still blocked asks `C:`, `D:` and `E:` again (not
+    /// `F:`) and shows the earlier labels at once.
+    fn f31_9_example_on_screen(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (mut app, repaint_count) = app_with_labels_and_repaint_count(
+            dir.path(),
+            mode,
+            f31_lookup(calls.clone(), gate.clone()),
+        );
+        let ctx = egui::Context::default();
+
+        // Before any Alt+F1: the lookup has not been called.
+        settle(&ctx, &mut app, SIZE, 2);
+        {
+            let before = calls.lock().expect("calls").len();
+            assert_eq!(before, 0, "the lookup must not be called before Alt+F1");
+        }
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        // First, wait (outside any frame) until C, D and E (the three
+        // non-blocked drives) have all genuinely sent their answers - not
+        // just until any one of them shows up as `Some` in a frame's own
+        // painted output, which races against `D:`'s own answer always
+        // being `None` (so checking specific drives' labels alone can
+        // never tell "D: has answered" apart from "D: has not been asked
+        // yet"). Only once that is true does polling through real frames
+        // begin, below: `VolumeLabels::poll` drains every answer already
+        // sitting in its channel in one call, so the very first such frame
+        // picks up C, D and E together.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while repaint_count.load(Ordering::SeqCst) < 3 {
+            if Instant::now() > deadline {
+                panic!("C, D and E did not all answer within the deadline");
+            }
+            std::thread::yield_now();
+        }
+        let out = settle_until(&ctx, &mut app, SIZE, Duration::from_secs(5), |app| {
+            let menu = app.state.drive_menu.as_ref().expect("menu open");
+            menu.labels[0].is_some() && menu.labels[2].is_some()
+        });
+
+        assert!(!popup_texts_named(&ctx, &out.shapes, Side::Left, "C: Windows").is_empty());
+        assert!(!popup_texts_named(&ctx, &out.shapes, Side::Left, "D:").is_empty());
+        assert!(!popup_texts_named(&ctx, &out.shapes, Side::Left, "E: Backup").is_empty());
+        assert!(!popup_texts_named(&ctx, &out.shapes, Side::Left, "F:").is_empty());
+
+        // While F: is blocked: Down, Down highlight E: Backup.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert_eq!(highlighted(&app), 2, "Down, Down highlights E: Backup");
+
+        // W does nothing: there is no W: drive (F31.7 - matching by letter
+        // only, never by label text).
+        let path_before = app.state.left.path.clone();
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::W, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(menu_is_open(&app, Side::Left), "W does nothing");
+        assert_eq!(app.state.left.path, path_before);
+
+        // Esc closes the menu.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(app.state.drive_menu.is_none(), "Esc closes the menu");
+
+        // Alt+F1 again with F: still blocked: the entries show the earlier
+        // labels at once, with no further polling needed.
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        {
+            let menu = app.state.drive_menu.as_ref().expect("menu reopened");
+            assert_eq!(
+                menu.labels,
+                vec![
+                    Some("Windows".to_string()),
+                    None,
+                    Some("Backup".to_string()),
+                    None,
+                ],
+                "the earlier labels are shown at once"
+            );
+        }
+
+        // F31.9: "That is 7 calls in all" - C, D and E asked again, F not.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(&ctx, &mut app, Vec::new(), SIZE);
+            let len = calls.lock().expect("calls").len();
+            if len >= 7 {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("expected 7 calls total, got {len} within the deadline");
+            }
+            std::thread::yield_now();
+        }
+        let total = calls.lock().expect("calls").len();
+        assert_eq!(total, 7, "C, D and E asked again; F: is not");
+    }
+
+    #[test]
+    fn combo_selector_rect_and_text_are_unaffected_by_labels() {
+        selector_identical_with_and_without_labels(DriveSelector::Combo);
+    }
+
+    #[test]
+    fn buttons_selector_rect_and_text_are_unaffected_by_labels() {
+        selector_identical_with_and_without_labels(DriveSelector::Buttons);
+    }
+
+    /// F31.1: the closed combo's (or each drive button's) own rect and text
+    /// never change because of volume labels - identical with no lookup
+    /// installed and with one installed and already answered, before and
+    /// after Alt+F1. In buttons mode this checks every drive's own button
+    /// (`C:`, `D:`, `E:` and `F:`), matching F31.1's own "each drive
+    /// button's rect and text" wording, not just `C:`'s; in combo mode
+    /// there is only ever the one closed widget (always `C:` here, the
+    /// active drive), so only that one applies.
+    fn selector_identical_with_and_without_labels(mode: DriveSelector) {
+        let dir = tempfile::tempdir().unwrap();
+        let letters: &[&str] = match mode {
+            DriveSelector::Combo => &["C:"],
+            DriveSelector::Buttons => &["C:", "D:", "E:", "F:"],
+        };
+
+        let mut app_off = app_with_fixed_drives_and_no_labels(dir.path(), mode);
+        let ctx_off = egui::Context::default();
+        let closed_off = settle(&ctx_off, &mut app_off, SIZE, 3);
+        let rects_closed_off: Vec<egui::Rect> = letters
+            .iter()
+            .map(|letter| selector_rect_of(&closed_off.shapes, letter))
+            .collect();
+        open_menu(&ctx_off, &mut app_off, Side::Left, SIZE);
+        let open_off = settle(&ctx_off, &mut app_off, SIZE, 3);
+        let rects_open_off: Vec<egui::Rect> = letters
+            .iter()
+            .map(|letter| selector_rect_of(&open_off.shapes, letter))
+            .collect();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        // Pre-opened: nothing blocks, so every answer lands at once.
+        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let mut app_on = app_with_labels(dir.path(), mode, f31_lookup(calls, gate));
+        let ctx_on = egui::Context::default();
+        let closed_on = settle(&ctx_on, &mut app_on, SIZE, 3);
+        let rects_closed_on: Vec<egui::Rect> = letters
+            .iter()
+            .map(|letter| selector_rect_of(&closed_on.shapes, letter))
+            .collect();
+        open_menu(&ctx_on, &mut app_on, Side::Left, SIZE);
+        let open_on = settle_until(&ctx_on, &mut app_on, SIZE, Duration::from_secs(5), |app| {
+            app.state
+                .drive_menu
+                .as_ref()
+                .expect("menu open")
+                .labels
+                .first()
+                .cloned()
+                .flatten()
+                .is_some()
+        });
+        let rects_open_on: Vec<egui::Rect> = letters
+            .iter()
+            .map(|letter| selector_rect_of(&open_on.shapes, letter))
+            .collect();
+
+        assert_eq!(
+            rects_closed_off, rects_closed_on,
+            "every closed selector's rect/text must be unaffected by labels"
+        );
+        assert_eq!(
+            rects_open_off, rects_open_on,
+            "every selector's rect/text while the menu is open must be \
+             unaffected by labels too"
+        );
+    }
+
+    /// T108/F31.3: with a label longer than any drive letter, the
+    /// highlighted entry is painted whole (one row, no `…`), in `on_accent`
+    /// on `accent`, inside the popup's own frame rect, in every built-in
+    /// theme - checked two frames after the answer arrives, matching the
+    /// task's own wording.
+    #[test]
+    fn long_label_highlighted_entry_is_on_accent_in_every_theme() {
+        const LONG_LABEL: &str = "A Very Long Volume Label Indeed For Testing No Wrap";
+        for (name, _colors) in crate::theme::BUILTIN_THEMES {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let long_label = LONG_LABEL.to_string();
+            let lookup: LabelLookup = Arc::new(move |root: &Path| {
+                calls.lock().expect("calls").push(root.to_path_buf());
+                let text = root.to_str().unwrap_or("").to_ascii_uppercase();
+                if text == "C:\\" {
+                    Some(long_label.clone())
+                } else {
+                    None
+                }
+            });
+            let mut app = app_with_labels(dir.path(), DriveSelector::Combo, lookup);
+            app.state.settings.theme.active = name.to_string();
+            let ctx = egui::Context::default();
+
+            open_menu(&ctx, &mut app, Side::Left, SIZE);
+            settle_until(&ctx, &mut app, SIZE, Duration::from_secs(5), |app| {
+                app.state
+                    .drive_menu
+                    .as_ref()
+                    .expect("menu open")
+                    .labels
+                    .first()
+                    .cloned()
+                    .flatten()
+                    .is_some()
+            });
+            // Two frames after the answer: the label's own text and geometry
+            // (no extra sizing pass is needed for either, 5.18 "Drawing").
+            settle(&ctx, &mut app, SIZE, 1);
+            let out = settle(&ctx, &mut app, SIZE, 1);
+
+            let expected_text = format!("C: {LONG_LABEL}");
+            let text = popup_texts_named(&ctx, &out.shapes, Side::Left, &expected_text)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("the long label should be painted whole, for {name:?}"));
+            assert_eq!(
+                text.galley.rows.len(),
+                1,
+                "one row, never wrapped, for {name:?}"
+            );
+            // T108 cleanup (3rd T109 fix round): egui adds the `…` during
+            // layout, never into `job.text` itself, so a `job.text.contains
+            // ('…')` check here is vacuous - it can never fail regardless of
+            // whether truncation actually happened. `Galley::elided` is
+            // the field egui itself sets when layout truncates, so that's
+            // what actually proves "no truncation".
+            assert!(!text.galley.elided, "no truncation, for {name:?}");
+            let area = popup_area(&ctx, Side::Left);
+            assert!(
+                area.contains_rect(painted_rect(text)),
+                "the label stays inside the popup's own frame rect for {name:?}"
+            );
+
+            // egui's own "selected" fill/text colour fades in over several
+            // frames once a widget is first painted (the same transition
+            // `the_highlighted_entry_is_on_accent_over_accent` above settles
+            // well past before reading colours) - continue settling before
+            // checking `on_accent`/`accent`, which is a separate claim from
+            // the "two frames" one just checked above.
+            let settled = settle(&ctx, &mut app, SIZE, 30);
+            let palette = palette::Palette::from(&app.state.current_theme());
+            let settled_text = popup_texts_named(&ctx, &settled.shapes, Side::Left, &expected_text)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| {
+                    panic!("the long label should still be painted once settled, for {name:?}")
+                });
+            let color = settled_text
+                .override_text_color
+                .unwrap_or(settled_text.fallback_color);
+            assert_eq!(color, palette.on_accent, "on_accent for {name:?}");
+            let (_, fill) = tightest_rect_containing(&settled.shapes, painted_rect(settled_text))
+                .expect("the highlighted entry's fill should be painted");
+            assert_eq!(fill, palette.accent, "over accent for {name:?}");
+        }
+    }
+
+    /// Opens `gate`, as [`crate::fs::volume::tests`]'s own `open_gate` does
+    /// for its lookup tests.
+    fn open_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (is_open, condvar) = &**gate;
+        *is_open.lock().expect("gate") = true;
+        condvar.notify_all();
+    }
+
+    /// F31.9's own last worked example: a fake lookup that answers `C:\`
+    /// with `Windows` the first time it is called, then blocks on `gate`
+    /// and answers `Win11` every time after - so a second `refresh` (a
+    /// reopened menu, here) starts a lookup for a *new* answer while the
+    /// earlier one is still the entry's only stored answer.
+    #[test]
+    fn a_newly_gated_answer_for_c_keeps_the_earlier_one_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let lookup: LabelLookup = {
+            let calls = calls.clone();
+            let gate = gate.clone();
+            Arc::new(move |root: &Path| {
+                let text = root.to_str().unwrap_or("").to_ascii_uppercase();
+                if text != "C:\\" {
+                    return None;
+                }
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Some("Windows".to_string());
+                }
+                let (is_open, condvar) = &*gate;
+                let mut open = is_open.lock().expect("gate");
+                while !*open {
+                    open = condvar.wait(open).expect("gate wait");
+                }
+                Some("Win11".to_string())
+            })
+        };
+        let mut app = app_with_labels(dir.path(), DriveSelector::Combo, lookup);
+        let ctx = egui::Context::default();
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        settle_until(&ctx, &mut app, SIZE, Duration::from_secs(5), |app| {
+            app.state
+                .drive_menu
+                .as_ref()
+                .expect("menu open")
+                .labels
+                .first()
+                .cloned()
+                .flatten()
+                .as_deref()
+                == Some("Windows")
+        });
+
+        // Close and reopen: a second lookup for C: starts, gated to answer
+        // Win11 - but the entry must keep showing the earlier answer,
+        // Windows, until that gate is released.
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(app.state.drive_menu.is_none(), "sanity: Esc closed it");
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let out = settle(&ctx, &mut app, SIZE, 5);
+        assert_eq!(
+            app.state
+                .drive_menu
+                .as_ref()
+                .expect("menu reopened")
+                .labels
+                .first()
+                .cloned()
+                .flatten(),
+            Some("Windows".to_string()),
+            "the earlier answer is kept while the new one is gated"
+        );
+        assert!(
+            popup_texts_named(&ctx, &out.shapes, Side::Left, "C: Win11").is_empty(),
+            "Win11 must not be shown before the gate is released"
+        );
+
+        open_gate(&gate);
+        // No further input is needed beyond polling: the same real frames
+        // this test already runs with no events drain `poll_volume_labels`.
+        settle_until(&ctx, &mut app, SIZE, Duration::from_secs(5), |app| {
+            app.state
+                .drive_menu
+                .as_ref()
+                .expect("menu open")
+                .labels
+                .first()
+                .cloned()
+                .flatten()
+                .as_deref()
+                == Some("Win11")
+        });
+    }
+
+    /// F31.9's own last-line example: in buttons mode, the popup is at
+    /// least as wide as its widest entry (`E: Backup`, F31.9's own example)
+    /// plus that entry's own padding.
+    #[test]
+    fn buttons_mode_popup_is_at_least_as_wide_as_its_widest_entry_plus_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        // Pre-opened: nothing blocks, so every answer lands at once.
+        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+        let mut app = app_with_labels(dir.path(), DriveSelector::Buttons, f31_lookup(calls, gate));
+        let ctx = egui::Context::default();
+
+        open_menu(&ctx, &mut app, Side::Left, SIZE);
+        let out = settle_until(&ctx, &mut app, SIZE, Duration::from_secs(5), |app| {
+            app.state
+                .drive_menu
+                .as_ref()
+                .expect("menu open")
+                .labels
+                .get(2)
+                .cloned()
+                .flatten()
+                .is_some()
+        });
+
+        let entry_text = popup_texts_named(&ctx, &out.shapes, Side::Left, "E: Backup")
+            .into_iter()
+            .next()
+            .expect("E: Backup, the widest entry, should be painted");
+        // T108 cleanup (3rd T109 fix round): `entry_text`'s own painted
+        // width shrinks if its text was truncated - comparing the popup's
+        // width against an *already-truncated* width could pass even when
+        // truncation incorrectly happened at all, so this must also prove
+        // `E: Backup` itself was painted in full, not elided down to
+        // something shorter.
+        assert!(
+            !entry_text.galley.elided,
+            "E: Backup, the widest entry, should not have been truncated - \
+             a truncated painted width would make the assertion below \
+             meaningless"
+        );
+        let entry_width = painted_rect(entry_text).width();
+        let padding = ctx.style_of(ctx.theme()).spacing.button_padding.x;
+        let popup_width = popup_area(&ctx, Side::Left).width();
+
+        assert!(
+            popup_width >= entry_width + 2.0 * padding - 1.0,
+            "the popup ({popup_width} px) should be at least as wide as \
+             E: Backup ({entry_width} px) plus its own padding ({padding} px each side)"
+        );
     }
 }
 

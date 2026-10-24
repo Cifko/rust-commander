@@ -150,6 +150,14 @@ fn main() -> anyhow::Result<()> {
                     Box::new(commander::icons::windows::SystemIconProvider::default())
                         as Box<dyn commander::icons::IconProvider>
                 }));
+                // F31 (5.18 "Wiring", T108): the only place that installs the
+                // real volume-label lookup. `AppState`'s default is a
+                // disabled `VolumeLabels`, so every test and every
+                // non-Windows build reads no label.
+                app.state
+                    .set_volume_label_lookup(std::sync::Arc::new(|root: &std::path::Path| {
+                        commander::fs::volume::system_volume_label(root)
+                    }));
             }
             Ok(Box::new(app))
         }),
