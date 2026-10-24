@@ -7552,8 +7552,24 @@ Rules:
     `settings_buttons_scope()`.
   - `focused_button(ctx, scope)`: `ctx.memory(|m| m.focused())`, looked up in
     `DialogButtons::load(ctx, scope)`. The list is from the previous frame, which is what the
-    keyboard handling runs before. Stale entries cannot match: egui drops the focus of a widget
-    that was not built on the previous frame.
+    keyboard handling runs before. Across an ordinary frame where no dialog is built, egui drops
+    the focus of a widget that was not built on the previous frame, so a stale entry cannot
+    match. *(Revised, twice, during T109's review (see `docs/UX_REVIEW.md`): first, this does NOT
+    hold across a same-frame dialog SWAP - one dialog replaced with a different one with no
+    intervening frame where `dialog` was `None` - since a same-ID widget in the new dialog can
+    still be reported focused from the old one's list. Second (a later round), it does NOT hold
+    for an ordinary fresh open (`None -> Some`) either, when the dialog open immediately
+    beforehand closed through some *other* path mid-frame - e.g. a Space press on its own
+    already-focused button, resolved inside that dialog's own draw call, which runs later in the
+    same frame than the close-request handling below - leaving its stored `DialogButtons` entry
+    in `ctx.data` untouched (nothing has rebuilt it since) even though `state.dialog` is already
+    `None` by the time this frame ends. A later frame's fresh open then reads that same stale
+    entry. Every path that replaces `state.dialog` with a new dialog must go through the
+    `replace_dialog` chokepoint (clears `pending_dialog_enter`) and, when the swap happens outside
+    `handle_keyboard`, `discard_stale_dialog_buttons_on_swap` - called whenever the dialog open
+    *now* is `Some` and differs from `before` (a snapshot taken right before the call that can
+    replace it), including when `before` is `None`, not only when both are `Some` but
+    different.)*
   - **Tab.** `confirm_modal_with_yes_id` and `show_confirm_exit_with_ids` no longer call
     `move_focus(FocusDirection::None)`. Nothing else is needed: egui's traversal then works in
     every dialog (2.31). Their doc comments, and `show_confirm_delete`'s, are rewritten: Yes (or
