@@ -9457,7 +9457,7 @@ touches `src/ui/**`, so each also needs the ux-reviewer's approval. They go ahea
 assumptions in section 22 (Q156-Q167). T108, T109 and T110 are independent of each other; do
 them in the order listed.
 
-- [ ] T108 (F31): Volume labels in the drive menu.
+- [x] T108 (F31): Volume labels in the drive menu.
   - `fs/volume.rs` (new) and `fs/mod.rs`: `drive_key`, `clean_label`, `LabelLookup`,
     `VolumeLabels`, and the Windows `system_volume_label` (5.18 "Volume labels").
   - `app.rs`: `DriveMenu::labels`, `AppState::volume_labels` (`disabled()` in `new` and
@@ -9518,7 +9518,7 @@ them in the order listed.
     a volume in Explorer and reopening the menu, choosing a labelled drive with Enter and with
     its letter, all three built-in themes, combo and buttons mode.
   - Deps: none (T61 and T90-T93 are done).
-- [ ] T109 (F32): Tab and Shift+Tab in every dialog, and Enter on the focused button.
+- [x] T109 (F32): Tab and Shift+Tab in every dialog, and Enter on the focused button.
   - `ui/dialogs.rs`: `DialogButton`, `DialogButtons`, `main_dialog_scope`, `focused_button`;
     every dialog registers its buttons; the two `move_focus(FocusDirection::None)` calls are
     removed; the doc comments are rewritten (5.18 "Dialog focus").
