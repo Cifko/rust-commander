@@ -12,7 +12,7 @@ use commander::settings::{
     read_location_file, same_folder, save_to, sync_location_file, to_toml_string, BookmarkSettings,
     CommandHistorySettings, DriveSelector, GeneralSettings, LoadOutcome, LocationOutcome,
     MatchMode, PanelSettings, ProgramSettings, QuickSearchSettings, Settings, SettingsLocation,
-    COMMAND_HISTORY_CAP, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
+    WindowSettings, COMMAND_HISTORY_CAP, LOCATION_FILE_NAME, SETTINGS_FILE_NAME,
 };
 
 // ---- F6.5: tmp + rename, directory creation --------------------------
@@ -1273,4 +1273,80 @@ fn file_with_hand_edited_duplicates_and_empty_strings_loads_them_as_stored() {
             "dir".to_string(),
         ]
     );
+}
+
+// ---- T110 (F33, 5.18 "Window geometry"): the `[window]` table -----------
+
+/// F33.1: the default settings, when written out, hold a `[window]` table
+/// with only `maximized = false` - every placement field absent.
+#[test]
+fn default_settings_write_only_maximized_false_in_the_window_table() {
+    let text = to_toml_string(&Settings::default());
+    assert!(text.contains("[window]"), "{text}");
+    assert!(text.contains("maximized = false"), "{text}");
+    assert!(!text.contains("x ="), "{text}");
+}
+
+/// A round trip with every `[window]` value set, including negative `x` and
+/// `y` (a window whose frame sits left of/above the primary monitor's
+/// origin, in a multi-monitor setup), gives back an equal `Settings`.
+#[test]
+fn window_round_trip_with_every_value_including_negative_x_and_y() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    let settings = Settings {
+        window: WindowSettings {
+            x: Some(-500),
+            y: Some(-32),
+            width: Some(1264),
+            height: Some(800),
+            dpi: Some(144),
+            maximized: true,
+        },
+        ..Default::default()
+    };
+
+    save_to(&path, &settings).expect("save_to");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded, settings),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F6.6/F33.3: a file with no `[window]` section at all, and one with only
+/// `maximized = true` (every placement key absent), both load successfully -
+/// the first with every `WindowSettings` field at its default, the second
+/// with `maximized` true and `normal()` still `None`.
+#[test]
+fn file_without_window_table_and_file_with_only_maximized_load() {
+    let loaded = from_toml_str("[general]\nconfirm_exit = false\n").expect("valid file");
+    assert_eq!(loaded.window, WindowSettings::default());
+
+    let loaded = from_toml_str("[window]\nmaximized = true\n").expect("valid file");
+    assert!(loaded.window.maximized);
+    assert_eq!(loaded.window.normal(), None);
+}
+
+/// F33.3/F6.6: `x` of the wrong type, a negative `width` (still the wrong
+/// type for the `u32` field, since TOML has no unsigned integer type of its
+/// own and a negative literal cannot deserialize into one) and a non-bool
+/// `maximized` each make the whole settings file invalid.
+#[test]
+fn window_table_wrong_types_are_invalid() {
+    for body in [
+        "[window]\nx = \"a\"\n",
+        "[window]\nwidth = -5\n",
+        "[window]\nmaximized = 1\n",
+    ] {
+        assert!(from_toml_str(body).is_err(), "expected Err for {body:?}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE_NAME);
+        fs::write(&path, body).expect("write settings");
+        assert!(
+            matches!(load_from(&path), LoadOutcome::Invalid { .. }),
+            "expected Invalid for {body:?}"
+        );
+    }
 }

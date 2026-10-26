@@ -22,6 +22,7 @@ use crate::app::{AppState, CloseDecision, Dialog, Side};
 use crate::command::Command;
 use crate::fs::SortOrder;
 use crate::icons::{IconProvider, IconProviderFactory};
+use crate::window_geometry;
 use icons::IconCache;
 
 /// Top-level `eframe::App`: owns the egui-free [`AppState`] and renders it
@@ -137,6 +138,14 @@ pub struct CommanderApp {
     /// directly, rather than only the position of text painted inside it.
     #[cfg(test)]
     ops_strip_panel_rect: Option<egui::Rect>,
+    /// F33/T110: `Some` once `set_window_tracker` has installed it (`main.rs`,
+    /// Windows only, with the `WindowSettings` loaded at startup), `None` in
+    /// `new` - the same "safe default" pattern `icons`/`trasher_factory` use,
+    /// so every test and every non-Windows build tracks nothing and
+    /// `on_exit` saves nothing (5.18 "Test seam"). `frame` calls
+    /// `GeometryTracker::observe` on it every pass-0 root frame; `on_exit`
+    /// reads `GeometryTracker::current()` from it once, at exit.
+    window_tracker: Option<window_geometry::GeometryTracker>,
 }
 
 impl CommanderApp {
@@ -163,7 +172,19 @@ impl CommanderApp {
             command_line_panel_rect: None,
             #[cfg(test)]
             ops_strip_panel_rect: None,
+            window_tracker: None,
         }
+    }
+
+    /// F33/T110 (5.18 "Window geometry"): installs a [`window_geometry::
+    /// GeometryTracker`] started from `loaded` (the `[window]` values read
+    /// at startup), so `frame` tracks the window's geometry from here on and
+    /// `on_exit` saves it. `main.rs` calls this (Windows only) right after
+    /// construction, before the window is shown; nothing else in this crate
+    /// installs a tracker, so every test keeps this `None` unless it calls
+    /// this itself.
+    pub fn set_window_tracker(&mut self, loaded: crate::settings::WindowSettings) {
+        self.window_tracker = Some(window_geometry::GeometryTracker::new(loaded));
     }
 
     /// Replaces `icons` with a cache backed by `provider` (5.12 "Wiring"):
@@ -605,6 +626,19 @@ impl CommanderApp {
         // same reason as `self.icons.poll(&ctx)` just above.
         self.state.poll_volume_labels();
 
+        // F33/T110 (5.18 "Window geometry"): tracks the window's geometry on
+        // pass 0 of every root frame only - the same guard `handle_keyboard`
+        // and the close-request handling above use (5.4 "Repeat passes
+        // (F13.4)"), since a discard-and-repeat pass (e.g. `ThemeSync`'s own)
+        // carries no new `ViewportInfo` and would otherwise be observed a
+        // second time. With no tracker installed (every test by default, and
+        // every non-Windows build), this does nothing.
+        if ctx.current_pass_index() == 0 {
+            if let Some(tracker) = &mut self.window_tracker {
+                tracker.observe(&ctx.input(|i| i.viewport().clone()), ctx.zoom_factor());
+            }
+        }
+
         // F26.5/T91 (5.13 "Retain triggers", 2): a changed `state.drives`
         // means a freshly read drive list has arrived (buttons mode at
         // start/on focus regain, a drive menu opening, or a failed
@@ -971,6 +1005,17 @@ impl CommanderApp {
 impl eframe::App for CommanderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+    }
+
+    /// F33.2 (5.18 "Saving"): called once by eframe, after the last frame,
+    /// whichever way the app is exiting (the close button, Alt+F4, Close
+    /// from the taskbar, or the F17 confirmation). With a tracker installed,
+    /// saves its `current()` placement; with none (every test by default,
+    /// and every non-Windows build), this does nothing at all.
+    fn on_exit(&mut self) {
+        if let Some(tracker) = &self.window_tracker {
+            self.state.save_window_settings(tracker.current());
+        }
     }
 }
 
@@ -19256,5 +19301,293 @@ mod history_menu_tests {
              history came from a freshly-loaded settings file, not set in \
              memory by a test helper"
         );
+    }
+}
+
+// ---- T110 (F33): GeometryTracker wiring - frame/on_exit --------------------
+
+#[cfg(test)]
+mod window_geometry_wiring_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+    use crate::settings::{self, SettingsLocation, WindowSettings};
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        }
+    }
+
+    /// One frame of `app`, with `info` fed as the ROOT viewport's own
+    /// `ViewportInfo` (5.18 "Test seam": `raw_input.viewports.insert(egui::
+    /// ViewportId::ROOT, info)`).
+    fn frame_with_viewport_info(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        info: egui::ViewportInfo,
+    ) {
+        let mut raw_input = windowed_input();
+        raw_input.viewports.insert(egui::ViewportId::ROOT, info);
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+    }
+
+    /// A "normal" (not maximized/minimized/fullscreen) `ViewportInfo` with
+    /// `outer`/`inner` rects (in points) and `native_pixels_per_point`.
+    fn normal_info(outer: egui::Rect, inner: egui::Rect, native_ppp: f32) -> egui::ViewportInfo {
+        egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(inner),
+            native_pixels_per_point: Some(native_ppp),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// A `CommanderApp` with two single-entry panels and a real
+    /// `settings_location` pointing at a fresh tempdir, so `on_exit` can
+    /// actually write (or not write) a file this test can inspect. The
+    /// returned `TempDir`s must outlive the `CommanderApp`/assertions.
+    fn app_with_location() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        SettingsLocation,
+        CommanderApp,
+    ) {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let settings_dir = tempfile::tempdir().unwrap();
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+        let mut state = AppState::new(left, right);
+        state.settings_location = Some(loc.clone());
+        (
+            left_dir,
+            right_dir,
+            settings_dir,
+            loc,
+            CommanderApp::new(state),
+        )
+    }
+
+    /// F33.9 example 1: frame top-left (1000, 100) points, content 1264 x
+    /// 800 points, scale 1.0, zoom 1.0 -> `x=1000, y=100, width=1264,
+    /// height=800, dpi=96, maximized=false`.
+    #[test]
+    fn on_exit_saves_f33_9_example_1() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        eframe::App::on_exit(&mut app);
+
+        match settings::load_from(&loc.file()) {
+            settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.window,
+                WindowSettings {
+                    x: Some(1000),
+                    y: Some(100),
+                    width: Some(1264),
+                    height: Some(800),
+                    dpi: Some(96),
+                    maximized: false,
+                }
+            ),
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    /// F33.9 example 2: scale 1.5, frame top-left (800, 80) points, content
+    /// 853.3 x 533.3 points -> `x=1200, y=120, width=853, height=533,
+    /// dpi=144`.
+    #[test]
+    fn on_exit_saves_f33_9_example_2_scale_1_5() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(800.0, 80.0), egui::vec2(853.3, 533.3));
+        let inner = egui::Rect::from_min_size(egui::pos2(800.0, 80.0), egui::vec2(853.3, 533.3));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.5));
+
+        eframe::App::on_exit(&mut app);
+
+        match settings::load_from(&loc.file()) {
+            settings::LoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.window.x, Some(1200));
+                assert_eq!(loaded.window.y, Some(120));
+                assert_eq!(loaded.window.width, Some(853));
+                assert_eq!(loaded.window.height, Some(533));
+                assert_eq!(loaded.window.dpi, Some(144));
+                assert!(!loaded.window.maximized);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    /// F33.9 example 3: zoom 1.25, scale 1.0, frame top-left (800, 80)
+    /// points, content 1024 x 640 points -> `x=1000, y=100, width=1280,
+    /// height=800, dpi=96`.
+    #[test]
+    fn on_exit_saves_f33_9_example_3_zoom_1_25() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+
+        let outer = egui::Rect::from_min_size(egui::pos2(800.0, 80.0), egui::vec2(1024.0, 672.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(800.0, 80.0), egui::vec2(1024.0, 640.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        eframe::App::on_exit(&mut app);
+
+        match settings::load_from(&loc.file()) {
+            settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.window,
+                WindowSettings {
+                    x: Some(1000),
+                    y: Some(100),
+                    width: Some(1280),
+                    height: Some(800),
+                    dpi: Some(96),
+                    maximized: false,
+                }
+            ),
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    /// F33.9 example 4: normal as in example 1, then maximized on a later
+    /// frame - the exit writes the first example's placement with
+    /// `maximized = true`.
+    #[test]
+    fn on_exit_saves_f33_9_example_4_normal_then_maximized() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        let max_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let mut maximized_info = normal_info(max_rect, max_rect, 1.0);
+        maximized_info.maximized = Some(true);
+        frame_with_viewport_info(&ctx, &mut app, maximized_info);
+
+        eframe::App::on_exit(&mut app);
+
+        match settings::load_from(&loc.file()) {
+            settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.window,
+                WindowSettings {
+                    x: Some(1000),
+                    y: Some(100),
+                    width: Some(1264),
+                    height: Some(800),
+                    dpi: Some(96),
+                    maximized: true,
+                }
+            ),
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    /// F33.9 example 5: normal, then a frame reported minimized with no
+    /// rects - the exit writes the state from before, unchanged.
+    #[test]
+    fn on_exit_saves_f33_9_example_5_minimized_keeps_previous_state() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        let minimized_info = egui::ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        };
+        frame_with_viewport_info(&ctx, &mut app, minimized_info);
+
+        eframe::App::on_exit(&mut app);
+
+        match settings::load_from(&loc.file()) {
+            settings::LoadOutcome::Loaded(loaded) => assert_eq!(
+                loaded.window,
+                WindowSettings {
+                    x: Some(1000),
+                    y: Some(100),
+                    width: Some(1264),
+                    height: Some(800),
+                    dpi: Some(96),
+                    maximized: false,
+                }
+            ),
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    /// F33.9's own "reported exactly as loaded at startup: nothing is
+    /// written" example.
+    #[test]
+    fn on_exit_writes_nothing_when_reported_exactly_as_loaded() {
+        let loaded = WindowSettings {
+            x: Some(1000),
+            y: Some(100),
+            width: Some(1264),
+            height: Some(800),
+            dpi: Some(96),
+            maximized: false,
+        };
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        app.state.settings.window = loaded;
+        app.set_window_tracker(loaded);
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        eframe::App::on_exit(&mut app);
+
+        assert!(
+            !loc.file().exists(),
+            "an unchanged [window] value must not write a settings file"
+        );
+    }
+
+    /// 5.18 "Test seam": with no tracker installed (no call to
+    /// `set_window_tracker`), `on_exit` writes nothing at all, even after a
+    /// frame that reports a wildly different geometry.
+    #[test]
+    fn on_exit_without_a_tracker_writes_nothing() {
+        let (_l, _r, _s, loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        eframe::App::on_exit(&mut app);
+
+        assert!(
+            !loc.file().exists(),
+            "on_exit must write nothing with no tracker installed"
+        );
+        assert_eq!(app.state.settings.window, WindowSettings::default());
     }
 }

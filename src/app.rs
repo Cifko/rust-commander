@@ -34,7 +34,9 @@ use crate::ops::mv::move_job;
 use crate::ops::{resolve_destination, validate, Destination, OpKind};
 use crate::panel::{Landing, PanelState};
 use crate::search::{find, Matcher, SearchDir, SearchError};
-use crate::settings::{self, same_folder, Settings, SettingsError, SettingsLocation};
+use crate::settings::{
+    self, same_folder, Settings, SettingsError, SettingsLocation, WindowSettings,
+};
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
 
 /// Which panel is active. The active panel receives navigation/marking
@@ -1773,6 +1775,27 @@ impl AppState {
         }
     }
 
+    /// F33.2: called once, from `CommanderApp::on_exit`, with the tracked
+    /// `GeometryTracker::current()`. A no-op when `window` is already equal
+    /// to `self.settings.window` (F33.2: "The file is written only if a
+    /// `[window]` value differs from what was loaded at startup" - since
+    /// `confirm_settings` keeps `self.settings.window` live across a
+    /// Settings OK too, this comparison is always against the last value
+    /// actually on disk). Otherwise applies `window` and, when
+    /// `settings_location` is `Some`, saves the whole file - silently
+    /// ignoring any error (F17.7/Q151's precedent: no dialog, no message,
+    /// and the app still exits). With no settings location (F6.9), nothing
+    /// is written.
+    pub fn save_window_settings(&mut self, window: WindowSettings) {
+        if window == self.settings.window {
+            return;
+        }
+        self.settings.window = window;
+        if let Some(loc) = &self.settings_location {
+            let _ = settings::save_to(&loc.file(), &self.settings);
+        }
+    }
+
     /// F30.5: the indices (ascending, so oldest first) of
     /// `settings.command_history.commands` that contain `command_line`,
     /// ignoring case. An empty `command_line` gives every index.
@@ -3336,6 +3359,14 @@ impl AppState {
         // anywhere in the Settings window) replaces the draft's stale copy,
         // so OK never undoes a command recorded while the window was open.
         new.command_history = self.settings.command_history.clone();
+        // F33.2 "Settings OK": same reasoning again - the live `[window]`
+        // (kept up to date by `AppState::save_window_settings`, not shown
+        // anywhere in the Settings window) replaces the draft's stale copy,
+        // so OK during the run can never undo a window-geometry change (in
+        // practice `save_window_settings` only ever runs from `on_exit`,
+        // after the window has already closed, but this keeps the same
+        // "OK never undoes a live field" invariant as bookmarks/history).
+        new.window = self.settings.window;
 
         // Step 3 (F6.15): a changed settings folder moves the file.
         // `.clone()`s `self.settings_location` so the borrow doesn't outlive

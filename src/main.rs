@@ -158,6 +158,15 @@ fn main() -> anyhow::Result<()> {
                     .set_volume_label_lookup(std::sync::Arc::new(|root: &std::path::Path| {
                         commander::fs::volume::system_volume_label(root)
                     }));
+                // F33/T110 (5.18 "Window geometry"): the only place that
+                // installs the real `GeometryTracker`, started from the
+                // `[window]` values loaded at startup (`app.state.settings.
+                // window`, read back here since `settings` was moved into
+                // `state` above). `CommanderApp::new` defaults to no
+                // tracker, so every test and every non-Windows build tracks
+                // nothing and `on_exit` saves nothing (F33.8: "Windows only
+                // in this pass").
+                app.set_window_tracker(app.state.settings.window);
             }
             Ok(Box::new(app))
         }),

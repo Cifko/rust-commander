@@ -14182,3 +14182,131 @@ fn sort_by_while_a_read_is_pending_is_picked_up_by_its_eventual_apply_listing() 
         }
     );
 }
+
+// ---- T110 (F33): AppState::save_window_settings / confirm_settings -------
+
+/// An example `WindowSettings`, matching F33.9's first headless example.
+fn window_settings_example() -> settings::WindowSettings {
+    settings::WindowSettings {
+        x: Some(1000),
+        y: Some(100),
+        width: Some(1264),
+        height: Some(800),
+        dpi: Some(96),
+        maximized: false,
+    }
+}
+
+/// F33.2: a changed `[window]` value writes the whole settings file, with
+/// the new value readable back.
+#[test]
+fn save_window_settings_with_a_changed_value_writes_the_file() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+    assert!(!loc.file().exists(), "sanity: no file yet");
+
+    let window = window_settings_example();
+    state.save_window_settings(window);
+
+    assert_eq!(state.settings.window, window);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.window, window),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+/// F33.2: "The file is written only if a `[window]` value differs from what
+/// was loaded at startup" - saving a value equal to `self.settings.window`
+/// (here, both still at the default) writes nothing; the file stays absent.
+#[test]
+fn save_window_settings_with_an_equal_value_writes_nothing() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.save_window_settings(settings::WindowSettings::default());
+
+    assert!(
+        !loc.file().exists(),
+        "an unchanged [window] value must not write a settings file"
+    );
+}
+
+/// F33.2/F6.9: with no settings location at all, a changed value still
+/// applies for this session but writes nothing and opens no dialog (the
+/// same silent-failure rule F30's `save_history` already follows).
+#[test]
+fn save_window_settings_with_no_location_writes_nothing_and_opens_no_dialog() {
+    let (_left, _right, mut state) = two_panel_state();
+    assert!(state.settings_location.is_none(), "sanity");
+
+    let window = window_settings_example();
+    state.save_window_settings(window);
+
+    assert_eq!(state.settings.window, window);
+    assert!(
+        state.dialog.is_none(),
+        "F33.2 is silent even with no location (F6.9)"
+    );
+}
+
+/// F33.2/F17.7: a save that fails - here, because the settings *folder*
+/// itself is a plain file, so `save_to`'s `create_dir_all` fails - still
+/// applies for this session and stays silent (no dialog), the same as the
+/// no-location case above.
+#[test]
+fn save_window_settings_with_the_folder_path_taken_by_a_file_fails_silently() {
+    let (_left, _right, mut state) = two_panel_state();
+    let container = tempfile::tempdir().expect("tempdir");
+    let folder_path = container.path().join("settings_folder");
+    std::fs::write(&folder_path, b"not a directory").expect("create a file at the folder path");
+    state.settings_location = Some(SettingsLocation {
+        app_dir: folder_path.clone(),
+        folder: folder_path,
+    });
+
+    let window = window_settings_example();
+    state.save_window_settings(window);
+
+    assert_eq!(
+        state.settings.window, window,
+        "still applies for this session even though the save failed"
+    );
+    assert!(
+        state.dialog.is_none(),
+        "F33.2 is silent on a save failure too (F17.7/Q151)"
+    );
+}
+
+/// F33.2 "Settings OK": a window-geometry value saved via
+/// `save_window_settings` survives a later `confirm_settings` (OpenSettings
+/// then OK, with no change to the draft) - the live `[window]` replaces the
+/// draft's stale copy, the same way bookmarks and the command history
+/// already do, so OK can never undo it.
+#[test]
+fn confirm_settings_keeps_the_window_saved_by_save_window_settings() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    // Opened first, so the draft's `window` snapshot is taken from the OLD
+    // (default) `[window]` value - matching the bookmark/history tests
+    // above, and the only way this test can actually fail if `confirm_settings`
+    // stopped copying the live `window` value back onto `new`.
+    state.dispatch(Command::OpenSettings);
+
+    let window = window_settings_example();
+    state.save_window_settings(window);
+
+    state.confirm_settings();
+
+    assert_eq!(state.settings.window, window);
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(loaded) => assert_eq!(loaded.window, window),
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}

@@ -241,6 +241,99 @@ impl CommandHistorySettings {
     }
 }
 
+/// The `[window]` section of the settings file (F33.1): the main window's
+/// last-seen normal placement (`x`, `y`, `width`, `height`, `dpi`, every one
+/// optional, F33.3) plus whether it was last seen maximized (not optional -
+/// every window is either maximized or not, so there is no "unknown" state to
+/// default away). `#[serde(skip_serializing_if = "Option::is_none")]` on each
+/// placement field is what makes the default value serialize as only
+/// `maximized = false` (5.18: "The default `WindowSettings` writes only
+/// `maximized = false`; absent values are not written"), the same way an
+/// absent placement loads: [`WindowSettings::normal`] is `None` unless every
+/// one of the five is present and in range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+    pub maximized: bool,
+}
+
+/// A fully-known normal placement (F33.1): the window's frame top-left (`x`,
+/// `y`, physical pixels) and its content area's size (`width`, `height`,
+/// logical pixels), plus the DPI (`dpi`, 96 at 100 %) of the monitor it was
+/// on. Returned by [`WindowSettings::normal`] only once every field has
+/// passed its F33.3 range check, so code that holds a `NormalPlacement`
+/// never has to re-check those ranges itself (`window_geometry.rs`'s
+/// `title_bar_rect`, `startup_size`, `startup_position`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NormalPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
+impl WindowSettings {
+    /// F33.3: `Some` only when `x`, `y`, `width`, `height` and `dpi` are all
+    /// `Some` and in range - `width`/`height` from 100 to 100000, `dpi` from
+    /// 48 to 960, `x`/`y` from -1000000 to 1000000 - otherwise `None` (a
+    /// missing value, or one hand-edited out of range, means "no usable
+    /// normal placement", not an error: F33.3's "Otherwise the window opens
+    /// at the default size and place, as today, with no error").
+    pub fn normal(&self) -> Option<NormalPlacement> {
+        let x = self.x?;
+        let y = self.y?;
+        let width = self.width?;
+        let height = self.height?;
+        let dpi = self.dpi?;
+        if !(100..=100_000).contains(&width) || !(100..=100_000).contains(&height) {
+            return None;
+        }
+        if !(48..=960).contains(&dpi) {
+            return None;
+        }
+        if !(-1_000_000..=1_000_000).contains(&x) || !(-1_000_000..=1_000_000).contains(&y) {
+            return None;
+        }
+        Some(NormalPlacement {
+            x,
+            y,
+            width,
+            height,
+            dpi,
+        })
+    }
+
+    /// Returns `self` with its five placement fields replaced by `p`'s,
+    /// `maximized` kept as-is. Not called by `GeometryTracker::observe`
+    /// itself (which builds its candidate `WindowSettings` by hand instead);
+    /// today this is only a test-suite convenience for building a
+    /// `WindowSettings` from a `NormalPlacement` without restating
+    /// `maximized`, though it is part of this module's public, documented
+    /// surface (docs/DESIGN.md section 5.18) for any future caller with the
+    /// same need.
+    pub fn with_normal(self, p: NormalPlacement) -> Self {
+        Self {
+            x: Some(p.x),
+            y: Some(p.y),
+            width: Some(p.width),
+            height: Some(p.height),
+            dpi: Some(p.dpi),
+            maximized: self.maximized,
+        }
+    }
+}
+
 /// The whole settings file (F6.5's schema). `#[serde(default)]` on the
 /// struct (and on every section struct nested inside it) is what makes
 /// missing keys take their default value and makes a completely empty file
@@ -252,7 +345,8 @@ impl CommandHistorySettings {
 /// theme's name (F9.8) and the user's custom themes. `general` (F17.6) and
 /// `panels` (F18.1) hold the `[general]` and `[panels]` sections T37 adds,
 /// `programs` (F21.8, F22.7) holds `[programs]`, `bookmarks` (F24.7) holds
-/// `[bookmarks]`, and `command_history` (F30.2) holds `[command_history]`.
+/// `[bookmarks]`, `command_history` (F30.2) holds `[command_history]`, and
+/// `window` (F33.1) holds `[window]`.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -263,9 +357,19 @@ pub struct Settings {
     pub programs: ProgramSettings,
     pub bookmarks: BookmarkSettings,
     pub command_history: CommandHistorySettings,
+    pub window: WindowSettings,
 }
 
 /// The result of loading `settings.toml` from a settings folder (F6.6).
+///
+/// `Loaded(Settings)` is left unboxed (not `Loaded(Box<Settings>)`): every
+/// caller matches on this by value right away (`AppState`/`main.rs`, and
+/// every test in `tests/settings.rs`/`tests/app.rs`), so boxing would only
+/// add indirection with no benefit - `LoadOutcome` is never stored long-term
+/// or passed around in a hot loop. T110 (F33's `window: WindowSettings`
+/// field) is what pushes `Settings`' size past clippy's `large_enum_variant`
+/// threshold relative to `Invalid`'s `String`/`Missing`'s unit variant.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
     /// The file was read and parsed successfully.
@@ -1181,5 +1285,207 @@ mod tests {
             commands: vec!["xäby".to_string()],
         };
         assert_eq!(history.matches("ÄB"), vec![0]);
+    }
+
+    // ---- T110 (F33): WindowSettings::normal/with_normal ------------------
+
+    /// F33.1: the default `WindowSettings` writes only `maximized = false`
+    /// (every placement field absent, since `x`/`y`/`width`/`height`/`dpi`
+    /// are all `None` and `skip_serializing_if` drops them).
+    #[test]
+    fn default_window_settings_writes_only_maximized_false() {
+        assert_eq!(
+            toml::to_string_pretty(&WindowSettings::default()).expect("serialize"),
+            "maximized = false\n"
+        );
+        let text = to_toml_string(&Settings::default());
+        assert!(text.contains("[window]"), "{text}");
+        assert!(text.contains("maximized = false"), "{text}");
+        assert!(!text.contains("x ="), "{text}");
+    }
+
+    fn full_window_settings() -> WindowSettings {
+        WindowSettings {
+            x: Some(3000),
+            y: Some(200),
+            width: Some(1200),
+            height: Some(800),
+            dpi: Some(96),
+            maximized: false,
+        }
+    }
+
+    /// F33.3: `normal()` is `Some` for a fully-populated, in-range value, and
+    /// at every boundary (100/100000 for width and height, 48/960 for dpi,
+    /// -1000000/1000000 for x and y).
+    #[test]
+    fn normal_is_some_for_valid_values_and_every_boundary() {
+        let w = full_window_settings();
+        assert_eq!(
+            w.normal(),
+            Some(NormalPlacement {
+                x: 3000,
+                y: 200,
+                width: 1200,
+                height: 800,
+                dpi: 96,
+            })
+        );
+
+        for (width, height, dpi, x, y) in [
+            (100, 100, 48, -1_000_000, -1_000_000),
+            (100_000, 100_000, 960, 1_000_000, 1_000_000),
+        ] {
+            let boundary = WindowSettings {
+                x: Some(x),
+                y: Some(y),
+                width: Some(width),
+                height: Some(height),
+                dpi: Some(dpi),
+                maximized: false,
+            };
+            assert!(
+                boundary.normal().is_some(),
+                "expected Some for width={width} height={height} dpi={dpi} x={x} y={y}"
+            );
+        }
+    }
+
+    /// F33.3: `normal()` is `None` for a value just outside each boundary,
+    /// one field at a time, with every other field left valid.
+    #[test]
+    fn normal_is_none_just_outside_every_boundary() {
+        let base = full_window_settings();
+
+        let cases: [(WindowSettings, &str); 10] = [
+            (
+                WindowSettings {
+                    width: Some(99),
+                    ..base
+                },
+                "width below",
+            ),
+            (
+                WindowSettings {
+                    width: Some(100_001),
+                    ..base
+                },
+                "width above",
+            ),
+            (
+                WindowSettings {
+                    height: Some(99),
+                    ..base
+                },
+                "height below",
+            ),
+            (
+                WindowSettings {
+                    height: Some(100_001),
+                    ..base
+                },
+                "height above",
+            ),
+            (
+                WindowSettings {
+                    dpi: Some(47),
+                    ..base
+                },
+                "dpi below",
+            ),
+            (
+                WindowSettings {
+                    dpi: Some(961),
+                    ..base
+                },
+                "dpi above",
+            ),
+            (
+                WindowSettings {
+                    x: Some(-1_000_001),
+                    ..base
+                },
+                "x below",
+            ),
+            (
+                WindowSettings {
+                    x: Some(1_000_001),
+                    ..base
+                },
+                "x above",
+            ),
+            (
+                WindowSettings {
+                    y: Some(-1_000_001),
+                    ..base
+                },
+                "y below",
+            ),
+            (
+                WindowSettings {
+                    y: Some(1_000_001),
+                    ..base
+                },
+                "y above",
+            ),
+        ];
+        for (w, label) in cases {
+            assert_eq!(w.normal(), None, "expected None for {label}");
+        }
+    }
+
+    /// F33.3: `normal()` is `None` when any one of the five values is
+    /// missing, one at a time.
+    #[test]
+    fn normal_is_none_when_any_value_is_missing() {
+        let base = full_window_settings();
+        assert_eq!(WindowSettings { x: None, ..base }.normal(), None);
+        assert_eq!(WindowSettings { y: None, ..base }.normal(), None);
+        assert_eq!(
+            WindowSettings {
+                width: None,
+                ..base
+            }
+            .normal(),
+            None
+        );
+        assert_eq!(
+            WindowSettings {
+                height: None,
+                ..base
+            }
+            .normal(),
+            None
+        );
+        assert_eq!(WindowSettings { dpi: None, ..base }.normal(), None);
+        assert_eq!(WindowSettings::default().normal(), None);
+    }
+
+    /// `with_normal` replaces the five placement fields with `p`'s, keeping
+    /// `maximized` as it was.
+    #[test]
+    fn with_normal_replaces_placement_keeps_maximized() {
+        let w = WindowSettings {
+            maximized: true,
+            ..Default::default()
+        };
+        let p = NormalPlacement {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 400,
+            dpi: 96,
+        };
+        assert_eq!(
+            w.with_normal(p),
+            WindowSettings {
+                x: Some(10),
+                y: Some(20),
+                width: Some(300),
+                height: Some(400),
+                dpi: Some(96),
+                maximized: true,
+            }
+        );
     }
 }
