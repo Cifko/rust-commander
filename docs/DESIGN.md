@@ -4171,9 +4171,22 @@ Acceptance criteria:
   - the saved position is not used, and Windows places the window as on a first start;
   - the saved size is still used, limited to the size of the largest monitor;
   - `maximized` still applies, on that monitor;
-  - there is no first-frame move.
+  - there is no first-frame move, but see the exception just below for a maximized window.
   A window that is only partly off-screen, with its title-bar strip still on a monitor, opens
   where it was saved.
+  - **The one first-frame exception, found during T111's review.** Requesting both a size and
+    `maximized` on `NativeOptions`, with no position (since the saved one is off-screen), makes
+    winit resize the already-maximized window directly - by the time it compares sizes they
+    already match, so winit's own internal "is this maximized" bookkeeping never clears, and the
+    later `set_maximized(true)` call then does nothing (winit thinks it's already there). The
+    real window ends up a small, wrongly-placed frame that still carries maximized chrome (a
+    Restore glyph, no resize borders) instead of genuinely filling the monitor. A real position
+    move (any on-screen case) avoids this, since `set_outer_position` does clear winit's flag.
+    So on the first frame, when the saved spot is off-screen AND `saved.maximized` is true AND
+    the window reports as maximized already, `startup_fix` sends `[Maximized(false),
+    Maximized(true)]` - a same-monitor re-maximize cycle to force winit to reconcile its
+    bookkeeping with the real OS state. This is not a position move (F33.7's "no first-frame
+    move" still holds), just a state fix.
 - F33.8 **Scope.** Only the main window. The Settings and Queue windows open as before (Q42,
   Q46). The app has no fullscreen command, so fullscreen is not handled. There is no setting and
   nothing in the Settings window. Windows only in this pass: on macOS and Linux nothing is saved
@@ -7628,9 +7641,12 @@ Rules:
   - **`startup_position(saved, on_screen)`**: `normal()` and `on_screen(title_bar_rect(p))`, then
     `pos2(x * 96 / dpi, y * 96 / dpi)` (logical pixels at the saved scale, exact when the
     creation scale is the same). Otherwise None.
-  - **`startup_fix(saved, info, ppp, on_screen)`**: returns no command if `normal()` is None, if
-    `on_screen(title_bar_rect(p))` is false, or if `info.outer_rect` or
-    `info.native_pixels_per_point` is None. Otherwise, with `target = pos2(x / ppp, y / ppp)`:
+  - **`startup_fix(saved, info, ppp, on_screen)`**: returns no command if `normal()` is None, or
+    if `info.outer_rect` or `info.native_pixels_per_point` is None.
+    - `on_screen(title_bar_rect(p))` is false (F33.7's off-screen case): no command, UNLESS
+      `saved.maximized` and `info.maximized == Some(true)`, in which case return
+      `[Maximized(false), Maximized(true)]` (the winit-reconciliation fix described in F33.7).
+      Otherwise, with `target = pos2(x / ppp, y / ppp)`:
     - not `saved.maximized`: if `|outer.min.x * ppp - x| > 2` or `|outer.min.y * ppp - y| > 2`,
       return `[OuterPosition(target)]`;
     - `saved.maximized`: let `c` be the centre of the normal placement in physical pixels,
