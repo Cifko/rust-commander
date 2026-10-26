@@ -46,10 +46,11 @@ two panels apart without clicking into each one.
 `...\new-project\testdir\src` instead of `C:\Users\cifko\AppData\Local\Temp\claude\d-...`. This
 is the same convention Windows Explorer's own address bar and `PathCompactPath` use.
 
-- [ ] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front
+- [x] T44 (F1): Change path-header and command-line-prompt truncation to elide from the front
   (keep the trailing path component and, for the command line, the closing `>` always visible)
   instead of cutting the string's tail. Applies to both panel headers (F1.9) and the `cd` prompt
-  (F12.1).
+  (F12.1). *(Done - `src/format.rs`'s `elide_path_front`/`cd_prompt`, `panel_view.rs`'s
+  `path_header`, `command_line.rs`'s `show`. Checkbox was simply never ticked here.)*
 
 ### 2. The conflict prompt in the operations strip can hide which file it's asking about (High)
 
@@ -72,9 +73,10 @@ at the end, e.g. `..."\dst\file2.txt" already exists`. Since the full text is al
 correctly in the Queue window, this only needs to change the strip's single-line truncation
 point.
 
-- [ ] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished`
+- [x] T45 (F15): Change the operations-strip conflict message (and the `Copy/Move finished`
   error-summary line, which truncates the same way) to elide long destination paths from the
-  front so the file name stays visible, instead of truncating from the end.
+  front so the file name stays visible, instead of truncating from the end. *(Done -
+  `src/format.rs`'s `conflict_message`. Checkbox was simply never ticked here.)*
 
 ### 3. Settings > Theme wastes most of the window and scrolls content that would otherwise fit, and OK/Cancel scroll away with it (Medium-High)
 
@@ -96,9 +98,10 @@ height (window height minus tab row, error line and button row) instead of a sma
 clipped height, and move OK/Cancel/the error line outside the `egui::ScrollArea` so they stay
 pinned at the bottom of the window on every tab, as F14.1 already specifies.
 
-- [ ] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's
+- [x] T46 (F14): Fix the Settings window's tab content so the scroll area uses the window's
   actual free height (stop clipping it to a smaller region than is available) and so OK/Cancel
-  and the error line stay outside the scroll area and pinned at the bottom, per F14.1.
+  and the error line stay outside the scroll area and pinned at the bottom, per F14.1. *(Done.
+  Checkbox was simply never ticked here.)*
 
 ### 4. The active drive button's label is nearly invisible (High)
 
@@ -120,8 +123,9 @@ selected-button style itself, not the specific letter.
 fill), rather than reusing the normal unselected-button text colour on top of the accent
 background.
 
-- [ ] T47 (F18): Fix the selected/current drive button's label contrast in drive-buttons mode so
-  the letter is legible against the `accent` fill.
+- [x] T47 (F18): Fix the selected/current drive button's label contrast in drive-buttons mode so
+  the letter is legible against the `accent` fill. *(Done. Checkbox was simply never ticked
+  here.)*
 
 ### 5. The panel list's vertical scrollbar is very hard to see (Medium)
 
@@ -141,8 +145,9 @@ sense of how far through the list they are, and nothing to reliably grab and dra
 (for example `border` or a darker tint of `widget_background` for the thumb against
 `list_background` for the track), sized proportionally to the visible/total row ratio.
 
-- [ ] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so
-  scroll position and the fact that the list is scrollable are visible at a glance.
+- [x] T48 (F1): Increase the contrast between the panel list's scrollbar thumb and its track so
+  scroll position and the fact that the list is scrollable are visible at a glance. *(Done.
+  Checkbox was simply never ticked here.)*
 
 ### 6. The mouse-hover row outranks the keyboard-cursor row in all three F19 themes (Low-Medium)
 
@@ -182,9 +187,10 @@ cohesion issue, not a legibility one.
 effect of however Finding 1 (selected-text contrast, filed directly against T49) gets fixed, since
 both read from `selection.stroke`.
 
-- [ ] T53 (F19): Once Finding 1's selection-color fix lands, confirm (or otherwise separately fix)
+- [x] T53 (F19): Once Finding 1's selection-color fix lands, confirm (or otherwise separately fix)
   that Warm Paper's text-field focus border/caret uses a theme-derived color instead of egui's
-  default teal-navy.
+  default teal-navy. *(Confirmed done, as a side effect of T54's `set_text_field_selection` -
+  checked against the actual code during the T53-T117 backlog pass rather than assumed.)*
 
 ### 8. The progress-bar percentage text is unreadable over the `accent` fill in Dark and Warm Paper (Low-Medium)
 

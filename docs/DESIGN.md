@@ -9627,39 +9627,42 @@ them in the order listed.
     values (default size and place, no error).
   - Deps: T110.
 
-### Tasks merged from the UX review backlog (T44-T117)
+### Tasks merged from the UX review backlog (T53-T117)
 
 These were proposed as non-blocking candidate findings in `docs/UX_REVIEW.md` across many
 earlier passes, each with its own "What's wrong"/"Why it matters"/"Proposed fix" writeup there -
 read the numbered Finding there before implementing each one; the task entries below are
 deliberately short pointers, not full restatements. T52 (superseded by F27) and T104 (already
-shipped inside T102) are retired/done and excluded. T56's fix is folded into T112's, since both
+shipped inside T102) are retired/done and excluded. **T44-T48 were ALSO already implemented and
+checked off** under the same task numbers in an earlier pass (section "Tasks for the UX review
+(T44-T48)" above) - this backlog merge briefly re-added them by mistake; removed again here, no
+work needed. T53 was checked against the actual code and found ALSO already resolved, as a side
+effect of T54's broader text-field-selection-colour fix (`set_text_field_selection` in
+`palette.rs`, applied to every text field in the app including via `command_line.rs`/
+`dialogs.rs`/`settings_view.rs`/`panel_view.rs`'s path-edit field, tested across all three
+built-in themes) - ticked below with no further work. T56's fix is folded into T112's, since both
 are the same `handle_keyboard`-reads-stale-state-before-this-frame's-widgets-run bug class.
-IDs continue from T111 (the highest done task); T56/T86-T89/T103-T117 keep their own
-already-assigned numbers from `docs/UX_REVIEW.md`. Each one touching `src/ui/**` also needs the
-ux-reviewer's approval, same as any other task.
+T56/T86-T89/T103-T117 keep their own already-assigned numbers from `docs/UX_REVIEW.md`. Each one
+touching `src/ui/**` also needs the ux-reviewer's approval, same as any other task.
 
-- [ ] T44 (F1): Finding 1 in UX_REVIEW.md. Elide the panel path headers' and the command-line
-  prompt's truncation from the front (keep the trailing component, and the `>`, visible) instead
-  of from the end.
-- [ ] T45 (F15): Finding 2. Elide the operations-strip conflict message and the Copy/Move
-  finished error-summary line from the front too, so the file name at the end stays visible.
-- [ ] T46 (F14): Finding 3. Size the Settings Theme tab's scroll area from the window's actual
-  free height, and move OK/Cancel/the error line outside the scroll area so they stay pinned at
-  the bottom on every tab, per F14.1's own contract.
-- [ ] T47 (F18): Finding 4. Give the selected/current drive button's label a colour that
-  contrasts with `accent` in drive-buttons mode, instead of reusing the unselected-button text
-  colour.
-- [ ] T48 (F1): Finding 5. Increase the contrast between the panel list's scrollbar thumb and its
-  track so scroll position and scrollability are visible at a glance.
-- [ ] T53 (F19): Finding 7. Confirm (or fix) that Warm Paper's text-field focus border/caret uses
-  a theme-derived colour instead of egui's default teal-navy.
+- [x] T53 (F19): Finding 7. Already resolved - `set_text_field_selection` (palette.rs) sets
+  `selection.stroke.color`/`text_cursor.stroke.color` to `palette.cursor_text` (theme-derived,
+  not egui's default) at every text-field call site in the app, tested across Light/Dark/Warm
+  Paper/a custom theme (`set_text_field_selection_overrides_only_the_three_fields`). No code
+  change needed; this entry exists only so the backlog's own bookkeeping reflects it.
 - [ ] T55 (F19): Finding 8. Make the progress-bar percentage text legible over the `accent` fill
-  in every built-in theme (pick one of the finding's two options: a lighter bar fill the existing
-  text colour reads on, or painting the percentage text ourselves in a theme colour).
-- [ ] T57 (F19): Finding 10. Decide and apply the colour-swatch radius fix (drop colour-picker
-  buttons from F19.5's CONTROL_RADIUS list and note the egui limit there, or replace
-  `color_edit_button_srgb` with a custom CONTROL_RADIUS-rounded swatch of identical size).
+  in every built-in theme. **Decision made**: option (a) - a lighter bar fill (e.g. `accent`
+  blended toward `widget_background`) that the existing `text` colour already reads on, keeping
+  `ProgressBar::show_percentage()` as-is. Simpler and lower-risk than painting the text ourselves
+  (option (b), which would need its own F19.7 layout-invariant check). Confirm the new fill still
+  reads clearly as "the accent colour" at a glance (don't lighten it so much it looks grey/inert)
+  in all three built-in themes.
+- [ ] T57 (F19): Finding 10. Decide and apply the colour-swatch radius fix. **Decision made**:
+  option (a) - drop colour-picker buttons from F19.5's CONTROL_RADIUS list and add a short note
+  there that egui 0.36.2's `color_edit_button_srgb` hard-limits its own radius to 2px, ignoring
+  `visuals.widgets.*.corner_radius` (so this is a known, accepted exception, not a bug). Simpler
+  and lower-risk than building and maintaining a custom swatch widget (option (b)) for a 2px
+  cosmetic difference.
 - [ ] T58 (F1): Finding 11. Truncate the Date column with an ellipsis at narrow panel widths,
   keeping the scrollbar's reserved space visible.
 - [ ] T59 (F2): Finding 12. Cap every modal's width to the main window's width minus 32px and let
@@ -9698,8 +9701,15 @@ ux-reviewer's approval, same as any other task.
   tab (invisible today - `accent` focus ring on an `accent` fill) in all three built-in themes.
 - [ ] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame
   before falling back to the dialog's default button, so it resolves against the control Tab
-  wrapped to instead of no focus. Deps: T112 (touches the same deferral mechanism - do T112
-  first).
+  wrapped to instead of no focus. **Investigate the premise before implementing**: `ui/mod.rs`'s
+  own comments from T109/T111's later review rounds say "plain Tab, wrap included, already
+  applies within the same pass" (used to justify giving Shift+Tab, but NOT plain Tab, an extra
+  deferred frame in T111's `startup_fix`-adjacent work) - this appears to contradict Finding 23's
+  premise that a wrapping Tab's focus move isn't visible until the FOLLOWING frame. Reproduce
+  Finding 23's exact repro (Close-while-running dialog, No focused, one batch of `[Tab, Enter]`
+  wrapping to Yes) against the CURRENT code first; if it's already resolved (or was never actually
+  broken this way), say so and tick the box with no code change, mirroring T53 above. Deps: T112
+  (touches the same deferral mechanism - do T112 first regardless).
 - [ ] T115 (F17): Finding 24. Make the close-request/F17 confirmation check run even while the
   main window is minimized (eframe calls `App::logic` but not `App::ui` then).
 - [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
