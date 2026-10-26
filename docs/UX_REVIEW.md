@@ -441,10 +441,12 @@ when `state.command_line.is_empty()`. `AppState::close_history_menu` and `Comman
 (T101) stay unchanged. T102 has not been built yet, so the cheapest way is to change the F30.6
 and 5.17 step-6 wording before T102 starts.
 
-- [ ] T104 (F30): While the history popup is open, make Esc on an empty command line close the
+- [x] T104 (F30): While the history popup is open, make Esc on an empty command line close the
   popup and also give the field's focus back (as F12.4's Esc does), so a stray Ctrl+Up/Ctrl+Down
   from the panels is undone with one Esc. Esc on a non-empty field still only closes the popup
-  (F30.6).
+  (F30.6). *(Already implemented and shipped as part of T102's own work - see `history_menu_event`
+  in `src/ui/mod.rs`, citing "Finding 18/T104" inline. This checkbox was simply never ticked at
+  the time.)*
 
 ### 19. The Ctrl+Up/Ctrl+Down history shortcut is announced only inside the popup it opens (Low, non-blocking; extends Finding 17/T103 once T102 ships)
 
