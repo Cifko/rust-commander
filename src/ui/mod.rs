@@ -19590,4 +19590,47 @@ mod window_geometry_wiring_tests {
         );
         assert_eq!(app.state.settings.window, WindowSettings::default());
     }
+
+    /// F33.2/F17.7/Q151, exercised through the real `eframe::App::on_exit`
+    /// entry point (not just `AppState::save_window_settings` directly): a
+    /// changed placement whose save genuinely fails - here, because the
+    /// settings folder path is taken by a plain file, so `save_to`'s
+    /// `create_dir_all` errors - still exits cleanly. No panic, and no
+    /// dialog is raised for the user to see (F33.2's "A failure is silent,
+    /// and the app still exits").
+    #[test]
+    fn on_exit_with_a_write_failure_is_silent_and_does_not_panic() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let container = tempfile::tempdir().unwrap();
+        let blocked_folder = container.path().join("settings_folder");
+        std::fs::write(&blocked_folder, b"not a directory")
+            .expect("create a file at the folder path");
+        let mut state = AppState::new(left, right);
+        state.settings_location = Some(settings::SettingsLocation {
+            app_dir: blocked_folder.clone(),
+            folder: blocked_folder,
+        });
+        let mut app = CommanderApp::new(state);
+        app.set_window_tracker(WindowSettings::default());
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 832.0));
+        let inner = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(1264.0, 800.0));
+        frame_with_viewport_info(&ctx, &mut app, normal_info(outer, inner, 1.0));
+
+        eframe::App::on_exit(&mut app); // must not panic
+
+        assert!(
+            app.state.dialog.is_none(),
+            "a save failure during on_exit must not raise a dialog"
+        );
+        assert_eq!(
+            app.state.settings.window.x,
+            Some(1000),
+            "the new placement still applies for this session even though the save failed"
+        );
+    }
 }
