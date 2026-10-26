@@ -608,3 +608,49 @@ showing the dialog so the dialog itself is visible.
   minimized (eframe calls `App::logic` but not `App::ui` then) - either by moving the check into
   `App::logic`, or by restoring the window first. Add a test exercising a close request while
   `ViewportInfo::minimized == Some(true)`.
+
+### 25. A saved window larger than any connected monitor can open with its bottom off-screen (Low, non-blocking; found live during T111's review)
+
+**What's wrong:** F33.7 says a saved window whose position is off every monitor still uses the
+saved SIZE, limited to the largest connected monitor's size. Confirmed live: a saved 9000x9000
+window, with its saved position now off-screen, opens clamped to the primary monitor's full
+3840x2160 at Windows' own default placement (342,342) - which puts the frame's bottom about
+470px below the monitor's actual work area (since the work area excludes the taskbar), so the
+app's status bar/bottom edge ends up off-screen even though the title bar is reachable.
+
+**Why it matters:** this only happens when a window saved on a monitor that's since been
+disconnected (or replaced by a smaller one) was also larger than any now-connected monitor - a
+narrow combination, but the user can't immediately see or reach the bottom of the window until
+they resize or move it themselves.
+
+**Proposed fix:** when clamping the saved size to a monitor in this fallback path, clamp to that
+monitor's work area (excluding the taskbar) minus the window's frame, not the monitor's full
+size.
+
+- [ ] T116 (F33): When a saved window's position is off every monitor and its saved size exceeds
+  the fallback monitor's work area, clamp the requested size to the work area (minus the window's
+  frame) instead of the monitor's full size, so the window's bottom edge stays reachable.
+
+### 26. The off-screen-maximized re-maximize fix (F33.7) briefly shows a small window growing to full screen on launch (Low, non-blocking; found live during T111's final review)
+
+**What's wrong:** Finding 25's MAJOR fix (the `[Maximized(false), Maximized(true)]` re-maximize
+cycle for a saved-maximized window whose saved spot is off-screen) correctly ends in the right
+state, but the window is shown and painted at the broken small size BEFORE the fix's commands take
+effect. Measured live: the small frame is visible for roughly 200-270ms before Windows' own
+maximize animation finishes. This repeats on every launch until the user manually restores the
+window once (which updates the saved normal placement to something on-screen).
+
+**Why it matters:** cosmetic only - the window always ends up correctly maximized, and this is
+strictly better than the previous permanently-broken state. A user who always keeps the app
+maximized on a monitor that later gets disconnected would see this brief flash on every subsequent
+launch, though.
+
+**Proposed fix:** in the `window_builder` hook (`main.rs`), when the saved spot is off-screen and
+`saved.maximized` is true, create the window hidden (`with_visible(false)`); have `startup_fix`
+append `ViewportCommand::Visible(true)` after `[Maximized(false), Maximized(true)]`. Check first
+that eframe's first-frame show logic actually respects the builder's `visible` setting before
+relying on this.
+
+- [ ] T117 (F33): When the saved spot is off every monitor and `saved.maximized` is true, keep
+  the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never sees the
+  small pre-fix frame grow to full screen at launch.
