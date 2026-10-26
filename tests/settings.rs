@@ -1350,3 +1350,71 @@ fn window_table_wrong_types_are_invalid() {
         );
     }
 }
+
+/// T111/F33.9's "manual checks" item - "a start with hand-edited out-of-range
+/// values (default size and place, no error)" - run through the FULL chain a
+/// real start uses, not just `WindowSettings::normal()`'s own boundary tests
+/// (T110, `src/settings.rs`) or `window_geometry.rs`'s own unit tests (which
+/// only ever feed `startup_size`/`startup_position` a `WindowSettings` with
+/// every field *missing* - `WindowSettings::default()` - never one with a
+/// value *present* but out of `normal()`'s range). A hand-edited file with
+/// `width = 50` (just under `normal()`'s 100 minimum, F33.3) and every other
+/// placement value in range still loads successfully with no error (F33.3:
+/// "a value of the wrong type makes the file invalid ... [an out-of-range
+/// one] opens at the default size and place, as today, with no error") - and
+/// the resulting `WindowSettings`, pushed through `startup_size`/
+/// `startup_position` exactly as `main.rs` would, gives `None` for both, so
+/// `NativeOptions` is left untouched and winit's own default size/place
+/// apply, same as a freshly installed app with no `[window]` table at all.
+/// `startup_position` must also never call `on_screen` here - `normal()`'s
+/// own range check must be what stops it, not `on_screen` happening to
+/// reject the strip.
+#[test]
+fn window_table_out_of_range_value_loads_but_gives_no_startup_placement() {
+    let body =
+        "[window]\nx = 3000\ny = 200\nwidth = 50\nheight = 800\ndpi = 96\nmaximized = false\n";
+
+    let loaded = from_toml_str(body).expect("out-of-range values still load (F33.3: no error)");
+    assert_eq!(
+        loaded.window.normal(),
+        None,
+        "width = 50 is under normal()'s 100 minimum"
+    );
+
+    assert_eq!(
+        commander::window_geometry::startup_size(&loaded.window),
+        None,
+        "startup_size must leave NativeOptions.viewport.inner_size untouched"
+    );
+
+    let on_screen_called = std::cell::Cell::new(false);
+    assert_eq!(
+        commander::window_geometry::startup_position(&loaded.window, &|_| {
+            on_screen_called.set(true);
+            true
+        }),
+        None,
+        "startup_position must leave the window_builder position hook untouched"
+    );
+    assert!(
+        !on_screen_called.get(),
+        "normal()'s own range check must short-circuit before on_screen is ever called"
+    );
+
+    // Loading through a real file on disk, exactly as `main.rs` does via
+    // `load_from`, not just `from_toml_str` directly - belt and suspenders
+    // against a hypothetical divergence between the two entry points.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, body).expect("write settings");
+    match load_from(&path) {
+        LoadOutcome::Loaded(settings) => {
+            assert_eq!(settings.window.normal(), None);
+            assert_eq!(
+                commander::window_geometry::startup_size(&settings.window),
+                None
+            );
+        }
+        other => panic!("expected Loaded (F33.3: no error), got {other:?}"),
+    }
+}

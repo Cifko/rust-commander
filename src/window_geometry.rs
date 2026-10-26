@@ -713,6 +713,19 @@ mod tests {
         assert_eq!(startup_size(&WindowSettings::default()), None);
     }
 
+    /// F33.3/F33.9 "manual checks": a value that is *present* but out of
+    /// `normal()`'s range must also give `None` here - not just the "every
+    /// field missing" shape the test above covers
+    /// (`WindowSettings::default()`), which would not catch a mutation that
+    /// special-cased an all-`None` `WindowSettings` without actually
+    /// deferring to `normal()`'s own range check. `width = 50` is just under
+    /// `normal()`'s 100 minimum; every other field is in range.
+    #[test]
+    fn startup_size_none_for_a_present_but_out_of_range_value() {
+        let saved = window_settings(placement(3000, 200, 50, 800, 96), false);
+        assert_eq!(startup_size(&saved), None);
+    }
+
     // ---- startup_position -----------------------------------------------
 
     /// F33.9: `x = 3000, y = 200, width = 1200, height = 800, dpi = 96` is
@@ -765,6 +778,24 @@ mod tests {
     fn startup_position_none_without_valid_placement_never_calls_on_screen() {
         let called = std::cell::Cell::new(false);
         let got = startup_position(&WindowSettings::default(), &|_| {
+            called.set(true);
+            true
+        });
+        assert_eq!(got, None);
+        assert!(!called.get());
+    }
+
+    /// The same gap as `startup_size_none_for_a_present_but_out_of_range_
+    /// value` above, for `startup_position`: a present-but-out-of-range
+    /// `width = 50` gives `None` and - same as the "every field missing"
+    /// case just above - `on_screen` is never called, since `normal()`'s own
+    /// range check must be what stops this, not `on_screen` happening to
+    /// reject the strip.
+    #[test]
+    fn startup_position_none_for_a_present_but_out_of_range_value_never_calls_on_screen() {
+        let saved = window_settings(placement(3000, 200, 50, 800, 96), false);
+        let called = std::cell::Cell::new(false);
+        let got = startup_position(&saved, &|_| {
             called.set(true);
             true
         });
@@ -1128,6 +1159,19 @@ mod tests {
         let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let info = viewport_info(outer, outer, 1.0, Some(false));
         assert!(startup_fix(&WindowSettings::default(), &info, 1.0, &|_| true).is_empty());
+    }
+
+    /// The same gap as `startup_size`/`startup_position` above, for
+    /// `startup_fix`: a present-but-out-of-range `width = 50` gives no
+    /// command, even with an `info`/`on_screen` combination that would
+    /// otherwise produce one (matching position, `on_screen` accepting) -
+    /// `normal()`'s own range check must be what stops this.
+    #[test]
+    fn startup_fix_nothing_for_a_present_but_out_of_range_value() {
+        let saved = window_settings(placement(3000, 200, 50, 800, 96), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(3000.0, 200.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
     }
 
     // ---- rect_on_any_monitor (Windows only) --------------------------------
