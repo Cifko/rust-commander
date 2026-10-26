@@ -9601,7 +9601,7 @@ them in the order listed.
     F17 dialog, and from the taskbar while minimized; each time `settings.toml` holds the
     expected `[window]` values.
   - Deps: none (T41 is done).
-- [ ] T111 (F33): Restore the main window's geometry at start.
+- [x] T111 (F33): Restore the main window's geometry at start.
   - `window_geometry.rs`: `startup_size`, `startup_position`, `startup_fix`, and the Windows
     `rect_on_any_monitor`.
   - `main.rs`: `NativeOptions` viewport size and maximized, the `window_builder` hook, and
