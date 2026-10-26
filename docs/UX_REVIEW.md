@@ -583,3 +583,28 @@ falling back to the default immediately.
   instead of no focus. Add a regression test using the Close-while-running dialog (No focused,
   `[Tab, Enter]` wraps to Yes, exit should be approved) and an Error-dialog Tab+Enter sanity check
   (OK -> OK, unaffected since it has only one control).
+
+### 24. Closing a minimized window skips the F17 "really close?" confirmation entirely, even with confirm_exit true (Low-Medium, pre-existing; found live during T110's review)
+
+**What's wrong:** eframe does not call `App::ui` while the main window is minimized (only
+`App::logic`), and the close-request handling (F17.1's dialog-opening check) lives inside
+`CommanderApp::frame`, which runs from `App::ui` (`src/ui/mod.rs:307`). So a close request that
+arrives while the window is minimized (e.g. Close from the taskbar, or Alt+F4 sent to a minimized
+window) never gets a chance to open the confirmation dialog - the app just exits immediately,
+regardless of `confirm_exit` or whether a job is running. Confirmed live: closing a minimized
+window with a job running, and with `confirm_exit = true` and nothing running, both skip straight
+to exit with no dialog.
+
+**Why it matters:** a user who minimizes the app while a copy/move job is running, then closes it
+from the taskbar, gets no warning that a job is in progress - the same protection F17.2 is meant
+to give is silently bypassed via this one path. T110 (window-geometry saving) is unaffected by
+this and correctly saves the state from before minimizing either way.
+
+**Proposed fix:** handle the root viewport's close request from `App::logic` (which eframe does
+call while minimized) instead of only from `App::ui`/`frame`, or restore the window before
+showing the dialog so the dialog itself is visible.
+
+- [ ] T115 (F17): Make the close-request/F17 confirmation check run even while the main window is
+  minimized (eframe calls `App::logic` but not `App::ui` then) - either by moving the check into
+  `App::logic`, or by restoring the window first. Add a test exercising a close request while
+  `ViewportInfo::minimized == Some(true)`.
