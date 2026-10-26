@@ -9553,7 +9553,7 @@ them in the order listed.
     on every control, in all three built-in themes (the focused button must be clearly visible
     in each); the Delete dialog: Tab to No, Enter keeps the file; Alt+F4 with a dialog open.
   - Deps: none (T20, T41, T46 and T70 are done).
-- [ ] T110 (F33): Track the main window's geometry and save it on exit.
+- [x] T110 (F33): Track the main window's geometry and save it on exit.
   - `settings.rs`: `WindowSettings`, `NormalPlacement`, `normal`, `with_normal`,
     `Settings::window`.
   - `window_geometry.rs` (new) and `lib.rs`: `PxRect`, `title_bar_rect`, `GeometryTracker`.
