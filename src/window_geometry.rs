@@ -1,13 +1,14 @@
 //! F33: tracking the main window's geometry while the app runs
-//! ([`GeometryTracker`]) and the title-bar-strip rectangle F33.7's
-//! monitor check needs ([`PxRect`], [`title_bar_rect`]). Restoring the
-//! geometry at startup (`startup_size`, `startup_position`, `startup_fix`,
-//! `rect_on_any_monitor`) is T111's job, not this module's yet - see
-//! docs/DESIGN.md section 5.18 "Window geometry (F33)".
+//! ([`GeometryTracker`]), the title-bar-strip rectangle F33.7's monitor
+//! check needs ([`PxRect`], [`title_bar_rect`]), and restoring the geometry
+//! at startup ([`startup_size`], [`startup_position`], [`startup_fix`],
+//! [`rect_on_any_monitor`], T111) - see docs/DESIGN.md section 5.18 "Window
+//! geometry (F33)".
 //!
 //! This module uses `egui` types (`GeometryTracker::observe` takes an
-//! `egui::ViewportInfo`) but draws nothing - a pure logic module, the same
-//! shape as `fs/volume.rs` is for F31.
+//! `egui::ViewportInfo`, and the startup functions take/return
+//! `egui::Vec2`/`Pos2`/`ViewportCommand`) but draws nothing - a pure logic
+//! module, the same shape as `fs/volume.rs` is for F31.
 
 use crate::settings::{NormalPlacement, WindowSettings};
 
@@ -143,6 +144,202 @@ impl GeometryTracker {
     }
 }
 
+/// F33.4 (5.18 "Window geometry"): `saved`'s normal placement mapped to a
+/// requested content size, in points - `NativeOptions::viewport.inner_size`
+/// at start, before `run_native` (points equal logical pixels at startup,
+/// when `zoom_factor` is still 1.0). `None` with no usable normal placement
+/// (F33.3), which leaves the request untouched so winit's own default size
+/// applies, as before F33.
+pub fn startup_size(saved: &WindowSettings) -> Option<egui::Vec2> {
+    let p = saved.normal()?;
+    Some(egui::vec2(p.width as f32, p.height as f32))
+}
+
+/// F33.4/F33.7 (5.18 "Window geometry"): the requested position, in points
+/// at the *saved* monitor's scale, for `NativeOptions::window_builder`'s
+/// hook - `None` (leaving the position to winit's own default, `CW_
+/// USEDEFAULT`) unless `saved` has a usable normal placement (F33.3) *and*
+/// its title-bar strip touches a connected monitor (`on_screen`, F33.7:
+/// `rect_on_any_monitor` on Windows, a recording closure in tests). The
+/// scale used is the *saved* `dpi`'s, not the creation monitor's (unknown
+/// this early) - exact when they agree (F33.4), off when they don't (F33.6,
+/// corrected by [`startup_fix`] on the first frame).
+pub fn startup_position(
+    saved: &WindowSettings,
+    on_screen: &dyn Fn(PxRect) -> bool,
+) -> Option<egui::Pos2> {
+    let p = saved.normal()?;
+    if !on_screen(title_bar_rect(&p)) {
+        return None;
+    }
+    Some(egui::pos2(
+        p.x as f32 * 96.0 / p.dpi as f32,
+        p.y as f32 * 96.0 / p.dpi as f32,
+    ))
+}
+
+/// F33.6 (5.18 "Window geometry"): the `ViewportCommand`s, if any, that
+/// `CommanderApp::frame` must send on pass 0 of the first root frame to
+/// correct the window's place when the monitor it was actually created on
+/// (now known, through `info`/`pixels_per_point`) turns out to use a
+/// different scale than the saved one. No command (an empty `Vec`) when
+/// `saved` has no usable normal placement, or when `info.outer_rect` or
+/// `info.native_pixels_per_point` is `None` (the window is minimized, or
+/// this frame's info is otherwise incomplete) - checked first, before
+/// anything below, so a minimized window is never touched here regardless
+/// of what follows; in every one of those cases nothing is sent and nothing
+/// is retried later (5.18 "The fix runs once").
+///
+/// Next, when the title-bar strip does not touch a connected monitor
+/// (`on_screen`, same check `startup_position` makes), there is no position
+/// to move to, so no `OuterPosition` is ever sent for it (F33.7: "there is
+/// no first-frame move") - but if `saved.maximized` is also true and this
+/// first frame already reports `info.maximized == Some(true)` (the
+/// `outer_rect`/`native_pixels_per_point` check above has already ruled out
+/// `None`, so this is a real, known maximized state, not an unknown one),
+/// `[Maximized(false), Maximized(true)]` is sent anyway: a one-time,
+/// same-monitor re-maximize cycle that forces winit's internal "is this
+/// window maximized" bookkeeping to reconcile with the real OS state (it
+/// otherwise diverges, because `NativeOptions`'s up-front `maximized` request
+/// together with its up-front `inner_size` request leaves winit believing
+/// the later `set_maximized(true)` is a no-op, when the real window's rect
+/// is not actually the maximized one).
+///
+/// Otherwise, with `target = pos2(x / pixels_per_point, y / pixels_per_point)`
+/// (the saved physical position, converted to this frame's own points):
+/// - not `saved.maximized`: if the window's current physical position
+///   (`outer.min * pixels_per_point`) differs from the saved one by more
+///   than 2 px on either axis, one `OuterPosition(target)`; otherwise
+///   nothing (already close enough - F33.4's "no visible move" case, or a
+///   rounding difference too small to matter);
+/// - `saved.maximized`: nothing if the window is reported maximized
+///   (`info.maximized == Some(true)`) and its current physical frame,
+///   expanded by 16 px on every side, contains the saved normal placement's
+///   centre point; otherwise `[Maximized(false), OuterPosition(target),
+///   Maximized(true)]`, in that order, so the window un-maximizes to the
+///   right monitor, moves there exactly, then re-maximizes on it (F33.5,
+///   F33.6).
+pub fn startup_fix(
+    saved: &WindowSettings,
+    info: &egui::ViewportInfo,
+    pixels_per_point: f32,
+    on_screen: &dyn Fn(PxRect) -> bool,
+) -> Vec<egui::ViewportCommand> {
+    let Some(p) = saved.normal() else {
+        return Vec::new();
+    };
+    let (Some(outer), Some(_native_ppp)) = (info.outer_rect, info.native_pixels_per_point) else {
+        return Vec::new();
+    };
+    if !on_screen(title_bar_rect(&p)) {
+        // The saved spot is off every connected monitor, so there is no
+        // position to move to (F33.7: "there is no first-frame move") - but
+        // a window saved maximized was still requested maximized up front
+        // (`main.rs`'s `NativeOptions.viewport.maximized`), on whatever
+        // monitor Windows actually created it on. winit's
+        // `request_inner_size` (also requested up front, for the saved
+        // size) resizes that already-maximized window directly, so its
+        // internal "is this window maximized" bookkeeping never gets
+        // cleared, and the later `set_maximized(true)` is then a no-op
+        // against winit's (wrong) belief that it's already maximized - the
+        // real window ends up a small frame that merely looks maximized
+        // (Restore glyph, no resize borders). A one-time un-maximize/
+        // re-maximize cycle, with no `OuterPosition` (so this stays a
+        // same-monitor state fix, not a move), forces winit to reconcile its
+        // internal flag with the real OS state. Only when the window is
+        // actually reported maximized on this first frame - `info.maximized
+        // == Some(true)` - since that is the only situation the bug occurs
+        // in; otherwise (saved not maximized, or maximized but not yet
+        // reported as such) nothing is sent, as before.
+        if saved.maximized && info.maximized == Some(true) {
+            return vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::Maximized(true),
+            ];
+        }
+        return Vec::new();
+    }
+    let ppp = pixels_per_point;
+    let x = p.x as f32;
+    let y = p.y as f32;
+    let target = egui::pos2(x / ppp, y / ppp);
+
+    if !saved.maximized {
+        let dx = (outer.min.x * ppp - x).abs();
+        let dy = (outer.min.y * ppp - y).abs();
+        if dx > 2.0 || dy > 2.0 {
+            return vec![egui::ViewportCommand::OuterPosition(target)];
+        }
+        return Vec::new();
+    }
+
+    let centre = egui::pos2(
+        x + (p.width as f32 * p.dpi as f32) / 192.0,
+        y + (p.height as f32 * p.dpi as f32) / 192.0,
+    );
+    let physical_outer = egui::Rect::from_min_max(
+        egui::pos2(outer.min.x * ppp, outer.min.y * ppp),
+        egui::pos2(outer.max.x * ppp, outer.max.y * ppp),
+    );
+    if info.maximized == Some(true) && physical_outer.expand(16.0).contains(centre) {
+        return Vec::new();
+    }
+    vec![
+        egui::ViewportCommand::Maximized(false),
+        egui::ViewportCommand::OuterPosition(target),
+        egui::ViewportCommand::Maximized(true),
+    ]
+}
+
+/// F33.6/F33.7 (5.18 "Monitor check (Windows)"): the Win32 FFI itself -
+/// `user32`'s `MonitorFromRect`, in a local `extern "system"` block kept
+/// private to this module (the Q83/Q119 pattern `fs/volume.rs` and
+/// `icons/windows.rs` already use).
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    /// Win32's `RECT` (left, top, right, bottom), matching [`super::PxRect`]
+    /// field for field.
+    #[repr(C)]
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
+    }
+
+    /// `MonitorFromRect`'s "return null rather than the nearest monitor"
+    /// flag (5.18: "`MONITOR_DEFAULTTONULL` (0)").
+    pub(super) const MONITOR_DEFAULTTONULL: u32 = 0;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub(super) fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
+    }
+}
+
+/// F33.6/F33.7 (5.18 "Monitor check (Windows)"): true if `rect` (physical
+/// pixels) touches any connected monitor, via `MonitorFromRect`. Must only
+/// be called after the event loop exists - `main.rs`'s `window_builder`
+/// hook, or any real frame - never before: the process may not yet be
+/// per-monitor DPI aware, so a Win32 monitor function called earlier would
+/// see logical, not physical, coordinates (2.31, "How winit creates the
+/// window (Windows)").
+#[cfg(windows)]
+pub fn rect_on_any_monitor(rect: PxRect) -> bool {
+    let win_rect = win::Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    // SAFETY: `win_rect` is a live local for the whole call, and
+    // `MonitorFromRect` only reads through the pointer, never writes
+    // through it or keeps it past the call.
+    !unsafe { win::MonitorFromRect(&win_rect, win::MONITOR_DEFAULTTONULL) }.is_null()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +368,20 @@ mod tests {
             minimized: Some(false),
             fullscreen: Some(false),
             ..Default::default()
+        }
+    }
+
+    /// A `WindowSettings` with `p`'s five placement values set and the given
+    /// `maximized` flag - the startup-side tests' own version of
+    /// `GeometryTracker`'s `candidate` in `observe`.
+    fn window_settings(p: NormalPlacement, maximized: bool) -> WindowSettings {
+        WindowSettings {
+            x: Some(p.x),
+            y: Some(p.y),
+            width: Some(p.width),
+            height: Some(p.height),
+            dpi: Some(p.dpi),
+            maximized,
         }
     }
 
@@ -487,5 +698,459 @@ mod tests {
                 ..loaded
             }
         );
+    }
+
+    // ---- startup_size --------------------------------------------------
+
+    #[test]
+    fn startup_size_some_for_a_valid_placement() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert_eq!(startup_size(&saved), Some(egui::vec2(1200.0, 800.0)));
+    }
+
+    #[test]
+    fn startup_size_none_without_a_valid_placement() {
+        assert_eq!(startup_size(&WindowSettings::default()), None);
+    }
+
+    // ---- startup_position -----------------------------------------------
+
+    /// F33.9: `x = 3000, y = 200, width = 1200, height = 800, dpi = 96` is
+    /// requested when the title-bar check accepts the strip.
+    #[test]
+    fn startup_position_example_accepted() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert_eq!(
+            startup_position(&saved, &|_| true),
+            Some(egui::pos2(3000.0, 200.0))
+        );
+    }
+
+    /// F33.9: the same placement is not requested when the title-bar check
+    /// rejects the strip.
+    #[test]
+    fn startup_position_example_rejected() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert_eq!(startup_position(&saved, &|_| false), None);
+    }
+
+    /// The rect passed to `on_screen` is exactly `title_bar_rect(&p)`,
+    /// recorded by the closure.
+    #[test]
+    fn startup_position_passes_exactly_title_bar_rect_to_on_screen() {
+        let p = placement(3000, 200, 1200, 800, 96);
+        let saved = window_settings(p, false);
+        let recorded: std::cell::Cell<Option<PxRect>> = std::cell::Cell::new(None);
+        let _ = startup_position(&saved, &|r| {
+            recorded.set(Some(r));
+            true
+        });
+        assert_eq!(recorded.get(), Some(title_bar_rect(&p)));
+    }
+
+    /// At dpi 144 (150 %), `x = 3000` gives `2000.0` points
+    /// (`3000 * 96 / 144`).
+    #[test]
+    fn startup_position_at_dpi_144() {
+        let saved = window_settings(placement(3000, 1800, 1200, 800, 144), false);
+        assert_eq!(
+            startup_position(&saved, &|_| true),
+            Some(egui::pos2(2000.0, 1200.0))
+        );
+    }
+
+    /// Without a valid placement, `startup_position` returns `None` and
+    /// never calls `on_screen` at all.
+    #[test]
+    fn startup_position_none_without_valid_placement_never_calls_on_screen() {
+        let called = std::cell::Cell::new(false);
+        let got = startup_position(&WindowSettings::default(), &|_| {
+            called.set(true);
+            true
+        });
+        assert_eq!(got, None);
+        assert!(!called.get());
+    }
+
+    // ---- startup_fix ------------------------------------------------------
+
+    /// F33.9: saved normal at (3000, 200); reported at (2000, 133.3) points
+    /// with `pixels_per_point` 1.5 - physical (3000, 200), matching exactly:
+    /// no command.
+    #[test]
+    fn startup_fix_example_matching_position_no_command() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let outer =
+            egui::Rect::from_min_size(egui::pos2(2000.0, 133.333_33), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.5, Some(false));
+        assert!(startup_fix(&saved, &info, 1.5, &|_| true).is_empty());
+    }
+
+    /// F33.9: the same saved placement, reported at (2000, 200) points with
+    /// `pixels_per_point` 1.0: one `OuterPosition((3000, 200))`.
+    #[test]
+    fn startup_fix_example_mismatched_position_gives_outer_position() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(2000.0, 200.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| true),
+            vec![egui::ViewportCommand::OuterPosition(egui::pos2(
+                3000.0, 200.0
+            ))]
+        );
+    }
+
+    /// A 2 px difference (at `pixels_per_point` 1.0, so points equal
+    /// physical pixels here) gives no command; a 3 px one gives
+    /// `OuterPosition`.
+    #[test]
+    fn startup_fix_threshold_2px_none_3px_outer_position() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+
+        let outer_2px =
+            egui::Rect::from_min_size(egui::pos2(2998.0, 200.0), egui::vec2(800.0, 600.0));
+        let info_2px = viewport_info(outer_2px, outer_2px, 1.0, Some(false));
+        assert!(
+            startup_fix(&saved, &info_2px, 1.0, &|_| true).is_empty(),
+            "a 2 px difference must give no command"
+        );
+
+        let outer_3px =
+            egui::Rect::from_min_size(egui::pos2(2997.0, 200.0), egui::vec2(800.0, 600.0));
+        let info_3px = viewport_info(outer_3px, outer_3px, 1.0, Some(false));
+        assert_eq!(
+            startup_fix(&saved, &info_3px, 1.0, &|_| true),
+            vec![egui::ViewportCommand::OuterPosition(egui::pos2(
+                3000.0, 200.0
+            ))],
+            "a 3 px difference must give OuterPosition"
+        );
+    }
+
+    /// MINOR 1 (code reviewer): every other test uses `pixels_per_point =
+    /// 1.0`, which would hide a mutation dropping the `/ ppp` scale division
+    /// in `target`'s computation entirely, or hardcoding `1.0` in its place.
+    /// Saved normal placement at physical (3000, 200); the window reported
+    /// at LOGICAL (1000, 100) points with `pixels_per_point = 1.5` (so
+    /// physical (1500, 150) - far enough from (3000, 200) to trigger the
+    /// fix): `target = pos2(3000 / 1.5, 200 / 1.5) = (2000.0, 133.333...)`.
+    #[test]
+    fn startup_fix_scaled_ppp_outer_position() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.5, Some(false));
+        let got = startup_fix(&saved, &info, 1.5, &|_| true);
+        assert_eq!(got.len(), 1, "expected exactly one OuterPosition: {got:?}");
+        match got[0] {
+            egui::ViewportCommand::OuterPosition(p) => {
+                assert!((p.x - 2000.0).abs() < 0.01, "x: {p:?}");
+                assert!((p.y - 133.333_33).abs() < 0.01, "y: {p:?}");
+            }
+            ref other => panic!("expected OuterPosition, got {other:?}"),
+        }
+    }
+
+    /// F33.9: saved maximized, normal placement centred at (3600, 600)
+    /// physical; reported maximized with frame (0, 0)-(1920, 1040) points at
+    /// `pixels_per_point` 1.0: `Maximized(false)`, `OuterPosition((3000,
+    /// 200))`, `Maximized(true)`, in that order.
+    #[test]
+    fn startup_fix_example_maximized_wrong_monitor_gives_three_commands() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| true),
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
+                egui::ViewportCommand::Maximized(true),
+            ]
+        );
+    }
+
+    /// F33.9: the same saved maximized placement, reported maximized at
+    /// (1920, 0)-(3840, 1040): no command (the centre (3600, 600) is already
+    /// inside the expanded frame).
+    #[test]
+    fn startup_fix_example_maximized_right_monitor_no_command() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(3840.0, 1040.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
+    }
+
+    /// MINOR 1, maximized path: the same scale-conversion exposure as
+    /// `startup_fix_scaled_ppp_outer_position` above, but through the
+    /// three-command branch (`target` is computed identically either way, so
+    /// a dropped or hardcoded `/ ppp` would corrupt it there too). Same
+    /// saved placement as `startup_fix_example_maximized_wrong_monitor_
+    /// gives_three_commands` (frame (0, 0)-(1920, 1040) physical, which does
+    /// not contain the centre (3600, 600)), but reported in LOGICAL points
+    /// at `pixels_per_point = 1.5` instead of matching physical pixels at
+    /// 1.0.
+    #[test]
+    fn startup_fix_scaled_ppp_maximized_three_commands() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 693.333_3));
+        let info = viewport_info(outer, outer, 1.5, Some(true));
+        let got = startup_fix(&saved, &info, 1.5, &|_| true);
+        assert_eq!(got.len(), 3, "expected exactly three commands: {got:?}");
+        assert_eq!(got[0], egui::ViewportCommand::Maximized(false));
+        assert_eq!(got[2], egui::ViewportCommand::Maximized(true));
+        match got[1] {
+            egui::ViewportCommand::OuterPosition(p) => {
+                assert!((p.x - 2000.0).abs() < 0.01, "x: {p:?}");
+                assert!((p.y - 133.333_33).abs() < 0.01, "y: {p:?}");
+            }
+            ref other => panic!("expected OuterPosition, got {other:?}"),
+        }
+    }
+
+    /// Re-review MINOR: the OTHER half of the ppp-scaling fix - the
+    /// "already on the right monitor" branch's own `physical_outer`
+    /// computation (`outer.min/max * ppp`) was never exercised at a ppp
+    /// other than 1.0, so a mutant dropping its `* ppp` scaling would still
+    /// pass every existing containment test (which only covers the
+    /// `target`/`OuterPosition` side at non-1.0 scales, not this side).
+    /// Same saved placement as the examples above (centre (3600, 600)
+    /// physical), reported maximized at LOGICAL (1280, 0)-(2560, 693.333)
+    /// points with `pixels_per_point = 1.5` - exactly (1920, 0)-(3840, 1040)
+    /// physical, which contains the centre, so the window is already on the
+    /// right monitor and no command should be sent. Without the `* ppp`
+    /// scaling, `physical_outer` would wrongly stay at the LOGICAL rect
+    /// (1280, 0)-(2560, 693.333), which does not contain (3600, 600), and
+    /// the mutant would wrongly send the three re-maximize commands instead.
+    #[test]
+    fn startup_fix_scaled_ppp_maximized_already_on_right_monitor_sends_nothing() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer =
+            egui::Rect::from_min_size(egui::pos2(1280.0, 0.0), egui::vec2(1280.0, 693.333_3));
+        let info = viewport_info(outer, outer, 1.5, Some(true));
+        assert!(startup_fix(&saved, &info, 1.5, &|_| true).is_empty());
+    }
+
+    /// MINOR 2 (code reviewer): every other maximized-path test passes or
+    /// fails the containment check by a wide margin, which would hide a
+    /// mutation changing `expand(16.0)` to `expand(0.0)`. Saved maximized,
+    /// normal placement centred at (3600, 600) physical (as in the examples
+    /// above); reported maximized with its physical outer rect's right edge
+    /// at `x = 3584` - exactly 16 px short of the centre. `expand(16.0)`
+    /// moves that edge out to exactly `x = 3600`, which `Rect::contains`
+    /// (`<=` on every side, confirmed against `emath`'s own source) treats
+    /// as containing the centre: no command.
+    #[test]
+    fn startup_fix_expand_tolerance_16px_boundary_no_command() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(3584.0, 1040.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
+    }
+
+    /// MINOR 2's companion: the same frame, but its right edge one pixel
+    /// further at `x = 3583` - 17 px short of the centre, just outside even
+    /// the 16 px expanded tolerance (`expand(16.0)` only reaches `x =
+    /// 3599`). The three commands are produced.
+    #[test]
+    fn startup_fix_expand_tolerance_17px_just_outside_gives_three_commands() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(3583.0, 1040.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| true),
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
+                egui::ViewportCommand::Maximized(true),
+            ]
+        );
+    }
+
+    /// Saved maximized but reported *not* maximized - even with a position/
+    /// size that would otherwise read as "the right monitor" - gives the
+    /// three commands unconditionally (the `info.maximized == Some(true)`
+    /// check fails).
+    #[test]
+    fn startup_fix_saved_maximized_but_reported_normal_gives_three_commands() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| true),
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
+                egui::ViewportCommand::Maximized(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_fix_nothing_when_on_screen_rejects_strip() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+    }
+
+    /// F33.7's exact "monitor is gone" scenario for a window saved
+    /// maximized: `on_screen` rejects the strip (the saved spot is off every
+    /// monitor), but this first frame already reports the window maximized
+    /// (`NativeOptions`'s up-front `maximized` request did visually take
+    /// effect, even though winit's own internal bookkeeping about it has
+    /// not; that is the bug this fix targets). The result is exactly the
+    /// two-command re-maximize cycle, with no `OuterPosition` at all (there
+    /// is genuinely no valid position to move to, so this must stay a
+    /// same-monitor state fix, not a move - F33.7: "there is no first-frame
+    /// move").
+    #[test]
+    fn startup_fix_off_screen_saved_maximized_and_reported_maximized_forces_remaximize() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| false),
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::Maximized(true),
+            ]
+        );
+    }
+
+    /// The companion case: `on_screen` rejects the strip, saved maximized,
+    /// but this first frame reports the window as *not* maximized
+    /// (`info.maximized == Some(false)`). That is not the bug's symptom (the
+    /// real OS window and winit's own bookkeeping already agree that it is
+    /// not maximized), so there is nothing to reconcile - no command, same
+    /// as every other "off screen, not the exact bug shape" case.
+    #[test]
+    fn startup_fix_off_screen_saved_maximized_but_reported_not_maximized_sends_nothing() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+    }
+
+    /// The same off-screen scenario, but `saved.maximized` is false (an
+    /// off-screen saved *normal* position): kept exactly as before this
+    /// fix - no command at all, since F33.7 only calls for the saved size to
+    /// still apply, with no maximize state to reconcile.
+    #[test]
+    fn startup_fix_off_screen_saved_not_maximized_sends_nothing() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(true));
+        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+    }
+
+    /// Re-review MINOR: the re-maximize branch's own `info.maximized ==
+    /// Some(true)` guard was only ever exercised against `Some(false)`
+    /// (above), never against `None` (the window's maximized state isn't
+    /// known yet on this frame) - a mutant loosening that guard to
+    /// `!= Some(false)` would wrongly fire here too, since `None !=
+    /// Some(false)`, and this test is what catches it. No command: without
+    /// a known maximized state there is nothing confirmed to reconcile.
+    #[test]
+    fn startup_fix_off_screen_saved_maximized_but_maximized_state_unknown_sends_nothing() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, None);
+        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+    }
+
+    /// Re-review MINOR: `startup_fix_off_screen_saved_maximized_and_reported_
+    /// maximized_forces_remaximize` above used `on_screen: &|_| false`
+    /// together with `outer_rect`/`native_pixels_per_point` both present,
+    /// so it could not distinguish "off-screen" from "info incomplete" -
+    /// both independently lead to an empty-or-fix result through different
+    /// code paths. This pins the ordering explicitly: the
+    /// outer_rect/native_pixels_per_point check must run BEFORE the
+    /// off-screen check, so a minimized window (no `outer_rect`) with an
+    /// off-screen, saved-maximized, reported-maximized placement still sends
+    /// nothing - the re-maximize cycle must never run against incomplete
+    /// info, even though `saved.maximized && info.maximized == Some(true)`
+    /// alone would otherwise satisfy the re-maximize branch's own guard.
+    #[test]
+    fn startup_fix_off_screen_saved_maximized_but_outer_rect_missing_sends_nothing() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
+        let info = egui::ViewportInfo {
+            outer_rect: None,
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1.0, 1.0),
+            )),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(true),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn startup_fix_nothing_when_outer_rect_missing() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let info = egui::ViewportInfo {
+            outer_rect: None,
+            inner_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1.0, 1.0),
+            )),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn startup_fix_nothing_when_native_pixels_per_point_missing() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let info = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: None,
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn startup_fix_nothing_without_a_valid_placement() {
+        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
+        assert!(startup_fix(&WindowSettings::default(), &info, 1.0, &|_| true).is_empty());
+    }
+
+    // ---- rect_on_any_monitor (Windows only) --------------------------------
+
+    #[cfg(windows)]
+    #[test]
+    fn rect_on_any_monitor_true_for_a_rect_the_primary_monitor_always_contains() {
+        assert!(rect_on_any_monitor(PxRect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 32,
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rect_on_any_monitor_false_for_a_rect_far_off_every_screen() {
+        assert!(!rect_on_any_monitor(PxRect {
+            left: -1_000_000,
+            top: -1_000_000,
+            right: -999_900,
+            bottom: -999_968,
+        }));
     }
 }

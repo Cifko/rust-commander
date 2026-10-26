@@ -10,6 +10,8 @@ use commander::settings::{
     SettingsLocation,
 };
 use commander::ui::CommanderApp;
+#[cfg(windows)]
+use commander::window_geometry;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
@@ -67,7 +69,50 @@ fn main() -> anyhow::Result<()> {
     // shows all the messages, one paragraph each."
     let startup_error = combine_startup_errors(&startup_errors);
 
-    let native_options = eframe::NativeOptions::default();
+    // F33.4-F33.7/T111 (5.18 "Restoring"): `saved` is `settings.window` as
+    // loaded above, read out here (before `settings` is moved into `state`
+    // in the creation closure below) since `NativeOptions.window_builder`
+    // must be set on `native_options` before `run_native` is even called -
+    // earlier than that closure runs. `WindowSettings` is `Copy`, so reading
+    // it out like this does not disturb `settings` itself. Windows only
+    // (F33.8).
+    #[cfg(windows)]
+    let saved = settings.window;
+
+    // MINOR 3 (code reviewer): mutated only inside the `#[cfg(windows)]`
+    // block below - a macOS/Linux build would otherwise get an
+    // `unused_mut` clippy warning, failing this project's `-D warnings`.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut native_options = eframe::NativeOptions::default();
+    #[cfg(windows)]
+    {
+        // F33.4: the requested content size, clamped to the largest monitor
+        // by eframe itself - left untouched (`None`) without a usable saved
+        // normal placement (F33.3), so winit's own default size applies, as
+        // before F33.
+        if let Some(size) = window_geometry::startup_size(&saved) {
+            native_options.viewport.inner_size = Some(size);
+        }
+        // F33.5: requesting `maximized` up front here (rather than only via
+        // `startup_fix` later) is what makes the window open maximized at
+        // all when the creation and saved monitors agree.
+        if saved.maximized {
+            native_options.viewport.maximized = Some(true);
+        }
+        // F33.4/F33.7: the position, in points at the *saved* monitor's
+        // scale - `None` (left to winit's own `CW_USEDEFAULT` placement)
+        // without a usable placement or when its title-bar strip touches no
+        // connected monitor. This hook runs after the event loop exists, so
+        // the process is per-monitor DPI aware here (2.31) and `
+        // rect_on_any_monitor` is safe to call.
+        native_options.window_builder = Some(Box::new(move |b| {
+            match window_geometry::startup_position(&saved, &window_geometry::rect_on_any_monitor) {
+                Some(p) => b.with_position(p),
+                None => b,
+            }
+        }));
+    }
+
     eframe::run_native(
         "Commander",
         native_options,
@@ -130,6 +175,9 @@ fn main() -> anyhow::Result<()> {
             {
                 state.net_backend = Arc::new(commander::net::windows::SystemNetBackend);
             }
+            // MINOR 3 (code reviewer): mutated only inside the
+            // `#[cfg(windows)]` blocks below.
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut app = CommanderApp::new(state);
             // F25.7/F25.9 (5.12 "Wiring", T85): the only place that installs
             // the real icon provider. `CommanderApp::new` defaults to
@@ -167,6 +215,14 @@ fn main() -> anyhow::Result<()> {
                 // nothing and `on_exit` saves nothing (F33.8: "Windows only
                 // in this pass").
                 app.set_window_tracker(app.state.settings.window);
+                // F33.6/T111 (5.18 "The fix runs once"): the only place that
+                // installs the once-only first-frame correction, with the
+                // same `saved` `WindowSettings` the `NativeOptions` above
+                // were built from and `rect_on_any_monitor` as its
+                // `on_screen` check. `CommanderApp::new` defaults to no fix
+                // installed, so every test and every non-Windows build sends
+                // no startup-fix command (F33.8).
+                app.set_startup_fix(saved, window_geometry::rect_on_any_monitor);
             }
             Ok(Box::new(app))
         }),

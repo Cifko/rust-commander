@@ -146,6 +146,28 @@ pub struct CommanderApp {
     /// `GeometryTracker::observe` on it every pass-0 root frame; `on_exit`
     /// reads `GeometryTracker::current()` from it once, at exit.
     window_tracker: Option<window_geometry::GeometryTracker>,
+    /// F33/T111: `Some` once `set_startup_fix` has installed it (`main.rs`,
+    /// Windows only, with the same `WindowSettings` loaded at startup and
+    /// `window_geometry::rect_on_any_monitor`), `None` in `new` - the same
+    /// "safe default" pattern `window_tracker` just above uses, so every
+    /// test and every non-Windows build sends no startup-fix command. Unlike
+    /// `window_tracker`, this is a true one-shot: `frame` `take()`s it on
+    /// pass 0 of the first root frame it sees it in, so it fires at most
+    /// once ever, whether or not that frame's `ViewportInfo` was complete
+    /// enough to compute anything from (5.18 "The fix runs once").
+    startup_fix: Option<StartupFix>,
+}
+
+/// What `CommanderApp::set_startup_fix` installs: the `WindowSettings`
+/// loaded at startup and the `on_screen` check to run `window_geometry::
+/// startup_fix` with - both needed again on the first frame, alongside that
+/// frame's own `ViewportInfo` and `ctx.pixels_per_point()`. `on_screen` is a
+/// plain `fn`, not a `Box<dyn Fn>` (matching `set_startup_fix`'s own
+/// signature, 5.18's interface list), so `StartupFix` can stay `Copy`-free
+/// but still cheap to hold.
+struct StartupFix {
+    saved: crate::settings::WindowSettings,
+    on_screen: fn(window_geometry::PxRect) -> bool,
 }
 
 impl CommanderApp {
@@ -173,6 +195,7 @@ impl CommanderApp {
             #[cfg(test)]
             ops_strip_panel_rect: None,
             window_tracker: None,
+            startup_fix: None,
         }
     }
 
@@ -185,6 +208,26 @@ impl CommanderApp {
     /// this itself.
     pub fn set_window_tracker(&mut self, loaded: crate::settings::WindowSettings) {
         self.window_tracker = Some(window_geometry::GeometryTracker::new(loaded));
+    }
+
+    /// F33.6/T111 (5.18 "The fix runs once"): installs the once-only
+    /// first-frame correction - `saved` (the same `[window]` values loaded
+    /// at startup `set_window_tracker` got) and `on_screen` (`window_geometry
+    /// ::rect_on_any_monitor` on Windows). `frame` fires it on pass 0 of the
+    /// first root frame it runs on: `take()`s it (so it can never fire
+    /// again, even if that frame's `ViewportInfo` turns out incomplete),
+    /// computes `window_geometry::startup_fix`'s commands with this frame's
+    /// own `ctx.pixels_per_point()` and `ViewportInfo`, and sends each one
+    /// with `ctx.send_viewport_cmd`. `main.rs` calls this (Windows only)
+    /// right after construction, alongside `set_window_tracker`; nothing
+    /// else in this crate installs a fix, so every test keeps this `None`
+    /// unless it calls this itself.
+    pub fn set_startup_fix(
+        &mut self,
+        saved: crate::settings::WindowSettings,
+        on_screen: fn(window_geometry::PxRect) -> bool,
+    ) {
+        self.startup_fix = Some(StartupFix { saved, on_screen });
     }
 
     /// Replaces `icons` with a cache backed by `provider` (5.12 "Wiring"):
@@ -636,6 +679,30 @@ impl CommanderApp {
         if ctx.current_pass_index() == 0 {
             if let Some(tracker) = &mut self.window_tracker {
                 tracker.observe(&ctx.input(|i| i.viewport().clone()), ctx.zoom_factor());
+            }
+        }
+
+        // F33.6/T111 (5.18 "The fix runs once"): the once-only first-frame
+        // correction, on pass 0 of the first root frame only - same guard as
+        // `window_tracker.observe` just above, for the same reason (a
+        // discard-and-repeat pass carries no new `ViewportInfo`). `take()`
+        // ensures this can fire at most once ever, win or lose: if that
+        // frame's `ViewportInfo` turns out incomplete, `window_geometry::
+        // startup_fix` returns no commands and nothing retries later (the
+        // fix has already been taken). With none installed (every test by
+        // default, and every non-Windows build), nothing happens.
+        if ctx.current_pass_index() == 0 {
+            if let Some(fix) = self.startup_fix.take() {
+                let info = ctx.input(|i| i.viewport().clone());
+                let commands = window_geometry::startup_fix(
+                    &fix.saved,
+                    &info,
+                    ctx.pixels_per_point(),
+                    &fix.on_screen,
+                );
+                for command in commands {
+                    ctx.send_viewport_cmd(command);
+                }
             }
         }
 
@@ -19632,5 +19699,118 @@ mod window_geometry_wiring_tests {
             Some(1000),
             "the new placement still applies for this session even though the save failed"
         );
+    }
+
+    // ---- T111 (F33): startup-fix wiring - frame ---------------------------
+
+    /// `set_startup_fix`'s own `on_screen` argument must be a plain `fn`, not
+    /// a closure - this always answers "yes" for every test below, which
+    /// only cares about the fix's own position/size math, not F33.7's
+    /// title-bar-strip check (`window_geometry.rs`'s own unit tests cover
+    /// that separately).
+    fn always_on_screen(_: window_geometry::PxRect) -> bool {
+        true
+    }
+
+    /// One frame of `app` with `info` fed as the root viewport's
+    /// `ViewportInfo`, returning the `ViewportCommand`s that frame's output
+    /// carries for the root viewport (5.18 "Test seam": `output.
+    /// viewport_output[&egui::ViewportId::ROOT].commands`) - minus any
+    /// `SetTheme`, which `egui::Context` itself sends on its own (unrelated
+    /// to F33/`startup_fix`) whenever `Memory::theme_preference` differs
+    /// from the last value it sent one for, which happens on an otherwise
+    /// plain first frame too.
+    fn commands_from_frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        info: egui::ViewportInfo,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut raw_input = windowed_input();
+        raw_input.viewports.insert(egui::ViewportId::ROOT, info);
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| {
+                v.commands
+                    .iter()
+                    .filter(|c| !matches!(c, egui::ViewportCommand::SetTheme(_)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A fix installed with a mismatching `ViewportInfo` on the first frame
+    /// produces the expected command on that very frame, and none at all on
+    /// a second frame - even one that is still mismatching - since the fix
+    /// has already been taken (5.18 "The fix runs once").
+    #[test]
+    fn startup_fix_fires_once_on_the_first_mismatching_frame_only() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(3000),
+            y: Some(200),
+            width: Some(1200),
+            height: Some(800),
+            dpi: Some(96),
+            maximized: false,
+        };
+        app.set_startup_fix(saved, always_on_screen);
+        let ctx = egui::Context::default();
+
+        let mismatched =
+            egui::Rect::from_min_size(egui::pos2(2000.0, 200.0), egui::vec2(800.0, 600.0));
+        let first = commands_from_frame(&ctx, &mut app, normal_info(mismatched, mismatched, 1.0));
+        assert_eq!(
+            first,
+            vec![egui::ViewportCommand::OuterPosition(egui::pos2(
+                3000.0, 200.0
+            ))]
+        );
+
+        let second = commands_from_frame(&ctx, &mut app, normal_info(mismatched, mismatched, 1.0));
+        assert!(
+            second.is_empty(),
+            "the fix must not retry on a later frame, even a still-mismatching one"
+        );
+    }
+
+    /// A fix installed with a matching `ViewportInfo` on the first frame
+    /// produces no command.
+    #[test]
+    fn startup_fix_matching_info_produces_no_command() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(3000),
+            y: Some(200),
+            width: Some(1200),
+            height: Some(800),
+            dpi: Some(96),
+            maximized: false,
+        };
+        app.set_startup_fix(saved, always_on_screen);
+        let ctx = egui::Context::default();
+
+        let matching =
+            egui::Rect::from_min_size(egui::pos2(3000.0, 200.0), egui::vec2(800.0, 600.0));
+        let commands = commands_from_frame(&ctx, &mut app, normal_info(matching, matching, 1.0));
+        assert!(commands.is_empty());
+    }
+
+    /// With no fix installed (`CommanderApp::new`'s own default, every test
+    /// and every non-Windows build unless `set_startup_fix` is called), no
+    /// command is ever produced, even on the first frame with a wildly
+    /// mismatching `ViewportInfo`.
+    #[test]
+    fn startup_fix_with_no_fix_installed_produces_no_command() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+
+        let mismatched =
+            egui::Rect::from_min_size(egui::pos2(2000.0, 200.0), egui::vec2(800.0, 600.0));
+        let commands =
+            commands_from_frame(&ctx, &mut app, normal_info(mismatched, mismatched, 1.0));
+        assert!(commands.is_empty());
     }
 }
