@@ -9627,6 +9627,90 @@ them in the order listed.
     values (default size and place, no error).
   - Deps: T110.
 
+### Tasks merged from the UX review backlog (T44-T117)
+
+These were proposed as non-blocking candidate findings in `docs/UX_REVIEW.md` across many
+earlier passes, each with its own "What's wrong"/"Why it matters"/"Proposed fix" writeup there -
+read the numbered Finding there before implementing each one; the task entries below are
+deliberately short pointers, not full restatements. T52 (superseded by F27) and T104 (already
+shipped inside T102) are retired/done and excluded. T56's fix is folded into T112's, since both
+are the same `handle_keyboard`-reads-stale-state-before-this-frame's-widgets-run bug class.
+IDs continue from T111 (the highest done task); T56/T86-T89/T103-T117 keep their own
+already-assigned numbers from `docs/UX_REVIEW.md`. Each one touching `src/ui/**` also needs the
+ux-reviewer's approval, same as any other task.
+
+- [ ] T44 (F1): Finding 1 in UX_REVIEW.md. Elide the panel path headers' and the command-line
+  prompt's truncation from the front (keep the trailing component, and the `>`, visible) instead
+  of from the end.
+- [ ] T45 (F15): Finding 2. Elide the operations-strip conflict message and the Copy/Move
+  finished error-summary line from the front too, so the file name at the end stays visible.
+- [ ] T46 (F14): Finding 3. Size the Settings Theme tab's scroll area from the window's actual
+  free height, and move OK/Cancel/the error line outside the scroll area so they stay pinned at
+  the bottom on every tab, per F14.1's own contract.
+- [ ] T47 (F18): Finding 4. Give the selected/current drive button's label a colour that
+  contrasts with `accent` in drive-buttons mode, instead of reusing the unselected-button text
+  colour.
+- [ ] T48 (F1): Finding 5. Increase the contrast between the panel list's scrollbar thumb and its
+  track so scroll position and scrollability are visible at a glance.
+- [ ] T53 (F19): Finding 7. Confirm (or fix) that Warm Paper's text-field focus border/caret uses
+  a theme-derived colour instead of egui's default teal-navy.
+- [ ] T55 (F19): Finding 8. Make the progress-bar percentage text legible over the `accent` fill
+  in every built-in theme (pick one of the finding's two options: a lighter bar fill the existing
+  text colour reads on, or painting the percentage text ourselves in a theme colour).
+- [ ] T57 (F19): Finding 10. Decide and apply the colour-swatch radius fix (drop colour-picker
+  buttons from F19.5's CONTROL_RADIUS list and note the egui limit there, or replace
+  `color_edit_button_srgb` with a custom CONTROL_RADIUS-rounded swatch of identical size).
+- [ ] T58 (F1): Finding 11. Truncate the Date column with an ellipsis at narrow panel widths,
+  keeping the scrollbar's reserved space visible.
+- [ ] T59 (F2): Finding 12. Cap every modal's width to the main window's width minus 32px and let
+  long path prompts wrap at any character, so OK/Cancel stay on screen at narrow sizes.
+- [ ] T86 (F10): Finding 13. Make the Error dialog recompute its width from the current window
+  size on every open, instead of keeping a stale width from an earlier, wider open.
+- [ ] T87 (F1): Finding 14. Make Ctrl+click also switch the active panel to the one clicked (like
+  a plain click), before toggling its mark - instead of marking a row in a panel that stays
+  inactive.
+- [ ] T88 (F25): Finding 15. Make the icon cache aware of display-scale changes (key by
+  `(IconKey, requested_pixel_size)`, or re-request on a `pixels_per_point` change), instead of
+  stretching an icon cached at a different DPI.
+- [ ] T89 (F1/F25): Finding 16. Increase the Name column's minimum width when icons are shown, so
+  narrow windows keep a few characters of name visible alongside the icon.
+- [ ] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
+  in a file panel opens the hidden command line.
+- [ ] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
+  command history. Deps: T103 (do T103 first, then this).
+- [ ] T106 (F30/F24/F20): Finding 20. Call `scroll_to_me` on a popup's highlighted row only on
+  frames where the highlight actually changed (opening, Up/Down, a filter change), not on every
+  frame, so the mouse wheel and scroll bar can scroll the history popup, the bookmark popup and
+  the drive menu freely. Update the "whenever it is not fully visible" wording in 5.17 and the
+  matching bookmark-popup/drive-menu wording to match once fixed.
+- [ ] T112 (F32, absorbs T56/Finding 9): Findings 9 and 21. Fix `CommanderApp::frame`'s dialog
+  Enter-handling so it never acts on a same-batch key using state that's stale by one frame: (a)
+  Finding 9's original bug - a text field's last keystroke can be dropped when Enter arrives in
+  the same batch, because `confirm_dialog()` reads `text` before this frame's `TextEdit` applies
+  it; (b) Finding 21's bug - a same-batch Tab-then-Enter can still press the pre-Tab focused
+  button, because `focused_button` is read before this frame's Tab is applied. Both are the same
+  "read dialog state before this frame's widgets run" class; fix them together (defer the
+  Enter's effect to the next frame when either case applies, per Finding 21's own proposed
+  mechanism, which Finding 9's writeup explicitly says fits naturally here). Un-ignore
+  `tests/transfer_dialog_enter_race.rs`'s test once fixed, and add Finding 21's same-batch
+  Tab+Enter headless test on the Delete dialog.
+- [ ] T113 (F14/F32): Finding 22. Make keyboard focus visible on the Settings window's selected
+  tab (invisible today - `accent` focus ring on an `accent` fill) in all three built-in themes.
+- [ ] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame
+  before falling back to the dialog's default button, so it resolves against the control Tab
+  wrapped to instead of no focus. Deps: T112 (touches the same deferral mechanism - do T112
+  first).
+- [ ] T115 (F17): Finding 24. Make the close-request/F17 confirmation check run even while the
+  main window is minimized (eframe calls `App::logic` but not `App::ui` then).
+- [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
+  size exceeds the fallback monitor's work area, clamp the requested size to the work area (minus
+  the window's frame) instead of the monitor's full size.
+- [ ] T117 (F33): Finding 26. When the saved spot is off every monitor and `saved.maximized` is
+  true, keep the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never
+  sees the small pre-fix frame grow to full screen at launch. Check first that eframe's
+  first-frame show logic actually respects `ViewportBuilder::with_visible(false)` before relying
+  on it.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
