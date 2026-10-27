@@ -5182,6 +5182,38 @@ assumptions below are what the tasks implement unless the user decides otherwise
     app-wide `Style` changed every other reader of `selection.stroke` as well. Review found this
     in the focused `TextEdit` border and the progress-bar percentage. So the question to ask is
     not which code path draws the buttons, but which widgets a style change reaches.
+  - **Selected Settings tab's own focus ring (T113; F14/F32, UX review finding 22).** A selected
+    tab's fill is `selection.bg_fill` (`accent`), and egui paints a *focused* widget using
+    `visuals.widgets.active`, whose `bg_stroke` `visuals_for` also sets to `accent` (5.2 "Colours
+    (F9)") - so egui's own focus ring on the selected `General` tab (the window's first Tab stop)
+    is `accent` drawn on top of an `accent` fill, invisible in all three built-in themes. Every
+    other Tab stop's fill differs from `accent` while focused, so this is the only widget where
+    the ring collides with its own fill. `settings_view::show_tab_row` now paints an extra ring,
+    2px outside the tab's own rect (`response.rect.expand(2.0)`, `CONTROL_RADIUS`,
+    `egui::StrokeKind::Outside`), whenever `response.has_focus()` and the tab is selected. An
+    unfocused selected tab keeps today's look, and a focused unselected tab is unaffected (its
+    fill already differs from `accent`, so egui's own ring is already visible there).
+    *Revision note (first review round, CHANGES_REQUESTED):* the first attempt painted this ring
+    in `on_accent` (the role this row already uses for the selected label's own text, just above -
+    chosen there specifically to contrast against `accent`). That reasoning does not carry over to
+    this ring: outside the tab's own rect the `accent` fill has already ended (`egui::Frame`'s own
+    zero outer margin/expansion means the fill stops exactly at `response.rect`), so the ring
+    actually lands on the *window's own background* (`background` in the native window's
+    `CentralPanel`, `dialog_background` in the `EmbeddedWindow` fallback's own `egui::Window` -
+    `show_window`'s doc comment), not on `accent`. `on_accent` is picked only for contrast against
+    `accent`, and happens to read close to the background in every built-in theme too, so the
+    "fix" was still effectively invisible (review-measured non-text contrast against background:
+    Light 1.10:1, Dark 1.15:1, Warm Paper 1.14:1 - all well under the 3:1 guideline). Fixed by
+    painting the ring in `accent` instead of `on_accent`: `accent` reads clearly against both
+    `background` and `dialog_background` in every built-in theme (review-measured: Light 4.0:1,
+    Dark 10:1, Warm Paper 6.1:1), and matches the focus ring every OTHER Tab stop in this window
+    already shows (`widgets.active.bg_stroke = accent` above), so this keeps focus rings visually
+    consistent instead of adding a second ring colour. `settings_view.rs`'s own test
+    (`focus_ring_colour_reads_clearly_against_the_window_background_it_sits_on`) checks both the
+    ring's real painted geometry (strictly outside the selected tab's own `accent`-filled pill,
+    `StrokeKind::Outside`) and its colour's contrast against `background`/`dialog_background` -
+    not just the colour values in the abstract - so a future regression back to `on_accent`, or
+    back to drawing the ring on the wrong side of the pill, fails this test.
 - **Panel scrollbar (T48; F1.7, F9.10).** Likely cause, not verified: the 5.2 mapping gives both
   `extreme_bg_color` (which egui uses for the scrollbar track) and `widgets.inactive.bg_fill`
   (the thumb) the value `widget_background`, so the thumb cannot be seen against the track. Fix:

@@ -75,7 +75,9 @@ use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_T
 use crate::ui::dialogs::{
     dialog_button_row, focused_button, DialogButton, DialogButtons, DialogOutcome,
 };
-use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette, ThemeSync};
+use crate::ui::palette::{
+    set_list_selection, set_text_field_selection, Palette, ThemeSync, CONTROL_RADIUS,
+};
 
 /// DESIGN.md section 5.4 "Windows": shows the Settings window as an egui
 /// immediate viewport (`ctx.show_viewport_immediate`) - a real, separate OS
@@ -545,6 +547,38 @@ fn bar_contents(
 /// `draft.settings` or anything else, so edits made on any tab are kept
 /// while switching tabs, exactly as if `draft.tab` were just another draft
 /// field.
+///
+/// T113 (F14/F32, UX review finding 22): a selected tab's own fill is
+/// `selection.bg_fill` (`accent`, egui's selected-widget styling), and a
+/// *focused* widget is painted with `visuals.widgets.active`, whose
+/// `bg_stroke` `visuals_for` also sets to `accent` (5.2 "Colours (F9)") -
+/// so egui's own focus ring on the selected tab is `accent` drawn on top
+/// of an `accent` fill, invisible in all three built-in themes. Every
+/// other Tab stop in the window has a fill that differs from `accent`
+/// while focused, so this is the only widget where the ring collides with
+/// its own fill. Painted an extra ring, in `accent`, 2px outside the pill
+/// (`response.rect.expand(2.0)`, `StrokeKind::Outside`), whenever the tab
+/// is both selected and focused. Outside the pill the fill has already
+/// ended (`egui::Frame`'s own zero outer margin/expansion means the fill
+/// stops exactly at `response.rect`), so this ring lands on the window's
+/// own background - `palette.background` in the native window's
+/// `CentralPanel`, `palette.dialog_background` in the `EmbeddedWindow`
+/// fallback's own `egui::Window` (`show_window`'s doc comment) - not on
+/// the `accent` fill. `accent` reads clearly against both (review-
+/// measured, Light/Dark/Warm Paper) and matches the focus ring every
+/// OTHER Tab stop in this window already shows (`widgets.active.bg_stroke
+/// = accent` above), so this keeps focus rings visually consistent
+/// instead of introducing a second ring colour.
+///
+/// (T113's first attempt instead kept this ring in `on_accent` - the role
+/// this row uses for the selected label's own text, just above, since
+/// `on_accent` is chosen to contrast against `accent`. That doesn't apply
+/// here: `on_accent` contrasts against `accent`, but outside the pill the
+/// ring sits on the window *background*, not on `accent` - and `on_accent`
+/// happens to read close to the background in every built-in theme too
+/// (it's `list_background` or `text`, picked only for contrast against
+/// `accent`), so the ring was still effectively invisible. Fixed in
+/// review.)
 fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette) {
     ui.horizontal(|ui| {
         // T47/F14.1/5.5 "Mechanism": scoped to this row's own child `Ui`
@@ -557,8 +591,22 @@ fn show_tab_row(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette)
             (SettingsTab::Theme, "Theme"),
             (SettingsTab::Programs, "Programs"),
         ] {
-            if ui.selectable_label(draft.tab == tab, label).clicked() {
+            let selected = draft.tab == tab;
+            let response = ui.selectable_label(selected, label);
+            if response.clicked() {
                 draft.tab = tab;
+            }
+            // T113: only the selected-and-focused combination collides;
+            // an unfocused selected tab keeps today's look, and a focused
+            // unselected tab already gets a visible ring (its fill is not
+            // `accent`).
+            if selected && response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect.expand(2.0),
+                    egui::CornerRadius::same(CONTROL_RADIUS),
+                    egui::Stroke::new(1.5, palette.accent),
+                    egui::StrokeKind::Outside,
+                );
             }
         }
     });
@@ -2545,6 +2593,227 @@ mod layout_tests {
                     "ctx.style_of({ui_theme:?})'s selection.stroke.color should \
                      not be changed by show_tab_row's scoped override, \
                      for {theme:?}"
+                );
+            }
+        }
+    }
+
+    /// T113 (F14/F32, UX review finding 22): without this fix, egui paints
+    /// a focused widget using `visuals.widgets.active`, whose `bg_stroke`
+    /// `visuals_for` sets to `accent` (5.2 "Colours (F9)") - the same
+    /// colour `show_tab_row`'s own `selection.bg_fill` override paints the
+    /// selected tab's fill in, so the focus ring egui draws on a focused,
+    /// *selected* tab is invisible. `show_tab_row` now paints an extra ring
+    /// in `accent`, just outside the pill, whenever `response.has_focus()
+    /// && selected` - see `show_tab_row`'s own doc comment for why `accent`
+    /// (not `on_accent`, T113's first, review-rejected attempt) is the
+    /// right colour for this geometry. Checked with a real `egui::Key::Tab`
+    /// press: on a totally fresh `egui::Context` nothing is focused yet, so
+    /// `General` (the window's first focusable control - `show_tab_row` is
+    /// the first thing `show_content` builds) is exactly the widget egui's
+    /// own "nothing focused, Tab pressed - give focus to the first widget
+    /// that wants it" rule focuses - see `memory::Focus::
+    /// interested_in_focus` - with no need to depend on any particular
+    /// `egui::Id`.
+    #[test]
+    fn selected_general_tab_gets_a_visible_ring_once_it_has_keyboard_focus() {
+        fn has_ring(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> bool {
+            shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.fill == egui::Color32::TRANSPARENT
+                            && rect.stroke.color == color
+                )
+            })
+        }
+
+        // Each theme's own `Palette` (not the shared `render` helper above,
+        // which hard-codes `Palette::from(&LIGHT)` regardless of the theme
+        // `apply_theme` applies - the same reason `selected_tab_label_is_
+        // painted_in_on_accent_once_the_theme_is_applied` above builds its
+        // own `ctx.run_ui` call instead of using it).
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let mut draft = draft_with_tab(SettingsTab::General);
+
+            // Settle first, with nothing focused: no extra ring yet.
+            let mut before = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            before.textures_delta.clear();
+            assert!(
+                !has_ring(&before.shapes, palette.accent),
+                "{theme:?}: no extra accent ring should be painted before \
+                 General has keyboard focus"
+            );
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                None,
+                "{theme:?}: sanity - nothing should be focused yet"
+            );
+
+            // A single Tab key press: nothing was focused, so egui gives
+            // focus to the first widget that wants it - General's own tab
+            // label.
+            let mut tab_input = default_sized_input();
+            tab_input.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut after = ctx.run_ui(tab_input, |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            after.textures_delta.clear();
+
+            assert!(
+                has_ring(&after.shapes, palette.accent),
+                "{theme:?}: expected an accent-coloured extra ring around \
+                 the now-focused, selected General tab, got {:?}",
+                after.shapes
+            );
+        }
+    }
+
+    /// T113 (second, review-fixed attempt; replaces a first version that
+    /// checked the `(on_accent, accent)` pair - a pair that never actually
+    /// touches on screen given this ring's geometry, so it couldn't catch
+    /// the bug it was meant to guard). `show_tab_row` paints its extra ring
+    /// 2px *outside* the selected tab's own pill (`response.rect.
+    /// expand(2.0)`, `StrokeKind::Outside`) - `egui::Frame`'s own zero outer
+    /// margin/expansion means the pill's `accent` fill ends exactly at
+    /// `response.rect`, so that ring lands on the window's own background,
+    /// not on `accent`. This test exercises the real painted geometry (not
+    /// just the abstract colour-math claim) to confirm that premise, then
+    /// checks the ring's actual colour (`accent`) against the two roles it
+    /// can actually land on: `background` (the native window's
+    /// `CentralPanel`) and `dialog_background` (the `EmbeddedWindow`
+    /// fallback's own `egui::Window` - `show_window`'s own doc comment).
+    #[test]
+    fn focus_ring_colour_reads_clearly_against_the_window_background_it_sits_on() {
+        // The last `Shape::Rect` with a transparent fill and the given
+        // stroke colour - only one such shape is ever painted per frame in
+        // this test, so "last" and "only" coincide; this doesn't compare
+        // areas the way `tightest_containing_rect` does for the pill.
+        fn ring_shape(
+            shapes: &[egui::epaint::ClippedShape],
+            color: egui::Color32,
+        ) -> Option<(egui::Rect, egui::StrokeKind)> {
+            fn walk(
+                shape: &egui::Shape,
+                color: egui::Color32,
+                best: &mut Option<(egui::Rect, egui::StrokeKind)>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(rect_shape) => {
+                        if rect_shape.fill == egui::Color32::TRANSPARENT
+                            && rect_shape.stroke.color == color
+                        {
+                            *best = Some((rect_shape.rect, rect_shape.stroke_kind));
+                        }
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for s in shapes {
+                            walk(s, color, best);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut best = None;
+            for clipped in shapes {
+                walk(&clipped.shape, color, &mut best);
+            }
+            best
+        }
+
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            crate::ui::palette::apply_theme(&ctx, theme);
+            let mut draft = draft_with_tab(SettingsTab::General);
+
+            let mut before = ctx.run_ui(default_sized_input(), |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            before.textures_delta.clear();
+            let mut tab_input = default_sized_input();
+            tab_input.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut after = ctx.run_ui(tab_input, |ui| {
+                let _ = show_content(ui, &mut draft, OsTheme::Unknown, None, &palette);
+            });
+            after.textures_delta.clear();
+
+            let general_rect = painted_rect(&after.shapes, "General")
+                .unwrap_or_else(|| panic!("{theme:?}: General's own label should be painted"));
+            let (pill_rect, pill_fill, _) = tightest_containing_rect(&after.shapes, general_rect)
+                .unwrap_or_else(|| {
+                    panic!("{theme:?}: the selected General pill should be painted")
+                });
+            assert_eq!(
+                pill_fill, palette.accent,
+                "sanity: {theme:?}'s selected General pill should still be \
+                 filled with accent"
+            );
+
+            let (ring_rect, stroke_kind) = ring_shape(&after.shapes, palette.accent)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{theme:?}: expected an accent-coloured focus ring \
+                         around the now-focused, selected General tab, got \
+                         {:?}",
+                        after.shapes
+                    )
+                });
+
+            // The ring's own rect must be strictly outside the pill's fill
+            // on every side (not merely a superset touching it), and drawn
+            // with `StrokeKind::Outside` - i.e. genuinely painted past where
+            // the `accent` fill ends, on the window background, not on top
+            // of the fill.
+            assert_eq!(
+                stroke_kind,
+                egui::StrokeKind::Outside,
+                "{theme:?}: the ring should be painted outside the pill's \
+                 own rect"
+            );
+            assert!(
+                ring_rect.min.x < pill_rect.min.x
+                    && ring_rect.min.y < pill_rect.min.y
+                    && ring_rect.max.x > pill_rect.max.x
+                    && ring_rect.max.y > pill_rect.max.y,
+                "{theme:?}: the ring's rect {ring_rect:?} should strictly \
+                 contain the pill's own fill rect {pill_rect:?} (i.e. sit \
+                 outside it, on the window background), not overlap or sit \
+                 inside it"
+            );
+
+            // The two roles this ring can actually land on in the real app
+            // (`show_window`'s own doc comment): the native window's
+            // `CentralPanel` (`background`) and the `EmbeddedWindow`
+            // fallback's own `egui::Window` (`dialog_background`).
+            for (role_name, role) in [
+                ("background", theme.background),
+                ("dialog_background", theme.dialog_background),
+            ] {
+                let ratio = crate::theme::contrast_ratio(theme.accent, role);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: the accent focus ring should read at least \
+                     3:1 (the WCAG non-text UI guideline) against \
+                     {role_name}, the colour it is actually painted on top \
+                     of, got {ratio}"
                 );
             }
         }

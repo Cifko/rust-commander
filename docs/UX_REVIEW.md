@@ -572,6 +572,31 @@ unfocused selected tab and for focused unselected tabs.
   `General` pill when the window opens) in all three built-in themes. Use a focus stroke that
   contrasts with the `accent` fill, for example an outer ring 2 px outside the pill.
 
+**T113 review (first attempt, CHANGES_REQUESTED).** The first implementation draws the extra ring
+in `on_accent`, 2 px *outside* the pill (`settings_view::show_tab_row`, `rect.expand(2.0)`,
+`StrokeKind::Outside`). Outside the pill the ring sits on the window background, not on the
+`accent` fill. `on_accent` is picked to contrast with `accent` (`ThemeColors::on_accent` returns
+`list_background` or `text`, whichever contrasts more with `accent`), so in all three built-in
+themes it is almost the same colour as the background. Measured in the real Settings window at
+y=70: the ring is at x=17-19 and the pill starts at x=23, with background between them. Values:
+Light `FFFFFF` on `F6F4F0` (1.10:1), Dark `20232B` on `14161B` (1.15:1), Warm Paper `FFFDF8`
+on `F2EEE6` (1.14:1). Non-text UI needs at least 3:1, so the focus is still effectively
+invisible at 1x, and worst in Dark. The new contrast test checks the `(on_accent, accent)` pair,
+but those two colours never touch. Either fix works:
+(a) keep the outside geometry but draw the ring in a colour that contrasts with the window
+background. `accent` gives 4.0:1 / 10:1 / 6.1:1 and matches the accent focus ring on every other
+Tab stop. `text` gives about 12:1 or more.
+(b) keep `on_accent` but draw the ring *inside* the pill (`rect.shrink(..)`,
+`StrokeKind::Inside`), where it sits on `accent`. This is the "inset" variant this finding
+proposed.
+Either way, the test should check the ring colour against the colour it is actually painted on.
+
+*Note, no task proposed:* `panel_view::drive_buttons_row` uses the same `selectable_label`
+pattern with `accent` fill, so a focused selected drive button would hit the same collision. It
+is not reachable today. With `drive_selector = "buttons"`, Tab in the main window switches panels
+and never gives egui focus to a drive button (checked live). Revisit only if those buttons ever
+become Tab stops. If they do, reuse T113's corrected ring.
+
 ### 23. A Tab that wraps around, followed by Enter in the same input batch, resolves against no focus instead of the control Tab wrapped to (Low, non-blocking; found during T109's final review)
 
 **What's wrong:** F32's Tab/Shift+Tab mechanism defers an Enter that follows a same-batch Tab to
