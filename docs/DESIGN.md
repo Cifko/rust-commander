@@ -9706,9 +9706,11 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   a side effect of T59's modal_needs_resize mechanism, which is generic over every dialog's
   egui::Id, not Error-specific - confirmed with a dedicated regression test matching this
   finding's exact repro.)*
-- [ ] T87 (F1): Finding 14. Make Ctrl+click also switch the active panel to the one clicked (like
+- [x] T87 (F1): Finding 14. Make Ctrl+click also switch the active panel to the one clicked (like
   a plain click), before toggling its mark - instead of marking a row in a panel that stays
-  inactive.
+  inactive. *(Done - `ctrl_click_row` sets `self.active = side` right after ending the shift
+  sweep/closing the quick search and before the share-list guard, mirroring `click_row`'s own
+  order; see F1.12.)*
 - [ ] T88 (F25): Finding 15. Make the icon cache aware of display-scale changes (key by
   `(IconKey, requested_pixel_size)`, or re-request on a `pixels_per_point` change), instead of
   stretching an icon cached at a different DPI.

@@ -352,8 +352,9 @@ visible once the user does look at that panel.
 **Proposed fix:** Make Ctrl+click also switch the active panel to the one clicked, consistent with
 a plain click (F1.9), before applying the mark toggle.
 
-- [ ] T87 (F1): Make Ctrl+click switch the active panel to the one clicked, then toggle its mark,
-  instead of marking a row in a panel that stays inactive.
+- [x] T87 (F1): Make Ctrl+click switch the active panel to the one clicked, then toggle its mark,
+  instead of marking a row in a panel that stays inactive. *(Done - `ctrl_click_row` now sets
+  `self.active = side` before marking, mirroring `click_row`; see F1.12.)*
 
 ### 15. Icons blur when the window is shown on a display with a different scale than the one the app started on (Low-Medium, pre-existing in F25)
 
