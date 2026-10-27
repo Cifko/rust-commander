@@ -631,6 +631,23 @@ falling back to the default immediately.
   `[Tab, Enter]` wraps to Yes, exit should be approved) and an Error-dialog Tab+Enter sanity check
   (OK -> OK, unaffected since it has only one control).
 
+**T114 review (APPROVE).** I checked the fix in the real app (debug build, 1000x600, Light). A
+copy of a 24 GB folder was running, I closed the window, and the Close dialog opened with No
+focused. I then sent `[Tab, Enter]` in one `SendInput` batch. Before T114 (HEAD build), the app
+stayed open in 3 of 3 runs: Enter fell back to No. The dialog closed and the leftover wrap focus
+landed on the menu bar's `Settings` button, which showed a focus ring. With T114, the app exited in
+3 of 3 runs, so Enter followed the Yes that Tab wrapped to. The common cases did not change: Enter
+alone still means No, a separate Tab then Enter still exits, and a same-batch `[Shift+Tab, Enter]`
+still exits. Exit times were the same before and after the fix (about 0.3-0.9 s, mostly spent
+cancelling the copy). The extra wait only happens when nothing has focus yet.
+
+*Note, no task proposed:* the Settings window's own deferral (`settings_view.rs:235-242`,
+`settings_pending_enter`) has the same gap in theory. A wrapping Tab off Cancel, the last control,
+leaves nothing focused when the deferred Enter is resolved. But today the outcome there cannot be
+wrong. With no button focused, Settings treats Enter as OK. The control the wrap lands on, the tab
+row's selected pill, is not a button either, so it also gives OK. Revisit only if a dialog button
+ever becomes the first control built in the Settings window.
+
 ### 24. Closing a minimized window skips the F17 "really close?" confirmation entirely, even with confirm_exit true (Low-Medium, pre-existing; found live during T110's review)
 
 **What's wrong:** eframe does not call `App::ui` while the main window is minimized (only

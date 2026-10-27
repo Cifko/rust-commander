@@ -7918,8 +7918,16 @@ Rules:
     to the same `modifiers.matches_logically(egui::Modifiers::NONE)` test `consume_key` itself
     uses, so all three agree on which single event in the batch is "the" Enter.
     1. If `pending_dialog_enter > 0` (an Enter deferred by step 4 below, on an earlier frame):
-       decrement it, and once it reaches `0`, resolve it now, by step 5's own rule, before this
-       frame's own events are read at all.
+       decrement it, and once it reaches `0`, check `ctx.memory(|m| m.focused())`. If it is
+       `Some`, resolve the Enter now, by step 5's own rule, before this frame's own events are
+       read at all. If it is still `None` and the one-shot `pending_dialog_enter_wrap_grace_used`
+       flag has not already been used for this deferred Enter, this was a *wrapping* plain Tab
+       (T114/Finding 23): egui's `give_to_next` had no later widget left to land on in the frame
+       the Tab was pressed, so it only resolves once this frame's own `Ui` is built, further down
+       - set `pending_dialog_enter` back to `1`, set the grace flag, and call
+       `ctx.request_repaint()` instead of resolving yet, deferring to the very next call again. If
+       the grace flag was already used (nothing in the dialog ever took focus at all), resolve
+       anyway, by step 5's own rule, rather than waiting forever.
     2. If this frame's input has a Tab key press (with or without Shift), call
        `ctx.request_repaint()`, so the move egui applies on the following frame (wrap-around,
        and every Shift+Tab) appears without waiting for more input.
@@ -7951,11 +7959,12 @@ Rules:
        `confirm_dialog()` for everything else).
     6. Esc: `cancel_dialog()`, unchanged. Tab is not consumed, and `move_focus` is not touched
        here (step 5 of 5.4 still applies only while no dialog is open).
-    `pending_dialog_enter` is cleared (set to `0`) by `confirm_dialog`, `cancel_dialog` and
-    `replace_dialog` on every outcome path, and defensively by this function itself whenever no
-    dialog is open at all - so a deferred Enter from one dialog's lifetime can never misapply to
-    a later, unrelated one (a dialog swap made from outside this mechanism, e.g.
-    `on_close_requested`, goes through `replace_dialog` too). Finding 9's text-field case is
+    `pending_dialog_enter` (and, alongside it, `pending_dialog_enter_wrap_grace_used`) is cleared
+    (set to `0`/`false`) by `confirm_dialog`, `cancel_dialog` and `replace_dialog` on every outcome
+    path, and defensively by this function itself whenever no dialog is open at all - so a
+    deferred Enter from one dialog's lifetime can never misapply to a later, unrelated one (a
+    dialog swap made from outside this mechanism, e.g. `on_close_requested`, goes through
+    `replace_dialog` too). Finding 9's text-field case is
     deliberately scoped to the dialogs with a live, typed-into field
     (`Dialog::MkDir`/`Dialog::Transfer`/`Dialog::Credentials`) - every other dialog's own live
     state (a message, a checkbox) is never the target of a text-field edit, so deferring Enter for
@@ -10091,7 +10100,17 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   Finding 23's exact repro (Close-while-running dialog, No focused, one batch of `[Tab, Enter]`
   wrapping to Yes) against the CURRENT code first; if it's already resolved (or was never actually
   broken this way), say so and tick the box with no code change, mirroring T53 above. Deps: T112
-  (touches the same deferral mechanism - do T112 first regardless).
+  (touches the same deferral mechanism - do T112 first regardless). *(Premise confirmed real
+  against current, post-T112 code - reproduced live: `show_confirm_exit_with_ids` builds Yes then
+  No, but F17.5 focuses No by default while a job is running, so a plain Tab from No is a genuine
+  wrap (no later widget left in that pass for egui's `give_to_next` to land on); `AppState::
+  pending_dialog_enter`'s own doc comment already said as much ("the way a *wrap-around* Tab's
+  does") but the code still only ever waited the usual one frame. T109/T111's "already applies
+  within the same pass" comments turned out to be about Shift+Tab's `id_next_frame`, a different,
+  unaffected mechanism - not actually in conflict with Finding 23 once read against the current
+  code. Fixed with a one-shot `pending_dialog_enter_wrap_grace_used` flag: when the one-frame
+  countdown reaches 0 but `ctx.memory(|m| m.focused())` is still `None`, wait one more frame before
+  resolving instead of falling back to the default immediately. See 5.18 "Keyboard".)*
 - [ ] T115 (F17): Finding 24. Make the close-request/F17 confirmation check run even while the
   main window is minimized (eframe calls `App::logic` but not `App::ui` then).
 - [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved

@@ -710,7 +710,50 @@ pub struct AppState {
     /// than intended, if the user typed anything else - e.g. another Tab -
     /// in the one intervening frame; reverted to `1`, same as every other
     /// key here.)
+    ///
+    /// Finding 23/T114: a *wrapping* plain Tab genuinely is the exception
+    /// this paragraph's last sentence describes - its move does land one
+    /// frame later than an ordinary Tab's. `1` is still what this is always
+    /// set to up front (which of the two a given Tab press will turn out to
+    /// be isn't known until egui actually visits the dialog's widgets, well
+    /// after this is set); `pending_dialog_enter_wrap_grace_used`, just
+    /// below, is what gives a wrap that one extra frame once `ui/mod.rs::
+    /// handle_keyboard` can actually tell, from `ctx.memory(|m| m.focused())`
+    /// still being `None`, that this was one.
     pub pending_dialog_enter: u8,
+    /// Finding 23/T114 (F32): one-shot grace used by `ui/mod.rs::handle_
+    /// keyboard`'s dialog-open branch when `pending_dialog_enter`'s countdown
+    /// reaches `0` but `ctx.memory(|m| m.focused())` is still `None` - a
+    /// *wrapping* plain Tab (pressed while the last focusable control in the
+    /// dialog's build order is focused) rather than an ordinary one.
+    ///
+    /// `pending_dialog_enter`'s own doc comment already explains why an
+    /// ordinary Tab/Shift+Tab/arrow key only ever needs `1` frame: egui
+    /// applies the move while *this* frame's own `Ui` is built, via
+    /// `give_to_next` being consumed by the very next widget `interested_in_
+    /// focus` visits in the same pass (`egui::Memory::Focus::
+    /// interested_in_focus`, egui 0.36.2's `memory/mod.rs`). A wrapping Tab
+    /// is the one exception: pressed on the *last* widget this pass visits,
+    /// there is no "next widget" left in the same pass to consume `give_to_
+    /// next` - it carries over, unconsumed, into next frame's own `Ui` build,
+    /// where the *first* widget visited finally picks it up. `focused()` is
+    /// therefore still `None` right at the top of the call where `pending_
+    /// dialog_enter` reaches `0` (that call runs *before* this frame's own
+    /// widgets are built) - resolving now would fall back to the dialog's
+    /// hardcoded default button instead of the one Tab actually wrapped to.
+    ///
+    /// Set (alongside giving `pending_dialog_enter` one more frame) exactly
+    /// once per deferred Enter, the first time that countdown reaches `0`
+    /// with nothing focused - so the resolution that follows reads the
+    /// now-settled, post-wrap focus instead. Cleared everywhere `pending_
+    /// dialog_enter` itself is (`AppState::new`/`new_with_repaint`,
+    /// `confirm_dialog`, `cancel_dialog`, `replace_dialog`, and `ui/mod.rs::
+    /// handle_keyboard`'s own defensive "no dialog open" clear), so it can
+    /// never leak from one deferred Enter - or one dialog's lifetime - into
+    /// another's, and a second, genuinely-unresolvable `None` (nothing in
+    /// the dialog ever takes focus at all) still falls back to the hardcoded
+    /// default after exactly one extra frame rather than waiting forever.
+    pub pending_dialog_enter_wrap_grace_used: bool,
     /// 3rd T109 fix round (F32.7): the Settings window's own equivalent of
     /// `pending_dialog_enter` above - same reason (a Tab/Shift+Tab in the
     /// same input batch as an Enter, before egui has applied the move) and
@@ -1010,6 +1053,7 @@ impl AppState {
             command_line: String::new(),
             command_line_focus_request: false,
             pending_dialog_enter: 0,
+            pending_dialog_enter_wrap_grace_used: false,
             settings_pending_enter: false,
             launcher: Box::new(NoLauncher),
             net_backend: Arc::new(NoNetBackend),
@@ -3042,6 +3086,7 @@ impl AppState {
     /// they are already correct).
     fn replace_dialog(&mut self, dialog: Dialog) {
         self.pending_dialog_enter = 0;
+        self.pending_dialog_enter_wrap_grace_used = false;
         self.dialog = Some(dialog);
     }
 
@@ -3074,6 +3119,7 @@ impl AppState {
         // through `replace_dialog`/`handle_keyboard`'s own defensive clear
         // to confirm the same thing holds.
         self.pending_dialog_enter = 0;
+        self.pending_dialog_enter_wrap_grace_used = false;
         match &self.dialog {
             Some(Dialog::MkDir { text, .. }) => {
                 if !mkdir_ok_enabled(text) {
@@ -3322,6 +3368,7 @@ impl AppState {
         // defensive `dialog.is_none()` clear otherwise - see `confirm_
         // dialog`'s matching comment. Kept for the same reason.)
         self.pending_dialog_enter = 0;
+        self.pending_dialog_enter_wrap_grace_used = false;
         self.dialog = None;
         // See the matching comment in `confirm_dialog` (5.4 "Errors from
         // windows", F10.6).

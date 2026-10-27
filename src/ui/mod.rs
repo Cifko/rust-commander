@@ -1195,6 +1195,7 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // against, and so could never leak forward into whatever dialog
         // opens next.
         state.pending_dialog_enter = 0;
+        state.pending_dialog_enter_wrap_grace_used = false;
         // F12.3/5.4 "Keyboard (F10-F12)" step 3 vs step 4: which of the two
         // branches below applies this frame depends on whether the command
         // line's own field already has focus - checked once, up front, since
@@ -1296,10 +1297,36 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // fix round briefly started this countdown at `2` for Shift+Tab
         // specifically, on the mistaken premise that its move lands one
         // frame later than a plain Tab's; it does not - reverted.)
+        //
+        // Finding 23/T114: a *wrapping* plain Tab (pressed while the last
+        // focusable control in the dialog's build order is focused) is the
+        // one case the paragraph above does not cover -
+        // `pending_dialog_enter_wrap_grace_used`'s own doc comment explains
+        // why in full. `ctx.memory(|m| m.focused())` is still `None` at this
+        // exact point when that happens (the widget Tab wrapped to is not
+        // built until *this* frame's own `Ui`, further down), which an
+        // ordinary, non-wrapping Tab/Shift+Tab/arrow never leaves `None` by
+        // now - so that single check is enough to tell the two apart without
+        // having to track which key caused the original deferral. One extra
+        // frame (and the one-shot grace flag, so a dialog with truly nothing
+        // focusable still falls back after exactly one extra frame rather
+        // than waiting forever) is enough: the first widget this frame's
+        // `Ui` build visits picks up the still-pending `give_to_next` that
+        // the wrap left unconsumed, so `focused()` is settled by the top of
+        // the *following* call.
         if state.pending_dialog_enter > 0 {
             state.pending_dialog_enter -= 1;
             if state.pending_dialog_enter == 0 {
-                resolve_dialog_enter(ctx, state);
+                if ctx.memory(|m| m.focused()).is_none()
+                    && !state.pending_dialog_enter_wrap_grace_used
+                {
+                    state.pending_dialog_enter = 1;
+                    state.pending_dialog_enter_wrap_grace_used = true;
+                    ctx.request_repaint();
+                } else {
+                    state.pending_dialog_enter_wrap_grace_used = false;
+                    resolve_dialog_enter(ctx, state);
+                }
             }
         }
 
@@ -3543,6 +3570,218 @@ mod dialog_tab_order_tests {
         assert!(readme.exists(), "nothing should ever have been deleted");
 
         open_gate(&gate);
+    }
+
+    /// Finding 23/T114 regression: unlike the test above (a plain, non-
+    /// wrapping Tab, Yes -> No), this one Tabs off the *last* control the
+    /// Close-while-a-job-is-running dialog builds (No - `dialogs.rs::
+    /// show_confirm_exit_with_ids` builds Yes, then No, and F17.5 gives No
+    /// the initial focus even though it is built second). A plain Tab
+    /// pressed there is a genuine wrap-around: egui's `give_to_next` has no
+    /// later widget left to land on this same pass, so it carries over,
+    /// unconsumed, into the *next* frame's own `Ui` build, where Yes (built
+    /// first) finally picks it up. Before the fix, `pending_dialog_enter`'s
+    /// one-frame wait resolved the deferred Enter against `None` (nothing
+    /// focused yet) at the top of that very next call - before this frame's
+    /// own widgets were built - falling back to the dialog's hard-coded
+    /// default (No) and leaving the exit un-approved even though Tab+Enter
+    /// asked for Yes.
+    #[test]
+    fn same_batch_wrapping_tab_then_enter_on_close_running_dialog_approves_exit() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: true,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+        let yes = yes_id(&ctx);
+        let no = no_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(no),
+            "sanity: No should be focused by default while a job is running (F17.5)"
+        );
+
+        // One single frame carries both the Tab and the Enter key presses,
+        // in that order, in one `RawInput` batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "the combined Tab+Enter frame must not resolve Enter yet - the \
+             dialog must still be open, got {:?}",
+            app.state.dialog
+        );
+        assert!(
+            !app.state.exit_approved,
+            "the combined Tab+Enter frame must not approve the exit"
+        );
+        // Unlike a plain, non-wrapping Tab (the sibling test above), No was
+        // the *last* widget this frame's `Ui` build visited, so there was no
+        // later widget left this same pass to consume the wrap's `give_to_
+        // next` - nothing is focused yet.
+        assert_eq!(
+            focused(&ctx),
+            None,
+            "wrap-around is the one case that does not resolve within the \
+             same pass - nothing should be focused yet"
+        );
+
+        // One idle frame: `pending_dialog_enter`'s countdown reaches `0`
+        // here, but `focused()` is still `None` (checked above), so the fix
+        // gives it one more frame instead of falling back to No - the
+        // dialog must still be open, un-approved, and this frame's own `Ui`
+        // build (Yes first) should have resolved the wrap, landing focus on
+        // Yes by the time it returns.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "the extra grace frame must not have resolved Enter yet either, \
+             got {:?}",
+            app.state.dialog
+        );
+        assert!(
+            !app.state.exit_approved,
+            "the extra grace frame must not approve the exit"
+        );
+        assert_eq!(
+            focused(&ctx),
+            Some(yes),
+            "the wrap should have landed focus on Yes by now"
+        );
+
+        // A second idle frame: the deferred Enter finally resolves, now
+        // against the settled, post-wrap focus (Yes) - the exit must be
+        // approved.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should close the dialog, following Yes"
+        );
+        assert!(
+            app.state.exit_approved,
+            "the deferred Enter (following the wrapped-to Yes) must approve the exit"
+        );
+    }
+
+    /// Finding 23/T114 reviewer MINOR: the sibling test above only ever
+    /// exercises the "grace granted" branch of the fix (`ctx.memory(|m| m.
+    /// focused())` is `None` at the countdown's `0`, and the one-shot flag
+    /// has *not* been used yet, so one more frame is granted). This test
+    /// covers the other branch right next to it: the grace flag has
+    /// *already* been used, so the fallback must resolve Enter anyway
+    /// (against no focus, landing on the dialog's hard-coded default)
+    /// instead of granting a second grace frame and deferring forever. With
+    /// nothing ever focused here, an ArrowDown (F32.8) defers the Enter
+    /// exactly like a wrapping Tab would, but `find_widget_in_direction`
+    /// has nothing to move *from* and leaves focus `None` - the same
+    /// observable state a wrap leaves until its one extra frame lands, so
+    /// without the one-shot guard this would grant another grace frame
+    /// (and, since focus stays `None` forever this way, do so again on
+    /// every frame after that, never terminating).
+    #[test]
+    fn grace_already_used_falls_back_to_default_instead_of_deferring_forever() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::ConfirmExit {
+            in_progress: true,
+            dont_ask: false,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        // Clear focus entirely - nothing is focused going into the batch
+        // below, matching a dialog with truly nothing left to land on.
+        ctx.memory_mut(|m| m.stop_text_input());
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            None,
+            "sanity: nothing should be focused after clearing it"
+        );
+
+        // One single frame carries both the ArrowDown and the Enter key
+        // presses, in that order, in one `RawInput` batch. ArrowDown tries
+        // to move dialog focus (F32.8), but `find_widget_in_direction` has
+        // nothing focused to move from, so focus is still `None` once this
+        // frame returns.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            focused(&ctx),
+            None,
+            "nothing should be focused after the combined ArrowDown+Enter frame"
+        );
+
+        // One idle frame: `pending_dialog_enter`'s countdown reaches `0`
+        // here, but `focused()` is still `None`, and the one-shot grace
+        // flag has not been used yet - the fix grants one extra frame
+        // rather than resolving immediately.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            matches!(
+                app.state.dialog,
+                Some(Dialog::ConfirmExit {
+                    in_progress: true,
+                    ..
+                })
+            ),
+            "the grace frame must not have resolved Enter yet, got {:?}",
+            app.state.dialog
+        );
+        assert_eq!(
+            app.state.pending_dialog_enter, 1,
+            "the grace frame should have re-armed the one-frame countdown"
+        );
+        assert!(
+            app.state.pending_dialog_enter_wrap_grace_used,
+            "the one-shot grace flag should now be marked used"
+        );
+
+        // One more idle frame: focus is still `None` (there was never
+        // anything for it to land on), and the grace flag is already used,
+        // so the fallback must resolve Enter now, against no focus -
+        // falling back to the dialog's hard-coded default (No) - rather
+        // than granting yet another grace frame.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the fallback must resolve the deferred Enter rather than defer forever"
+        );
+        assert!(
+            !app.state.exit_approved,
+            "resolving against no focus must fall back to the hard-coded default, No"
+        );
+        assert!(
+            !app.state.pending_dialog_enter_wrap_grace_used,
+            "the one-shot grace flag must be cleared again, ready for the next Enter"
+        );
     }
 
     /// Finding 9/T112 regression: a typed character and Enter land in the
