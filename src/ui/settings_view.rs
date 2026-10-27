@@ -739,12 +739,14 @@ fn show_theme_section(
     }
 }
 
-/// The `Programs` tab's content (F21.7, F22.7, T65, Q76): a `Terminal` group
-/// (`Program:`, empty by default with the F21.7 hint; `Arguments:`, disabled
-/// while `Program:` is empty; and the `{command}` line), then a `Viewer (F3)`
-/// and an `Editor (F4)` group, each with one `Program:` field and the F22.7
-/// hint. Settings are bound live to `draft.settings.programs`, the same way
-/// the other tabs bind (F6.3); nothing is checked here or on OK (F21.8/F22.7).
+/// The `Programs` tab's content (F21.7, F22.7, T65, T103, Q76): a `Terminal`
+/// group (`Program:`, empty by default with the F21.7 hint; `Arguments:`,
+/// disabled while `Program:` is empty; and the `{command}` line, which also
+/// points at the hidden command line per T103/Finding 17), then a
+/// `Viewer (F3)` and an `Editor (F4)` group, each with one `Program:` field
+/// and the F22.7 hint. Settings are bound live to `draft.settings.programs`,
+/// the same way the other tabs bind (F6.3); nothing is checked here or on OK
+/// (F21.8/F22.7).
 ///
 /// Each enabled field is wrapped in its own `ui.scope` with
 /// `set_text_field_selection` (5.7, T54). The disabled `Arguments:` field is
@@ -779,7 +781,8 @@ fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: 
     });
     ui.colored_label(
         palette.muted_text,
-        "{command} is replaced by the text typed in the command line.",
+        "{command} is replaced by the text typed in the command line. When no quick search or \
+         dialog is open, start typing in a file panel to open the hidden command line.",
     );
 
     ui.add_space(8.0);
@@ -1917,9 +1920,10 @@ mod layout_tests {
 
     /// T65 (F21.7, F22.7, F10.1): at 560x640, the `Programs` tab with a
     /// terminal `Program:` set (so `Arguments:` is enabled) shows the three
-    /// `Program:` fields, `Arguments:`, the `{command}` line and the
-    /// `Terminal`, `Viewer (F3)` and `Editor (F4)` groups without scrolling -
-    /// every one of them sits above OK's top edge.
+    /// `Program:` fields, `Arguments:`, the `{command}` line (now two
+    /// sentences long, T103) and the `Terminal`, `Viewer (F3)` and
+    /// `Editor (F4)` groups without scrolling - every one of them sits above
+    /// OK's top edge.
     #[test]
     fn programs_tab_at_default_size_shows_all_fields_above_ok_cancel() {
         let ctx = egui::Context::default();
@@ -1952,7 +1956,8 @@ mod layout_tests {
             "Terminal",
             "Viewer (F3)",
             "Editor (F4)",
-            "{command} is replaced by the text typed in the command line.",
+            "{command} is replaced by the text typed in the command line. When no quick search \
+             or dialog is open, start typing in a file panel to open the hidden command line.",
         ] {
             let rect = painted_rect(&output.shapes, text)
                 .unwrap_or_else(|| panic!("{text:?} should be painted"));
@@ -2675,7 +2680,9 @@ mod layout_tests {
     /// T65 (F21.7, F22.7): with empty program settings the `Programs` tab
     /// shows its three groups in order, each `Program:` field's grey hint
     /// (`hint_text`, painted while the field is empty), the `Arguments:`
-    /// default `/K {command}` and the `{command}` line.
+    /// default `/K {command}` and the `{command}` line, whose second
+    /// sentence (T103, Finding 17) points at the hidden command line
+    /// (F29.1).
     #[test]
     fn programs_tab_shows_its_groups_and_hints_when_empty() {
         let ctx = egui::Context::default();
@@ -2693,7 +2700,8 @@ mod layout_tests {
         assert!(painted(&output.shapes, "Arguments:"));
         assert!(painted(
             &output.shapes,
-            "{command} is replaced by the text typed in the command line."
+            "{command} is replaced by the text typed in the command line. When no quick search \
+             or dialog is open, start typing in a file panel to open the hidden command line."
         ));
         assert!(
             painted(&output.shapes, "/K {command}"),
