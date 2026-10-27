@@ -625,11 +625,12 @@ Tab/Shift+Tab/arrow). When the countdown reaches 0 for a wrapping Tab and
 `ctx.memory(|m| m.focused())` is still `None`, wait one more frame before resolving, instead of
 falling back to the default immediately.
 
-- [ ] T114 (F32): Give a same-batch wrapping-Tab-then-Enter one extra deferred frame before
+- [x] T114 (F32): Give a same-batch wrapping-Tab-then-Enter one extra deferred frame before
   falling back to the dialog's default button, so it resolves against the control Tab wrapped to
   instead of no focus. Add a regression test using the Close-while-running dialog (No focused,
   `[Tab, Enter]` wraps to Yes, exit should be approved) and an Error-dialog Tab+Enter sanity check
-  (OK -> OK, unaffected since it has only one control).
+  (OK -> OK, unaffected since it has only one control). *(Done - confirmed live, see the review
+  notes above.)*
 
 **T114 review (APPROVE).** I checked the fix in the real app (debug build, 1000x600, Light). A
 copy of a 24 GB folder was running, I closed the window, and the Close dialog opened with No

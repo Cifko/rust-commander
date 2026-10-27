@@ -10090,7 +10090,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
 - [x] T113 (F14/F32): Finding 22. Make keyboard focus visible on the Settings window's selected
   tab (invisible today - `accent` focus ring on an `accent` fill) in all three built-in themes.
   *(Done - an extra `accent` ring painted outside the tab's pill. See 5.5.)*
-- [ ] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame
+- [x] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame
   before falling back to the dialog's default button, so it resolves against the control Tab
   wrapped to instead of no focus. **Investigate the premise before implementing**: `ui/mod.rs`'s
   own comments from T109/T111's later review rounds say "plain Tab, wrap included, already
