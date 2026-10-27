@@ -30,6 +30,13 @@ Run it with `/build` (uses `SPEC.md`) or `/build path/to/spec.md`.
   `ux-reviewer`'s `VERDICT: APPROVE` before it's marked done, alongside (not instead of) the
   code reviewer's own review.
 
+## Environment gotchas
+- **Never run `find` via Bash in this environment.** This Windows checkout's Git Bash (MSYS)
+  emulates `/proc` and `/dev` in a way that makes an unscoped `find` hang or crawl the whole
+  filesystem instead of returning. Use the `Grep`/`Glob` tools for any file or content search
+  instead - they don't have this problem. The same goes for `grep`/`cat`/`head`/`tail`/`sed`/`awk`
+  invoked directly as shell commands: use the dedicated tools.
+
 ## Project conventions
 - Language: **Rust** (stable toolchain, edition 2021 unless the design says otherwise).
 - Layout: Cargo workspace if there is more than one crate; otherwise a single crate.
