@@ -13661,6 +13661,176 @@ fn f17_4_close_path_disconnects_owned_mounts_through_the_real_ui_wiring() {
     );
 }
 
+/// MAJOR (T112 review round, both the code reviewer and the ux-reviewer
+/// independently): the Finding 9/T112 fix's `has_live_text_field` check
+/// originally only matched `Dialog::MkDir`/`Dialog::Transfer`, missing
+/// `Dialog::Credentials` - which also has two live text fields (`user`/
+/// `password`) `AppState::confirm_dialog` reads directly. Typing a password
+/// character-by-character and landing the last character and Enter in the
+/// same input batch - exactly what a password manager's auto-type-then-
+/// submit does - used to drop that last character, submitting the retry
+/// with a truncated, wrong password and surfacing a false "the user name or
+/// password was not accepted" error for what was actually a correct one.
+/// Reproduced end to end through a real `CommanderApp::frame` call, the same
+/// way `tests/transfer_dialog_enter_race.rs` does for `Dialog::Transfer`.
+#[test]
+fn credentials_dialog_defers_enter_in_the_same_batch_as_the_final_password_character() {
+    let mut net = net_rig(None, false);
+
+    // A first, wrong attempt (bob/bad) so the dialog reopens with the user
+    // name kept, an empty password and the F23.5 error line - focus then
+    // starts in Password (F23.5: "otherwise in Password"), so there is
+    // nothing left to set up before typing the real password.
+    net.state.command_line = r"cd \\srv\private".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    match &mut net.state.dialog {
+        Some(Dialog::Credentials { user, password, .. }) => {
+            *user = "bob".to_string();
+            *password = "bad".to_string();
+        }
+        other => panic!("expected Dialog::Credentials, got {other:?}"),
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 2);
+    match &net.state.dialog {
+        Some(Dialog::Credentials {
+            user,
+            password,
+            error,
+            ..
+        }) => {
+            assert_eq!(user, "bob");
+            assert_eq!(password, "");
+            assert!(
+                error.is_some(),
+                "sanity: the wrong password should have set the F23.5 error"
+            );
+        }
+        other => panic!("expected Dialog::Credentials again, got {other:?}"),
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = CommanderApp::new(net.state);
+    let windowed_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+
+    // Frame 1: settle egui's first-ever-open sizing pass (see `ui/
+    // dialogs.rs::text_input_modal`'s own doc comment) so the Password field
+    // (focused by default here since `user` is non-empty, F23.5) is actually
+    // focused and visible from frame 2 onward.
+    let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+    out.textures_delta.clear();
+
+    // Frame 2: type the password's first character.
+    let mut raw_input = windowed_input();
+    raw_input.events = vec![egui::Event::Text("p".to_string())];
+    let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+    out.textures_delta.clear();
+    match &app.state.dialog {
+        Some(Dialog::Credentials { password, .. }) => {
+            assert_eq!(
+                password, "p",
+                "sanity: frame 2 alone should have applied its own \
+                 Event::Text character"
+            );
+        }
+        other => panic!("expected Dialog::Credentials, got {other:?}"),
+    }
+
+    // Frame 3: the final character and Enter arrive together, in the same
+    // RawInput - what a password manager's auto-type-then-submit (or a very
+    // fast typist hitting Enter right after the last keystroke) looks like
+    // from egui's perspective. With the fix, this Enter is deferred
+    // (`AppState::pending_dialog_enter`) rather than resolved against the
+    // pre-character `password`.
+    let mut raw_input = windowed_input();
+    raw_input.events = vec![
+        egui::Event::Text("w".to_string()),
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+    out.textures_delta.clear();
+    match &app.state.dialog {
+        Some(Dialog::Credentials { password, .. }) => {
+            assert_eq!(
+                password, "pw",
+                "the combined Text+Enter frame must still let this frame's \
+                 TextEdit apply the final character before the deferred \
+                 Enter resolves"
+            );
+        }
+        other => panic!(
+            "the combined Text+Enter frame must defer Enter rather than \
+             resolve it against the stale, pre-character password - \
+             expected the dialog still open as Dialog::Credentials, got \
+             {other:?}"
+        ),
+    }
+
+    // Frame 4: idle (no new input). The deferred Enter resolves here,
+    // against the now-complete password, closing the dialog and submitting
+    // the retry - `confirm_dialog`'s `Dialog::Credentials` arm closes the
+    // dialog unconditionally once OK is enabled, before the retry's own
+    // result is known.
+    let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+    out.textures_delta.clear();
+    assert!(
+        app.state.dialog.is_none(),
+        "the deferred Enter should have confirmed and closed the dialog"
+    );
+
+    // Wait for the retried connect's result (the 3rd overall: the initial
+    // attempt, the bob/bad retry, and now this one) and apply it - checked
+    // on the fake backend's own recorded call, not just "the dialog stayed
+    // closed", so a truncated "p" that happened to also get refused
+    // wouldn't be mistaken for success.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while net.repaints.load(Ordering::SeqCst) < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker did not send the retry's result"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    app.state.poll_net(Instant::now());
+    assert!(
+        app.state.dialog.is_none(),
+        "the retried connect with the full, correctly-spelled password \
+         should have succeeded, not reopened Dialog::Credentials with \
+         another error"
+    );
+    assert_eq!(
+        net.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last()
+            .expect("a connect call was recorded")
+            .clone(),
+        (
+            "private".to_string(),
+            Some(Credentials {
+                user: "bob".to_string(),
+                password: "pw".to_string()
+            })
+        ),
+        "the retried connect should have used the full password \"pw\", not \
+         a truncated \"p\" (the dropped-last-character bug this test \
+         guards against)"
+    );
+}
+
 /// Regression check (no change to F5 for local folders, Q89): a local
 /// delete still goes through `trasher_factory`'s fake, never
 /// `PermanentDelete`, and keeps F5.1's recycle-bin wording.
@@ -14394,4 +14564,70 @@ fn confirm_settings_keeps_the_window_saved_by_save_window_settings() {
         LoadOutcome::Loaded(loaded) => assert_eq!(loaded.window, window),
         other => panic!("expected Loaded, got {other:?}"),
     }
+}
+
+/// T112 final-gate spot check (tester, not a UX review finding): 5.18
+/// "Keyboard" step 3's `has_live_text_field` check is `false` for
+/// `Dialog::Error` (no live, typed-into field - only a message), so a plain
+/// Enter with no same-batch Tab/arrow/text-edit before it must still resolve
+/// at once, in the very same frame it arrives on, exactly as it did before
+/// T112's deferral mechanism existed - never held back by a spurious one-
+/// frame delay just because an `Error` dialog happens to be open. Exercised
+/// through a real `CommanderApp::frame` call (not `AppState::dispatch`), the
+/// same way the Finding 9/21 regression tests above do, so this covers the
+/// actual `ui/mod.rs::handle_keyboard` wiring, not just `AppState::
+/// confirm_dialog` in isolation.
+#[test]
+fn enter_on_an_error_dialog_with_no_live_text_field_resolves_in_the_same_frame() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dialog = Some(Dialog::Error {
+        message: "something went wrong".to_string(),
+    });
+    let ctx = egui::Context::default();
+    let mut app = CommanderApp::new(state);
+    let windowed_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+
+    // Frame 1: settle the modal's first-ever-open sizing pass, same as the
+    // other real-frame dialog tests in this file.
+    let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+    out.textures_delta.clear();
+    assert!(
+        app.state.dialog.is_some(),
+        "sanity: the Error dialog should still be open after the sizing pass"
+    );
+
+    // Frame 2: a plain Enter, with nothing else in the same batch - must
+    // close the dialog in this very frame, not one frame later.
+    let mut raw_input = windowed_input();
+    raw_input.events = vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+    assert!(
+        app.state.dialog.is_none(),
+        "a plain Enter on Dialog::Error (no live text field, F32/5.18's \
+         has_live_text_field is false for it) must resolve immediately, \
+         with no spurious one-frame defer - if this is still Some, T112's \
+         deferral mechanism has started firing for a dialog it was never \
+         meant to touch"
+    );
+    let root = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("the root viewport always has an entry in viewport_output");
+    assert!(
+        !root.commands.contains(&egui::ViewportCommand::Close),
+        "closing an Error dialog's OK must not also close the main window"
+    );
 }

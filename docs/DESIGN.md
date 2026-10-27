@@ -7813,17 +7813,121 @@ Rules:
     `move_focus(FocusDirection::None)`. Nothing else is needed: egui's traversal then works in
     every dialog (2.31). Their doc comments, and `show_confirm_delete`'s, are rewritten: Yes (or
     No) is still focused when the dialog opens; Tab can move away; Enter follows the focus.
-  - **Keyboard,** changing 5.4 "Keyboard (F10-F12)" step 2 (a modal dialog is open):
-    1. If this frame's input has a Tab key press (with or without Shift), call
+  - **Keyboard,** changing 5.4 "Keyboard (F10-F12)" step 2 (a modal dialog is open). *(Revised by
+    T112, UX review Findings 9 and 21: the original version below resolved Enter by reading
+    `focused_button`/a dialog's own text field immediately, against whatever this frame's input
+    had put there so far - which, when a Tab/Shift+Tab/focus-moving arrow key (F32.8) or a
+    text-field edit arrived in the very same input batch as the Enter, was still this frame's
+    *stale, pre-move or pre-edit* state: egui only applies a focus move while this frame's own
+    `Ui` is built, and `dialogs::show`'s `TextEdit` only applies an edit to `Dialog::MkDir`/
+    `Dialog::Transfer`'s `text` field or `Dialog::Credentials`'s `user`/`password` fields when it
+    is built, both of which happen later in this very frame, after this step already ran.
+    Resolving Enter immediately could therefore press the button focused *before* a same-batch
+    Tab (Finding 21 - in the Delete dialog, a same-batch Tab-then-Enter from Yes could still
+    delete, even though Tab's own move landed on No), or submit a job/credentials against text as
+    it stood *before* a same-batch final edit (Finding 9 - the dialog closes immediately, so
+    `dialogs::show` never gets to build that `TextEdit` and apply the dropped edit at all, unlike
+    an ordinary keystroke that just arrives one frame early). The fix below defers that Enter, via
+    one extra `AppState::pending_dialog_enter: u8` field (`0` means nothing pending), to the very
+    next frame - by which point egui's own focus move, or this frame's own `dialogs::show` pass
+    (which still runs, since the dialog does not close this frame), has already settled the state
+    Enter needs to read.
+
+    T112 review round (both the code reviewer and the ux-reviewer, independently): the first
+    shipped version of this fix had three bugs, all fixed in the same round. (1) MAJOR: step 3's
+    text-field check only covered `Dialog::MkDir`/`Dialog::Transfer`, missing `Dialog::
+    Credentials` - which also has live text fields (`user`/`password`) `confirm_dialog` reads
+    directly - so a password's last character typed in the same batch as Enter was silently
+    dropped. Fixed by scoping step 3 to every `Dialog` variant with a live text field via an
+    exhaustive match with no wildcard arm, so a future `Dialog` variant must make a deliberate
+    choice instead of silently defaulting to "no live field". (2) MINOR: step 3 only checked
+    `Event::Text`, missing `Event::Paste`/`Event::Cut`/`Event::Ime` and a Backspace/Delete key
+    press, which edit a text field exactly the same way - broadened to defer for any of those too
+    (`is_text_field_edit_event`), while a live-text-field dialog is open. Deliberately *not*
+    widened to "any non-Enter key press": a dialog button can be focused instead of the text field
+    (step 2 of this same list, F32.4), and a later key in the same batch - e.g. Space, pressing
+    that button directly - must stay able to resolve this same frame; only a key that is itself a
+    text edit belongs in this check. (3) MINOR: when deferring, a text-field edit *after* the
+    Enter in the same batch (e.g. `[Text("r"), Enter, Text("x")]`) used to still reach this frame's
+    `TextEdit`, since only the Enter/Esc keys themselves were stripped from the input - fixed by
+    also removing every `is_text_field_edit_event` match at or after the Enter's original position
+    once a defer is decided (anything else after it, e.g. that same Space, is left alone and still
+    applies this same frame), so a deferred frame's `TextEdit` only ever applies what was typed
+    *before* the Enter.)*
+
+    T112 follow-up review round (code reviewer, after the round above shipped and this task was
+    independently approved by both reviewers): two more MINORs, fixed in the same round. (1)
+    `is_text_field_edit_event` still missed some of egui `TextEdit`'s own mutating keyboard
+    shortcuts - Ctrl+H/K/U/W (egui 0.36.2, `widgets/text_edit/builder.rs`'s `check_for_mutating_
+    key_press`) and the Ctrl+Z/Ctrl+Y undo/redo keys (same file, `TextEditOutput::mutate_text`) -
+    so e.g. `[Ctrl+H, Enter]` after typing "newdirX" in the MkDir dialog still created "newdirX",
+    the Ctrl+H's deletion dropped the same way an unhandled Backspace would have been before the
+    original round's fix. Fixed by also recognizing H/K/U/W (with `modifiers.ctrl`) and Z/Y (with
+    `modifiers.command`) as text-field edits. (2) Step 4's post-consume stripping - recording the
+    Enter's index before consuming it, then stripping every text-field-edit match at or after that
+    index - relied on that index staying valid after two separate `consume_key` calls (Enter, then
+    Esc), each matching via `Modifiers::matches_logically` (which ignores Shift/Alt) rather than
+    step 3's own `!modifiers.any()` check; an Esc or Shift+Enter positioned earlier in the same
+    batch could therefore also be removed by one of those calls, shifting every later index by one
+    in a way the stripping math never accounted for, silently letting a post-Enter edit through.
+    Reworked into a single `retain` pass over `input.events`, run before either `consume_key` call
+    so nothing has shifted yet: a `seen_enter` flag, set only on the exact unmodified Enter press
+    step 3 itself reacted to, gates which later events are dropped, independent of whatever
+    `consume_key` goes on to remove afterwards. There is no remembered index any more.
+
+    T112 second follow-up round (code reviewer, after both rounds above shipped and this task
+    was re-approved): one more rare MINOR. Step 3's Enter arm and step 4's `seen_enter` match both
+    used to require the Enter be unmodified (no Shift/Alt/Ctrl/Cmd) to count as "the" Enter -
+    but the `consume_key` call step 4 ends with matches via `Modifiers::matches_logically`
+    (Shift/Alt-insensitive), so it treats a Shift+Enter or Alt+Enter as a plain confirm-Enter too.
+    A batch like `[Text("r"), Shift+Enter, Text("x")]` would then defer correctly (the `r` is a
+    text edit) but never set `seen_enter` for the Shift+Enter, so the trailing `x` was never
+    stripped and leaked into the field alongside the deferred `r`. Fixed by switching both checks
+    to the same `modifiers.matches_logically(egui::Modifiers::NONE)` test `consume_key` itself
+    uses, so all three agree on which single event in the batch is "the" Enter.
+    1. If `pending_dialog_enter > 0` (an Enter deferred by step 4 below, on an earlier frame):
+       decrement it, and once it reaches `0`, resolve it now, by step 5's own rule, before this
+       frame's own events are read at all.
+    2. If this frame's input has a Tab key press (with or without Shift), call
        `ctx.request_repaint()`, so the move egui applies on the following frame (wrap-around,
        and every Shift+Tab) appears without waiting for more input.
-    2. Consume Enter and Esc as before.
-    3. Enter: if `focused_button(ctx, main_dialog_scope())` is Some(b), call `confirm_dialog()`
-       for `b.outcome() == Confirm` and `cancel_dialog()` otherwise. If it is None, the existing
-       rule runs unchanged (`cancel_dialog()` for `ConfirmExit { in_progress: true, .. }`,
+    3. Scan this frame's events in order, read-only (before anything is consumed - consuming the
+       Enter first would remove it from the input before this scan ever got to see it, which is
+       why this step runs before step 4's consumption rather than after it): if a Tab (with or
+       without Shift) or an arrow key that moves dialog focus (F32.8) appears before an Enter key
+       press, or a text-field edit (`Event::Text`/`Paste`/`Cut`/`Ime`, a Backspace/Delete key
+       press, Ctrl+H/K/U/W, or Ctrl+Z/Ctrl+Y) appears before the Enter while the open dialog has a
+       live, typed-into text field (`Dialog::MkDir`/`Dialog::Transfer`/`Dialog::Credentials`),
+       remember that this Enter, if consumed below, should defer.
+    4. If step 3 found a reason to defer: before consuming anything, strip this frame's input in
+       one `retain` pass - walk `input.events` in order with a `seen_enter` flag, set the first
+       time this walk reaches the exact Enter press step 3 reacted to (matched the same way
+       `consume_key` below matches it, via `Modifiers::matches_logically`, so a Shift+Enter or
+       Alt+Enter counts too - that event itself is always kept, so the consume below still has an
+       Enter to find), and drop every
+       text-field-edit event from then on (anything else after it, e.g. a Space pressing an
+       already-focused button, is left alone and still applies this same frame). Then consume this
+       frame's own Enter and Esc as before; if Enter was consumed, set `pending_dialog_enter = 1`
+       and call `ctx.request_repaint()` instead of resolving (so the deferred resolution in step 1
+       isn't left waiting on more input), leaving it for step 1 of the very next frame. If step 3
+       found no reason to defer, consume this frame's own Enter and Esc as before and, if Enter was
+       consumed, resolve it now, by step 5 below.
+    5. **Resolution rule** (used by both step 1's deferred case and step 4's immediate case): if
+       `focused_button(ctx, main_dialog_scope())` is Some(b), call `confirm_dialog()` for
+       `b.outcome() == Confirm` and `cancel_dialog()` otherwise. If it is None, the existing rule
+       runs unchanged (`cancel_dialog()` for `ConfirmExit { in_progress: true, .. }`,
        `confirm_dialog()` for everything else).
-    4. Esc: `cancel_dialog()`, unchanged. Tab is not consumed, and `move_focus` is not touched
+    6. Esc: `cancel_dialog()`, unchanged. Tab is not consumed, and `move_focus` is not touched
        here (step 5 of 5.4 still applies only while no dialog is open).
+    `pending_dialog_enter` is cleared (set to `0`) by `confirm_dialog`, `cancel_dialog` and
+    `replace_dialog` on every outcome path, and defensively by this function itself whenever no
+    dialog is open at all - so a deferred Enter from one dialog's lifetime can never misapply to
+    a later, unrelated one (a dialog swap made from outside this mechanism, e.g.
+    `on_close_requested`, goes through `replace_dialog` too). Finding 9's text-field case is
+    deliberately scoped to the dialogs with a live, typed-into field
+    (`Dialog::MkDir`/`Dialog::Transfer`/`Dialog::Credentials`) - every other dialog's own live
+    state (a message, a checkbox) is never the target of a text-field edit, so deferring Enter for
+    one there would only ever cost a frame, never fix anything.
   - **Settings window.** In `settings_view::show_window`, before Enter is consumed, read
     `focused_button(&child_ctx, settings_buttons_scope())`. When Enter is consumed and that is
     `Some(DialogButton::Cancel)`, the outcome is Cancel; otherwise Enter is OK as before.

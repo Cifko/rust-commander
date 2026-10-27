@@ -1326,52 +1326,188 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             ctx.request_repaint();
         }
 
+        // Finding 9/T112: whether the dialog open right now has a live text
+        // field (`AppState::confirm_dialog` reads it directly - see that
+        // function's own `Dialog::MkDir`/`Dialog::Transfer`/`Dialog::
+        // Credentials` arms) that this frame's own `TextEdit` (built later,
+        // in `dialogs::show`) is what actually applies this frame's typed
+        // text-field edits to (see `is_text_field_edit_event` below for
+        // exactly which events those are). `ConfirmDelete`'s/
+        // `ConfirmExit`'s own live state (a message/checkbox) and `Error`'s
+        // (a message) are never the target of such an edit, so an Enter
+        // immediately after one there can only mean something odd happened;
+        // there's nothing to lose by resolving it normally.
+        //
+        // MAJOR (T112 review round): deliberately an exhaustive `match`, with
+        // no `_`/wildcard arm, rather than the `matches!(.., Some(Dialog::
+        // MkDir { .. }) | Some(Dialog::Transfer { .. }))` this used to be -
+        // that shape silently answered `false` for `Dialog::Credentials`
+        // (which has two such fields, `user` and `password`) and would do
+        // the same for any future `Dialog` variant added without updating
+        // this check. A new arm is now a compile error until it makes a
+        // deliberate choice.
+        let has_live_text_field = match &state.dialog {
+            None => false,
+            Some(Dialog::MkDir { .. })
+            | Some(Dialog::Transfer { .. })
+            | Some(Dialog::Credentials { .. }) => true,
+            Some(Dialog::Error { .. })
+            | Some(Dialog::ConfirmDelete { .. })
+            | Some(Dialog::ConfirmExit { .. }) => false,
+        };
+
         // Finding 21/T112: whether this same frame's event list already has
         // a Tab/Shift+Tab or an arrow key that moves dialog focus (F32.8)
         // *before* an Enter key press, in that order, within the one
         // `RawInput` batch. Mirrors egui 0.36.2's own `Memory::Focus::
         // begin_pass` key/modifier match (`memory/mod.rs`) so this agrees
         // with whatever egui itself is about to treat as a focus move -
-        // read-only, like `tab_pressed` above. If Enter never appears, or
-        // nothing moves focus before it, this is `None` and Enter (below)
-        // is resolved immediately, exactly as before this fix.
+        // read-only, like `tab_pressed` above.
+        //
+        // Finding 9/T112: the same question for a text-field edit - any of
+        // the events `is_text_field_edit_event` below recognizes as one -
+        // *before* the Enter, while `has_live_text_field` is true, means
+        // this frame's `TextEdit` has not applied it to the dialog's
+        // `text`/`user`/`password` field yet (it runs later this same frame,
+        // in `dialogs::show`, only reached at all if the dialog is still
+        // open once this function returns). Resolving Enter immediately
+        // would have `AppState::confirm_dialog` read the field as it stood
+        // *before* that edit - and, on success, close the dialog before
+        // `dialogs::show` ever runs this frame, permanently dropping the
+        // edit rather than merely delaying it (there's nothing left to apply
+        // it to afterwards).
+        //
+        // MINOR (T112 review round): broadened from `Event::Text` alone -
+        // `Event::Paste`/`Event::Cut`/`Event::Ime` and Backspace/Delete edit
+        // the field exactly the same way and were missed by the original,
+        // narrower check. Deliberately *not* widened to "any non-Enter key
+        // press": a dialog button can be focused instead of the text field
+        // (F32.4, e.g. after a Tab), and a later key in the same batch - e.g.
+        // Space, pressing that button directly - must stay able to resolve
+        // this same frame (see `stale_pending_enter_from_a_space_closed_
+        // dialog_does_not_leak_into_the_next_one` and its `Dialog::Transfer`
+        // counterpart below, both of which rely on exactly that); only a key
+        // that is itself a text edit belongs in this check.
+        //
+        // If Enter never appears, or nothing above applies before it, this
+        // is `None` and Enter (below) is resolved immediately, exactly as
+        // before this fix.
         //
         // 4th T109 fix round (reviewer MINOR 4): `Some` now carries how many
         // frames (`pending_dialog_enter`) the deferred Enter must wait - `1`
-        // for every key this mechanism defers for (a plain Tab, a
-        // Shift+Tab, or an arrow key): egui applies that move while *this*
-        // frame's own `Ui` is built, so it has already landed by the top of
-        // the very next call regardless of which one it was (5th T109 fix
-        // round, reviewer MAJOR 2: a Shift+Tab is not special-cased to wait
-        // `2` here any more - see `pending_dialog_enter`'s own doc comment
-        // for why the premise behind that used to be wrong).
+        // for every key/event this mechanism defers for (a plain Tab, a
+        // Shift+Tab, an arrow key, or - Finding 9/T112 - a text-field edit):
+        // egui applies a focus move, and `dialogs::show` applies a text-field
+        // edit, while *this* frame's own `Ui` is built (the dialog stays
+        // open specifically so that still happens), so either has already
+        // landed by the top of the very next call regardless of which one it
+        // was (5th T109 fix round, reviewer MAJOR 2: a Shift+Tab is not
+        // special-cased to wait `2` here any more - see `pending_dialog_
+        // enter`'s own doc comment for why the premise behind that used to
+        // be wrong).
         let defer_enter_frames: Option<u8> = ctx.input(|input| {
             for event in &input.events {
-                let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    continue;
-                };
-                match key {
-                    egui::Key::Tab if modifiers.shift_only() || !modifiers.any() => return Some(1),
-                    egui::Key::ArrowUp
-                    | egui::Key::ArrowDown
-                    | egui::Key::ArrowLeft
-                    | egui::Key::ArrowRight
-                        if !modifiers.any() =>
-                    {
-                        return Some(1);
-                    }
-                    egui::Key::Enter if !modifiers.any() => return None,
+                match event {
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.shift_only() || !modifiers.any() => return Some(1),
+                    egui::Event::Key {
+                        key:
+                            egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.any() => return Some(1),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.matches_logically(egui::Modifiers::NONE) => return None,
                     _ => {}
+                }
+                if has_live_text_field && is_text_field_edit_event(event) {
+                    return Some(1);
                 }
             }
             None
         });
+
+        // MINOR 2 (T112 follow-up round, reworking the T112 review round's
+        // own MINOR 3 fix): when deferring, this frame's Enter must not be
+        // the only thing stripped from this frame's input - a text-field
+        // edit typed *at or after* it in the very same batch (e.g.
+        // `[Text("r"), Enter, Text("x")]`) must not reach this frame's
+        // `TextEdit` either, since the user pressed Enter before typing it.
+        //
+        // The previous version of this fix recorded the Enter's position in
+        // `input.events` *before* `consume_key` below removed it, then
+        // stripped every `is_text_field_edit_event` match at or after that
+        // now-stale index. The reviewer found this fragile: `consume_key`
+        // uses `Modifiers::matches_logically`, which ignores Shift/Alt, so
+        // an Esc or a Shift+Enter positioned earlier in the same batch could
+        // also match and be removed by one of the two `consume_key` calls
+        // below - shifting every index after it by one in a way the
+        // recorded position never accounted for, silently stripping the
+        // wrong event (or none at all).
+        //
+        // Reworked to need no index at all: a single `retain` pass, run
+        // *before* either `consume_key` call so nothing has shifted yet,
+        // walks `input.events` in order with a `seen_enter` flag. The flag
+        // is set the first time this loop reaches the exact Enter press
+        // `defer_enter_frames` above reacted to - that event is always kept
+        // (it still needs to be there for `consume_key` to remove, just
+        // below); every `is_text_field_edit_event` match from then on is
+        // dropped. Nothing before the flag is touched, so an Esc earlier in
+        // the batch is left exactly where it was, whatever `consume_key`
+        // itself goes on to do with it. Scoped to the same `is_text_field_
+        // edit_event` events the deferral check above reacts to - not every
+        // event after Enter, so e.g. a Space that presses an already-focused
+        // button in the same batch (see this block's sibling `defer_enter_
+        // frames` above) still applies this same frame, exactly as before
+        // this fix.
+        //
+        // MINOR (T112 second follow-up round): the `seen_enter` match below
+        // now uses the same `modifiers.matches_logically(egui::Modifiers::
+        // NONE)` check as `defer_enter_frames`'s own Enter arm above, rather
+        // than `!modifiers.any()`. Both used to disagree with `consume_key`
+        // below, which resolves "is this event the Enter?" via `Modifiers::
+        // matches_logically` (Shift/Alt-insensitive) - so a Shift+Enter or
+        // Alt+Enter was never recognized as the deferred Enter by either
+        // check here, even though `consume_key` was about to treat it as
+        // exactly that. A batch like `[Text("r"), Shift+Enter, Text("x")]`
+        // would then defer correctly (the `r` is a text edit) but never set
+        // `seen_enter`, so the trailing `x` was never stripped and leaked
+        // into the field alongside the deferred `r`. All three checks -
+        // this one, `defer_enter_frames`'s, and `consume_key`'s own - must
+        // agree on which single event in the batch is "the" Enter.
+        if defer_enter_frames.is_some() {
+            ctx.input_mut(|input| {
+                let mut seen_enter = false;
+                input.events.retain(|event| {
+                    let is_the_deferred_enter = !seen_enter
+                        && matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if modifiers.matches_logically(egui::Modifiers::NONE)
+                        );
+                    if is_the_deferred_enter {
+                        seen_enter = true;
+                    }
+                    is_the_deferred_enter || !(seen_enter && is_text_field_edit_event(event))
+                });
+            });
+        }
 
         let (enter, esc) = ctx.input_mut(|input| {
             (
@@ -1385,12 +1521,23 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
                 // `focused_button` now - the move that was seen earlier in
                 // this very batch has not been applied yet (above), so the
                 // answer would still be the button focused *before* it.
-                // Consumed (so egui's own "fake primary click" on whatever
-                // currently has focus never also fires), deferred for
-                // `frames` more calls instead, and a repaint is requested so
-                // that frame isn't held up waiting on more input (the bug
-                // needs this, since the two keys already arrived together
-                // with nothing further to prompt a frame).
+                // Finding 9/T112: for the same reason, do not let
+                // `resolve_dialog_enter` call `confirm_dialog` now either,
+                // when what's stale is a text field rather than focus -
+                // either way, resolving now would act on this frame's
+                // pre-`dialogs::show` state. Consumed (so egui's own "fake
+                // primary click" on whatever currently has focus never also
+                // fires), deferred for `frames` more calls instead, and a
+                // repaint is requested so that frame isn't held up waiting
+                // on more input (the bug needs this, since the two keys
+                // already arrived together with nothing further to prompt a
+                // frame). Every text-field edit that followed the Enter in
+                // this same batch was already dropped above, before this
+                // Enter was even consumed, so this deferred frame's
+                // `TextEdit` only ever applies what was typed *before* the
+                // Enter. Other events after it (a Space on an
+                // already-focused button, say) are left alone and still
+                // apply this same frame, exactly as before this fix.
                 state.pending_dialog_enter = frames;
                 ctx.request_repaint();
             } else {
@@ -1400,6 +1547,62 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             state.cancel_dialog();
         }
     }
+}
+
+/// MINOR (T112 review round, broadened in the T112 follow-up round): whether
+/// `event` edits a text field the way `egui::TextEdit` itself would react to
+/// it - a typed character, a paste, a cut, an IME commit, a Backspace/Delete
+/// key press, or one of the Emacs-style editing/undo shortcuts egui's own
+/// `TextEdit` also mutates the field on (egui 0.36.2, `widgets/text_edit/
+/// builder.rs`'s `check_for_mutating_key_press` for Ctrl+H/K/U/W, and the
+/// undo/redo arms just above it in `TextEditOutput::mutate_text` for
+/// Ctrl+Z/Ctrl+Y). Shared by `handle_keyboard`'s `defer_enter_frames` scan
+/// (deciding whether a same-batch Enter must wait) and its pre-consume
+/// stripping (deciding which events at/after that Enter must not reach this
+/// frame's `TextEdit`) - deliberately narrower than "any key press", so a
+/// key that does something else entirely (Space pressing a focused button,
+/// say) is never mistaken for a text edit by either call site.
+///
+/// T112 follow-up round (reviewer MINOR 1, confirmed live by both the code
+/// reviewer and the ux-reviewer: `[Ctrl+H, Enter]` after typing "newdirX" in
+/// the MkDir dialog used to still create "newdirX", the Ctrl+H's deletion
+/// dropped the same way an unhandled Backspace would be): Ctrl+H/K/U/W use
+/// the raw `modifiers.ctrl` field, matching `check_for_mutating_key_press`'s
+/// own check exactly (not `matches_logically`, which would also accept
+/// `mac_cmd` on macOS - a platform mismatch not worth chasing here); Ctrl+Z/
+/// Ctrl+Y use `modifiers.command` (egui's own cross-platform ctrl-or-cmd
+/// field) rather than replicating egui's own `matches_logically`-based
+/// distinction between undo (`Ctrl+Z`) and redo (`Ctrl+Y`/`Ctrl+Shift+Z`) -
+/// both ends of that distinction mutate the field, so it does not matter
+/// which one this function reports.
+fn is_text_field_edit_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Ime(_)
+    ) || matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::Backspace | egui::Key::Delete,
+            pressed: true,
+            ..
+        }
+    ) || matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::H | egui::Key::K | egui::Key::U | egui::Key::W,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.ctrl
+    ) || matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::Z | egui::Key::Y,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.command
+    )
 }
 
 /// F32.4/5.18 "Keyboard" step 3: while a dialog button has keyboard focus,
@@ -3340,6 +3543,470 @@ mod dialog_tab_order_tests {
         assert!(readme.exists(), "nothing should ever have been deleted");
 
         open_gate(&gate);
+    }
+
+    /// Finding 9/T112 regression: a typed character and Enter land in the
+    /// very *same* input batch/frame, with `Dialog::MkDir`'s text field
+    /// focused. Before the fix, `handle_keyboard` read `Dialog::MkDir`'s
+    /// `text` (via `AppState::confirm_dialog`) before this frame's own
+    /// `TextEdit` (built later, in `dialogs::show`) ever applied the typed
+    /// character to it, so the directory got created one character short -
+    /// and the dropped character was gone for good, since the dialog had
+    /// already closed by the time `dialogs::show` would have built the
+    /// field. With the fix, that Enter is deferred (`AppState::pending_
+    /// dialog_enter`) rather than resolved against the stale, pre-character
+    /// text: right after the combined frame, the dialog must still be open,
+    /// now holding the complete name, and no directory may exist yet. One
+    /// more idle frame lets the fix resolve the deferred Enter against the
+    /// by-then-complete name.
+    #[test]
+    fn same_batch_text_then_enter_on_mkdir_dialog_does_not_drop_the_last_character() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "the field should be focused when F7 opens"
+        );
+
+        // All but the intended name's last character, its own frame, well
+        // before Enter - settles normally, exactly like typing at ordinary
+        // speed.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdi"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdi",
+                    "sanity: that frame alone should have applied all of its \
+                     own Event::Text characters to the field"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // The final character and Enter arrive together, in the same
+        // RawInput - what a very fast typist/automation hitting Enter right
+        // after the last keystroke looks like from egui's perspective.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the combined Text+Enter frame must still let this \
+                     frame's TextEdit apply the final character before the \
+                     deferred Enter resolves"
+                );
+            }
+            other => panic!(
+                "the combined Text+Enter frame must defer Enter rather than \
+                 resolve it against the stale, pre-character text - expected \
+                 the dialog still open as Dialog::MkDir, got {other:?}"
+            ),
+        }
+        assert!(
+            !dir.path().join("newdir").exists(),
+            "the combined Text+Enter frame must not create the directory yet"
+        );
+
+        // The deferred Enter resolves on the next (idle) frame, against the
+        // now-complete name.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have confirmed and closed the dialog"
+        );
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Enter should have created `newdir`, with its full \
+             name including the character typed in the same batch as Enter"
+        );
+    }
+
+    /// MINOR (T112 review round, both the code reviewer and the
+    /// ux-reviewer independently): the Finding 9/T112 fix originally only
+    /// checked for a same-batch `Event::Text` before Enter, missing
+    /// Backspace/Delete and other text-editing key presses, which edit the
+    /// field exactly the same way. Typing `newdirX`, then sending a
+    /// Backspace (removing the stray `X`) and Enter together in the same
+    /// batch, used to resolve Enter against the stale, pre-Backspace
+    /// `newdirX` - creating the wrong directory - instead of deferring until
+    /// this frame's own `TextEdit` applies the Backspace first.
+    #[test]
+    fn same_batch_backspace_then_enter_on_mkdir_dialog_defers_until_the_backspace_applies() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdirX"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdirX"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // The Backspace (meant to drop the stray `X`) and Enter arrive
+        // together, in the same batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Backspace, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the combined Backspace+Enter frame must still let this \
+                     frame's TextEdit apply the Backspace before the \
+                     deferred Enter resolves"
+                );
+            }
+            other => panic!(
+                "the combined Backspace+Enter frame must defer Enter rather \
+                 than resolve it against the stale, pre-Backspace text - \
+                 expected the dialog still open as Dialog::MkDir, got \
+                 {other:?}"
+            ),
+        }
+        assert!(
+            !dir.path().join("newdirX").exists() && !dir.path().join("newdir").exists(),
+            "the combined Backspace+Enter frame must not create any \
+             directory yet"
+        );
+
+        let _ = idle(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Enter should have created `newdir`, not the \
+             stale `newdirX`"
+        );
+        assert!(!dir.path().join("newdirX").exists());
+    }
+
+    /// MINOR (T112 follow-up review round): same as the Backspace case just
+    /// above, but for Ctrl+H - egui's `TextEdit` treats it as a second
+    /// spelling of Backspace (`egui::widgets::text_edit::builder::check_for_
+    /// mutating_key_press`, egui 0.36.2), deleting the character before the
+    /// cursor exactly the same way, and `is_text_field_edit_event` originally
+    /// missed it along with Ctrl+K/U/W and the Ctrl+Z/Ctrl+Y undo/redo keys -
+    /// all of which mutate the field the same way a Backspace does, and so
+    /// need the same deferral.
+    #[test]
+    fn same_batch_ctrl_h_then_enter_on_mkdir_dialog_defers_until_the_ctrl_h_applies() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdirX"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdirX"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // Ctrl+H (meant to drop the stray `X`, the same way Backspace would)
+        // and Enter arrive together, in the same batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::H, egui::Modifiers::CTRL),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the combined Ctrl+H+Enter frame must still let this \
+                     frame's TextEdit apply the Ctrl+H before the deferred \
+                     Enter resolves"
+                );
+            }
+            other => panic!(
+                "the combined Ctrl+H+Enter frame must defer Enter rather \
+                 than resolve it against the stale, pre-Ctrl+H text - \
+                 expected the dialog still open as Dialog::MkDir, got \
+                 {other:?}"
+            ),
+        }
+        assert!(
+            !dir.path().join("newdirX").exists() && !dir.path().join("newdir").exists(),
+            "the combined Ctrl+H+Enter frame must not create any directory \
+             yet"
+        );
+
+        let _ = idle(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Enter should have created `newdir`, not the \
+             stale `newdirX`"
+        );
+        assert!(!dir.path().join("newdirX").exists());
+    }
+
+    /// MINOR (T112 review round): same as the Backspace case just above, but
+    /// for a paste (`Event::Paste`) landing in the same batch as Enter -
+    /// also missed by the original `Event::Text`-only check.
+    #[test]
+    fn same_batch_paste_then_enter_on_mkdir_dialog_defers_until_the_paste_applies() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdi"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdi"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // A paste of the final character and Enter arrive together, in the
+        // same batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Paste("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the combined Paste+Enter frame must still let this \
+                     frame's TextEdit apply the pasted character before the \
+                     deferred Enter resolves"
+                );
+            }
+            other => panic!(
+                "the combined Paste+Enter frame must defer Enter rather \
+                 than resolve it against the stale, pre-paste text - \
+                 expected the dialog still open as Dialog::MkDir, got \
+                 {other:?}"
+            ),
+        }
+        assert!(!dir.path().join("newdir").exists());
+
+        let _ = idle(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Enter should have created `newdir`, with the \
+             pasted character included"
+        );
+    }
+
+    /// MINOR (T112 review round, code reviewer, independently reproduced by
+    /// the ux-reviewer): when an Enter deferred this way resolves, it must
+    /// act on what was typed *before* it in that same batch only - not on
+    /// anything typed *after* it in the very same batch. Before the fix,
+    /// deferring left every event from that frame's input in place, so a
+    /// trailing `Event::Text` after the Enter (e.g. `[Text("r"), Enter,
+    /// Text("x")]`) still reached this (deferred) frame's `TextEdit`,
+    /// creating `newdirx` instead of the `newdir` the user actually asked
+    /// for by pressing Enter.
+    #[test]
+    fn same_batch_text_after_enter_is_not_applied_to_the_deferred_frame() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdi"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdi"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // The final character, Enter, and then *more* typing, all in the
+        // same batch - the trailing `Text("x")` was typed after the user
+        // already pressed Enter and must never reach the field.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                egui::Event::Text("x".to_string()),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the deferred frame must apply only what was typed \
+                     before the Enter in this batch, not the trailing \
+                     Text(\"x\") typed after it"
+                );
+            }
+            other => panic!(
+                "expected the dialog still open as Dialog::MkDir holding \
+                 \"newdir\", got {other:?}"
+            ),
+        }
+        assert!(!dir.path().join("newdirx").exists());
+        assert!(!dir.path().join("newdir").exists());
+
+        let _ = idle(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Enter should have created `newdir`, never the \
+             `newdirx` a trailing post-Enter keystroke in the same batch \
+             would have produced"
+        );
+        assert!(!dir.path().join("newdirx").exists());
+    }
+
+    /// MINOR (T112 second follow-up round, code reviewer): the Enter arm in
+    /// `defer_enter_frames`'s scan, and the `seen_enter` flag in the
+    /// post-Enter stripping `retain` pass just above, both used to require
+    /// the Enter be unmodified (`!modifiers.any()`) to count as "the" Enter -
+    /// but the `consume_key` call below matches via `Modifiers::
+    /// matches_logically`, which ignores extra Shift/Alt, so it treats a
+    /// Shift+Enter or Alt+Enter as a plain confirm-Enter too. A batch like
+    /// `[Text("r"), Shift+Enter, Text("x")]` would therefore defer correctly
+    /// (the `r` is a text edit) but neither check ever flagged the
+    /// Shift+Enter as the Enter `consume_key` was about to consume, so the
+    /// trailing `Text("x")` was never stripped and leaked into the field
+    /// alongside the deferred `r`, producing `newdirx` instead of `newdir`.
+    /// Fixed by switching both checks to the same `modifiers.
+    /// matches_logically(egui::Modifiers::NONE)` test, so all three agree on
+    /// which single event in the batch is "the" Enter.
+    #[test]
+    fn same_batch_shift_enter_is_recognized_as_the_deferred_enter_too() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdi"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdi"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // The final character, a Shift+Enter, and then *more* typing, all in
+        // the same batch - the trailing `Text("x")` was typed after the user
+        // already pressed Shift+Enter and must never reach the field, just
+        // like a plain Enter's own case just above.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::SHIFT),
+                egui::Event::Text("x".to_string()),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the deferred frame must apply only what was typed \
+                     before the Shift+Enter in this batch, not the trailing \
+                     Text(\"x\") typed after it"
+                );
+            }
+            other => panic!(
+                "expected the dialog still open as Dialog::MkDir holding \
+                 \"newdir\", got {other:?}"
+            ),
+        }
+        assert!(!dir.path().join("newdirx").exists());
+        assert!(!dir.path().join("newdir").exists());
+
+        let _ = idle(&mut app, &ctx);
+        assert!(app.state.dialog.is_none());
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "the deferred Shift+Enter should have created `newdir`, never \
+             the `newdirx` a trailing post-Enter keystroke in the same \
+             batch would have produced"
+        );
+        assert!(!dir.path().join("newdirx").exists());
     }
 
     /// Reviewer finding, 5th T109 fix round (MAJOR 2, correcting the 4th

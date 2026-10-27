@@ -644,6 +644,30 @@ pub struct AppState {
     /// resolve it first thing, against the focus egui actually settled on
     /// by then. `AppState::new`/`new_with_repaint` leave this `false`.
     ///
+    /// Finding 9/T112: also set when that same Enter is instead preceded, in
+    /// the same batch, by a text-field edit while a `Dialog::MkDir`/
+    /// `Dialog::Transfer`/`Dialog::Credentials` text field is open -
+    /// `confirm_dialog` reads that field's `text`/`user`/`password` directly,
+    /// which only this frame's `TextEdit` (built later, in `dialogs::show`)
+    /// applies the edit to. Resolving Enter immediately would read the field
+    /// as it stood *before* the edit and, on success, close the dialog
+    /// before `dialogs::show` ever ran this frame - permanently dropping the
+    /// edit rather than merely delaying it. Deferring one frame the same way
+    /// lets this frame's `TextEdit` apply it first (the dialog stays open
+    /// specifically so that still happens), so the next frame's resolution
+    /// reads the edit back. (MINOR, T112 review round: "a text-field edit"
+    /// covers a typed `Event::Text` character, a paste/cut/IME commit, and
+    /// an ordinary editing key press such as Backspace/Delete - the original
+    /// fix only checked `Event::Text`, missing the others. Also, that same
+    /// review round found an Enter deferred this way must have every
+    /// text-field edit that followed it in the same batch (but not any
+    /// *other* kind of event, e.g. a Space pressing an already-focused
+    /// button - that must still apply this same frame) stripped from this
+    /// frame's input too - see `ui/mod.rs::handle_keyboard`'s own `enter_
+    /// index`/`is_text_field_edit_event` - so a character typed *after*
+    /// Enter in the same batch can never leak into the deferred frame's
+    /// `TextEdit`.)
+    ///
     /// Later review round (3rd T109 fix round): a dialog can also close
     /// through some *other* path while this is still `true` - e.g. a Space
     /// key in the very same batch that presses the just-Tab-focused button

@@ -855,3 +855,66 @@ not key presses.
   highlighted row into view on any consumed navigation key press (Up/Down/Home/End/PgUp/PgDn), even
   one that leaves the highlight where it was (for example, Down on the last entry). Then, after a
   manual wheel scroll, an arrow key always brings the highlight back on screen.
+
+### 32. The command line and the path-edit field have the same Enter race as Finding 9: a character typed in the same input batch as Enter is dropped, and the truncated command runs (Medium, pre-existing; found live during T112's review)
+
+**What's wrong:** T112 fixes Finding 9 for the dialog text fields only (`handle_keyboard`'s dialog
+branch). The command line and the path-edit field have their own Enter handlers, and both still act
+on the field's text *before* this frame's `TextEdit` applies this frame's typed characters:
+`handle_command_line_keyboard` calls `state.run_command_line()` on Enter (`src/ui/mod.rs:1989-1994`)
+and `handle_path_edit_keyboard` calls `state.confirm_path_edit()` (`src/ui/mod.rs:2052-2054`), both
+before the field is built later in the same frame. Reproduced live with the T112 build (debug,
+synthetic input via one `SendInput` call, folders `ab` and `abc` next to each other): typing
+`cd ab` normally and then sending `c` and Enter together navigated the panel to `...\ab`, not
+`...\abc`, in 3 of 3 runs (`scratchpad/t112/shots/cl/cl_1.png`..`cl_3.png`). The path-edit field
+has the identical code shape (not separately run).
+
+**Why it matters:** The command line runs programs and `cd`s. A dropped last character runs a
+*different* command or goes to a different folder than the one typed, with no error shown (here a
+real, different folder). Type-ahead while the UI thread is busy for one frame (a slow folder, a
+debug build) produces the same batch as fast typing.
+
+**Proposed fix:** The same one-frame deferral T112 uses for dialogs. In
+`handle_command_line_keyboard` and `handle_path_edit_keyboard`, if any `Event::Text`/`Paste`/`Cut`
+or non-Enter key press comes before the Enter in this batch, consume the Enter, set a pending flag
+and `request_repaint()`, and run the command (or confirm the path) at the start of the next frame,
+after the field has applied the characters. An Enter with nothing before it in its batch still runs
+immediately.
+
+- [ ] T123 (F12/F23): When Enter in the command line or in a panel's path-edit field arrives in
+  the same input batch as typed text (or Backspace/Delete/paste), run the command or confirm the
+  path one frame later, after the field has applied that text, instead of using the text from
+  before it. Add headless tests: `cd ab` plus a batch of [`c`, Enter] goes to `abc`; the same
+  for the path-edit field.
+
+### 33. Text typed right after a Tab or Shift+Tab in the same input batch goes into the field that had focus before the Tab, so a password manager's one-shot "user name, Tab, password, Enter" fills the wrong fields (Medium, pre-existing; found during T112's re-review)
+
+**What's wrong:** egui gives every `Event::Text` in a frame to the `TextEdit` that is focused
+when that field is built. A Tab earlier in the same batch only moves focus while the frame is being
+built, so the characters after the Tab never reach the field Tab moved to. T112 does not cause this
+and does not claim to fix it (its job is the Enter, not where text goes), but its deferred Enter
+now submits the misrouted values. Reproduced headlessly through the real `CommanderApp::frame`
+(the same way as T112's own Credentials test), current working tree:
+- Credentials dialog, User name focused and empty, one batch `[b, o, b, Tab, p, w, Enter]`: the
+  dialog ends up with user `bobpw` and an empty password, submits them, and comes back with "The
+  user name or password was not accepted" for credentials that were right.
+- Create directory with `newdi` typed and OK focused, one batch `[Shift+Tab, r, Enter]`: the `r`
+  is lost and `newdi` is created.
+
+**Why it matters:** KeePass-style auto-type sends `{USERNAME}{TAB}{PASSWORD}{ENTER}` with only a
+few milliseconds between keys. Whenever a frame takes longer than that (a debug build, a busy UI
+thread), the Tab and the next characters arrive together, and the user gets a false "not
+accepted" error, with no clue that the app put the password into the user name field.
+
+**Proposed fix:** In `handle_keyboard`'s dialog branch, when a batch has a focus-moving key (Tab,
+Shift+Tab, or an F32.8 arrow) followed by text-field edits, keep only the events up to and
+including that key in this frame's input. Move the rest (the text, and any Enter after it) to a
+queue on `AppState` and put them back at the front of the next frame's input, after egui has
+applied the focus move, then call `request_repaint()`. Text before the Tab still applies to the
+old field this frame. *(Ctrl+H/K/U/W and Ctrl+Z/Ctrl+Y are already covered - T112's fix round
+2/3 added them to `is_text_field_edit_event`.)*
+
+- [ ] T124 (F32): When a dialog's input batch has text-field edits after a Tab, Shift+Tab or
+  focus-moving arrow, hold those events (and any later Enter) for the next frame so they reach the
+  field the focus moved to. Headless tests: Credentials `[b, o, b, Tab, p, w, Enter]` in one batch
+  connects as `bob`/`pw`; Create directory `[Shift+Tab, r, Enter]` from OK creates `newdir`.
