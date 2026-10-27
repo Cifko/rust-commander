@@ -31,10 +31,13 @@ use crate::theme::{OsTheme, Rgb, ThemeColors};
 pub const CONTAINER_RADIUS: u8 = 8;
 /// F19.5/T50/Q60: the app-wide control corner radius, in points - every
 /// button, selectable label (drive buttons, Settings tabs, combo-list
-/// items), combo box, text field, checkbox, colour-picker button, scroll
-/// bar (track and thumb), and progress bar (`.corner_radius`, since
-/// `egui::ProgressBar` does not read the style radius - see `ops_strip.rs`/
-/// `queue_view.rs`). The same value for every theme - see [`visuals_for`].
+/// items), combo box, text field, checkbox, scroll bar (track and thumb),
+/// and progress bar (`.corner_radius`, since `egui::ProgressBar` does not
+/// read the style radius - see `ops_strip.rs`/`queue_view.rs`). NOT the
+/// Theme tab's colour-picker buttons: egui 0.36.2 clamps those to at most
+/// 2px regardless of this constant, a known, accepted exception (F19.5,
+/// T57/Finding 10; fixed upstream in egui 0.37.0). The same value for every
+/// theme - see [`visuals_for`].
 pub const CONTROL_RADIUS: u8 = 4;
 
 /// One `egui::Color32` per [`ThemeColors`] role - built once per frame
@@ -267,6 +270,65 @@ pub fn set_text_field_selection(visuals: &mut egui::Visuals, palette: &Palette) 
 /// two call sites are listed in 5.7 "Combo lists: where".
 pub fn set_list_selection(visuals: &mut egui::Visuals, palette: &Palette) {
     visuals.selection.stroke.color = palette.on_accent;
+}
+
+/// T55/F19 Finding 8: how far [`progress_bar_fill`] blends `accent` toward
+/// `widget_background`. `ProgressBar::show_percentage()`'s digits are
+/// painted in the base `selection.stroke` colour (`visuals_for`'s "Not
+/// global" rule above never touches it, so a focused `TextEdit`'s border
+/// doesn't also change - 5.7), which stays fixed; only the bar's own fill
+/// moves, toward whichever of `accent`/`widget_background` keeps the digits
+/// readable. Measured with `theme::contrast_ratio` against each built-in's
+/// base digit colour (`egui::Visuals::{dark,light}().selection.stroke.
+/// color`): at `0.6`, Dark's `#C0DEFF` on `#2F716F` is 4.08:1, Light's
+/// `#00537D` on `#ABB6E5` is 4.17:1, Warm Paper's `#00537D` on `#B696D7` is
+/// 3.29:1 - all well above the pre-fix plain-`accent` fill's 1.31:1/1.91:1/
+/// 1.17:1, and at least 3:1 everywhere, though Warm Paper falls short of
+/// AA's 4.5:1 "normal text" threshold - the one that actually applies here,
+/// since these digits are painted at `TextStyle::Button` (~14px regular
+/// weight), below WCAG's own "large text" bar of ~18pt/24px regular or
+/// ~14pt/18.66px bold. Pushing higher does clear 4.5:1 for Warm Paper too
+/// (measured up to `0.8`, 4.62:1), but also pushes the fill-vs-track
+/// contrast (the filled portion against `widget_background`, i.e.
+/// `ProgressBar`'s own unfilled background) down to about 1.26:1 (Light) to
+/// 1.54:1 (Dark) across the themes, which starts to erase the "the fill
+/// length itself shows progress" signal Finding 8 notes as the reason this
+/// isn't a blocking/information-loss bug in the first place - trading one
+/// legibility regression for a worse one. `0.6` is the highest ratio tried
+/// that still keeps fill-vs-track contrast about 1.6:1 or more everywhere
+/// while clearing 3:1 (and nearly 4.5:1) for the digits.
+///
+/// 4.5:1 isn't reachable in every theme this way (option (a), see
+/// [`progress_bar_fill`]'s own doc comment): in Light and Warm Paper the
+/// base digit colour is itself dark (low luminance), so reaching 4.5:1
+/// against it would need the fill's own luminance to climb high enough that
+/// fill-vs-track contrast falls to roughly 1.4:1-1.5:1 at best, in any fill
+/// colour, not just this blend - one fixed digit colour fundamentally can't
+/// read well against both a light fill and a light track at once past a
+/// certain point. Only option (b) (recolouring the digits themselves,
+/// rejected below) could reach 4.5:1 everywhere while keeping the fill
+/// clearly visible against its track.
+pub(crate) const PROGRESS_BAR_FILL_BLEND: f32 = 0.6;
+
+/// T55/F19 Finding 8: the running-job progress bar's own fill colour -
+/// `accent` blended [`PROGRESS_BAR_FILL_BLEND`] of the way toward
+/// `widget_background` (see that constant's doc comment for the measured
+/// contrast ratios behind the chosen ratio) - set via `egui::ProgressBar::
+/// fill` at both call sites (`ops_strip.rs`'s running-job bar, `queue_view.
+/// rs`'s Queue-window one) in place of `ProgressBar`'s own default (egui's
+/// `visuals.selection.bg_fill`, i.e. plain `accent`), so `ProgressBar::
+/// show_percentage()`'s digits - still painted in the untouched base
+/// `selection.stroke` colour, unaffected by this function - read clearly
+/// once the bar fills past its own label. This is the Finding's option (a):
+/// a lighter fill the existing digit colour already reads on, rather than
+/// option (b) (painting the digits ourselves in a theme-derived colour,
+/// which `show_percentage()` doesn't support without reimplementing it).
+pub(crate) fn progress_bar_fill(palette: &Palette) -> egui::Color32 {
+    blend_towards(
+        palette.accent,
+        palette.widget_background,
+        PROGRESS_BAR_FILL_BLEND,
+    )
 }
 
 /// `theme.rs`'s `egui`-free mirror of `egui::Context::system_theme()`'s
@@ -642,6 +704,42 @@ mod tests {
             blend_towards(black, white, 0.5),
             egui::Color32::from_rgb(128, 128, 128)
         );
+    }
+
+    /// T55/F19 Finding 8: `progress_bar_fill`'s blended colour reads clearly
+    /// against `ProgressBar::show_percentage()`'s digit colour - read via
+    /// `visuals_for(theme).selection.stroke.color`, the same real rendering
+    /// path the `ops_strip.rs`/`queue_view.rs` tests exercise, rather than a
+    /// hand-copied rule, so this can't silently drift out of sync with
+    /// egui's own defaults (`visuals_for_does_not_touch_selection_stroke`
+    /// above is the guard that it stays the base, untouched value) - for
+    /// every built-in theme: at least 3:1, and strictly better than the
+    /// pre-fix plain-`accent` fill this replaces (`PROGRESS_BAR_FILL_BLEND`'s
+    /// own doc comment has the exact measured numbers for both).
+    #[test]
+    fn progress_bar_fill_reads_clearly_against_the_percentage_digits() {
+        let as_rgb = |c: egui::Color32| Rgb::new(c.r(), c.g(), c.b());
+
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let fill = progress_bar_fill(&palette);
+            let digit_color = visuals_for(theme).selection.stroke.color;
+
+            let new_contrast = crate::theme::contrast_ratio(as_rgb(fill), as_rgb(digit_color));
+            assert!(
+                new_contrast >= 3.0,
+                "{theme:?}: expected progress_bar_fill to clear at least \
+                 3:1 against the percentage digits, got {new_contrast:.2}:1"
+            );
+
+            let old_contrast = crate::theme::contrast_ratio(theme.accent, as_rgb(digit_color));
+            assert!(
+                new_contrast > old_contrast,
+                "{theme:?}: progress_bar_fill ({new_contrast:.2}:1) should \
+                 read better against the digits than the old plain-accent \
+                 fill ({old_contrast:.2}:1)"
+            );
+        }
     }
 
     /// F9.10: `apply_theme` changes only `s.visuals`, nothing else - a

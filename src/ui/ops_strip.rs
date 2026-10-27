@@ -49,7 +49,7 @@ use crate::app::{FinishedSummary, OpsStripState};
 use crate::format::conflict_message;
 use crate::jobs::{ConflictChoice, JobId};
 use crate::ops::OpKind;
-use crate::ui::palette::{Palette, CONTROL_RADIUS};
+use crate::ui::palette::{progress_bar_fill, Palette, CONTROL_RADIUS};
 use crate::ui::panel_view::measure_text;
 
 /// What the user did with the strip this frame, or `None` if nothing
@@ -195,7 +195,14 @@ pub fn show(
                         egui::ProgressBar::new(frac)
                             .desired_width(120.0)
                             .show_percentage()
-                            .corner_radius(CONTROL_RADIUS),
+                            .corner_radius(CONTROL_RADIUS)
+                            // T55/F19 Finding 8: a lighter fill than plain
+                            // `accent` so `show_percentage()`'s digits (still
+                            // the untouched base `selection.stroke` colour,
+                            // 5.7 "Not global") read clearly once the bar
+                            // fills past its own label - see
+                            // `progress_bar_fill`'s doc comment.
+                            .fill(progress_bar_fill(palette)),
                     );
                     ui.label(format!(
                         "{} / {} {}",
@@ -465,17 +472,21 @@ mod tests {
             .find_map(|clipped| walk(&clipped.shape, needle))
     }
 
-    /// Every `Shape::Rect`'s rect and corner radius, walking into
-    /// `Shape::Vec` nesting (mirrors `text_rect`/`collect_texts` above) -
-    /// used by the F19.5/T50 progress-bar radius test below, which has no
-    /// text of its own to key off its background shape.
+    /// Every `Shape::Rect`'s rect, corner radius and fill colour, walking
+    /// into `Shape::Vec` nesting (mirrors `text_rect`/`collect_texts`
+    /// above) - used by the F19.5/T50 progress-bar radius test below (which
+    /// has no text of its own to key off its background shape) and the
+    /// T55/F19 Finding 8 fill-colour test.
     fn rect_shapes_with_corner_radius(
         shapes: &[egui::epaint::ClippedShape],
-    ) -> Vec<(egui::Rect, egui::CornerRadius)> {
-        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::CornerRadius)>) {
+    ) -> Vec<(egui::Rect, egui::CornerRadius, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            out: &mut Vec<(egui::Rect, egui::CornerRadius, egui::Color32)>,
+        ) {
             match shape {
                 egui::Shape::Rect(rect_shape) => {
-                    out.push((rect_shape.rect, rect_shape.corner_radius))
+                    out.push((rect_shape.rect, rect_shape.corner_radius, rect_shape.fill))
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
                 _ => {}
@@ -1462,11 +1473,11 @@ mod tests {
         // The progress bar's own `.desired_width(120.0)` (`show`'s call
         // site) makes its background shape the only ~120px-wide rect this
         // row paints, so its width alone picks it out without needing its
-        // fill colour (which depends on the ambient style, not asserted
-        // here).
-        let (bar_rect, radius) = rect_shapes_with_corner_radius(&output.shapes)
+        // fill colour (asserted separately by the T55/F19 Finding 8 test
+        // below).
+        let (bar_rect, radius, _fill) = rect_shapes_with_corner_radius(&output.shapes)
             .into_iter()
-            .find(|(rect, _)| (rect.width() - 120.0).abs() < 0.5)
+            .find(|(rect, ..)| (rect.width() - 120.0).abs() < 0.5)
             .expect("the progress bar's 120px-wide background shape should be painted");
 
         assert_eq!(
@@ -1479,6 +1490,69 @@ mod tests {
             radius, pill_radius,
             "the progress bar must not default to a pill shape (half its height)"
         );
+    }
+
+    /// T55/F19 Finding 8: the running job's progress bar is painted with
+    /// `palette::progress_bar_fill(palette)`, not egui's own default fill
+    /// (`visuals.selection.bg_fill`, i.e. plain `accent`) - for every
+    /// built-in theme. The bar's background shape (the ~120px-wide one the
+    /// radius test above finds) stays the theme's `widget_background`
+    /// (`extreme_bg_color`, egui's own unfilled-track colour, untouched by
+    /// this fix); the narrower filled-portion shape painted on top of it
+    /// must be the new, lighter colour instead.
+    #[test]
+    fn running_job_progress_bar_uses_the_lighter_t55_fill_not_plain_accent() {
+        use crate::theme::{DARK, LIGHT, WARM_PAPER};
+        use crate::ui::palette::{apply_theme, progress_bar_fill};
+
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let now = Instant::now();
+            let ops = OpsStripState {
+                running: Some(RunningJob {
+                    id: fresh_job_id(),
+                    meta: meta(OpKind::Copy, 1),
+                    progress: Some(crate::jobs::Progress {
+                        current: PathBuf::from("file.txt"),
+                        files_done: 3,
+                        files_total: 10,
+                        bytes_done: 30,
+                        bytes_total: 100,
+                    }),
+                }),
+                ..Default::default()
+            };
+
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = show(ui, &ops, now, &palette);
+            });
+            output.textures_delta.clear();
+
+            let expected_fill = progress_bar_fill(&palette);
+            let rects = rect_shapes_with_corner_radius(&output.shapes);
+            let found = rects.iter().any(|(_, _, fill)| *fill == expected_fill);
+            assert!(
+                found,
+                "{theme:?}: expected a rect filled with progress_bar_fill \
+                 ({expected_fill:?}), got fills {:?}",
+                rects.iter().map(|(_, _, f)| *f).collect::<Vec<_>>()
+            );
+
+            let plain_accent = palette.accent;
+            assert_ne!(
+                expected_fill, plain_accent,
+                "{theme:?}: sanity - progress_bar_fill must actually differ \
+                 from plain accent for this test to mean anything"
+            );
+            let found_old_fill = rects.iter().any(|(_, _, fill)| *fill == plain_accent);
+            assert!(
+                !found_old_fill,
+                "{theme:?}: the progress bar must not still be painted in \
+                 plain accent"
+            );
+        }
     }
 
     /// F3.6/F15.2: clicking the running job's own `Cancel` button reports

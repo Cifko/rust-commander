@@ -60,7 +60,7 @@ use crate::ui::ops_strip::{
     finished_clean_text, finished_error_summary_text, operation_noun, progress_fraction,
     progress_unit_label, OpsStripAction,
 };
-use crate::ui::palette::{Palette, ThemeSync, CONTROL_RADIUS};
+use crate::ui::palette::{progress_bar_fill, Palette, ThemeSync, CONTROL_RADIUS};
 
 /// F16.4's exact empty-state text: nothing running, nothing queued and no
 /// finished summary.
@@ -202,7 +202,11 @@ fn show_content(
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .show_percentage()
-                            .corner_radius(CONTROL_RADIUS),
+                            .corner_radius(CONTROL_RADIUS)
+                            // T55/F19 Finding 8: same lighter fill as the
+                            // ops strip's own bar - see
+                            // `palette::progress_bar_fill`'s doc comment.
+                            .fill(progress_bar_fill(palette)),
                     );
                 }
 
@@ -518,6 +522,27 @@ mod tests {
         fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text_shape) => out.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// Every `Shape::Rect`'s fill colour, walking into `Shape::Vec` nesting
+    /// (mirrors `collect_texts` above) - used by the T55/F19 Finding 8
+    /// progress-bar fill-colour test below.
+    fn collect_rect_fills(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Color32> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => out.push(rect_shape.fill),
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
                 _ => {}
             }
@@ -961,6 +986,63 @@ mod tests {
                 !texts.iter().any(|t| t == absent),
                 "conflict button {absent:?} must not show while no conflict is pending, \
                  got {texts:?}"
+            );
+        }
+    }
+
+    /// T55/F19 Finding 8: the Queue window's own running-job progress bar
+    /// (same widget, same fix, as `ui/ops_strip.rs`'s) is painted with
+    /// `palette::progress_bar_fill(palette)`, not egui's own default fill
+    /// (plain `accent`), for every built-in theme.
+    #[test]
+    fn running_job_progress_bar_uses_the_lighter_t55_fill_not_plain_accent() {
+        use crate::theme::{DARK, WARM_PAPER};
+        use crate::ui::palette::{apply_theme, progress_bar_fill};
+
+        let progress = Progress {
+            current: PathBuf::from(r"D:\x\b.txt"),
+            files_done: 1,
+            files_total: 2,
+            bytes_done: 1_234,
+            bytes_total: 5_678_901,
+        };
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let id = fresh_job_id();
+            let ops = OpsStripState {
+                running: Some(RunningJob {
+                    id,
+                    meta: copy_meta_with_destination(),
+                    progress: Some(progress.clone()),
+                }),
+                ..Default::default()
+            };
+
+            let palette = Palette::from(theme);
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = show_content(ui, &ops, Instant::now(), &palette);
+            });
+            output.textures_delta.clear();
+
+            let expected_fill = progress_bar_fill(&palette);
+            let fills = collect_rect_fills(&output.shapes);
+            assert!(
+                fills.contains(&expected_fill),
+                "{theme:?}: expected a rect filled with progress_bar_fill \
+                 ({expected_fill:?}), got fills {fills:?}"
+            );
+
+            let plain_accent = palette.accent;
+            assert_ne!(
+                expected_fill, plain_accent,
+                "{theme:?}: sanity - progress_bar_fill must actually differ \
+                 from plain accent for this test to mean anything"
+            );
+            assert!(
+                !fills.contains(&plain_accent),
+                "{theme:?}: the progress bar must not still be painted in \
+                 plain accent"
             );
         }
     }

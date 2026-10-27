@@ -1997,8 +1997,8 @@ F19):
 | `cursor_background` | Cursor row fill (F1.9), selected-text highlight in text fields (T54) | `#EAF0FE` | `#1B3732` | `#F1EBFE` |
 | `cursor_text` | Text of an unmarked cursor row; selected text, focus border and caret in text fields (T54) | `#1E3A8A` | `#BFF7EE` | `#4C1D95` |
 | `marked_text` | Text of marked rows, including a marked cursor row (F1.12) | `#B4473D` | `#F0847A` | `#C2483D` |
-| `accent` | Progress bar fill, focused/selected widget highlight (drive buttons, Settings tabs, highlighted combo-list item) | `#4C6FEF` | `#37D6C4` | `#6D28D9` |
-| `widget_background` | Buttons, text fields, combo boxes, radio buttons | `#EAE6DF` | `#2A2E37` | `#E6E0D5` |
+| `accent` | Focused/selected widget highlight (drive buttons, Settings tabs, highlighted combo-list item). *(Changed by T55: the progress bar fill is no longer plain `accent` - see `widget_background` below.)* | `#4C6FEF` | `#37D6C4` | `#6D28D9` |
+| `widget_background` | Buttons, text fields, combo boxes, radio buttons. *(T55: also the blend target for the progress bar's fill - `accent` blended 60% toward `widget_background`, since plain `accent` left the bar's percentage text too hard to read once the bar filled past its own label.)* | `#EAE6DF` | `#2A2E37` | `#E6E0D5` |
 | `dialog_background` | Modal dialogs, popups, combo lists, colour-picker popups | `#FCFBF8` | `#23262E` | `#FBF8F2` |
 | `border` | Panel divider, separators, widget and dialog outlines | `#E6E1D7` | `#2E323C` | `#E8E1D2` |
 | `error_text` | Error lines in dialogs, error summary in the ops strip, quick-search no-match/invalid (F8.6) | `#B4473D` | `#F0847A` | `#B03E33` |
@@ -2539,9 +2539,20 @@ Acceptance criteria:
       fill;
     - the drive and theme combo boxes;
     - every text field: the command line, dialog fields and Settings fields;
-    - checkboxes and colour-picker buttons;
+    - checkboxes;
     - the progress bars in the operations strip and the Queue window;
     - scroll bars, both track and thumb.
+  - Exception: the Theme tab's colour-picker buttons (T57, Finding 10). egui 0.36.2's
+    `color_edit_button_srgb`/`color_button` (`widgets/color_picker.rs`) paints the swatch's own
+    fill with a hardcoded radius of 0 and clamps its border's radius to `at_most(2)` (so the
+    border, at least, does follow a SMALLER setting - it just can't reach 4px), regardless of
+    `visuals.widgets.*.corner_radius` - so the swatch never reaches the 4px control radius. This
+    is a known, accepted egui limitation, not something this app's own styling code controls; a
+    custom swatch widget to force the full control radius was considered and rejected as not
+    worth the upkeep for a 2px cosmetic difference. **Fixed upstream in egui 0.37.0** (`color_button`
+    there uses the full `visuals.corner_radius` for both the fill and the border) - drop this
+    exception, and restore colour-picker buttons to the control-radius list above and in `palette.rs`'s
+    `CONTROL_RADIUS` doc comment, whenever this project upgrades past 0.36.x.
   - A panel's table area keeps its rounded bottom corners when rows reach its bottom edge. No
     stripe, cursor-row fill, hover tint or scroll-bar thumb shows a square corner outside the
     rounded edge (5.6). This holds whether or not the list scrolls: both bottom corners are
@@ -5195,9 +5206,11 @@ pub const CONTROL_RADIUS: u8 = 4;    // Q60
   values for every theme:
   - `widgets.{noninteractive,inactive,hovered,active,open}.corner_radius =
     CornerRadius::same(CONTROL_RADIUS)`. This covers buttons, selectable labels (drive buttons,
-    Settings tabs, combo-list items), combo-box buttons, text fields, checkboxes, colour-picker
-    buttons, scroll-bar track and thumb (egui's `ScrollArea` reads the widget-state radius, which
-    T48's table-scoped overrides do not touch), and `Frame::group`/`Frame::canvas`;
+    Settings tabs, combo-list items), combo-box buttons, text fields, checkboxes, scroll-bar
+    track and thumb (egui's `ScrollArea` reads the widget-state radius, which T48's table-scoped
+    overrides do not touch), and `Frame::group`/`Frame::canvas` - but NOT colour-picker buttons:
+    egui 0.36.2 clamps those to at most 2px regardless of this setting, a known, accepted
+    exception (F19.5, T57/Finding 10);
   - `window_corner_radius = CornerRadius::same(CONTAINER_RADIUS)`, for `egui::Window` (the
     Settings and Queue embedded fallback);
   - `menu_corner_radius = CornerRadius::same(CONTAINER_RADIUS)`, for `Frame::popup`/`menu`. That
