@@ -423,8 +423,8 @@ no new widget. Optionally, the designer could also adopt Q145's alternative of a
 that shows and focuses the empty command line (Q145 suggests Ctrl+L or Ctrl+Enter). That would
 give keyboard users a way in that does not depend on typing a character first.
 
-- [ ] T103 (F29): Add one sentence to the Settings terminal hint saying that typing in a file panel
-  opens the hidden command line, so users can find it while the row is hidden (F29.1).
+- [x] T103 (F29): Add one sentence to the Settings terminal hint saying that typing in a file panel
+  opens the hidden command line, so users can find it while the row is hidden (F29.1). *(Done.)*
 
 ### 18. A stray Ctrl+Up/Ctrl+Down from the panels leaves the user stuck in an empty command line after Esc (Low-Medium, non-blocking follow-up to T101, best folded into T102)
 

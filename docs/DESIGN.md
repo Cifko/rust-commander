@@ -9901,8 +9901,8 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   budget now uses an icons-aware floor; the Name column's own `at_least` floor stays plain
   `NAME_MIN_WIDTH`, so the table-overflow threshold is unchanged from icons-off. See "Name column
   floor" in section 5.12.)*
-- [ ] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
-  in a file panel opens the hidden command line.
+- [x] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
+  in a file panel opens the hidden command line. *(Done - see F21.7.)*
 - [ ] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
   command history. Deps: T103 (do T103 first, then this).
 - [ ] T106 (F30/F24/F20): Finding 20. Call `scroll_to_me` on a popup's highlighted row only on
