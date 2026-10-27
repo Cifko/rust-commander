@@ -9693,7 +9693,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   `visuals.widgets.*.corner_radius` (so this is a known, accepted exception, not a bug). Simpler
   and lower-risk than building and maintaining a custom swatch widget (option (b)) for a 2px
   cosmetic difference.
-- [ ] T58 (F1): Finding 11. Truncate the Date column with an ellipsis at narrow panel widths,
+- [x] T58 (F1): Finding 11. Truncate the Date column with an ellipsis at narrow panel widths,
   keeping the scrollbar's reserved space visible.
 - [ ] T59 (F2): Finding 12. Cap every modal's width to the main window's width minus 32px and let
   long path prompts wrap at any character, so OK/Cancel stay on screen at narrow sizes.

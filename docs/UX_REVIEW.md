@@ -285,7 +285,7 @@ Date column is unreadable.
 **Proposed fix:** Truncate the Date column with an ellipsis when the panel is too narrow, and make
 sure the scrollbar keeps its reserved space, per the F1 column rules.
 
-- [ ] T58 (F1): Truncate the Date column with an ellipsis at narrow panel widths, keeping the
+- [x] T58 (F1): Truncate the Date column with an ellipsis at narrow panel widths, keeping the
   scrollbar's reserved space visible.
 
 ## Summary
