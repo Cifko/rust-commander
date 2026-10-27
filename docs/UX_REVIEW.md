@@ -507,9 +507,10 @@ frame. Wheel and scroll-bar scrolling then work freely until the next keyboard m
 the highlight back into view. Change the "whenever it is not fully visible" wording in 5.17 (and
 the matching wording for the bookmark popup and the drive menu) to match.
 
-- [ ] T106 (F30/F24/F20): Scroll a popup list to its highlighted row only on frames where the
+- [x] T106 (F30/F24/F20): Scroll a popup list to its highlighted row only on frames where the
   highlight changes (opening, Up/Down, a filter change), not on every frame, so the mouse wheel
   and scroll bar can scroll the history popup, the bookmark popup and the drive menu freely.
+  *(Done.)*
 
 ### 21. If Tab and Enter arrive in the same input batch, Enter still presses the button that was focused before the Tab, so the Delete dialog deletes (Low-Medium, non-blocking; found during T109's review, same family as Finding 9/T56)
 

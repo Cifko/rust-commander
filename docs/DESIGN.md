@@ -9919,11 +9919,14 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
 - [x] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
   command history. Deps: T103 (do T103 first, then this). *(Done - see F21.7; mentions both
   Ctrl+Up and Ctrl+Down per F30.3.)*
-- [ ] T106 (F30/F24/F20): Finding 20. Call `scroll_to_me` on a popup's highlighted row only on
+- [x] T106 (F30/F24/F20): Finding 20. Call `scroll_to_me` on a popup's highlighted row only on
   frames where the highlight actually changed (opening, Up/Down, a filter change), not on every
   frame, so the mouse wheel and scroll bar can scroll the history popup, the bookmark popup and
   the drive menu freely. Update the "whenever it is not fully visible" wording in 5.17 and the
-  matching bookmark-popup/drive-menu wording to match once fixed.
+  matching bookmark-popup/drive-menu wording to match once fixed. *(Done - shared
+  `panel_view::highlight_changed` helper; history popup tracks the filtered match list alongside
+  the index so a filter change re-scrolls even when the index itself is unchanged. A no-op
+  movement key not re-scrolling is a known follow-up, Finding 31/T122.)*
 - [ ] T112 (F32, absorbs T56/Finding 9): Findings 9 and 21. Fix `CommanderApp::frame`'s dialog
   Enter-handling so it never acts on a same-batch key using state that's stale by one frame: (a)
   Finding 9's original bug - a text field's last keystroke can be dropped when Enter arrives in
