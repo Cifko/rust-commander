@@ -9905,8 +9905,9 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   floor" in section 5.12.)*
 - [x] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
   in a file panel opens the hidden command line. *(Done - see F21.7.)*
-- [ ] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
-  command history. Deps: T103 (do T103 first, then this).
+- [x] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
+  command history. Deps: T103 (do T103 first, then this). *(Done - see F21.7; mentions both
+  Ctrl+Up and Ctrl+Down per F30.3.)*
 - [ ] T106 (F30/F24/F20): Finding 20. Call `scroll_to_me` on a popup's highlighted row only on
   frames where the highlight actually changed (opening, Up/Down, a filter change), not on every
   frame, so the mouse wheel and scroll bar can scroll the history popup, the bookmark popup and

@@ -481,8 +481,8 @@ no new widget.
 for example, "Start typing in a file panel to open the command line; Ctrl+Up shows earlier
 commands." Use the same muted style and add no new control.
 
-- [ ] T105 (F30): Extend T103's Settings terminal-hint sentence to also mention that Ctrl+Up opens
-  the command history, so the F30 popup can be discovered (after T102).
+- [x] T105 (F30): Extend T103's Settings terminal-hint sentence to also mention that Ctrl+Up opens
+  the command history, so the F30 popup can be discovered (after T102). *(Done.)*
 
 ### 20. In the history popup, and in the bookmark popup and drive menu as well, the mouse wheel and scroll bar cannot scroll the highlighted row out of view (Medium, non-blocking; found during T102's review)
 
