@@ -798,3 +798,30 @@ decides overflow is the hard floor `name_floor_width` falls back to, which is pl
   where `name_floor_width` bottoms out with icons on or off, not the icons-on `name_min_width`
   soft floor), plus Ext/Size/`min_date_w`/gaps/scrollbar, from one shared helper, so the minimum
   width and the overflow point can never disagree.
+
+### 30. On first launch at 150% scaling, the main window opens so small that every file name is shown as `…` and the Date column is missing (Low-Medium, non-blocking; found live during T105's review)
+
+**What's wrong:** Found live during T105's UX review on a 150% (DPI 144) machine with a fresh
+settings folder, so there was no saved window placement (F33.3). `src/main.rs:93` then leaves
+`native_options.viewport.inner_size` unset, and winit's own default applies: 800x600 *physical*
+px, which is about 533x400 logical at 150%. Screenshot `scratchpad/t105/main0.png`: both panels
+show Name/Ext/Size only. There is no Date column, and every row's name, `[..]` aside, is cut down
+to `…` or `....`. The user sees a list of folder icons and `<DIR>` with no names. This is the same
+overflow regime as Finding 27/29 (below about 630 logical px), but there the user had to narrow the
+window. Here it is the **default** a new user gets on any display scaled at 125% or more.
+
+**Why it matters:** A file manager whose first screen shows no file names looks broken. The first
+thing a new user has to do is resize the window. That also teaches nothing, because a larger size
+is saved and the problem never comes back for them, so it is easy to miss in testing on a 100%
+display.
+
+**Proposed fix:** Request a logical default size on first run (no usable saved placement), for
+example 1000x650 points, clamped to the work area by eframe as F33.4 already does for saved sizes.
+Do not leave it to winit's physical-pixel default. T118's `min_inner_size` would also stop the
+names-only-`…` state, but only at the minimum width. A default size gives a first screen with room
+for names and dates.
+
+- [ ] T121 (F33): On first run (no usable saved placement, F33.3), set the main window's
+  `viewport.inner_size` to a fixed logical default (e.g. 1000x650 points) instead of leaving it to
+  winit's 800x600-physical default, so at 125%/150% scaling the first screen shows file names and
+  the Date column rather than a list of `…`.

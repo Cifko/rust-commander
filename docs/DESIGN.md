@@ -2742,10 +2742,12 @@ Acceptance criteria:
   - `Arguments:`, a text field with the default `/K {command}`. It is used only with a custom
     program, and it is disabled while `Program:` is empty;
   - the line `{command} is replaced by the text typed in the command line. When no quick search
-    or dialog is open, start typing in a file panel to open the hidden command line.` *(T103,
-    Finding 17: the second sentence points at the hidden command line (F29.1), since typing
-    (F12.2) and Ctrl+Up/Ctrl+Down (F29.2, F30.3) are the only ways in while it has no text and no
-    focus; T105 adds the latter to this hint.)*
+    or dialog is open, start typing in a file panel to open the hidden command line. Ctrl+Up or
+    Ctrl+Down opens it too, showing its command history.` *(T103, Finding 17: the second sentence
+    points at the hidden command line (F29.1), since typing (F12.2) and Ctrl+Up/Ctrl+Down (F29.2,
+    F30.3) are the only ways in while it has no text and no focus. T105, Finding 19: the third
+    sentence names the other way in, and that it opens with the history popup shown (F30.3),
+    since both keys do this from the panels.)*
   Changes take effect on OK (F6.3), from the next command on. Nothing is checked on OK, so a
   program that does not exist only shows up when a command is run (F21.6).
 - F21.8 Storage: the `[programs]` table, with `terminal` (default `""`) and `terminal_arguments`
