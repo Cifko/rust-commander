@@ -20544,4 +20544,67 @@ mod modal_width_tests {
             );
         }
     }
+
+    /// T59/T86 independent re-verification (tester round, not a reviewer
+    /// finding): confirms a dialog that closes via Escape *on the exact
+    /// frame* that would otherwise be `dialogs::modal_needs_resize`'s
+    /// forced, invisible resize pass closes cleanly, with nothing left for
+    /// `dialogs::restore_focus_lost_to_forced_resize` to mistakenly restore
+    /// focus onto. `ui/mod.rs::CommanderApp::frame` calls `handle_keyboard`
+    /// (which owns Escape, via `ctx.input_mut`'s `consume_key`) before the
+    /// `dialogs::show` call that owns the forced-resize mechanism, every
+    /// frame - so pressing Escape and narrowing the window on the same frame
+    /// makes `state.dialog` `None` *before* `modal_needs_resize`/
+    /// `restore_focus_lost_to_forced_resize` would even run for it this
+    /// frame. Exercised end to end through `CommanderApp::frame` (not either
+    /// function directly), since it is specifically the call order between
+    /// the two that makes this safe, not anything internal to either
+    /// function.
+    #[test]
+    fn escape_closes_dialog_on_the_same_frame_the_window_would_force_a_resize() {
+        let mut app = app_with_dialog(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        app.state.left.path = PathBuf::from(format!("C:\\{}", unbroken(120)));
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::MkDir { .. })),
+            "sanity: the dialog should still be open before the combined \
+             resize+Escape frame"
+        );
+
+        // The window narrows (what would otherwise be `dialogs::
+        // modal_needs_resize`'s own forced, invisible resize pass) *and*
+        // Escape is pressed, on the very same frame.
+        let mut combined_input = input_at(NARROW);
+        combined_input
+            .events
+            .push(key_event(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(combined_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.state.dialog, None,
+            "Escape must close the dialog on this frame even though the \
+             window also narrowed on it"
+        );
+
+        // One more frame, with nothing open, must not panic and must not
+        // leave anything from the closed dialog still reported as focused.
+        let mut after = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        after.textures_delta.clear();
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(field_id),
+            "the closed dialog's own field must not be left dangling as \
+             focused"
+        );
+    }
 }
