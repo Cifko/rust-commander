@@ -15,7 +15,7 @@ use eframe::egui;
 
 use crate::format::cd_prompt;
 use crate::ui::palette::{set_list_selection, set_text_field_selection, Palette};
-use crate::ui::panel_view::measure_text;
+use crate::ui::panel_view::{highlight_changed, measure_text};
 
 /// The command line's `TextEdit`'s stable id (F12.1-F12.4). Shared between
 /// [`show`] (which builds the field under this id) and
@@ -273,6 +273,21 @@ pub fn history_popup(
         ctx.data_mut(|d| d.remove::<bool>(press_latch_id));
     }
 
+    // T106 (Finding 20): only this frame's highlighted row (if any) scrolls
+    // itself into view below, not every frame's - see `highlight_changed`'s
+    // own doc comment (`ui/panel_view.rs`). Tracking `highlighted` alone is
+    // not enough here: `AppState::sync_history_filter` re-highlights the
+    // *newest* match whenever the typed filter text changes, which is often
+    // the same index as before (the newest command still matches whatever
+    // was typed), so a filter change that grows or shrinks the visible list
+    // without moving the highlighted index would otherwise report no change
+    // and never re-scroll (reviewer finding, round 4). Tracking the matched
+    // index list alongside the highlight makes any filter change that alters
+    // which rows are visible count as a change too, even when the highlight
+    // lands on the same index as before.
+    let highlight_changed =
+        highlight_changed(ctx, id, (highlighted, matches.to_vec()), just_opened);
+
     // Up-front geometry (5.17, the ux-reviewer's bug 2): the popup's final
     // pixel size *and* position are computed explicitly here, before the
     // `egui::Area` (and so before any `Ui` exists), from `ctx` alone -
@@ -405,7 +420,7 @@ pub fn history_popup(
                                     } else {
                                         entry
                                     };
-                                    if is_highlighted {
+                                    if is_highlighted && highlight_changed {
                                         entry.scroll_to_me(None);
                                     }
                                     if entry.clicked() {

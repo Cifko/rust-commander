@@ -5662,7 +5662,9 @@ pub fn map_drive_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Comma
   - Entries are `selectable_label(i == highlighted, drive_combo_label(..))`, in a
     `ScrollArea::vertical()` whose `max_height` is the room from the anchor to the bottom of the
     main window's content rect. In combo mode its minimum width is the combo button's width. The
-    highlighted label calls `scroll_to_me(None)` whenever it is not fully visible.
+    highlighted label calls `scroll_to_me(None)`, but only on the frame the highlight itself
+    changed (Finding 20/T106), not on every frame it stays not fully visible - see
+    `panel_view::highlight_changed`.
   - A click on an entry sets `drive_menu_choice = Some(i)`. `clicked_elsewhere()` on the area's
     response sets `drive_menu_dismissed = true`, except on the frame the menu opened.
     `ui/mod.rs` applies these with `choose_drive(i)` and `close_drive_menu()`.
@@ -6317,8 +6319,10 @@ pub fn map_bookmark_menu_key(key: egui::Key, mods: egui::Modifiers) -> Option<Co
       list's own `Ui` (5.7), then one `selectable_label(i == highlighted, text)` per bookmark in a
       `ScrollArea::vertical()`. `text` is `format::elide_path_front(path, fits)` with `fits`
       measured against the label width (5.5). An elided row gets `on_hover_text(path)`. The
-      highlighted label calls `scroll_to_me(None)` whenever it is not fully visible. With an
-      empty list, the `No bookmarks yet.` label in `muted_text` instead;
+      highlighted label calls `scroll_to_me(None)`, but only on the frame the highlight itself
+      changed (Finding 20/T106), not on every frame it stays not fully visible - see
+      `panel_view::highlight_changed`. With an empty list, the `No bookmarks yet.` label in
+      `muted_text` instead;
     - the hint line (F24.2), a wrapped label in `muted_text`;
     - the error line, a wrapped label in `error_text`, only when `error` is `Some`.
     The scroll area's `max_height` is the room from the anchor to the bottom of the main window's
@@ -7510,11 +7514,18 @@ Rules:
       one `ui.add(egui::Button::selectable(is_highlighted, text).truncate())` per entry of
       `matches`, in `matches` order (oldest first). A row whose text is wider than the row
       (`measure_text(..) > available_width - 2 * button_padding.x`, the bookmark popup's check)
-      gets `.on_hover_text(<full text>)`. The highlighted row calls `scroll_to_me(None)` whenever
-      it is not fully visible (Finding 20/T106: this fights the mouse wheel and the scroll bar,
-      logged as a non-blocking, app-wide follow-up, not fixed by T102). With an empty `commands`,
-      the `No commands yet.` label in `muted_text` instead. With `commands` but no matches,
-      `No matching commands.`;
+      gets `.on_hover_text(<full text>)`. The highlighted row calls `scroll_to_me(None)`, but only
+      on the frame the tracked `(highlighted, matches)` pair changed since the last frame it was
+      visible - opening, Up/Down moving the highlight, or a filter change, even one that leaves
+      `highlighted` itself pointing at the same index (`AppState::sync_history_filter` re-highlights
+      the *newest* match on every filter change, which is often unchanged from before) but grows or
+      shrinks which rows are visible - not on every frame it stays not fully visible, which would
+      fight the mouse wheel and the scroll bar (Finding 20/T106, fixed via the shared
+      `panel_view::highlight_changed` helper, tracked in `ctx.data` keyed off this popup's own id,
+      called with `(highlighted, matches.to_vec())` rather than `highlighted` alone precisely so a
+      filter change that doesn't move `highlighted` still counts). With an
+      empty `commands`, the `No commands yet.` label in `muted_text` instead. With `commands` but no
+      matches, `No matching commands.`;
     - the hint line (F30.4), a wrapped label in `muted_text`.
   - **Why up-front geometry, not `request_discard`.** An earlier draft let the `ScrollArea` size
     itself from this pass's content and the `Area` re-derive its position from `AreaState`'s

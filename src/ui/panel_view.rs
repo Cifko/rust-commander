@@ -869,6 +869,10 @@ fn drive_menu_popup(
     });
     let content_bottom = ctx.content_rect().bottom();
     let mut choice = None;
+    // T106 (Finding 20): only this frame's highlighted row (if any) scrolls
+    // itself into view below, not every frame's - see `highlight_changed`'s
+    // own doc comment.
+    let highlight_changed = highlight_changed(ctx, id, menu.highlighted, just_opened);
     let response = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(anchor.left_bottom())
@@ -913,7 +917,7 @@ fn drive_menu_popup(
                                     text,
                                     icons.as_deref_mut(),
                                 );
-                                if is_highlighted {
+                                if is_highlighted && highlight_changed {
                                     entry.scroll_to_me(None);
                                 }
                                 if entry.clicked() {
@@ -995,6 +999,8 @@ fn bookmark_menu_popup(
     });
     let content_bottom = ctx.content_rect().bottom();
     let mut choice = None;
+    // T106 (Finding 20): see `drive_menu_popup`'s own identical comment.
+    let highlight_changed = highlight_changed(ctx, id, menu.highlighted, just_opened);
     let response = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(list_rect.min)
@@ -1067,7 +1073,7 @@ fn bookmark_menu_popup(
                                     } else {
                                         entry
                                     };
-                                    if is_highlighted {
+                                    if is_highlighted && highlight_changed {
                                         entry.scroll_to_me(None);
                                     }
                                     if entry.clicked() {
@@ -2032,6 +2038,39 @@ pub(crate) fn measure_text(ui: &Ui, text: &str, font_id: FontId) -> f32 {
             .size()
             .x
     })
+}
+
+/// T106 (Finding 20): whether a popup's highlighted row (`highlighted`)
+/// changed since the last frame it was visible, tracked in `ctx.data` keyed
+/// off the popup's own `id`. The drive menu, the bookmark popup and the
+/// history popup each call this once per frame, *before* building their
+/// list, and only call `scroll_to_me` on a row this frame reports `true`
+/// for. Calling it unconditionally on every frame the row stays highlighted
+/// fought the user's own mouse wheel and the scroll bar (it kept re-centring
+/// the highlighted row even while they were actively scrolling elsewhere).
+/// `pub(crate)` so `ui/command_line.rs::history_popup` can share it rather
+/// than duplicating the same `ctx.data` dance.
+///
+/// Cleared on `just_opened` (the same "reset on reopen" shape
+/// `history_popup`'s own press latch already uses), so a stale value left
+/// over from a previous, now-closed session of the same popup can never
+/// silently suppress its reopened self's first scroll.
+pub(crate) fn highlight_changed<T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    highlighted: T,
+    just_opened: bool,
+) -> bool
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
+    let key = id.with("highlighted");
+    if just_opened {
+        ctx.data_mut(|d| d.remove::<T>(key));
+    }
+    let previous = ctx.data(|d| d.get_temp::<T>(key));
+    ctx.data_mut(|d| d.insert_temp(key, highlighted.clone()));
+    previous != Some(highlighted)
 }
 
 /// The vertical space reserved for the one-line status text below the table.
@@ -8672,6 +8711,176 @@ mod tests {
         assert!(
             area_long.contains_rect(text_rect),
             "the label {text_rect:?} should stay inside the popup's own frame rect {area_long:?}"
+        );
+    }
+
+    /// T106 (Finding 20), the `highlight_changed` helper itself: `true` on
+    /// the very first frame (nothing stored yet), `false` on a later frame
+    /// where `highlighted` is unchanged, `true` again once it changes, and
+    /// `true` again right after a fresh `just_opened` even when `highlighted`
+    /// happens to come back to the same value it had just before the popup
+    /// closed - the stale-value case the doc comment calls out.
+    #[test]
+    fn highlight_changed_only_reports_true_when_the_highlight_actually_moves() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("highlight_changed_test");
+
+        assert!(
+            highlight_changed(&ctx, id, 0usize, true),
+            "the first frame (just_opened) should report changed"
+        );
+        assert!(
+            !highlight_changed(&ctx, id, 0usize, false),
+            "the same highlighted value on a later frame should not report changed"
+        );
+        assert!(
+            !highlight_changed(&ctx, id, 0usize, false),
+            "repeating the same value yet again should still not report changed"
+        );
+        assert!(
+            highlight_changed(&ctx, id, 1usize, false),
+            "a genuinely different value should report changed"
+        );
+        assert!(
+            !highlight_changed(&ctx, id, 1usize, false),
+            "and settle back to unchanged once it's been seen once"
+        );
+        // Reopening (just_opened) with the *same* value the popup last had
+        // before it closed must still report changed - a stale stored value
+        // from the previous session must never suppress the reopened popup's
+        // own first scroll.
+        assert!(
+            highlight_changed(&ctx, id, 1usize, true),
+            "just_opened must report changed even if `highlighted` happens to \
+             match the value from before the popup last closed"
+        );
+    }
+
+    /// T106 (Finding 20): the drive menu's highlighted row only scrolls
+    /// itself into view on the frame the highlight actually changes, not on
+    /// every frame - otherwise it fights the user's own scroll bar/mouse
+    /// wheel. Drives the real, private `drive_menu_popup` with enough drives
+    /// and little enough room that the list genuinely needs to scroll, then:
+    /// settles with row 0 highlighted (so the list sits at the top, already
+    /// fully visible - nothing for `scroll_to_me` to do), then feeds the
+    /// `ScrollArea` real `egui::Event::MouseWheel` events (hovered over the
+    /// popup, like a real mouse wheel) over many frames with `highlighted`
+    /// left unchanged throughout, standing in for the user manually
+    /// scrolling the list themselves - unconditionally calling `scroll_to_me`
+    /// every frame would drag the first entry straight back into view and
+    /// the wheel scroll would never visibly take hold. Then moves the
+    /// highlight to the last row and checks that *does* scroll it into view,
+    /// proving the gating doesn't also suppress the real, intended scroll.
+    #[test]
+    fn drive_menu_lets_a_manual_wheel_scroll_stick_until_the_highlight_changes() {
+        let drives: Vec<PathBuf> = (0..26)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char)))
+            .collect();
+        let labels = vec![None; drives.len()];
+        let palette = Palette::from(&LIGHT);
+        // A small room (anchor near the bottom of the 800px-tall window)
+        // guarantees the 26-entry list can't fit without scrolling.
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 740.0), egui::vec2(100.0, 20.0));
+        let area_id = egui::Id::new("drive_menu_left");
+
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let mut menu = DriveMenu {
+            side: Side::Left,
+            drives: drives.clone(),
+            highlighted: 0,
+            labels: labels.clone(),
+        };
+
+        let mut time = 0.0_f64;
+        let mut render = |menu: &DriveMenu,
+                          just_opened: bool,
+                          wheel_delta_y: f32,
+                          pointer: Option<egui::Pos2>|
+         -> Vec<egui::epaint::ClippedShape> {
+            time += 0.05;
+            let mut input = windowed_input();
+            input.time = Some(time);
+            if let Some(pos) = pointer {
+                input.events.push(egui::Event::PointerMoved(pos));
+            }
+            if wheel_delta_y != 0.0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, wheel_delta_y),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut out = ctx.run_ui(input, |_ui| {
+                let _ = drive_menu_popup(
+                    &ctx,
+                    menu,
+                    Side::Left,
+                    anchor,
+                    DriveSelector::Buttons,
+                    just_opened,
+                    &palette,
+                    None,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Open and settle with row 0 (already visible) highlighted -
+        // `scroll_to_me` has nothing to do here.
+        render(&menu, true, 0.0, None);
+        for _ in 0..10 {
+            render(&menu, false, 0.0, None);
+        }
+        let area_rect = ctx
+            .memory(|m| m.area_rect(area_id))
+            .expect("the popup should have been drawn");
+        let pointer = area_rect.center();
+
+        // Scroll the mouse wheel down, over many frames, with `highlighted`
+        // left unchanged throughout.
+        for _ in 0..10 {
+            render(&menu, false, -400.0, Some(pointer));
+        }
+
+        // Stop sending wheel input, but keep rendering idle frames with the
+        // *same* highlighted row - long enough (`ScrollAnimation::default()`'s
+        // own 0.3s max duration, T106's own `ScrollAnimation` reference) for
+        // any `scroll_to_me`-driven animation to fully resolve. If
+        // `scroll_to_me` fired on every one of these idle frames (the bug),
+        // it would keep re-requesting row 0 be scrolled into view and this
+        // settling time would be enough for it to actually arrive there,
+        // undoing the manual scroll above with no further wheel input at
+        // all.
+        let mut shapes = Vec::new();
+        for _ in 0..30 {
+            shapes = render(&menu, false, 0.0, None);
+        }
+        let first_entry_visible =
+            text_rect(&shapes, "A:").is_some_and(|rect| area_rect.intersects(rect));
+        assert!(
+            !first_entry_visible,
+            "a manual mouse-wheel scroll, with the highlight unchanged, \
+             should stick even after the wheel stops and the popup idles - \
+             not be fought back into view every frame"
+        );
+
+        // Now actually move the highlight to the last row - the gating must
+        // not suppress this genuine, intended scroll.
+        menu.highlighted = drives.len() - 1;
+        let mut shapes_after_change = Vec::new();
+        for _ in 0..20 {
+            shapes_after_change = render(&menu, false, 0.0, None);
+        }
+        let last_letter = drive_combo_label(Some(&drives[drives.len() - 1]));
+        let last_rect = text_rect(&shapes_after_change, &last_letter)
+            .expect("the newly highlighted last entry should be painted");
+        assert!(
+            area_rect.intersects(last_rect),
+            "moving the highlight to the last row should still scroll it \
+             into view: area {area_rect:?}, entry {last_rect:?}"
         );
     }
 

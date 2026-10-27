@@ -825,3 +825,32 @@ for names and dates.
   `viewport.inner_size` to a fixed logical default (e.g. 1000x650 points) instead of leaving it to
   winit's 800x600-physical default, so at 125%/150% scaling the first screen shows file names and
   the Date column rather than a list of `…`.
+
+### 31. After a manual scroll, a movement key that does not move the highlight (Down on the newest history entry, Up on the first bookmark or drive) does not bring the highlight back into view (Low, non-blocking follow-up to T106/Finding 20)
+
+**What's wrong:** Found live during T106's UX review (debug build, 1500x900, Light, 30 history
+entries). T106 scrolls a popup list to its highlighted row only on frames where the highlight (or,
+for the history popup, the visible match list) changes. That is what makes the wheel and the scroll
+bar usable. But if the user wheels away from the highlight and then presses the arrow key that
+points *past* the end of the list, the highlight index stays the same, so nothing scrolls. Example:
+the history popup opens on the newest entry, the user wheels up to the top, then presses Down
+(already at the newest). The list stays at the top and the highlighted row stays off-screen
+(`scratchpad/t106/shots/h4b/03_down_noop_at_newest.png`). The same applies to Up on the first
+bookmark or drive and to Down on the last. `highlight_changed` (`src/ui/panel_view.rs`, called from
+`src/ui/command_line.rs` `history_popup` and from the bookmark popup and drive menu) only compares
+the tracked value.
+
+**Why it matters:** For a keyboard user, pressing an arrow key is how to say "show me where I am".
+If the key does nothing visible, the popup looks unresponsive, and the user has to press the
+opposite arrow and then come back. This is minor because any real move fixes it.
+
+**Proposed fix:** Treat any Up/Down/Home/End/PgUp/PgDn press that the popup consumed this frame as
+a change for scrolling purposes, even if the index stayed the same. For example, pass a
+`nav_key_pressed` flag into `highlight_changed`, or bump a per-popup "nav generation" counter that
+is included in the tracked value. Wheel and scroll-bar scrolling are not affected, because they are
+not key presses.
+
+- [ ] T122 (F30/F24/F20): In the history popup, bookmark popup and drive menu, scroll the
+  highlighted row into view on any consumed navigation key press (Up/Down/Home/End/PgUp/PgDn), even
+  one that leaves the highlight where it was (for example, Down on the last entry). Then, after a
+  manual wheel scroll, an arrow key always brings the highlight back on screen.

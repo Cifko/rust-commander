@@ -14261,6 +14261,49 @@ mod bookmark_menu_tests {
         last.expect("at least one pass")
     }
 
+    /// Like [`frame`], but with `RawInput::time` set explicitly to `time`
+    /// instead of left for egui to derive from the real wall clock (`frame`/
+    /// `settle` above never set it at all). Needed so a `scroll_to_me`
+    /// animation (`ScrollAnimation::default()`'s own bounded duration)
+    /// reliably runs - and, just as importantly, reliably *fails to
+    /// complete* when it must not - within a fixed, known number of test
+    /// passes, the same reason `panel_view.rs`'s own `drive_menu_lets_a_
+    /// manual_wheel_scroll_stick_until_the_highlight_changes` advances
+    /// simulated time explicitly rather than relying on however much real
+    /// time a test happens to take to run.
+    fn frame_timed(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// A vertical mouse-wheel scroll of `delta_y`, with the pointer at `pos`
+    /// (a wheel event only scrolls whatever is under the pointer), as one
+    /// frame's events - mirrors `panel_view.rs`'s own drive-menu scroll test.
+    fn wheel_events(pos: egui::Pos2, delta_y: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, delta_y),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
     /// Ctrl+D as one frame's events.
     fn open_popup(
         ctx: &egui::Context,
@@ -15500,6 +15543,151 @@ mod bookmark_menu_tests {
         assert_ne!(
             area_after, area_before,
             "sanity: the resize should actually have moved/resized the popup"
+        );
+    }
+
+    /// MAJOR (code reviewer, T106 round 4): no end-to-end test exercised the
+    /// bookmark popup's own `highlight_changed` call site specifically -
+    /// reverting it back to an unconditional `scroll_to_me` left the whole
+    /// suite green. Mirrors `panel_view.rs`'s own `drive_menu_lets_a_manual_
+    /// wheel_scroll_stick_until_the_highlight_changes`, through the real
+    /// app, with 40 bookmarks (so the list needs scrolling): a manual wheel
+    /// scroll away from the highlighted (last) row must stick even once
+    /// idled long enough for `scroll_to_me`'s animation to have completed
+    /// had it fired every frame; moving the highlight (Up) must then scroll
+    /// it back into view; and closing (Esc) then reopening (Ctrl+D) must
+    /// re-scroll to the now-current highlighted row rather than leaving the
+    /// scroll area wherever the manual scroll left it.
+    #[test]
+    fn manual_wheel_scroll_sticks_until_the_highlight_changes_and_reopen_rescrolls() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.bookmarks.paths = (0..40).map(|i| format!(r"C:\bm{i:02}")).collect();
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            SIZE,
+            time,
+        );
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), 39, "sanity: End highlights the last");
+        let area = popup_area(&ctx, Side::Left);
+
+        // Manually scroll away, with the highlight left unchanged throughout.
+        for _ in 0..10 {
+            time += 0.05;
+            frame_timed(
+                &ctx,
+                &mut app,
+                wheel_events(area.center(), 400.0),
+                SIZE,
+                time,
+            );
+        }
+
+        // Idle, long enough for `ScrollAnimation::default()`'s own bounded
+        // duration to fully resolve if `scroll_to_me` fired every one of
+        // these frames (the bug) - it must not.
+        let mut out = egui::FullOutput::default();
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let last_visible = texts_named(&out.shapes, r"C:\bm39")
+            .into_iter()
+            .map(painted_rect)
+            .next()
+            .is_some_and(|r| area.intersects(r));
+        assert!(
+            !last_visible,
+            "a manual mouse-wheel scroll, with the highlight unchanged, \
+             should stick even after the wheel stops and the popup idles"
+        );
+
+        // Now actually move the highlight - the gating must not suppress
+        // this genuine, intended scroll.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert_eq!(highlighted(&app), 38);
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let row38 = texts_named(&out.shapes, r"C:\bm38")
+            .into_iter()
+            .map(painted_rect)
+            .next()
+            .expect("the newly highlighted row should be painted");
+        assert!(
+            area.intersects(row38),
+            "moving the highlight should scroll it into view: area \
+             {area:?}, row {row38:?}"
+        );
+
+        // Esc closes the popup, scrolled away from where it would land if
+        // reopened.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert!(!popup_open(&app), "sanity: Esc closed the popup");
+
+        // Reopening must re-scroll to the (now current) highlighted row -
+        // index 0 again, since neither local tempdir is a bookmark - not
+        // leave the scroll area wherever the manual scroll left it before
+        // closing.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), 0, "sanity: back to the first entry");
+        let area = popup_area(&ctx, Side::Left);
+        let row0 = texts_named(&out.shapes, r"C:\bm00")
+            .into_iter()
+            .map(painted_rect)
+            .next()
+            .expect("the first bookmark should be painted after reopening");
+        assert!(
+            area.intersects(row0),
+            "reopening must re-scroll to the current highlighted row, not a \
+             stale scroll position left over from before it closed: area \
+             {area:?}, row {row0:?}"
         );
     }
 }
@@ -17255,6 +17443,49 @@ mod history_menu_tests {
             last = Some(frame(ctx, app, Vec::new(), size));
         }
         last.expect("at least one pass")
+    }
+
+    /// Like [`frame`], but with `RawInput::time` set explicitly to `time`
+    /// instead of left for egui to derive from the real wall clock (`frame`/
+    /// `settle` above never set it at all). Needed so a `scroll_to_me`
+    /// animation (`ScrollAnimation::default()`'s own bounded duration)
+    /// reliably runs - and, just as importantly, reliably *fails to
+    /// complete* when it must not - within a fixed, known number of test
+    /// passes, the same reason `panel_view.rs`'s own `drive_menu_lets_a_
+    /// manual_wheel_scroll_stick_until_the_highlight_changes` advances
+    /// simulated time explicitly rather than relying on however much real
+    /// time a test happens to take to run.
+    fn frame_timed(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// A vertical mouse-wheel scroll of `delta_y`, with the pointer at `pos`
+    /// (a wheel event only scrolls whatever is under the pointer), as one
+    /// frame's events - mirrors `panel_view.rs`'s own drive-menu scroll test.
+    fn wheel_events(pos: egui::Pos2, delta_y: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, delta_y),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
     }
 
     /// A `CommanderApp` with the left panel (active) in `l_dir` and the
@@ -19367,6 +19598,229 @@ mod history_menu_tests {
             "rows should be oldest-at-top, newest-at-bottom even when the \
              history came from a freshly-loaded settings file, not set in \
              memory by a test helper"
+        );
+    }
+
+    // ---- T106 (Finding 20) round-4 regression tests ----
+
+    /// MAJOR (both reviewers, round 4): `AppState::sync_history_filter`
+    /// re-highlights the *newest* match whenever the typed filter text
+    /// changes, which is often the same index as before (the newest command
+    /// still matches whatever was typed) - so gating `scroll_to_me` on the
+    /// highlighted *index* alone misses a filter change that grows or
+    /// shrinks the visible row set without moving the highlight. Forty
+    /// `cmd NN` commands (so the list needs scrolling, newest `cmd 39` at
+    /// the bottom); typing `9` shrinks the matches to the four containing it
+    /// (`09`/`19`/`29`/`39` - still including the newest), then Backspace
+    /// restores the full forty. The newest stays highlighted (`Some(39)`)
+    /// throughout, but the visible row set changes size twice - the newest
+    /// must still end up scrolled into view after the Backspace, not left
+    /// wherever the four-row list's scroll offset happened to land.
+    #[test]
+    fn typing_a_filter_then_backspacing_rescrolls_to_the_still_highlighted_newest() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands =
+            (0..40).map(|i| format!("cmd {i:02}")).collect();
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+            time,
+        );
+        let mut out = egui::FullOutput::default();
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(
+            highlighted(&app),
+            Some(39),
+            "sanity: the newest should be highlighted on open"
+        );
+        let area = popup_area(&ctx);
+        let row39 = text_rect(&out.shapes, "cmd 39")
+            .expect("sanity: the newest row should be painted right after opening");
+        assert!(
+            area.intersects(row39),
+            "sanity: the newest row should already be scrolled into view \
+             right after opening: area {area:?}, row {row39:?}"
+        );
+
+        // Type "9": shrinks the matches to the four containing it, still
+        // including the newest (same highlighted index as before).
+        time += 0.05;
+        frame_timed(&ctx, &mut app, vec![text_event("9")], SIZE, time);
+        assert_eq!(
+            highlighted(&app),
+            Some(39),
+            "sanity: cmd 39 still matches \"9\""
+        );
+        for _ in 0..15 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+
+        // Backspace restores the full forty - same highlighted index (39),
+        // but the visible row set grows back from 4 to 40.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Backspace, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert_eq!(
+            highlighted(&app),
+            Some(39),
+            "sanity: still the same highlighted index after the Backspace"
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+
+        let area = popup_area(&ctx);
+        let row39 = text_rect(&out.shapes, "cmd 39")
+            .expect("the newest row should still be painted after the Backspace");
+        assert!(
+            area.intersects(row39),
+            "the still-highlighted newest row must be scrolled back into \
+             view once the filter is cleared, even though its own index \
+             never changed: area {area:?}, row {row39:?}"
+        );
+    }
+
+    /// MAJOR (code reviewer, round 4): no end-to-end test exercised the
+    /// history popup's own `highlight_changed` call site specifically -
+    /// reverting it back to an unconditional `scroll_to_me` left the whole
+    /// suite green. Mirrors `panel_view.rs`'s own `drive_menu_lets_a_manual_
+    /// wheel_scroll_stick_until_the_highlight_changes`, through the real
+    /// app: with 40 commands (so the list needs scrolling), a manual wheel
+    /// scroll away from the highlighted (newest) row must stick even once
+    /// idled long enough for `scroll_to_me`'s animation to have completed
+    /// had it fired every frame; moving the highlight (Up) must then scroll
+    /// it back into view; and closing (Esc) then reopening (Ctrl+Up) must
+    /// re-scroll to the now-current highlighted row rather than leaving the
+    /// scroll area wherever the manual scroll left it.
+    #[test]
+    fn manual_wheel_scroll_sticks_until_the_highlight_changes_and_reopen_rescrolls() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands =
+            (0..40).map(|i| format!("cmd {i:02}")).collect();
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), Some(39), "sanity: newest highlighted");
+        let area = popup_area(&ctx);
+
+        // Manually scroll away, with the highlight left unchanged throughout.
+        for _ in 0..10 {
+            time += 0.05;
+            frame_timed(
+                &ctx,
+                &mut app,
+                wheel_events(area.center(), 400.0),
+                SIZE,
+                time,
+            );
+        }
+
+        // Idle, long enough for `ScrollAnimation::default()`'s own bounded
+        // duration to fully resolve if `scroll_to_me` fired every one of
+        // these frames (the bug) - it must not.
+        let mut out = egui::FullOutput::default();
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let newest_visible = text_rect(&out.shapes, "cmd 39").is_some_and(|r| area.intersects(r));
+        assert!(
+            !newest_visible,
+            "a manual mouse-wheel scroll, with the highlight unchanged, \
+             should stick even after the wheel stops and the popup idles"
+        );
+
+        // Now actually move the highlight - the gating must not suppress
+        // this genuine, intended scroll.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert_eq!(highlighted(&app), Some(38));
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let row38 =
+            text_rect(&out.shapes, "cmd 38").expect("the newly highlighted row should be painted");
+        assert!(
+            area.intersects(row38),
+            "moving the highlight should scroll it into view: area \
+             {area:?}, row {row38:?}"
+        );
+
+        // Esc closes the popup, scrolled away from where it would land if
+        // reopened with the newest (now un-filtered) entry highlighted again.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert!(!popup_open(&app), "sanity: Esc closed the popup");
+
+        // Reopening must re-scroll to the (now current) highlighted row -
+        // the newest again, since the query is unchanged - not leave the
+        // scroll area wherever the manual scroll left it before closing.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), Some(39), "sanity: newest again");
+        let area = popup_area(&ctx);
+        let row39 = text_rect(&out.shapes, "cmd 39")
+            .expect("the newest row should be painted after reopening");
+        assert!(
+            area.intersects(row39),
+            "reopening must re-scroll to the current highlighted row, not a \
+             stale scroll position left over from before it closed: area \
+             {area:?}, row {row39:?}"
         );
     }
 }
