@@ -52,9 +52,15 @@ const DATE_SAMPLE: &str = "00-00-0000 00:00";
 
 /// The Name column's own floor (F1.7: `Column::remainder().at_least(..)`
 /// below) - below this width the Name column stops shrinking any further.
-/// Also used by [`shrink_date_width`] (T58/F1.6, UX review finding 11) to
-/// work out how much of the panel's width is left for the Date column once
-/// Name's own floor and the Ext/Size columns are accounted for.
+/// This is the plain `at_least` floor passed to the table unconditionally,
+/// regardless of icons (T89 fix round 2/3, UX review MAJOR regression - see
+/// the `at_least` call site's own comment for why a separate icons-on floor
+/// there turned out to be unnecessary). [`name_min_width`] (T89/F25, UX
+/// review finding 16) grows this by the icon slot's own width when icons
+/// are on, but only for [`shrink_date_width`]'s (T58/F1.6, UX review finding
+/// 11) own budget - working out how much of the panel's width is left for
+/// the Date column once Name's floor and the Ext/Size columns are accounted
+/// for - not for the `at_least` floor itself.
 const NAME_MIN_WIDTH: f32 = 40.0;
 
 /// F28.7's header mark geometry: the gap, in px, between the title's right
@@ -306,7 +312,7 @@ pub fn show(
     // shrink to at a narrow panel width - just enough for one `ELLIPSIS`
     // character plus the same cell padding every fixed column gets
     // (`column_width`), so it never disappears outright, mirroring the Name
-    // column's own `NAME_MIN_WIDTH` floor. Computed from the same font as
+    // column's own [`name_min_width`] floor. Computed from the same font as
     // the other samples above, before that `font_id` is consumed.
     let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
 
@@ -443,11 +449,41 @@ pub fn show(
                 // column's width; subtracting it here too keeps Date's own
                 // shrink budget consistent with that, so the 4 columns plus
                 // their 3 gaps add up to no more than the panel's width
-                // once Name is at its own `NAME_MIN_WIDTH` floor.
+                // once Name is at its own [`name_min_width`] floor.
                 let column_gaps = 3.0 * ui.spacing().item_spacing.x;
+                // T89/F25 (UX review finding 16): with icons on, the Name
+                // column's floor must also fit the icon slot
+                // (`ICON_SIZE.min(row_height)`, same cap `show`'s Name cell
+                // itself applies below) plus the one `item_spacing.x` gap
+                // before the name text - otherwise the slot alone ate
+                // almost all of the icons-off floor, leaving no room for
+                // the name. `icons.as_ref()` only reads whether icons are
+                // on; the row closure further down still owns the cache for
+                // actually drawing/polling it.
+                //
+                // *Changed by T89's fix round 2 (UX review MAJOR
+                // regression):* `name_min_w` below now only feeds
+                // `shrink_date_width`'s own budget, so Date starts shrinking
+                // as soon as Name-at-its-icon-slot-floor needs the room; the
+                // `Column::remainder().at_least(..)` floor actually passed
+                // to the table a few lines down stays the plain
+                // `NAME_MIN_WIDTH` constant, unconditionally, regardless of
+                // icons. Once `date_w` below is already at its own
+                // `min_date_w` floor, `Column::remainder()`'s own arithmetic
+                // (`available_for_columns - ext_w - size_w - date_w`, before
+                // the `at_least` floor is even applied) naturally gives the
+                // icon slot's width back to Name - the same "give back the
+                // slot rather than overflow" behaviour fix round 2 had to
+                // add a dedicated function for, here for free, because the
+                // remainder column was never told to hold onto the
+                // icon-slot-sized floor in the first place.
+                let shows_icons = icons.as_ref().is_some_and(|c| c.shows_icons());
+                let icon_slot_w = ICON_SIZE.min(row_height) + ui.spacing().item_spacing.x;
+                let name_min_w = name_min_width(shows_icons, icon_slot_w);
+                let available_for_columns = ui.available_width() - scrollbar_w - column_gaps;
                 let date_w = shrink_date_width(
-                    ui.available_width() - scrollbar_w - column_gaps,
-                    NAME_MIN_WIDTH,
+                    available_for_columns,
+                    name_min_w,
                     ext_w,
                     size_w,
                     full_date_w,
@@ -2009,10 +2045,44 @@ pub fn column_width(text_width: f32) -> f32 {
     (text_width + COLUMN_PADDING).max(0.0)
 }
 
+/// T89/F25 (UX review finding 16): the Name column's *soft* floor for this
+/// frame - [`NAME_MIN_WIDTH`] unchanged when `shows_icons` is `false`, or
+/// `NAME_MIN_WIDTH + icon_slot_w` when it's `true`. F25 (T85) added a square
+/// icon slot plus one `item_spacing.x` gap before the name text
+/// (`icon_slot_w`, which the caller computes the same way `show`'s Name
+/// cell itself does, `ICON_SIZE.min(row_height) + item_spacing.x`), but
+/// left `NAME_MIN_WIDTH`
+/// itself unchanged, so at a narrow window the slot ate most of the floor,
+/// leaving almost no room for the name text - the icons-off floor still
+/// showed a few characters (`clip`, `notes`), the icons-on one collapsed to
+/// a lone ellipsis. Growing the floor by the slot's own width keeps the same
+/// amount of name text visible alongside the icon that was visible without
+/// it.
+///
+/// *Changed by T89's fix round 2 (UX review MAJOR regression):* this
+/// function's result (`name_min_w`) is no longer `show`'s *actual*
+/// `Column::remainder().at_least(..)` argument - that stays the plain
+/// [`NAME_MIN_WIDTH`] constant unconditionally. `name_min_w` only feeds
+/// `shrink_date_width`'s budget, so Date starts shrinking as soon as Name-
+/// at-its-icon-slot-floor needs the room; once Date is already at *its* own
+/// floor and the panel is still too narrow, `Column::remainder()`'s own
+/// arithmetic (computed from the plain `NAME_MIN_WIDTH` floor, with no
+/// further mechanism needed) naturally gives the icon slot's width back to
+/// Name instead of forcing an overflow - see the `at_least` call site's own
+/// comment - so turning icons on no longer moves the point at which the
+/// table overflows the panel.
+pub fn name_min_width(shows_icons: bool, icon_slot_w: f32) -> f32 {
+    if shows_icons {
+        NAME_MIN_WIDTH + icon_slot_w
+    } else {
+        NAME_MIN_WIDTH
+    }
+}
+
 /// T58/F1.6 (UX review finding 11): the Date column's width for this frame.
 /// Normally the column stays at its full, fixed [`DATE_SAMPLE`] width
 /// (`full_date_w`) - but when the panel is too narrow to fit the Name
-/// column at its own [`NAME_MIN_WIDTH`] floor (`name_min_w`) plus the Ext,
+/// column at its own [`name_min_width`] floor (`name_min_w`) plus the Ext,
 /// Size and full Date widths side by side (`available_for_columns`, the
 /// table's own available width minus the scrollbar's reserved width when
 /// one is shown), the Date column shrinks into whatever is left, down to
@@ -2182,6 +2252,50 @@ mod tests {
     }
 
     #[test]
+    fn name_min_width_examples() {
+        // icon_slot_w = 24.0 throughout (`ICON_SIZE` 16.0 + a default
+        // `item_spacing.x` of 8.0, the UX review finding's own "new 24px
+        // icon slot" number).
+        for (label, shows_icons, icon_slot_w, expected) in [
+            // Icons off: plain `NAME_MIN_WIDTH`, `icon_slot_w` ignored
+            // entirely (never added, whatever it is).
+            ("icons off", false, 24.0, NAME_MIN_WIDTH),
+            (
+                "icons off, slot width ignored",
+                false,
+                999.0,
+                NAME_MIN_WIDTH,
+            ),
+            // Icons on: `NAME_MIN_WIDTH` grows by the slot's width.
+            (
+                "icons on, default spacing",
+                true,
+                24.0,
+                NAME_MIN_WIDTH + 24.0,
+            ),
+            // A row height small enough that the slot's own `ICON_SIZE.min(
+            // row_height)` cap (computed by the caller, not this function)
+            // shrank it below `ICON_SIZE`, plus a non-default item spacing.
+            (
+                "icons on, a smaller slot",
+                true,
+                11.0,
+                NAME_MIN_WIDTH + 11.0,
+            ),
+            // Degenerate: a zero slot width (e.g. `item_spacing.x` of 0)
+            // still just adds zero, never panics or goes negative.
+            ("icons on, zero slot width", true, 0.0, NAME_MIN_WIDTH),
+        ] {
+            let actual = name_min_width(shows_icons, icon_slot_w);
+            assert_eq!(
+                actual, expected,
+                "{label}: name_min_width({shows_icons}, {icon_slot_w}) should \
+                 be {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
     fn shrink_date_width_examples() {
         // name_min_w = 40.0, ext_w = 30.0, size_w = 80.0 throughout (so the
         // fixed part of the budget - everything `shrink_date_width`
@@ -2212,6 +2326,213 @@ mod tests {
                  got {actual}"
             );
         }
+    }
+
+    /// T89 fix round 2 (UX review MAJOR regression): the width below which
+    /// the table overflows the panel must be the same whether icons are on
+    /// or off - not ~24px (one icon slot) wider with icons on, which is
+    /// exactly the regression the ux-reviewer caught in the first T89 fix.
+    ///
+    /// For every `available_for_columns` in this sweep (straddling
+    /// `NAME_MIN_WIDTH + ext_w + size_w + min_date_w` - 170.0 with this
+    /// test's fixed 30.0/80.0/20.0, the HEAD/icons-off overflow threshold),
+    /// the *total* rendered column width (`name_off`/`name_on` + `ext_w` +
+    /// `size_w` + `date_w`, ignoring the column gaps both cases pay
+    /// identically, each a plain `Column::remainder().at_least(
+    /// NAME_MIN_WIDTH)` simulation fed the matching `date_off`/`date_on`)
+    /// comes out byte-for-byte identical whether `shrink_date_width`'s own
+    /// `name_min_w` budget is the plain icons-off `NAME_MIN_WIDTH` or the
+    /// icons-on `NAME_MIN_WIDTH + icon_slot_w` - even though `date_w`/
+    /// `name_off`/`name_on` individually can briefly disagree in the
+    /// (170.0, 194.0) sub-band where Date-on (whose
+    /// own budget is always `icon_slot_w` smaller) has already clamped at
+    /// `min_date_w` while Date-off hasn't quite yet, because each side's own
+    /// slack between its floor and its natural remainder exactly cancels
+    /// out. So the overflow amount (`total - available_for_columns`,
+    /// positive below the threshold, <= 0 at/above it) is identical too -
+    /// proving the threshold itself hasn't moved.
+    #[test]
+    fn overflow_threshold_is_unchanged_by_icons_on() {
+        const EXT_W: f32 = 30.0;
+        const SIZE_W: f32 = 80.0;
+        const FULL_DATE_W: f32 = 120.0;
+        const MIN_DATE_W: f32 = 20.0;
+        const ICON_SLOT_W: f32 = 24.0;
+        let name_min_w_off = NAME_MIN_WIDTH;
+        let name_min_w_on = NAME_MIN_WIDTH + ICON_SLOT_W;
+        // The HEAD (pre-T89) overflow threshold: below this, even Name at
+        // plain NAME_MIN_WIDTH plus Ext/Size/Date-at-its-floor don't fit.
+        let threshold = NAME_MIN_WIDTH + EXT_W + SIZE_W + MIN_DATE_W;
+        assert_eq!(
+            threshold, 170.0,
+            "sanity check on this test's own arithmetic"
+        );
+
+        for available_for_columns in [
+            threshold - 70.0,
+            threshold - 10.0,
+            threshold - 0.01,
+            threshold,
+            threshold + 0.01,
+            threshold + 10.0,
+            threshold + 70.0,
+        ] {
+            let date_off = shrink_date_width(
+                available_for_columns,
+                name_min_w_off,
+                EXT_W,
+                SIZE_W,
+                FULL_DATE_W,
+                MIN_DATE_W,
+            );
+            let date_on = shrink_date_width(
+                available_for_columns,
+                name_min_w_on,
+                EXT_W,
+                SIZE_W,
+                FULL_DATE_W,
+                MIN_DATE_W,
+            );
+            // `date_off`/`date_on` and the two `name_off`/`name_on` values
+            // just below need not individually agree this close to the
+            // threshold - in the (170.0, 194.0) sub-band Date-on (whose
+            // budget is always `ICON_SLOT_W` smaller) is already clamped
+            // at `MIN_DATE_W` while Date-off is not yet - but the *total*
+            // rendered column width below always still comes out
+            // byte-for-byte identical either way (each one's own slack
+            // between its floor and its natural remainder exactly cancels
+            // out), which is what actually decides whether the table
+            // overflows. `name_off`/`name_on` mirror what `Column::
+            // remainder().at_least(NAME_MIN_WIDTH)` itself computes at
+            // `show`'s own call site (the plain constant, unconditionally -
+            // see the code reviewer's MINOR 2 in the T89 fix round 3
+            // report): the remainder left once Ext/Size/Date are accounted
+            // for, floored at `NAME_MIN_WIDTH`, regardless of icons.
+            let name_off = (available_for_columns - EXT_W - SIZE_W - date_off).max(NAME_MIN_WIDTH);
+            let name_on = (available_for_columns - EXT_W - SIZE_W - date_on).max(NAME_MIN_WIDTH);
+            let total_off = name_off + EXT_W + SIZE_W + date_off;
+            let total_on = name_on + EXT_W + SIZE_W + date_on;
+            assert_eq!(
+                total_off, total_on,
+                "available_for_columns = {available_for_columns}: the total \
+                 rendered column width must be identical whether icons are on \
+                 or off this close to the overflow threshold - T89 must not \
+                 widen the overflow band"
+            );
+
+            let overflow = total_off - available_for_columns;
+            if available_for_columns >= threshold {
+                assert!(
+                    overflow <= 0.001,
+                    "available_for_columns = {available_for_columns} is at or \
+                     above the HEAD threshold ({threshold}): the table should \
+                     fit (overflow {overflow}), with or without icons"
+                );
+            } else {
+                assert!(
+                    overflow > 0.0,
+                    "available_for_columns = {available_for_columns} is below \
+                     the HEAD threshold ({threshold}): the table should \
+                     overflow (by {overflow}) - otherwise this sweep isn't \
+                     actually straddling the threshold"
+                );
+            }
+        }
+    }
+
+    /// `overflow_threshold_is_unchanged_by_icons_on`'s own sweep only
+    /// samples the give-back band `(170.0, 194.0)` comfortably inside each
+    /// regime (170.0 itself, plus 180.0 and 240.0) - never within a point or
+    /// two of its *upper* edge, `name_min_w_on + ext_w + size_w +
+    /// min_date_w` = 194.0 with this test's fixed constants, the exact
+    /// `available_for_columns` where `shrink_date_width`'s icons-on budget
+    /// stops shrinking and clamps at `min_date_w`, which is also exactly
+    /// where `Column::remainder()`'s own arithmetic stops sitting at the
+    /// full icons-on floor (`name_min_w_on`) and starts giving the icon
+    /// slot's width back to Name. This test checks that exact edge: at and
+    /// above 194.0 the simulated Name floor is still the full `name_min_w_on`
+    /// (no give-back yet, Date-on still has - or has just run out of - room
+    /// to shrink on its own); one unit below, Date-on is already pinned at
+    /// `min_date_w` *and* the simulated Name floor has already dropped below
+    /// `name_min_w_on`, by exactly the same one unit, so the two always move
+    /// in lockstep right at the edge rather than one leading the other.
+    #[test]
+    fn name_on_floor_gives_back_the_icon_slot_exactly_at_the_date_on_floor_boundary() {
+        const EXT_W: f32 = 30.0;
+        const SIZE_W: f32 = 80.0;
+        const FULL_DATE_W: f32 = 120.0;
+        const MIN_DATE_W: f32 = 20.0;
+        const ICON_SLOT_W: f32 = 24.0;
+        let name_min_w_on = NAME_MIN_WIDTH + ICON_SLOT_W;
+        // Where `shrink_date_width`'s icons-on budget (`available_for_columns
+        // - name_min_w_on - ext_w - size_w`) exactly equals `min_date_w`.
+        let boundary = name_min_w_on + EXT_W + SIZE_W + MIN_DATE_W;
+        assert_eq!(
+            boundary, 194.0,
+            "sanity check on this test's own arithmetic"
+        );
+
+        let name_on_at = |available_for_columns: f32| {
+            let date_on = shrink_date_width(
+                available_for_columns,
+                name_min_w_on,
+                EXT_W,
+                SIZE_W,
+                FULL_DATE_W,
+                MIN_DATE_W,
+            );
+            let name_on = (available_for_columns - EXT_W - SIZE_W - date_on).max(NAME_MIN_WIDTH);
+            (date_on, name_on)
+        };
+
+        // Just above the boundary: Date-on still has a sliver of room to
+        // shrink on its own (budget > min_date_w), so the remainder already
+        // sits at the full icons-on floor with no give-back needed.
+        let (date_above, name_above) = name_on_at(boundary + 1.0);
+        assert!(
+            date_above > MIN_DATE_W,
+            "just above the boundary Date-on should still be above its own \
+             floor, got {date_above}"
+        );
+        assert_eq!(
+            name_above, name_min_w_on,
+            "just above the boundary the simulated Name floor should still \
+             be the full icons-on floor, got {name_above}"
+        );
+
+        // Exactly at the boundary: Date-on's budget equals `min_date_w`
+        // exactly, so it is already (boundary-inclusive) at its floor - but
+        // the remainder still comes out to the full icons-on floor, since no
+        // width has had to be given back yet.
+        let (date_at, name_at) = name_on_at(boundary);
+        assert_eq!(
+            date_at, MIN_DATE_W,
+            "at the boundary Date-on's budget should equal min_date_w \
+             exactly, got {date_at}"
+        );
+        assert_eq!(
+            name_at, name_min_w_on,
+            "at the boundary the simulated Name floor should still be the \
+             full icons-on floor (no give-back yet), got {name_at}"
+        );
+
+        // One unit below the boundary: Date-on is pinned at its floor, and
+        // the remainder has started giving the icon slot's width back to
+        // Name - by exactly the same one unit the panel narrowed by, not
+        // zero (no give-back) and not the full slot width all at once.
+        let (date_below, name_below) = name_on_at(boundary - 1.0);
+        assert_eq!(
+            date_below, MIN_DATE_W,
+            "one unit below the boundary Date-on should already be pinned \
+             at its floor, got {date_below}"
+        );
+        assert_eq!(
+            name_below,
+            name_min_w_on - 1.0,
+            "one unit below the boundary the simulated Name floor should \
+             have given back exactly one unit of the icon slot, got \
+             {name_below}"
+        );
     }
 
     #[test]
@@ -9030,6 +9351,307 @@ mod tests {
             "the mark's clip rect should end at the Name column's 40px \
              floor, got {mark_clip:?}"
         );
+    }
+
+    /// Same as [`render_header_frame_at_width`], but with `cache` wired in
+    /// as this panel's icon cache (T89/F25, UX review finding 16), so
+    /// `name_min_width`'s `shows_icons` branch is exercised and
+    /// `shrink_date_width`'s icons-on budget is what's under test - the
+    /// Name column's own `at_least` floor stays the plain `NAME_MIN_WIDTH`
+    /// either way (fix round 3).
+    fn render_header_frame_at_width_with_icons(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        width: f32,
+        palette: &Palette,
+        cache: &mut IconCache,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut shapes = Vec::new();
+        for _ in 0..8 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(width, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette,
+                            icons: Some(cache),
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+        shapes
+    }
+
+    /// The clip rect's right edge of the one sort-mark triangle painted in
+    /// `shapes` - the same lookup as the inline one in `header_mark_in_an_
+    /// extremely_narrow_name_column_clips_the_mark_not_the_title` above,
+    /// factored out so [`name_column_floor_is_wider_with_icons_on_in_the_
+    /// mid_shrink_band`] below can reuse it for two renders instead of one.
+    /// `Column::clip(true)` clips the mark (and the title) to the Name
+    /// column's own rect, so this is the column's actual rendered width,
+    /// with the column's left edge at 0 (it's the first column).
+    fn mark_clip_right(shapes: &[egui::epaint::ClippedShape], color: Color32) -> f32 {
+        flat_shapes(shapes)
+            .iter()
+            .find_map(|(clip, s)| match s {
+                egui::Shape::Path(p) if p.closed && p.points.len() == 3 && p.fill == color => {
+                    Some(clip.right())
+                }
+                _ => None,
+            })
+            .expect("exactly one mark should be painted on the Name column")
+    }
+
+    /// The clip rect's own *width* of the first `Shape::Text` shape
+    /// (walking into `Shape::Vec` nesting) whose text is exactly `text` -
+    /// the same "read the clip, not the shape's own geometry" trick
+    /// [`mark_clip_right`] uses for the sort mark, applied instead to a
+    /// header title's own text, painted inside the same `Column::
+    /// clip(true)` cell. Used below to read the Date header cell's actual
+    /// rendered width.
+    ///
+    /// *Not* the clip rect's right edge (an earlier version of the T89 fix
+    /// round 2 regression tests below checked that instead): a clip rect's
+    /// right edge can never exceed the enclosing `Ui`'s own clip rect -
+    /// `ui.shrink_clip_rect(list_rect)` in `show`, confining everything to
+    /// the panel's own width - regardless of whether the column layout
+    /// underneath actually overflowed, so asserting `right() <=
+    /// panel_width` alone is a tautology that can never catch an overflow
+    /// (T89 fix round 3, code reviewer MAJOR). The clip rect's *width*
+    /// isn't protected that way: when the Name column claims more than the
+    /// table's rendered width can hold, the columns after it (Ext/Size/
+    /// Date) are pushed partly or fully past the panel's clip edge, so the
+    /// *intersection* that becomes this cell's final clip rect collapses
+    /// well below the cell's own un-clipped width - this is what the
+    /// regression tests below check against `min_date_w` instead.
+    fn header_text_clip_width(shapes: &[egui::epaint::ClippedShape], text: &str) -> f32 {
+        flat_shapes(shapes)
+            .iter()
+            .find_map(|(clip, s)| match s {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(clip.width()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text:?} header text should be painted"))
+    }
+
+    /// The `min_date_w` floor `show` itself computes this frame -
+    /// `column_width(measure_text(ui, ELLIPSIS, font_id))` for the same
+    /// `TextStyle::Body` font `show` measures it from - a real `Ui` is
+    /// needed for font metrics, same reason [`ui_text_style_height`] above
+    /// opens one headless, throwaway pass just to read a style/font value.
+    /// Used by the T89 fix round 3 regression tests below to assert the
+    /// Date header cell's own clip *width* (not its right edge, which can
+    /// never fail - see [`header_text_clip_width`]) stays at least this
+    /// wide, rather than collapsing because the table overflowed the panel.
+    fn ui_min_date_w(ctx: &egui::Context) -> f32 {
+        let mut min_date_w = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font_id = TextStyle::Body.resolve(ui.style());
+            min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
+        });
+        output.textures_delta.clear();
+        min_date_w
+    }
+
+    /// T89 fix round 2/F25.1 (UX review MAJOR regression, replacing the
+    /// pre-fix `name_column_floor_is_wider_with_icons_on_at_a_narrow_width`
+    /// test, which asserted the buggy behaviour this fix removes - see
+    /// [`icons_on_does_not_widen_the_overflow_threshold`] below for the
+    /// regression check itself): at a width inside the shrink band for
+    /// *both* an icons-on and an icons-off Name floor (Date shrinking, per
+    /// [`shrink_date_width`]'s own budget, but not yet at its own
+    /// `min_date_w` floor for either side - see
+    /// `overflow_threshold_is_unchanged_by_icons_on`'s own doc comment for
+    /// where that floor sits), the Name column's rendered floor is still
+    /// the full icons-on `NAME_MIN_WIDTH + icon_slot_w`, wider than the
+    /// icons-off `NAME_MIN_WIDTH` floor by the slot's own width - `Column::
+    /// remainder()`'s own arithmetic only gives that width back once Date
+    /// is already at *its* floor, not before. Also covers the code
+    /// reviewer's MINOR 1: with icons on, Date is narrower than its full
+    /// width here, and the whole table (Date being the rightmost column)
+    /// still stays within the panel.
+    #[test]
+    fn name_column_floor_is_wider_with_icons_on_in_the_mid_shrink_band() {
+        let (_dir, mut panel) = panel_with_files(5);
+        panel.set_sort_order(SortOrder {
+            column: SortColumn::Name,
+            direction: SortDirection::Ascending,
+        });
+        let palette = test_palette();
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, EntryKind::File))
+            .expect("at least one file entry");
+        let full_date = row_date_text(entry);
+        // Wide enough that Date hasn't hit its own floor for either case
+        // (that floor sits at NAME_MIN_WIDTH + ext_w + size_w + min_date_w,
+        // ~170px with this test's fixture font metrics - see
+        // `overflow_threshold_is_unchanged_by_icons_on`), narrow enough
+        // that both Name floors are actually binding (below ~500px, where
+        // the fixed Ext/Size/full-Date columns stop leaving Name more room
+        // than either floor needs).
+        const MID_WIDTH: f32 = 350.0;
+
+        let ctx_off = egui::Context::default();
+        let expected_color_off = strong_text_color_of(&ctx_off);
+        let off_shapes = render_header_frame_at_width(&ctx_off, &panel, MID_WIDTH, &palette);
+        let off_floor = mark_clip_right(&off_shapes, expected_color_off);
+        assert!(
+            (off_floor - NAME_MIN_WIDTH).abs() <= 1.0,
+            "sanity: the icons-off floor should still be the plain \
+             NAME_MIN_WIDTH floor, got {off_floor}"
+        );
+
+        let (provider, _calls) = FakeIconProvider::empty();
+        let ctx_on = egui::Context::default();
+        let expected_color_on = strong_text_color_of(&ctx_on);
+        let mut cache = IconCache::new(Box::new(provider), &ctx_on);
+        let on_shapes = render_header_frame_at_width_with_icons(
+            &ctx_on, &panel, MID_WIDTH, &palette, &mut cache,
+        );
+        let on_floor = mark_clip_right(&on_shapes, expected_color_on);
+
+        let row_height = ui_text_style_height(&ctx_on) + ROW_PADDING;
+        let icon_slot_w = ICON_SIZE.min(row_height) + ui_item_spacing_x(&ctx_on);
+        let expected_on_floor = NAME_MIN_WIDTH + icon_slot_w;
+        assert!(
+            (on_floor - expected_on_floor).abs() <= 1.0,
+            "the icons-on Name floor should be {expected_on_floor} \
+             (NAME_MIN_WIDTH + the icon slot's own width), got {on_floor}"
+        );
+        assert!(
+            on_floor > off_floor + 1.0,
+            "the icons-on Name floor ({on_floor}) should be wider than the \
+             icons-off one ({off_floor}) in the mid-shrink band"
+        );
+
+        // MINOR 1 (code reviewer): Date is narrower than its full width
+        // here, and the table (Date being the last column) stays within
+        // the panel.
+        let rendered_date = painted_rendered_text(&on_shapes, &full_date).unwrap_or_else(|| {
+            panic!("the Date column should still paint something at {MID_WIDTH}px, got nothing")
+        });
+        assert!(
+            rendered_date.len() < full_date.len(),
+            "Date should be shrunk narrower than its full width ({full_date:?}) \
+             in the shrink band, got {rendered_date:?}"
+        );
+        // The clip rect's right edge can't be used here: it is always
+        // clamped to the panel's own clip rect regardless of whether the
+        // table actually overflowed (see `header_text_clip_width`'s own
+        // doc comment), so instead check that the Date header cell's clip
+        // *width* hasn't collapsed below its `min_date_w` floor, which only
+        // happens once the Name column ahead of it has claimed more room
+        // than the table can hold.
+        let min_date_w = ui_min_date_w(&ctx_on);
+        let table_width = header_text_clip_width(&on_shapes, "Date");
+        assert!(
+            table_width >= min_date_w - 0.5,
+            "the Date header's clip width ({table_width}) collapsed below \
+             its own min width ({min_date_w}) - the table overflowed the \
+             panel with icons on at {MID_WIDTH}px"
+        );
+    }
+
+    /// T89 fix round 2/F25.1 (UX review MAJOR regression): this is the
+    /// regression test itself - with icons on, the table must still fit
+    /// within the panel at (just above) the same width it always did with
+    /// icons off (HEAD's own overflow threshold), not ~24px (one icon
+    /// slot) wider the way the first T89 fix made it. See
+    /// `overflow_threshold_is_unchanged_by_icons_on` above for the exact
+    /// numbers this derives from.
+    #[test]
+    fn icons_on_does_not_widen_the_overflow_threshold() {
+        let (_dir, panel) = panel_with_files(5);
+        let palette = test_palette();
+        // A few px above the HEAD/icons-off overflow threshold at this
+        // panel's real font metrics (`NAME_MIN_WIDTH + ext_w + size_w +
+        // min_date_w`, plus the 3 column gaps) - comfortably inside the
+        // "giving back the icon slot" regime (where Date is already at its
+        // own `min_date_w` floor but the panel is still too narrow for the
+        // full icons-on Name floor - see
+        // `overflow_threshold_is_unchanged_by_icons_on`'s own doc comment),
+        // where the first T89 fix would have made the table overflow but
+        // this fix must not.
+        const WIDTH_AT_HEAD_THRESHOLD: f32 = 295.0;
+
+        let off_ctx = egui::Context::default();
+        let min_date_w = ui_min_date_w(&off_ctx);
+        let off_shapes =
+            render_header_frame_at_width(&off_ctx, &panel, WIDTH_AT_HEAD_THRESHOLD, &palette);
+        // The clip rect's right edge can't be used here - it's always
+        // clamped to the panel's own clip rect regardless of whether the
+        // table actually overflowed, so it can never catch a regression
+        // (see `header_text_clip_width`'s own doc comment). Checking the
+        // Date header cell's clip *width* instead is sensitive to that: it
+        // collapses well below `min_date_w` once the table overflows,
+        // since the columns after the (too-wide) Name column get pushed
+        // partly past the panel's own clip edge.
+        let off_width = header_text_clip_width(&off_shapes, "Date");
+        assert!(
+            off_width >= min_date_w - 0.5,
+            "sanity: icons off should fit at this width ({off_width} vs \
+             min_date_w {min_date_w}) - this has never regressed, so if \
+             this itself fails, this test's own width is wrong"
+        );
+
+        let (provider, _calls) = FakeIconProvider::empty();
+        let on_ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &on_ctx);
+        let on_shapes = render_header_frame_at_width_with_icons(
+            &on_ctx,
+            &panel,
+            WIDTH_AT_HEAD_THRESHOLD,
+            &palette,
+            &mut cache,
+        );
+        let on_width = header_text_clip_width(&on_shapes, "Date");
+        // Not compared against `off_width` directly: per
+        // `overflow_threshold_is_unchanged_by_icons_on`'s own doc comment,
+        // `date_off`/`date_on` may legitimately disagree this close to the
+        // threshold (icons-on's smaller budget can clamp at `min_date_w`
+        // a little before icons-off does) - it's only the *total* rendered
+        // width that must agree, which is exactly what not overflowing the
+        // panel on either side (both assertions here) is a proxy for.
+        assert!(
+            on_width >= min_date_w - 0.5,
+            "the Date header's clip width ({on_width}) collapsed below its \
+             own min width ({min_date_w}) with icons on at this width - the \
+             table overflowed the panel, exactly what the first T89 fix \
+             regressed (it needed ~24px more before it stopped \
+             overflowing)"
+        );
+    }
+
+    /// `ui.spacing().item_spacing.x` as `show` itself would see it on
+    /// `ctx`: a real `Ui` is needed to read it, same reason
+    /// [`ui_text_style_height`] above opens one headless, throwaway pass
+    /// just for a style value.
+    fn ui_item_spacing_x(ctx: &egui::Context) -> f32 {
+        let mut x = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            x = ui.spacing().item_spacing.x;
+        });
+        output.textures_delta.clear();
+        x
     }
 
     /// The actual, painted (possibly elided) text of the first `Shape::Text`

@@ -1548,15 +1548,29 @@ Acceptance criteria:
   column shrinks and its text is cut off with an ellipsis instead, down to a floor of its own (just
   enough for one ellipsis character); Ext and Size never shrink. Precisely: Date shrinks once the
   table's available width (the panel's content width, minus the scrollbar's own allocated width
-  when a scrollbar is shown) drops below `name_min_width (40) + ext_width + size_width +
-  full_date_width + 3 * item_spacing.x`. In practice this is somewhere around 365-370px of panel
-  content width with no scrollbar, slightly wider when a scrollbar is shown.)*
+  when a scrollbar is shown) drops below `name_min_width + ext_width + size_width +
+  full_date_width + 3 * item_spacing.x`, where `name_min_width` is Name's own F1.7 floor (40 with
+  icons off; T89, UX review finding 16, widens this with icons on, see F25.1). In practice this is
+  somewhere around 365-370px of panel content width with icons off and no scrollbar, slightly wider
+  with icons on or when a scrollbar is shown - so Date starts shrinking a little sooner with icons
+  on. T89 fix round 2 (ux-reviewer MAJOR, CHANGES_REQUESTED): that earlier start does not, by
+  itself, make the table overflow the panel any sooner - see F1.7's own note for the corrected
+  shrink order; the width below which the table actually ends up wider than the panel is unchanged
+  by icons being on.)*
 - F1.7 Columns: Name (flexible, fills the rest), Ext, Size, Date (fixed widths, each wide enough
   for its widest possible value in the current font: Ext for about 6 characters, Size for
   `999,999,999,999`, Date for `00-00-0000 00:00`). There is no Attr column. Resizing the window
-  changes only the Name width until Name reaches its 40px floor; below that the Date column
-  shrinks (F1.6) down to its own floor, and only once both are at their floors may the table end
-  up wider than the panel (scrollbar included). When the list is taller
+  changes only the Name width until Name reaches its own floor (40px with icons off; wider with
+  icons on, F25.1); below that the Date column shrinks (F1.6) down to its own floor. *(T89 fix
+  round 2, ux-reviewer MAJOR/CHANGES_REQUESTED: Name's floor with icons on is itself a* soft
+  *floor, not a hard
+  one - once Date has shrunk all the way to its own floor and the panel is still too narrow, Name's
+  floor gives back the icon slot's width too, shrinking toward the plain, icons-off 40px floor,
+  rather than forcing the table wider than the panel while there is still room to give. Only once
+  Name is at that plain 40px floor* and *Date is at its own floor may the table end up wider than
+  the panel (scrollbar included) - the same point this happens at with icons off, unchanged by
+  T89.)* When the
+  list is taller
   than the panel, a vertical scrollbar appears and takes layout space, so the fixed columns move
   left by the scrollbar width instead of being covered. Names longer than the Name column are cut
   off with an ellipsis.
@@ -3451,10 +3465,29 @@ Acceptance criteria:
   - The slot is `ICON_SIZE` = 16 points wide and high, or the row height if that is smaller. It
     sits at the left edge of the Name cell and is centred vertically in the row.
   - The gap between the slot and the text is the cell's existing horizontal item spacing.
-  - The row height, the column header, the column widths, the Ext, Size and Date cells, and
-    every rect F19.7 lists are unchanged. Only the content of the Name cell changes: the text
-    starts after the slot, so a long name is cut off with its ellipsis (F1.7) a little earlier.
+  - The row height, the column header, and every rect F19.7 lists are unchanged. Ext and Size's
+    own exact widths are unchanged too. Date's (F1.6) is not always unchanged - it can shrink a
+    little sooner with icons on, since it budgets around Name's own (wider) icons-on floor - but
+    the width below which the table ends up wider than the panel is unchanged either way (T89 fix
+    round 2, ux-reviewer MAJOR/CHANGES_REQUESTED; see F1.6/F1.7's own notes). Otherwise, only the
+    content of the
+    Name cell changes: the text starts after the slot, so a long name is cut off with its ellipsis
+    (F1.7) a little earlier.
   - When icons are off (F25.7), there is no slot, and the Name cell is exactly as before F25.
+  - *(T89, UX review finding 16: the Name column's own F1.7 floor grows by the slot's width (the
+    slot plus its one `item_spacing.x` gap before the text) when icons are on, instead of staying
+    at the icons-off 40px floor - otherwise the slot alone ate almost all of that floor at a
+    narrow window width, leaving no room for the name text beside it. Icons off: the floor is
+    unchanged at 40px.)*
+  - *(T89 fix round 2, ux-reviewer MAJOR/CHANGES_REQUESTED: that first fix made this floor a* hard
+    *floor,
+    which widened the width below which the table overflows the panel by the slot's own width
+    whenever icons are on - which, with `SystemIconProvider` installed unconditionally, is always
+    on a real build. Corrected: the floor only holds at its full, icons-on width while Date (F1.6)
+    still has room to shrink; once Date is already at its own floor and the panel is still too
+    narrow, Name's floor gives back the icon slot's width too, down to the plain, icons-off 40px -
+    so the table starts to overflow the panel at the same width it always did, with or without
+    icons.)*
 - F25.2 **Which icon (Windows).**
   - Every directory row, including hidden and system directories and the share rows of F23.14:
     Windows' generic folder icon. All directories share it; no folder is looked up by itself.
@@ -4438,7 +4471,18 @@ impl AppState {
   `Column::exact(w)` for Ext/Size/Date. The widths are measured once from the font (F1.7).
   *(Changed by T58/F1.6: Date's `Column::exact` width is no longer just that one-time measurement -
   it is recomputed every frame via `shrink_date_width`, which shrinks it down to a narrower floor
-  once the panel is too narrow for the full fixed width, instead of staying fixed.)* The
+  once the panel is too narrow for the full fixed width, instead of staying fixed.)*
+  *(Changed by T89/F25.1, UX review finding 16, corrected by T89 fix round 2
+  (ux-reviewer MAJOR/CHANGES_REQUESTED) and simplified by T89 fix round 3
+  (code reviewer MINOR/CHANGES_REQUESTED): the
+  floor `shrink_date_width` budgets around is no longer always the plain 40px `NAME_MIN_WIDTH` -
+  with icons on, it grows by the icon slot's own width. Name's own `Column::remainder().
+  at_least(..)` floor itself stays the plain `NAME_MIN_WIDTH` constant, unconditionally, regardless
+  of icons - once Date is already at its own floor and the panel is still too narrow for the
+  icons-on budget, `Column::remainder()`'s own arithmetic naturally gives the icon slot's width
+  back to Name with no separate mechanism needed, so the table overflows the panel at the same
+  width regardless of icons, see 5.12 "Name cell".)*
+  The
   scroll style must be **solid, not floating** (`ctx.style_mut(|s| s.spacing.scroll = ScrollStyle::solid())`)
   so the scrollbar takes layout width (F1.7). The table's row count is `entries.len()` (virtualised
   rows).
@@ -6632,6 +6676,43 @@ Rules:
   `Sense::hover()` takes no clicks, so the row's `Sense::CLICK` still gets them (F25.6). The
   cell layout's `Align::Center` centres the slot vertically. Nothing else in the row, the header
   or the chrome changes, and no `Style::spacing` field changes.
+- **Name column floor (T89/F25.1, UX review finding 16; corrected by T89 fix round 2,
+  ux-reviewer MAJOR/CHANGES_REQUESTED; simplified by T89 fix round 3, code reviewer
+  MINOR/CHANGES_REQUESTED).** `panel_view::show` computes `icon_slot_w =
+  ICON_SIZE.min(row_height) +
+  item_spacing.x` (the same slot-plus-gap width the Name cell above allocates) and `shows_icons =
+  icons.as_ref().is_some_and(|c| c.shows_icons())`, then `name_min_width(shows_icons, icon_slot_w)`
+  returns the plain `NAME_MIN_WIDTH` (40) when `shows_icons` is `false`, or `NAME_MIN_WIDTH +
+  icon_slot_w` when it is `true`. Before T89, both `Column::remainder().at_least(..)` for the Name
+  column itself and `shrink_date_width`'s own budget (T58/F1.6) used the bare `NAME_MIN_WIDTH`
+  regardless of icons - so with icons on, the icon slot alone ate most of that 40px floor, leaving
+  almost no room for the name text next to it at a narrow window width (UX review finding 16). The
+  first T89 fix fed `name_min_width`'s result into both call sites instead, in place of that bare
+  constant - which fixed finding 16, but, because `name_min_width`'s result also became
+  `Column::remainder().at_least(..)`'s *actual* argument (a hard floor), it widened the width below
+  which the table overflows the panel by the slot's own width whenever icons are shown, which,
+  since `SystemIconProvider` is installed unconditionally (see "Wiring" below), is always true on
+  a real build - the ux-reviewer's MAJOR/CHANGES_REQUESTED regression.
+  - **Fix round 2.** `shrink_date_width`'s own budget still gets `name_min_width`'s full result
+    (`name_min_w`) unchanged - Date still starts shrinking as soon as Name-at-its-icon-slot-floor
+    needs the room. `Column::remainder().at_least(..)`'s actual argument, however, no longer uses
+    `name_min_w` directly - see fix round 3 below for the floor this settled on.
+  - **Fix round 3 (simplification).** Fix round 2 originally passed a separate, softened floor
+    (a dedicated function, since removed) into `Column::remainder().at_least(..)`, computed from
+    `name_min_w`, `date_w` and the other column widths. The code reviewer proved algebraically and
+    by mutation that this softened floor is, in every regime, mathematically identical to what
+    `Column::remainder()` already produces on its own when given a plain `.at_least(NAME_MIN_WIDTH)`
+    floor instead: `Column::remainder()`'s own arithmetic (`available_for_columns - ext_w - size_w
+    - date_w`, computed before `at_least` is even applied) already equals `name_min_w` exactly
+    while Date still has room to shrink (by construction of `shrink_date_width`'s own budget math),
+    and once Date is already at its own `min_date_w` floor and the panel is still too narrow, that
+    same remainder arithmetic - floored at plain `NAME_MIN_WIDTH`, not `name_min_w` - already gives
+    the icon slot's width back to Name with no separate mechanism needed. So `Column::remainder().
+    at_least(..)`'s argument is simply the plain `NAME_MIN_WIDTH` constant, unconditionally,
+    regardless of icons; only `shrink_date_width`'s own budget uses the icons-on-aware
+    `name_min_w`. The table only ends up wider than the panel once Name is at that plain floor, the
+    same width this always happened at with icons off - unchanged from fix round 2's own behaviour,
+    just without the extra function.
 - **Wiring (F25.7, F25.9).**
   - `CommanderApp::new` sets `icons = IconCache::disabled()`, so every test and every non-Windows
     build has icons off.

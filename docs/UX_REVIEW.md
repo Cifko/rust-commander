@@ -759,3 +759,40 @@ an upscale, but it is still not 1:1.
   thread to `px` x `px`, so a display-scale change between any two common scales (100/125/150/175/
   200%) draws icons 1:1 instead of stretched. Correct Q121's "real, visible improvement" wording
   to say which scale pairings T88 alone does and does not change.
+
+### 29. T118's proposed minimum window width (Finding 27) must budget for the icons-on Name floor that T89 adds (Low, non-blocking follow-up to T89/T118)
+
+**What's wrong:** Found live during T89's UX review at 150% scaling (DPI 144). Finding 27/T118 sized
+the main window's proposed `min_inner_size` from the plain `NAME_MIN_WIDTH` (40) per panel,
+"roughly 640 logical px". T89 changes the Name floor to `name_min_width(shows_icons,
+icon_slot_w)`, which is 40 + 24 = 64 with icons on. Icons are always on in the real Windows
+build (`src/main.rs` installs `SystemIconProvider` unconditionally, and `IconCache::shows_icons`
+is fixed for the whole run). Measured: the point where the table overflows its panel (scrollbar
+pushed out, Date hard-clipped with no ellipsis) moved from about 950px physical (633 logical) at
+HEAD to about 1020px physical (680 logical) with T89 as submitted. That is +47 logical px, which is
+2 x the 24px icon slot.
+
+**Why it matters:** If T118 is built from Finding 27's numbers as written, a window between its
+minimum width and the icons-on overflow point still shows the overflow bug that T118 is meant to
+rule out.
+
+**Proposed fix:** T118 should compute its minimum from the same `name_min_width(..)` the panel
+uses, not from `NAME_MIN_WIDTH`. Or, if T89 is reworked so that the extra icon-slot width is given
+up before the table overflows (see T89's UX review), T118 can keep the plain 40px floor. Either
+way, use one formula for both, so the two can't drift apart.
+
+**Status (T89 fix round 2 re-review, same 150% / DPI 144 machine):** T89 was reworked the second
+way. `name_floor_width(..)` now gives the icon slot back before the table overflows. Measured
+with a 4px-step physical sweep from 936 to 1044px: the current build and HEAD (no T89) are
+pixel-identical from 936 to 956px. That covers the overflow point (about 944-948px physical, about
+630 logical) and the width where the scrollbar comes back. So the overflow point is back to HEAD's.
+That means T118 must now **not** use `name_min_width(..)`. With icons on that is 64px, which would
+make the minimum width about 47 logical px larger than it needs to be. The floor that actually
+decides overflow is the hard floor `name_floor_width` falls back to, which is plain
+`NAME_MIN_WIDTH` whether icons are on or off. T120 is reworded to match.
+
+- [ ] T120 (F1): When T118 lands, derive the main window's `min_inner_size` from the same hard
+  Name floor that decides when `panel_view::show`'s table overflows (`NAME_MIN_WIDTH`, which is
+  where `name_floor_width` bottoms out with icons on or off, not the icons-on `name_min_width`
+  soft floor), plus Ext/Size/`min_date_w`/gaps/scrollbar, from one shared helper, so the minimum
+  width and the overflow point can never disagree.
