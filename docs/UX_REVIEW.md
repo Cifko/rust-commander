@@ -312,8 +312,10 @@ mouse. Keyboard Enter/Esc still work, which limits the impact.
 **Proposed fix:** Cap every modal's width to the main window's width minus 32px and let long path
 prompts wrap at any character, so OK/Cancel stay on screen.
 
-- [ ] T59 (F2): Cap every modal's width to the main window's width minus 32 px and let long path
+- [x] T59 (F2): Cap every modal's width to the main window's width minus 32 px and let long path
   prompts wrap at any character, so OK/Cancel stay on screen at narrow window sizes (MkDir/Copy/Error).
+  *(Done - modal_needs_resize forces a re-measure whenever a dialog's width cap changes since it
+  was last shown; ordinary word-wrapping, no break-anywhere override needed.)*
 
 ### 13. An Error dialog opened once at a wide window keeps that width after the window is narrowed, instead of re-wrapping (Medium, pre-existing)
 
@@ -332,8 +334,9 @@ the ability to read or dismiss the next long one with the mouse (though Esc stil
 **Proposed fix:** Make the Error modal recompute its width from the current window size on every
 open, the same way a fresh process does, instead of reusing a size left over from an earlier open.
 
-- [ ] T86 (F10): Fix the Error dialog so it re-wraps to the current window width on every open,
-  instead of keeping a stale width from an earlier, wider open.
+- [x] T86 (F10): Fix the Error dialog so it re-wraps to the current window width on every open,
+  instead of keeping a stale width from an earlier, wider open. *(Resolved as a side effect of
+  T59's fix - see DESIGN.md's T86 entry.)*
 
 ### 14. Ctrl+click on a row in the inactive panel marks it without making that panel active (Low, pre-existing)
 

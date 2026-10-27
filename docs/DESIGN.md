@@ -9695,10 +9695,13 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   cosmetic difference.
 - [x] T58 (F1): Finding 11. Truncate the Date column with an ellipsis at narrow panel widths,
   keeping the scrollbar's reserved space visible.
-- [ ] T59 (F2): Finding 12. Cap every modal's width to the main window's width minus 32px and let
+- [x] T59 (F2): Finding 12. Cap every modal's width to the main window's width minus 32px and let
   long path prompts wrap at any character, so OK/Cancel stay on screen at narrow sizes.
-- [ ] T86 (F10): Finding 13. Make the Error dialog recompute its width from the current window
-  size on every open, instead of keeping a stale width from an earlier, wider open.
+- [x] T86 (F10): Finding 13. Make the Error dialog recompute its width from the current window
+  size on every open, instead of keeping a stale width from an earlier, wider open. *(Resolved as
+  a side effect of T59's modal_needs_resize mechanism, which is generic over every dialog's
+  egui::Id, not Error-specific - confirmed with a dedicated regression test matching this
+  finding's exact repro.)*
 - [ ] T87 (F1): Finding 14. Make Ctrl+click also switch the active panel to the one clicked (like
   a plain click), before toggling its mark - instead of marking a row in a panel that stays
   inactive.
