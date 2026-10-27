@@ -568,9 +568,10 @@ fill. For example, paint a second stroke 2 px outside the pill in `text` (or `on
 1 px) when `response.has_focus()` and the tab is selected. Keep the existing look for an
 unfocused selected tab and for focused unselected tabs.
 
-- [ ] T113 (F14/F32): Make keyboard focus visible on the Settings window's selected tab (the
+- [x] T113 (F14/F32): Make keyboard focus visible on the Settings window's selected tab (the
   `General` pill when the window opens) in all three built-in themes. Use a focus stroke that
-  contrasts with the `accent` fill, for example an outer ring 2 px outside the pill.
+  contrasts with the `accent` fill, for example an outer ring 2 px outside the pill. *(Done - see
+  the review note below; the shipped ring is `accent`, not `on_accent`.)*
 
 **T113 review (first attempt, CHANGES_REQUESTED).** The first implementation draws the extra ring
 in `on_accent`, 2 px *outside* the pill (`settings_view::show_tab_row`, `rect.expand(2.0)`,

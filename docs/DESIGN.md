@@ -10078,8 +10078,9 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   edit (typed text, paste/cut/IME, Backspace/Delete, Ctrl+H/K/U/W, Ctrl+Z/Y, Shift/Alt+Enter)
   preceding Enter on MkDir/Transfer/Credentials, with a retain-based pre-consume strip so
   keystrokes typed after Enter don't leak in. See 5.18 "Keyboard".)*
-- [ ] T113 (F14/F32): Finding 22. Make keyboard focus visible on the Settings window's selected
+- [x] T113 (F14/F32): Finding 22. Make keyboard focus visible on the Settings window's selected
   tab (invisible today - `accent` focus ring on an `accent` fill) in all three built-in themes.
+  *(Done - an extra `accent` ring painted outside the tab's pill. See 5.5.)*
 - [ ] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame
   before falling back to the dialog's default button, so it resolves against the control Tab
   wrapped to instead of no focus. **Investigate the premise before implementing**: `ui/mod.rs`'s
