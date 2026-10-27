@@ -9663,14 +9663,14 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   not egui's default) at every text-field call site in the app, tested across Light/Dark/Warm
   Paper/a custom theme (`set_text_field_selection_overrides_only_the_three_fields`). No code
   change needed; this entry exists only so the backlog's own bookkeeping reflects it.
-- [ ] T55 (F19): Finding 8. Make the progress-bar percentage text legible over the `accent` fill
+- [x] T55 (F19): Finding 8. Make the progress-bar percentage text legible over the `accent` fill
   in every built-in theme. **Decision made**: option (a) - a lighter bar fill (e.g. `accent`
   blended toward `widget_background`) that the existing `text` colour already reads on, keeping
   `ProgressBar::show_percentage()` as-is. Simpler and lower-risk than painting the text ourselves
   (option (b), which would need its own F19.7 layout-invariant check). Confirm the new fill still
   reads clearly as "the accent colour" at a glance (don't lighten it so much it looks grey/inert)
   in all three built-in themes.
-- [ ] T57 (F19): Finding 10. Decide and apply the colour-swatch radius fix. **Decision made**:
+- [x] T57 (F19): Finding 10. Decide and apply the colour-swatch radius fix. **Decision made**:
   option (a) - drop colour-picker buttons from F19.5's CONTROL_RADIUS list and add a short note
   there that egui 0.36.2's `color_edit_button_srgb` hard-limits its own radius to 2px, ignoring
   `visuals.widgets.*.corner_radius` (so this is a known, accepted exception, not a bug). Simpler

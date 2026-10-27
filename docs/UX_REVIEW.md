@@ -212,8 +212,8 @@ actually lost - this is readability polish, not a functional or information-loss
 and the track, or (b) drop `show_percentage()` and paint the percentage text ourselves with a
 theme-derived colour - which would need a check that F19.7's layout invariant still holds.
 
-- [ ] T55 (F19): Make the progress-bar percentage text legible over the `accent` fill in every
-  built-in theme.
+- [x] T55 (F19): Make the progress-bar percentage text legible over the `accent` fill in every
+  built-in theme. *(Done - accent blended 60% toward widget_background, see DESIGN.md T55.)*
 
 ### 9. Enter can race the last keystroke in an open dialog's text field, silently dropping it (Medium)
 
@@ -266,8 +266,9 @@ are the one visible exception.
 egui limit there, or (b) replace `color_edit_button_srgb` in `settings_view.rs` with a small custom
 swatch button that paints a CONTROL_RADIUS fill at the same size (so F19.7 still holds).
 
-- [ ] T57 (F19): Decide and apply the colour-swatch radius per Finding 10 (either drop the swatch
+- [x] T57 (F19): Decide and apply the colour-swatch radius per Finding 10 (either drop the swatch
   from F19.5's list, or replace the egui swatch with a CONTROL_RADIUS-rounded one of identical size).
+  *(Done - dropped from F19.5's list, egui limitation documented, fixed upstream in 0.37.0.)*
 
 ### 11. At narrow window sizes the Date column overflows the panel and pushes the scrollbar out of view (Medium)
 
