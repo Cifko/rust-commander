@@ -9184,4 +9184,100 @@ mod tests {
              {track:?}"
         );
     }
+
+    /// T58/F1.6 (UX review finding 11), tester-added: the two tests above
+    /// each exercise one half of the UX review's trickiest combination - a
+    /// narrow panel width that elides Date (`date_column_truncates_with_an_
+    /// ellipsis_at_a_narrow_panel_width`, with only 5 files, too few to need
+    /// a scrollbar) and a scrollbar that must stay visible at a narrow
+    /// width (`scrollbar_stays_visible_inside_the_panel_at_a_narrow_width_
+    /// with_overflow`, which never checks the Date text itself) - but
+    /// neither exercises both at once. That combination is exactly what the
+    /// `scrollbar_w` subtraction at the `shrink_date_width` call site
+    /// exists for (see its comment there): with a scrollbar also eating
+    /// into the available width, if that width weren't subtracted before
+    /// computing Date's shrink budget, Date could be sized too wide for
+    /// what's actually left once the scrollbar takes its own space,
+    /// clipping hard without an ellipsis instead of eliding cleanly.
+    #[test]
+    fn date_column_truncates_with_an_ellipsis_at_a_narrow_width_with_a_scrollbar() {
+        let (_dir, panel) = panel_with_files(40);
+        let palette = test_palette();
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, EntryKind::File))
+            .expect("at least one file entry");
+        let full_date = row_date_text(entry);
+        assert!(
+            !full_date.is_empty(),
+            "a real file should have a modification time to format"
+        );
+
+        let ctx = egui::Context::default();
+        const NARROW_WIDTH: f32 = 310.0;
+        // Same 40-pass settle as `scrollbar_stays_visible_inside_the_panel_
+        // at_a_narrow_width_with_overflow`, so `TableBuilder`'s column
+        // widths (and the scrollbar) have converged before asserting.
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(NARROW_WIDTH, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        true,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+
+        // Sanity: this combination actually needs a scrollbar - otherwise
+        // this test would silently degrade into the already-covered
+        // narrow-but-no-scrollbar case instead of the combination it's
+        // meant to exercise.
+        let tracks = scrollbar_track_rects(&shapes, &palette);
+        assert_eq!(
+            tracks.len(),
+            1,
+            "expected exactly one scrollbar track to be painted with this \
+             many entries, got {tracks:?}"
+        );
+
+        let rendered = painted_rendered_text(&shapes, &full_date).unwrap_or_else(|| {
+            panic!(
+                "the Date column should still paint something at \
+                 {NARROW_WIDTH}px with a scrollbar present, got nothing"
+            )
+        });
+        assert!(
+            rendered.ends_with(ELLIPSIS),
+            "the Date column's text should be truncated with an ellipsis at \
+             a narrow panel width even with a scrollbar present, got \
+             {rendered:?}"
+        );
+        assert!(
+            rendered.len() < full_date.len(),
+            "the truncated Date text ({rendered:?}) should be shorter than \
+             the full text ({full_date:?})"
+        );
+    }
 }
