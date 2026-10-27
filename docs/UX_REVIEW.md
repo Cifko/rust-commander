@@ -377,8 +377,10 @@ alone, and re-request an icon when `ctx.pixels_per_point()` changes for a key al
 different size - or ask Windows for the icon via a DPI-aware path (e.g. the system image list)
 instead of a single small-icon request at whatever DPI happened to be current on first use.
 
-- [ ] T88 (F25): Make the icon cache aware of display-scale changes, re-fetching (or storing per
-  scale) instead of stretching an icon that was cached at a different DPI.
+- [x] T88 (F25): Make the icon cache aware of display-scale changes, re-fetching (or storing per
+  scale) instead of stretching an icon that was cached at a different DPI. *(Done - re-fetches on
+  a native-scale change, picking the closer of Windows' small/large icon buckets. Only fully fixes
+  ~1.75x+ scale pairings; see Finding 28/T119 for the common 100/125/150% case.)*
 
 ### 16. In a narrow window, the icon slot leaves very little room for the file name (Low, pre-existing in F25)
 

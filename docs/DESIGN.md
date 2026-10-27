@@ -9805,9 +9805,12 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   inactive. *(Done - `ctrl_click_row` sets `self.active = side` right after ending the shift
   sweep/closing the quick search and before the share-list guard, mirroring `click_row`'s own
   order; see F1.12.)*
-- [ ] T88 (F25): Finding 15. Make the icon cache aware of display-scale changes (key by
+- [x] T88 (F25): Finding 15. Make the icon cache aware of display-scale changes (key by
   `(IconKey, requested_pixel_size)`, or re-request on a `pixels_per_point` change), instead of
-  stretching an icon cached at a different DPI.
+  stretching an icon cached at a different DPI. *(Done - each cache entry is tagged with the `px`
+  it was answered at, re-requested on a `native_pixels_per_point` change; the Windows provider
+  picks between the OS's small/large icon buckets by target size. Only fully resolves scale
+  pairings ~1.75x apart or more; the common 100/125/150% pairings need T119 for an exact match.)*
 - [ ] T89 (F1/F25): Finding 16. Increase the Name column's minimum width when icons are shown, so
   narrow windows keep a few characters of name visible alongside the icon.
 - [ ] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
