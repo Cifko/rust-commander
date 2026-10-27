@@ -72,7 +72,8 @@ const UNC_COMBO_LABEL: &str = r"\\";
 /// What a mouse action on a row means, before it is turned into a change to
 /// `AppState` (Q3):
 /// - a plain click moves the cursor there and activates the panel;
-/// - Ctrl+click toggles the mark there, without moving the cursor;
+/// - Ctrl+click toggles the mark there and activates the panel, without
+///   moving the cursor;
 /// - a double-click acts like Enter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelClick {

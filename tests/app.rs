@@ -444,23 +444,74 @@ fn click_row_on_an_empty_panel_is_a_safe_noop() {
 }
 
 #[test]
-fn ctrl_click_row_toggles_mark_without_moving_cursor_or_changing_active_panel() {
+fn ctrl_click_row_toggles_mark_without_moving_cursor() {
     let (_left_dir, _right_dir, mut state) = two_panel_state();
     let cursor_before = state.left.cursor;
 
     // Ctrl+click on a row of the (still) inactive right panel.
     state.ctrl_click_row(Side::Right, 1);
-    assert_eq!(
-        state.active,
-        Side::Left,
-        "Ctrl+click must not activate the clicked panel"
-    );
     assert_eq!(state.left.cursor, cursor_before);
     assert_eq!(state.right.cursor, 0, "Ctrl+click must not move the cursor");
     assert!(state.right.is_marked(1));
 
     state.ctrl_click_row(Side::Right, 1);
     assert!(!state.right.is_marked(1), "a second Ctrl+click unmarks it");
+}
+
+/// UX review finding 14 (T87): Ctrl+click on a row in the *inactive* panel
+/// must make that panel active first, exactly like a plain click (F1.10),
+/// not just mark the row while leaving the other panel's focus ring and
+/// cursor highlight behind.
+#[test]
+fn ctrl_click_row_on_the_inactive_panel_activates_it_then_toggles_the_mark() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+
+    state.ctrl_click_row(Side::Right, 1);
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "Ctrl+click on the inactive panel must activate it (F1.12/T87)"
+    );
+    assert!(state.right.is_marked(1));
+}
+
+/// The companion case: Ctrl+click on a row of the panel that is *already*
+/// active must not perturb `active` (it was already that side) and must
+/// still just toggle the mark, with no other side effect.
+#[test]
+fn ctrl_click_row_on_the_already_active_panel_just_toggles_the_mark() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+    let cursor_before = state.left.cursor;
+
+    state.ctrl_click_row(Side::Left, 1);
+
+    assert_eq!(state.active, Side::Left, "active panel is unchanged");
+    assert_eq!(state.left.cursor, cursor_before, "cursor does not move");
+    assert!(state.left.is_marked(1));
+}
+
+/// Companion to `click_row_on_an_empty_panel_is_a_safe_noop`: Ctrl+click on
+/// the *inactive* panel must still activate it (F1.12/T87) even when that
+/// panel has no rows to mark, and `toggle_mark_at`'s out-of-range guard must
+/// keep the empty panel's mark set empty rather than panicking.
+#[test]
+fn ctrl_click_row_on_an_empty_inactive_panel_still_activates_it() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.right.entries.clear();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+
+    state.ctrl_click_row(Side::Right, 1);
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "Ctrl+click on an empty inactive panel must still activate it"
+    );
+    assert_eq!(state.right.summary().marked_files, 0);
+    assert_eq!(state.right.summary().marked_dirs, 0);
 }
 
 #[test]
@@ -11997,6 +12048,40 @@ fn ctrl_click_on_a_share_list_row_does_nothing() {
         0
     );
     assert_eq!(net.state.dialog, None);
+}
+
+/// F1.12/T87 "Ctrl+click activates the clicked panel": even on a share-list
+/// row, where F23.14 makes the click mark nothing and open no dialog,
+/// `self.active = side` must still happen - proving the activation runs
+/// before `ctrl_click_row`'s share-list early return, not after it.
+#[test]
+fn ctrl_click_on_a_share_list_row_still_activates_the_panel() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right, "setup: right must be active");
+    let row = row_named(&net.state, Side::Left, "private");
+    let cursor_before = net.state.left.cursor;
+
+    net.state.ctrl_click_row(Side::Left, row);
+
+    assert_eq!(
+        net.state.active,
+        Side::Left,
+        "Ctrl+click must activate the clicked panel even in a share list"
+    );
+    assert_eq!(
+        net.state.left.summary().marked_files + net.state.left.summary().marked_dirs,
+        0,
+        "Ctrl+click must still mark nothing in a share list"
+    );
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(
+        net.state.left.cursor, cursor_before,
+        "Ctrl+click must not move the cursor in a share list"
+    );
 }
 
 /// Review fix-up (T81 code review finding 4): a Ctrl+click in a share list

@@ -2058,19 +2058,22 @@ impl AppState {
     }
 
     /// Ctrl+click on row `row` of `side`'s panel (`PanelClick::CtrlMark`):
-    /// toggles that row's mark without moving the cursor or changing which
-    /// panel is active (F1.12, Q3).
+    /// toggles that row's mark without moving the cursor, but (UX review
+    /// finding 14, T87) makes `side` the active panel first, exactly like a
+    /// plain click (F1.10, F1.12, Q3) - a mark should never land on a panel
+    /// whose focus ring and cursor highlight stay on the other one.
     pub fn ctrl_click_row(&mut self, side: Side, row: usize) {
         if self.dialog.is_some() {
             return;
         }
         self.end_shift_sweep();
         self.search = None; // F8.11
+        self.active = side; // F1.12/T87: activate before marking, like click_row
 
         // F23.14 "Working in the share list" (T81): Ctrl+click marks nothing
         // there either, but (like every other mouse click, F8.11) it still
-        // closes an open quick search and ends a Shift sweep first, so this
-        // guard runs after the two calls above, not before.
+        // closes an open quick search, ends a Shift sweep and activates the
+        // clicked panel first, so this guard runs after those, not before.
         if self.share_list_server(side).is_some() {
             return;
         }

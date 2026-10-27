@@ -1575,8 +1575,9 @@ Acceptance criteria:
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
-  Space toggles the mark without moving. Ctrl+click toggles the mark on the clicked row. `[..]` can
-  never be marked. Marked rows are drawn in a distinct colour (red, as in the reference).
+  Space toggles the mark without moving. Ctrl+click activates the clicked panel first, exactly
+  like a plain click (F1.10), then toggles the mark on the clicked row. `[..]` can never be
+  marked. Marked rows are drawn in a distinct colour (red, as in the reference).
 - F1.13 Operation targets: if the active panel has at least one marked item, the targets are all
   marked items. Otherwise the target is the cursor item. If there are no marks and the cursor is
   on `[..]`, there is no target and Copy/Move/Delete do nothing.
@@ -3139,8 +3140,10 @@ Acceptance criteria:
         `cd x\..` do nothing.
     - Drive-letter text, another UNC path, a drive choice (F1.15, F18, F20) and a bookmark leave
       the share list like any other navigation.
-    - Insert, Space, Ctrl+click and Shift+Up/Down/PageUp/PageDown mark nothing and do nothing
-      else. F3, F4, F5, F6, F7, F8 and Delete do nothing: no dialog and no error.
+    - Insert, Space and Shift+Up/Down/PageUp/PageDown mark nothing and do nothing else. Ctrl+click
+      marks nothing either, but still activates the clicked panel (F1.12) and closes the quick
+      search (F8.11), the same as any other click. F3, F4, F5, F6, F7, F8 and Delete do nothing:
+      no dialog and no error.
     - F5 or F6 in the *other* panel, with marks or a cursor item, while this panel shows a
       share list: no Copy/Move dialog opens. The Error dialog shows
       `"\\srv" lists the shares of a server and is not a folder. Open one of its shares first.`
@@ -6394,7 +6397,8 @@ Rules:
 - **Guards.** In `dispatch`, while the active panel shows a share list, `ToggleMark`,
   `ToggleMarkAndDown`, `SelectUp`, `SelectDown`, `SelectPageUp`, `SelectPageDown`, `MkDir`,
   `Copy`, `Move`, `Delete`, `View` and `Edit` do nothing. `ctrl_click_row` on a share-list side
-  does nothing either. `GoUp` and `GoRoot` already do nothing in a share list through `floor`.
+  activates the panel (F1.12) but marks nothing. `GoUp` and `GoRoot` already do nothing in a
+  share list through `floor`.
   F23.15's share-root step leaves a share list out explicitly (5.14).
 - **F5/F6 into a share list.** In `Command::Copy` and `Command::Move`, when `sources` is not
   empty and the inactive panel shows a share list, call
