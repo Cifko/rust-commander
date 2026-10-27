@@ -398,8 +398,10 @@ the Date column), file names become unreadable sooner than they did before this 
 always room for a few characters of name alongside the icon - the exact minimum is a design
 decision, not spelled out here.
 
-- [ ] T89 (F1/F25): Increase the Name column's minimum width when icons are shown, so narrow
-  windows keep some of the name visible instead of only the icon and an ellipsis.
+- [x] T89 (F1/F25): Increase the Name column's minimum width when icons are shown, so narrow
+  windows keep some of the name visible instead of only the icon and an ellipsis. *(Done - fixed
+  without widening the table's overflow threshold; a first version of the fix did widen it and was
+  caught by ux-review before shipping.)*
 
 ### 17. With the command line hidden (F29), nothing on screen says how to get it back (Low, non-blocking follow-up to T99)
 

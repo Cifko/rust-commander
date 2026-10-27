@@ -9892,8 +9892,11 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   it was answered at, re-requested on a `native_pixels_per_point` change; the Windows provider
   picks between the OS's small/large icon buckets by target size. Only fully resolves scale
   pairings ~1.75x apart or more; the common 100/125/150% pairings need T119 for an exact match.)*
-- [ ] T89 (F1/F25): Finding 16. Increase the Name column's minimum width when icons are shown, so
-  narrow windows keep a few characters of name visible alongside the icon.
+- [x] T89 (F1/F25): Finding 16. Increase the Name column's minimum width when icons are shown, so
+  narrow windows keep a few characters of name visible alongside the icon. *(Done - `shrink_date_width`'s
+  budget now uses an icons-aware floor; the Name column's own `at_least` floor stays plain
+  `NAME_MIN_WIDTH`, so the table-overflow threshold is unchanged from icons-off. See "Name column
+  floor" in section 5.12.)*
 - [ ] T103 (F29): Finding 17. Add one sentence to the Settings terminal hint saying that typing
   in a file panel opens the hidden command line.
 - [ ] T105 (F30): Finding 19. Extend T103's hint sentence to also mention that Ctrl+Up opens the
