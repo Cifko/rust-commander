@@ -10031,7 +10031,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   `panel_view::highlight_changed` helper; history popup tracks the filtered match list alongside
   the index so a filter change re-scrolls even when the index itself is unchanged. A no-op
   movement key not re-scrolling is a known follow-up, Finding 31/T122.)*
-- [ ] T112 (F32, absorbs T56/Finding 9): Findings 9 and 21. Fix `CommanderApp::frame`'s dialog
+- [x] T112 (F32, absorbs T56/Finding 9): Findings 9 and 21. Fix `CommanderApp::frame`'s dialog
   Enter-handling so it never acts on a same-batch key using state that's stale by one frame: (a)
   Finding 9's original bug - a text field's last keystroke can be dropped when Enter arrives in
   the same batch, because `confirm_dialog()` reads `text` before this frame's `TextEdit` applies
@@ -10041,7 +10041,11 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   Enter's effect to the next frame when either case applies, per Finding 21's own proposed
   mechanism, which Finding 9's writeup explicitly says fits naturally here). Un-ignore
   `tests/transfer_dialog_enter_race.rs`'s test once fixed, and add Finding 21's same-batch
-  Tab+Enter headless test on the Delete dialog.
+  Tab+Enter headless test on the Delete dialog. *(Done - (b) was already fixed by T109's
+  `pending_dialog_enter` deferral; (a) extends the same mechanism to any same-batch text-field
+  edit (typed text, paste/cut/IME, Backspace/Delete, Ctrl+H/K/U/W, Ctrl+Z/Y, Shift/Alt+Enter)
+  preceding Enter on MkDir/Transfer/Credentials, with a retain-based pre-consume strip so
+  keystrokes typed after Enter don't leak in. See 5.18 "Keyboard".)*
 - [ ] T113 (F14/F32): Finding 22. Make keyboard focus visible on the Settings window's selected
   tab (invisible today - `accent` focus ring on an `accent` fill) in all three built-in themes.
 - [ ] T114 (F32): Finding 23. Give a same-batch wrapping-Tab-then-Enter one extra deferred frame

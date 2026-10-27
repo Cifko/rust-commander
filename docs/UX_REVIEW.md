@@ -248,9 +248,10 @@ frame's events before `handle_keyboard`'s Enter check reads `text` - or defer th
 `cargo test` stays green until this is fixed. Run with
 `cargo test --test transfer_dialog_enter_race -- --ignored` to confirm the repro.
 
-- [ ] T56 (F3/F4/F7): Fix `CommanderApp::frame`'s event ordering so Enter cannot submit a dialog
+- [x] T56 (F3/F4/F7): Fix `CommanderApp::frame`'s event ordering so Enter cannot submit a dialog
   using a text-field value that is stale by one same-frame keystroke. Un-ignore
-  `tests/transfer_dialog_enter_race.rs`'s test once fixed.
+  `tests/transfer_dialog_enter_race.rs`'s test once fixed. *(Done, as T112 - absorbed into that
+  task alongside Finding 21.)*
 
 ### 10. Settings > Theme colour swatches stay square under F19 (Low)
 
@@ -540,10 +541,12 @@ step 3) at the start of the next frame. By then egui has applied the focus move.
 in one `RawInput` on the Delete dialog and checks that nothing is deleted. This fits naturally
 with T56's reordering of the same function, if T56 is adopted.
 
-- [ ] T112 (F32): Make Enter in a dialog (and in the Settings window) respect a Tab/Shift+Tab or
+- [x] T112 (F32): Make Enter in a dialog (and in the Settings window) respect a Tab/Shift+Tab or
   focus-moving arrow key that arrived earlier in the same input batch: defer that Enter to the next
   frame so it presses the newly focused button. Add a same-batch Tab+Enter headless test on the
-  Delete dialog (nothing is deleted).
+  Delete dialog (nothing is deleted). *(Done - this half was already fixed by T109's
+  `pending_dialog_enter` deferral; T112's own work extended the same mechanism to Finding 9's
+  text-field-edit case. See docs/DESIGN.md 5.18.)*
 
 ### 22. In the Settings window, keyboard focus on the selected tab (`General` when it opens) is invisible (Low, pre-existing since T46; noticed during T109's review)
 
