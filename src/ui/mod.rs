@@ -19814,3 +19814,734 @@ mod window_geometry_wiring_tests {
         assert!(commands.is_empty());
     }
 }
+
+// ---- T59 (F2, UX review finding 12): narrow-window modal width ------------
+
+/// T59: every modal in `ui/dialogs.rs` is capped to the main window's own
+/// width minus 32px (`dialogs::MODAL_WIDTH_MARGIN`), and a long, unbroken
+/// prompt/message (a path has no spaces to wrap at) wraps instead of
+/// pushing the dialog - and so its OK/Cancel row - wider than the window.
+/// Verified end-to-end through `CommanderApp::frame` (not `dialogs::show`
+/// directly), the same way a real user's window resize would exercise it.
+///
+/// Before writing the fix, this finding was checked against the live code
+/// (not assumed stale the way T44-T48/T53 turned out to be, in this same
+/// UX-review backlog): a fresh `Dialog::MkDir` open directly at a 440px
+/// window already wrapped and fit correctly (`egui::Area`'s own first-ever
+/// "sizing pass" for a given id already clamps its initial size to the live
+/// window, independent of this file's own fix) - the bug only reproduced
+/// once a dialog had already been shown at a *wider* window and then that
+/// window narrowed while it (or, on a later open, its cached `AreaState`)
+/// stuck around, exactly Finding 13/T86's own "stale width" reproduction
+/// for the Error dialog. `mkdir_dialog_opened_wide_shrinks_back_once_the_
+/// window_narrows` below reproduces that for `Dialog::MkDir` instead, and
+/// was confirmed failing before `dialogs.rs`'s `modal_needs_resize`/`modal`
+/// helpers existed - and, after a reviewer found that test's own
+/// originally-chosen path length measured out already narrower than its own
+/// narrow window even without the fix (so it had gone vacuous), confirmed
+/// failing again by mutation-testing `modal_needs_resize` back to always
+/// `false` once that test's path length was corrected. That test's own
+/// precondition `assert!` (checked before the window ever narrows) now
+/// guards against it silently going vacuous like that again.
+#[cfg(test)]
+mod modal_width_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, Side};
+    use crate::net::UncTarget;
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use crate::ui::dialogs::{self, DialogButton};
+
+    const NARROW: egui::Vec2 = egui::vec2(440.0, 420.0);
+    const WIDE: egui::Vec2 = egui::vec2(2000.0, 900.0);
+
+    fn input_at(size: egui::Vec2) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        }
+    }
+
+    fn app_with_dialog(dialog: Dialog) -> CommanderApp {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        app.state.dialog = Some(dialog);
+        app
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting), mirroring every other
+    /// test module in this file's own `text_rect` helper.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The galley of the first `Shape::Text` whose full text is exactly
+    /// `text` (walking into `Shape::Vec` nesting, same as [`text_rect`]) -
+    /// unlike `text_rect`, this returns the whole `Arc<egui::epaint::Galley>`
+    /// so a test can inspect how its `rows` were actually broken, not just
+    /// its overall painted rect.
+    fn find_message_galley(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<std::sync::Arc<egui::epaint::Galley>> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<std::sync::Arc<egui::epaint::Galley>> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    Some(text_shape.galley.clone())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// The smallest `Shape::Rect` (walking into `Shape::Vec` nesting) that
+    /// fully contains `inner`, once expanded by up to 2px - the dialog's own
+    /// popup-frame background, found from a text rect known to be painted
+    /// inside it (mirrors other test modules' own `tightest_containing_rect`
+    /// helper elsewhere in this file).
+    fn tightest_containing_rect(
+        shapes: &[egui::epaint::ClippedShape],
+        inner: egui::Rect,
+    ) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, inner: egui::Rect, best: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) => {
+                    let candidate = rect_shape.rect;
+                    if candidate.expand(2.0).contains_rect(inner) {
+                        let better = match best {
+                            Some(b) => candidate.area() < b.area(),
+                            None => true,
+                        };
+                        if better {
+                            *best = Some(candidate);
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, inner, best);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best = None;
+        for clipped in shapes {
+            walk(&clipped.shape, inner, &mut best);
+        }
+        best
+    }
+
+    /// Asserts, for the dialog last rendered into `out` at [`NARROW`] (a
+    /// 440px-wide window): its own popup frame (the smallest `Shape::Rect`
+    /// containing `heading`'s painted text) is no wider than `440 - 32`
+    /// (T59's own margin), and every button named in `buttons` is painted
+    /// fully on screen (`0 <= rect.left()` and `rect.right() <= 440`, each
+    /// with half a point of slack for rounding). The dialog's own width
+    /// check gets a slightly larger, 4px slack - `modal_frame`'s own
+    /// `egui::Frame::popup` paints a window-style border stroke outside its
+    /// fill rect, which `tightest_containing_rect` picks up as part of the
+    /// dialog's painted bounds; 32px is a deliberately generous safety
+    /// margin, not a budget this border's few stray pixels should ever be
+    /// able to blow.
+    fn assert_fits_narrow_window(out: &egui::FullOutput, heading: &str, buttons: &[&str]) {
+        let heading_rect =
+            text_rect(&out.shapes, heading).unwrap_or_else(|| panic!("{heading:?} not painted"));
+        let dialog_rect = tightest_containing_rect(&out.shapes, heading_rect)
+            .expect("the dialog's own popup frame should be painted");
+        assert!(
+            dialog_rect.width() <= NARROW.x - 32.0 + 4.0,
+            "{heading:?}'s dialog ({dialog_rect:?}) is wider than the \
+             440px window minus T59's own 32px margin"
+        );
+        for button in buttons {
+            let rect = text_rect(&out.shapes, button)
+                .unwrap_or_else(|| panic!("{button:?} button not painted"));
+            assert!(
+                rect.left() >= -0.5 && rect.right() <= NARROW.x + 0.5,
+                "{button:?} ({rect:?}) is not fully on screen in a {}px window",
+                NARROW.x
+            );
+        }
+    }
+
+    /// A long, single, unbroken run of characters - no spaces, dashes or
+    /// other punctuation - the finding's own reproduction shape for a path
+    /// with no word-wrap opportunities.
+    fn unbroken(len: usize) -> String {
+        "x".repeat(len)
+    }
+
+    #[test]
+    fn mkdir_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_ok_cancel_on_screen() {
+        let mut app = app_with_dialog(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        app.state.left.path = PathBuf::from(format!("C:\\{}", unbroken(250)));
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Create directory", &["OK", "Cancel"]);
+    }
+
+    /// T59/T86 (Findings 12/13): the same mechanism, reached the way a real
+    /// user would hit it - the dialog is opened once while the main window
+    /// is wide (so `egui::Area` caches a wide measured size for it), then
+    /// the window narrows while the dialog stays open. The frame the window
+    /// actually narrows on is `dialogs::modal_needs_resize`'s own forced,
+    /// invisible sizing pass (mirroring a brand-new dialog's first-ever
+    /// open, per `dialogs.rs`'s module doc comment on `just_opened`) - the
+    /// *next* frame is the first one that's actually visible again, and is
+    /// the one this asserts against.
+    #[test]
+    fn mkdir_dialog_opened_wide_shrinks_back_once_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        // ~120 characters: long enough that the resulting dialog (~948px,
+        // per the reviewer's own calculation) stays wider than NARROW's own
+        // 440px even after narrowing - a shorter, 40-character run used to
+        // sit here, but measured out narrower than NARROW.x on its own even
+        // *without* the fix below, so that version of this test would have
+        // passed either way and never actually exercised
+        // `dialogs::modal_needs_resize`'s forced-resize mechanism at all.
+        // Still short enough to lay out as one unwrapped line at the wide
+        // window: `dialogs::set_modal_width_bounds` raises the sizing
+        // pass's own max width to the *window's* width (minus margins),
+        // well past egui's unrelated 600px default area size, specifically
+        // so a prompt this long has no need to wrap there.
+        app.state.left.path = PathBuf::from(format!("C:\\{}", unbroken(120)));
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        let wide_prompt_rect = text_rect(
+            &wide_out.shapes,
+            &format!("New directory in C:\\{}:", unbroken(120)),
+        )
+        .expect("sanity: the prompt is painted unwrapped, on one line, at the wide window");
+        let wide_heading_rect = text_rect(&wide_out.shapes, "Create directory")
+            .expect("sanity: the dialog's heading is painted at the wide window");
+        let wide_dialog_rect = tightest_containing_rect(&wide_out.shapes, wide_heading_rect)
+            .expect("the dialog's own popup frame should be painted");
+        // Precondition: without this, the test below could ever again
+        // silently stop exercising the forced-resize mechanism it exists to
+        // cover (see the long comment above) - if the path above is ever
+        // shortened again without checking this, this assert, not a
+        // falsely-passing test, is what will catch it.
+        assert!(
+            wide_dialog_rect.width() > NARROW.x,
+            "precondition: the wide-open dialog ({wide_dialog_rect:?}, prompt painted at \
+             {wide_prompt_rect:?}) must already be wider than the narrow window's own {}px \
+             for this test to actually exercise `dialogs::modal_needs_resize`'s forced-resize \
+             mechanism at all",
+            NARROW.x
+        );
+
+        // The window narrows (`dialogs::modal_needs_resize`'s own forced,
+        // invisible resize pass)...
+        let mut resize_pass = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        resize_pass.textures_delta.clear();
+        // ...then the first actually-visible frame at the new size.
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Create directory", &["OK", "Cancel"]);
+    }
+
+    /// T59 MAJOR 1 (reviewer-found regression, after T59's first round):
+    /// narrowing the window while `Dialog::MkDir`'s field is focused must
+    /// not permanently drop that focus. `dialogs::modal_needs_resize`'s own
+    /// forced sizing pass builds its content `egui::Ui` disabled
+    /// (`Ui::set_invisible` implies `disable()`), and `egui::Context::
+    /// create_widget` surrenders focus from any widget it finds disabled
+    /// that frame - without `dialogs::restore_focus_lost_to_forced_resize`
+    /// explicitly re-requesting it afterward, the field (or whichever
+    /// button had focus) would stay unfocused for good from that frame on,
+    /// and a user's subsequent typing would never reach it again. Checks
+    /// both that `ctx.memory(|m| m.focused())` still reports the field *and*
+    /// that a character typed after the resize actually lands in its text -
+    /// the flag alone cannot tell a genuine fix apart from one that merely
+    /// re-reports stale focus without the field actually being able to
+    /// consume input again.
+    #[test]
+    fn mkdir_field_keeps_focus_and_keeps_working_after_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(field_id),
+            "sanity: the field should already be focused at the wide window"
+        );
+
+        // The window narrows (`dialogs::modal_needs_resize`'s own forced,
+        // invisible resize pass)...
+        let mut resize_pass = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        resize_pass.textures_delta.clear();
+        // ...then the first actually-visible frame at the new size.
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(field_id),
+            "the field must still be focused after the window narrows while \
+             the dialog stays open"
+        );
+
+        // Typing must actually reach the field, not just the flag.
+        let mut typed_input = input_at(NARROW);
+        typed_input.events.push(egui::Event::Text("z".to_string()));
+        let mut typed_out = ctx.run_ui(typed_input, |ui| app.frame(ui));
+        typed_out.textures_delta.clear();
+
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "z",
+                    "a character typed right after the resize must reach \
+                     the field's text, proving focus was genuinely restored \
+                     end-to-end - not merely reported by \
+                     `ctx.memory(|m| m.focused())` while the field itself \
+                     stays unable to consume input"
+                );
+            }
+            other => panic!("expected Dialog::MkDir, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_ok_cancel_on_screen() {
+        let long_name = unbroken(250);
+        let mut app = app_with_dialog(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![PathBuf::from(&long_name)],
+            text: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Copy", &["OK", "Cancel"]);
+    }
+
+    #[test]
+    fn error_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_ok_on_screen() {
+        let mut app = app_with_dialog(Dialog::Error {
+            message: unbroken(250),
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Error", &["OK"]);
+    }
+
+    /// Finding 13/T86's own reproduction (`docs/UX_REVIEW.md`), closed out
+    /// now that T59's fix (shared by every modal, not just `Dialog::MkDir`)
+    /// covers it too: an Error dialog is shown once at a wide window with a
+    /// long message, closed, the window narrows while nothing is open, and
+    /// then a *new*, different long Error message is shown - before this
+    /// fix, the new dialog kept the first one's stale, wide `AreaState`
+    /// (`"error_dialog"` is always the same `egui::Id`, reused across every
+    /// open) instead of re-measuring against the now-narrow window, so it
+    /// extended past both window edges, hiding its own title and OK button.
+    /// Closing the first dialog and opening a second, rather than reusing
+    /// the same `Dialog::Error` instance across the resize, matters: it is
+    /// specifically a *reopen* of the dialog id that Finding 13 reported,
+    /// distinct from `mkdir_dialog_opened_wide_shrinks_back_once_the_
+    /// window_narrows` above, which covers the same stale-`AreaState`
+    /// mechanism for a dialog that stays open across the resize instead.
+    #[test]
+    fn error_dialog_reopened_with_a_new_message_fits_after_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::Error {
+            message: unbroken(250),
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        text_rect(&wide_out.shapes, &unbroken(250))
+            .expect("sanity: the first Error dialog's message is painted at the wide window");
+
+        // Closed, and the window narrows while nothing is open.
+        app.state.dialog = None;
+        let mut closed = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        closed.textures_delta.clear();
+
+        // A *new*, different long Error message is shown.
+        let second_message = unbroken(260);
+        app.state.dialog = Some(Dialog::Error {
+            message: second_message.clone(),
+        });
+        let mut warm_up2 = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up2.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Error", &["OK"]);
+        text_rect(&out.shapes, &second_message)
+            .expect("the second, different Error message should still be painted");
+    }
+
+    #[test]
+    fn confirm_delete_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_buttons_on_screen() {
+        let mut app = app_with_dialog(Dialog::ConfirmDelete {
+            sources: vec![PathBuf::from("x")],
+            message: unbroken(250),
+            permanent: false,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Delete", &["Yes", "No", "Cancel"]);
+    }
+
+    #[test]
+    fn close_dialog_fits_a_narrow_window_and_keeps_buttons_on_screen() {
+        let mut app = app_with_dialog(Dialog::ConfirmExit {
+            in_progress: false,
+            dont_ask: false,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Close", &["Yes", "No"]);
+    }
+
+    #[test]
+    fn credentials_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_ok_cancel_on_screen() {
+        let mut app = app_with_dialog(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Server(unbroken(250)),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_fits_narrow_window(&out, "Connect to server", &["OK", "Cancel"]);
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Reviewer mutation-testing finding (MINOR 2, after T59's live ux-review
+    /// round): `mkdir_field_keeps_focus_and_keeps_working_after_the_window_
+    /// narrows` above is the only committed test that actually exercises
+    /// `dialogs::restore_focus_lost_to_forced_resize` end to end - removing
+    /// the Credentials Password field's id from that function's own
+    /// `extra_ids` list survived the rest of this suite undetected. This is
+    /// the same shape of test for the Credentials dialog's Password field:
+    /// opened with `user` already non-empty so F23.5's own focus rule
+    /// ("otherwise in `Password:`") starts focus there instead of User
+    /// name:, then narrowed while open, then a character is typed to prove
+    /// the field can still actually consume input afterward - not merely
+    /// that `ctx.memory(|m| m.focused())` still reports it.
+    #[test]
+    fn credentials_password_field_keeps_focus_and_keeps_working_after_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Server("server".to_string()),
+            user: "someuser".to_string(),
+            password: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+        let password_field_id = egui::Id::new("credentials_dialog").with("password");
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(password_field_id),
+            "sanity: the password field should already be focused at the \
+             wide window (F23.5: focus starts in Password: when User name: \
+             is non-empty)"
+        );
+
+        // The window narrows (`dialogs::modal_needs_resize`'s own forced,
+        // invisible resize pass)...
+        let mut resize_pass = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        resize_pass.textures_delta.clear();
+        // ...then the first actually-visible frame at the new size.
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(password_field_id),
+            "the password field must still be focused after the window \
+             narrows while the dialog stays open"
+        );
+
+        // Typing must actually reach the field, not just the flag.
+        let mut typed_input = input_at(NARROW);
+        typed_input.events.push(egui::Event::Text("z".to_string()));
+        let mut typed_out = ctx.run_ui(typed_input, |ui| app.frame(ui));
+        typed_out.textures_delta.clear();
+
+        match &app.state.dialog {
+            Some(Dialog::Credentials { password, .. }) => {
+                assert_eq!(
+                    password, "z",
+                    "a character typed right after the resize must reach \
+                     the password field's text, proving focus was \
+                     genuinely restored end-to-end - not merely reported \
+                     by `ctx.memory(|m| m.focused())` while the field \
+                     itself stays unable to consume input"
+                );
+            }
+            other => panic!("expected Dialog::Credentials, got {other:?}"),
+        }
+    }
+
+    /// Same reviewer finding as above, for `Dialog::ConfirmDelete`'s *non-
+    /// default* `No` button: removing the `DialogButtons` ownership check
+    /// from `restore_focus_lost_to_forced_resize` entirely (so it would
+    /// restore whatever had focus, not just a widget known to belong to this
+    /// dialog) also survived the rest of this suite undetected - this
+    /// specifically needs a *button*, not the field
+    /// `mkdir_field_keeps_focus_and_keeps_working_after_the_window_narrows`
+    /// already covers, and specifically the non-default one, reached by a
+    /// real Tab press (F32.2), rather than the default `Yes` a fresh open
+    /// would focus anyway regardless of whether restoring focus actually
+    /// works.
+    #[test]
+    fn confirm_delete_no_button_keeps_focus_after_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::ConfirmDelete {
+            sources: vec![PathBuf::from("x")],
+            message: "Delete x?".to_string(),
+            permanent: false,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::Yes),
+            "sanity: Yes should be focused when Delete opens"
+        );
+
+        // Tab moves focus from Yes to No (F32.2).
+        let mut tab_input = input_at(WIDE);
+        tab_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut tab_out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        tab_out.textures_delta.clear();
+        let mut settled = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        settled.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::No),
+            "sanity: Tab from Yes should focus No"
+        );
+
+        // The window narrows (`dialogs::modal_needs_resize`'s own forced,
+        // invisible resize pass)...
+        let mut resize_pass = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        resize_pass.textures_delta.clear();
+        // ...then the first actually-visible frame at the new size.
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::No),
+            "No must still be focused after the window narrows while the \
+             dialog stays open"
+        );
+    }
+
+    /// Same reviewer finding again, for `Dialog::ConfirmExit`'s "Don't ask
+    /// again" checkbox - the one widget in this file with no `DialogButton`
+    /// role at all (so it must be covered by `extra_ids`, not
+    /// `DialogButtons`), reached the same way a user would (Shift+Tab from
+    /// the default-focused `Yes`, F32.2).
+    #[test]
+    fn confirm_exit_checkbox_keeps_focus_after_the_window_narrows() {
+        let mut app = app_with_dialog(Dialog::ConfirmExit {
+            in_progress: false,
+            dont_ask: false,
+        });
+        let ctx = egui::Context::default();
+
+        let mut warm_up = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut wide_out = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        wide_out.textures_delta.clear();
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::Yes),
+            "sanity: Yes should be focused with nothing running"
+        );
+        let yes = ctx
+            .memory(|m| m.focused())
+            .expect("sanity: Yes should be focused");
+
+        // Shift+Tab moves focus from Yes to the checkbox (F32.2).
+        let mut tab_input = input_at(WIDE);
+        tab_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::SHIFT));
+        let mut tab_out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        tab_out.textures_delta.clear();
+        let mut settled = ctx.run_ui(input_at(WIDE), |ui| app.frame(ui));
+        settled.textures_delta.clear();
+        let checkbox = ctx
+            .memory(|m| m.focused())
+            .expect("sanity: Shift+Tab from Yes should focus the checkbox");
+        assert_ne!(checkbox, yes, "sanity: the checkbox is not Yes itself");
+
+        // The window narrows (`dialogs::modal_needs_resize`'s own forced,
+        // invisible resize pass)...
+        let mut resize_pass = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        resize_pass.textures_delta.clear();
+        // ...then the first actually-visible frame at the new size.
+        let mut out = ctx.run_ui(input_at(NARROW), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(checkbox),
+            "the \"Don't ask again\" checkbox must still be focused after \
+             the window narrows while the dialog stays open"
+        );
+    }
+
+    /// MAJOR (live ux-review, after T59's first round): confirms T59's width
+    /// cap works with egui's own *default* word wrapping, not the
+    /// `break_anywhere = true` override `dialogs::wrapping_label` used to
+    /// force unconditionally. That override made egui prefer splitting
+    /// *anywhere* - including mid-word - over the ordinary word-boundary
+    /// break candidates it would otherwise have found
+    /// (`RowBreakCandidates::get`, `epaint::text::text_layout`), so *every*
+    /// multi-line dialog message broke mid-word at *every* window size, not
+    /// just narrow ones - reproduced live at the default 800x600 window,
+    /// e.g. "...viewer progr" / "am in Settings...". It was never actually
+    /// needed: a long, unbroken run with no spaces (a path) already falls
+    /// back to epaint's own any-character candidate
+    /// (`RowBreakCandidates::get`'s `.or(self.any)`) even with plain default
+    /// wrapping - this file's own narrow-window `unbroken(..)` tests above
+    /// (`mkdir_dialog_opened_fresh_at_a_narrow_window_fits_and_keeps_ok_
+    /// cancel_on_screen` and friends) keep passing without the override,
+    /// proving that directly rather than assuming it.
+    ///
+    /// This uses a window around the live ux-review's own repro width
+    /// (533pt, close to 800px at a 1.5x scale) with an ordinary, multi-word
+    /// Error dialog message wider than the dialog's own capped width, and
+    /// checks every wrapped row's painted text: it must end at a space (the
+    /// word boundary epaint broke at), never partway through a word -
+    /// except the final row, which naturally ends at the message's own end
+    /// instead.
+    #[test]
+    fn error_dialog_message_wraps_at_word_boundaries_not_mid_word() {
+        let message = "This dialog message contains several ordinary words \
+                        separated by plain spaces so that word wrap \
+                        boundaries are easy to verify without any hyphens \
+                        splitting anything unexpectedly here today"
+            .to_string();
+        let mut app = app_with_dialog(Dialog::Error {
+            message: message.clone(),
+        });
+        let ctx = egui::Context::default();
+        let window = egui::vec2(533.0, 400.0);
+
+        let mut warm_up = ctx.run_ui(input_at(window), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(input_at(window), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let galley = find_message_galley(&out.shapes, &message)
+            .expect("the Error dialog's message should be painted");
+        assert!(
+            galley.rows.len() > 1,
+            "sanity: the message must actually wrap onto more than one row \
+             at a {}pt-wide window for this test to exercise word wrap at \
+             all, got {} row(s)",
+            window.x,
+            galley.rows.len()
+        );
+        let last_row = galley.rows.len() - 1;
+        for (i, row) in galley.rows.iter().enumerate() {
+            if i == last_row {
+                continue; // naturally ends at the message's own end instead.
+            }
+            let text = row.text();
+            assert!(
+                text.ends_with(char::is_whitespace),
+                "row {i} ({text:?}) does not end at a space - it was split \
+                 mid-word, which only happens with `break_anywhere = true` \
+                 (never needed for T59's width cap to work - see this \
+                 test's own doc comment)"
+            );
+        }
+    }
+}

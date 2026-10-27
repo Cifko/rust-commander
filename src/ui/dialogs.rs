@@ -79,6 +79,226 @@ fn modal_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::popup(&ctx.global_style()).inner_margin(DIALOG_BUTTON_ROW_MARGIN)
 }
 
+/// T59 (F2, UX review finding 12): every modal's width is capped to the main
+/// window's own width minus this many points, so a long, unbroken prompt (a
+/// path has no spaces to wrap at) can never push its OK/Cancel row off the
+/// edge of a narrow window.
+const MODAL_WIDTH_MARGIN: f32 = 32.0;
+
+/// A floor under [`MODAL_WIDTH_MARGIN`]'s own cap, so a pathologically tiny
+/// window (narrower than `MODAL_WIDTH_MARGIN` itself) never leaves a modal
+/// with a zero or negative width to lay out in.
+const MODAL_MIN_WIDTH_FLOOR: f32 = 120.0;
+
+/// The widest a modal may lay out at this frame: the current window's own
+/// width (`ctx.content_rect()`, the same rect `egui::Area`'s own
+/// `constrain_rect` defaults to) minus [`MODAL_WIDTH_MARGIN`], never less
+/// than [`MODAL_MIN_WIDTH_FLOOR`].
+fn modal_max_width(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().width() - MODAL_WIDTH_MARGIN).max(MODAL_MIN_WIDTH_FLOOR)
+}
+
+/// T59/T86 (F2/F10, UX review findings 12 and 13): whether `id`'s modal must
+/// redo its `egui::Area`'s one-off "sizing pass" this frame, so its content
+/// (and so its measured size) is laid out against the *current*
+/// `modal_max_width` rather than whatever an earlier frame's `AreaState`
+/// already has cached.
+///
+/// `egui::Area` only ever measures a given id's content once, the first
+/// time that id is ever shown (see `egui::containers::area::Prepared::begin`;
+/// every later frame reuses that one measurement as `Ui::max_rect`, skipping
+/// layout from scratch). That measurement is exactly where this file's
+/// modals keep their own `heading`/prompt label/button row within
+/// [`modal_max_width`] (via [`set_modal_width_bounds`] below), so a modal
+/// that was last shown while the main window was wider keeps that wider
+/// cached size forever after, even once the window narrows around it
+/// (Finding 13's own reproduction, for the Error dialog
+/// specifically; Finding 12's narrow-window repro turns out to be the same
+/// mechanism, just reached by opening a dialog once before the window was
+/// resized down, rather than by reopening one afterwards).
+///
+/// This compares the live `modal_max_width` against the value this same
+/// `id` was last shown with (tracked under `id`'s own
+/// `"t59_last_max_width"` child, via `egui::Context::data`, the same
+/// `insert_temp`/`get_temp` pattern [`DialogButtons::store`]/[`DialogButtons::
+/// load`] already use for per-dialog bookkeeping) - `true` on the one frame
+/// it differs (including this `id`'s very first-ever frame, when there is
+/// nothing stored yet, which intentionally also answers `true`: `egui`
+/// would have done its own natural sizing pass then regardless, so this
+/// never disagrees with it).
+///
+/// A tempting-looking refinement, tried and then reverted while fixing this
+/// function's own focus-loss bug (see
+/// [`restore_focus_lost_to_forced_resize`]): force a resize only when the
+/// *cached* `AreaState` rect (`egui::Context::memory`/`Memory::area_rect`)
+/// is actually wider than the live cap, rather than on every cap change at
+/// all - a window getting *wider* never needs one, since content that
+/// already fit a narrower cap fits a wider one too. That measures the wrong
+/// thing to compare against a hard cap: a sizing pass's own measured width
+/// can come back a hair over the cap it was just asked to respect (a few
+/// tenths of a point, from ordinary sub-pixel text-layout rounding - text
+/// wrapping tries to keep each row at or under the cap but isn't
+/// pixel-exact, and ordinary content such as a button row that is simply
+/// wider than [`MODAL_MIN_WIDTH_FLOOR`] can overshoot it by far more than
+/// that), and "cached width is still over the cap" is also exactly
+/// `modal_needs_resize`'s own condition for forcing *another* sizing pass -
+/// which would then also come back a hair over, forever. Reproduced: a
+/// ~948px-wide `Dialog::MkDir` narrowed to 440px never became visible again
+/// at all, on any later frame - every single one kept forcing a new
+/// sizing pass (and so stayed invisible) because each one's own measured
+/// width stayed a fraction of a point over the narrower cap. Comparing
+/// against "did the cap itself change" instead has no such failure mode:
+/// it depends only on `modal_max_width`'s own input (the window's width),
+/// never on a derived measurement that might not quite settle - at the
+/// cost of also forcing one needless invisible frame on a window getting
+/// *wider*, and on every frame of a live resize drag, neither of which
+/// this function tries to avoid.
+///
+/// Forcing a sizing pass makes that one frame invisible (the same "sizing
+/// pass" behaviour every modal's first-ever open already goes through, per
+/// this file's own module doc comment on `just_opened`) - imperceptible in
+/// practice, since `egui` immediately requests a repaint to get past it,
+/// *except* for one bug: see [`restore_focus_lost_to_forced_resize`] for why
+/// a forced-resize frame can otherwise permanently drop keyboard focus, and
+/// how this file works around it.
+fn modal_needs_resize(ctx: &egui::Context, id: egui::Id) -> bool {
+    let key = id.with("t59_last_max_width");
+    let max_width = modal_max_width(ctx);
+    let last = ctx.data_mut(|d| d.get_temp::<f32>(key));
+    ctx.data_mut(|d| d.insert_temp(key, max_width));
+    last != Some(max_width)
+}
+
+/// Builds the `egui::Modal` every dialog-drawing function below shows:
+/// [`modal_frame`]'s frame, on an `egui::Area` that forces a fresh sizing
+/// pass exactly when `forced_resize` is true ([`modal_needs_resize`], T59/
+/// T86) - every other `egui::Modal`/`Area` default stays untouched.
+/// `forced_resize` is a parameter, computed by the caller via exactly one
+/// [`modal_needs_resize`] call per frame (that function's own bookkeeping
+/// assumes it is called no more than once per `id` per frame), and reused
+/// both to build this `egui::Modal` and, afterwards, to decide whether
+/// [`restore_focus_lost_to_forced_resize`] has anything to do.
+fn modal(id: egui::Id, ctx: &egui::Context, forced_resize: bool) -> egui::Modal {
+    let area = egui::Modal::default_area(id).sizing_pass(forced_resize);
+    egui::Modal::new(id).area(area).frame(modal_frame(ctx))
+}
+
+/// T59 (reviewer-found regression, after T59's first round): restores
+/// whatever had keyboard focus right before a forced-resize frame
+/// ([`modal_needs_resize`]/[`modal`]) ran, if and only if it was lost to
+/// that frame specifically and it belongs to *this* dialog.
+///
+/// A forced-resize frame builds its content `egui::Ui` as a "sizing pass",
+/// which egui makes both invisible and disabled (`Ui::set_invisible`'s own
+/// doc comment: "The widgets will not be interactive (`set_invisible()`
+/// implies `disable()`)"). `egui::Context::create_widget` treats a disabled
+/// widget as unable to hold focus and immediately calls
+/// `Memory::surrender_focus` on it as part of its normal bookkeeping - so
+/// every widget this dialog rebuilds on that one frame (its field, or
+/// whichever button had focus) silently surrenders it. Unlike a dialog's
+/// `just_opened` frame (which deliberately re-requests focus for its
+/// default field/button right after building it), a forced-resize frame
+/// isn't "just opened" - nothing else in this file ever re-requests focus
+/// afterward, so without this, resizing the window while a dialog is open
+/// would drop its focus for good: a user's subsequent typing, or an Enter
+/// meant for a focused button, would never reach anything again.
+///
+/// Call this once, right after `modal(..., forced_resize).show(...)` and
+/// `buttons.store(...)` both return, passing:
+/// - `forced_resize`/`focused_before`: computed and captured respectively
+///   *before* `modal(...).show(...)` is even called (so `focused_before`
+///   reflects whatever had focus going into this call, before any of this
+///   function's own `just_opened` logic could have changed it) - `None`
+///   whenever `forced_resize` is `false`, since nothing is lost to restore
+///   then.
+/// - `buttons`: this frame's own [`DialogButtons`], already populated by
+///   every [`DialogButtons::push`] call this dialog made while being built -
+///   covers every button, auto id and all.
+/// - `extra_ids`: any other widget ids this dialog itself builds with a
+///   known, stable id *before* its content closure runs (a text dialog's
+///   field, [`show_confirm_exit_with_ids`]'s "Don't ask again" checkbox) -
+///   empty for a dialog with only buttons.
+///
+/// Restoring is gated on `focused_before` being one of `extra_ids`/`buttons`
+/// specifically - never "whatever was focused, no matter whose" - because a
+/// dialog's very first-ever open can itself be a forced-resize frame
+/// (`modal_needs_resize` also answers `true` on this id's very first-ever
+/// frame, same as any other open after the window's width changed since it
+/// was last shown). On that frame, whatever had focus a moment earlier belonged
+/// to whatever was open *before* this dialog (another dialog's button, a
+/// panel field, or nothing) - not to this one - and must be left alone
+/// rather than reinstated.
+fn restore_focus_lost_to_forced_resize(
+    ctx: &egui::Context,
+    forced_resize: bool,
+    focused_before: Option<egui::Id>,
+    buttons: &DialogButtons,
+    extra_ids: &[egui::Id],
+) {
+    if !forced_resize {
+        return;
+    }
+    let Some(focused_before) = focused_before else {
+        return;
+    };
+    if ctx.memory(|m| m.focused()) == Some(focused_before) {
+        // Never actually lost (e.g. nothing was focused to begin with, or
+        // something outside this dialog had focus and correctly stayed
+        // surrendered).
+        return;
+    }
+    let belongs_to_this_dialog = extra_ids.contains(&focused_before)
+        || buttons
+            .0
+            .iter()
+            .any(|(button_id, _)| *button_id == focused_before);
+    if belongs_to_this_dialog {
+        ctx.memory_mut(|m| m.request_focus(focused_before));
+    }
+}
+
+/// Applies [`modal_max_width`] to `ui`, in place of the plain
+/// `ui.set_min_width(..)` every modal used before T59. `preferred_min_width`
+/// is that dialog's own previous fixed minimum (280 for the Error dialog,
+/// 320 for every other one) - kept as the minimum while the window is wide
+/// enough to afford it, but itself capped to the same `max_width` once the
+/// window is too narrow for even that, so the two bounds can never conflict
+/// (`set_min_width` panics in debug builds if called with a width above an
+/// already-set max).
+///
+/// `ui` here is already *inside* [`modal_frame`]'s `inner_margin` (this is
+/// called from within `egui::Frame::show`'s own content closure, same as
+/// every call site below), so `max_width` is reduced by that margin on both
+/// sides first - otherwise the frame's painted width would be `max_width`
+/// plus the margin on each side, overshooting [`modal_max_width`]'s own
+/// cap by `2 * DIALOG_BUTTON_ROW_MARGIN`.
+///
+/// The `max_width` half is only ever applied via `ui.set_max_width` while
+/// `ui.is_sizing_pass()` is true (a real "no cached `AreaState` yet" first
+/// open, or one [`modal_needs_resize`]/[`modal`] just forced): outside a
+/// sizing pass, `egui::Widgets::Separator::ui`'s own "fill the available
+/// width, unless this is a sizing pass" rule (`egui::widgets::separator`)
+/// means raising `ui`'s max width on a frame that *isn't* a sizing pass
+/// would make this dialog's own `ui.separator()` immediately grow to fill
+/// that raised ceiling - permanently widening what gets measured and cached
+/// for every later frame, even when nothing about this dialog's actual
+/// content needed the extra room. A sizing pass doesn't have that problem
+/// (`Separator::ui` hard-codes its own width to `0.0` on one, regardless of
+/// `ui`'s max width). It is specifically this `ui.is_sizing_pass()` gate -
+/// not the forced-sizing-pass mechanism in general - that makes calling
+/// this function unconditionally every frame safe: a future edit that
+/// removed the gate (so `set_max_width` ran on every frame, sizing pass or
+/// not) would reintroduce exactly the permanent-widening bug above, even
+/// with [`modal_needs_resize`]/[`modal`] left untouched.
+fn set_modal_width_bounds(ui: &mut egui::Ui, preferred_min_width: f32) {
+    let max_width =
+        (modal_max_width(ui.ctx()) - 2.0 * DIALOG_BUTTON_ROW_MARGIN).max(MODAL_MIN_WIDTH_FLOOR);
+    if ui.is_sizing_pass() {
+        ui.set_max_width(max_width);
+    }
+    ui.set_min_width(preferred_min_width.min(max_width));
+}
+
 /// What the user did with the dialog this frame, or `None` if nothing
 /// happened yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,23 +486,25 @@ pub fn show(
 /// The F1.11 error dialog: a centered, blocking modal with the message text
 /// (in `palette.error_text`, F9.1) and a single OK button that closes it.
 fn show_error(ctx: &egui::Context, message: &str, palette: &Palette) -> Option<DialogOutcome> {
+    let id = egui::Id::new("error_dialog");
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let mut outcome = None;
     let mut buttons = DialogButtons::default();
-    egui::Modal::new(egui::Id::new("error_dialog"))
-        .frame(modal_frame(ctx))
-        .show(ctx, |ui| {
-            ui.set_min_width(280.0);
-            ui.heading("Error");
-            ui.separator();
-            ui.colored_label(palette.error_text, message);
-            dialog_button_row(ui, |ui| {
-                let ok_response = ui.button("OK");
-                buttons.push(&ok_response, DialogButton::Ok);
-                if ok_response.clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-            });
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 280.0);
+        ui.heading("Error");
+        ui.separator();
+        ui.colored_label(palette.error_text, message);
+        dialog_button_row(ui, |ui| {
+            let ok_response = ui.button("OK");
+            buttons.push(&ok_response, DialogButton::Ok);
+            if ok_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
         });
+    });
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &[]);
     buttons.store(ctx, main_dialog_scope());
     outcome
 }
@@ -479,6 +701,8 @@ fn text_input_modal_with_focus_snapshot(
         ok_enabled,
         just_opened,
     } = params;
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let mut outcome = None;
     let mut focused_at_build = false;
     let mut buttons = DialogButtons::default();
@@ -490,54 +714,53 @@ fn text_input_modal_with_focus_snapshot(
         ctx.memory_mut(|m| m.request_focus(field_id));
         store_select_all(ctx, field_id, text);
     }
-    egui::Modal::new(id)
-        .frame(modal_frame(ctx))
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.heading(title);
-            ui.separator();
-            if !prompt.is_empty() {
-                ui.label(prompt);
-            }
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading(title);
+        ui.separator();
+        if !prompt.is_empty() {
+            ui.label(prompt);
+        }
 
-            // T54 (5.7, Q59 revised): scoped to this field alone, so its
-            // pre-selected text (F2.1/F3.1's "fully selected") reads like the
-            // panel's own cursor row instead of egui's low-contrast base pair -
-            // not app-wide (`set_text_field_selection`'s own doc comment). The
-            // scope's return value becomes `response` below, unchanged.
-            let response = ui
-                .scope(|ui| {
-                    set_text_field_selection(ui.visuals_mut(), palette);
-                    egui::TextEdit::singleline(text).id(field_id).show(ui)
-                })
-                .inner;
-            focused_at_build = response.response.has_focus();
-            if just_opened {
-                // See this function's doc comment for why this (also) happens
-                // *after* `TextEdit::show` - this is the first-ever-open half
-                // of that fix.
-                response.response.request_focus();
-                store_select_all(ctx, field_id, text);
-            }
+        // T54 (5.7, Q59 revised): scoped to this field alone, so its
+        // pre-selected text (F2.1/F3.1's "fully selected") reads like the
+        // panel's own cursor row instead of egui's low-contrast base pair -
+        // not app-wide (`set_text_field_selection`'s own doc comment). The
+        // scope's return value becomes `response` below, unchanged.
+        let response = ui
+            .scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                egui::TextEdit::singleline(text).id(field_id).show(ui)
+            })
+            .inner;
+        focused_at_build = response.response.has_focus();
+        if just_opened {
+            // See this function's doc comment for why this (also) happens
+            // *after* `TextEdit::show` - this is the first-ever-open half
+            // of that fix.
+            response.response.request_focus();
+            store_select_all(ctx, field_id, text);
+        }
 
-            if let Some(message) = error {
-                ui.add_space(4.0);
-                ui.colored_label(palette.error_text, message);
-            }
+        if let Some(message) = error {
+            ui.add_space(4.0);
+            ui.colored_label(palette.error_text, message);
+        }
 
-            dialog_button_row(ui, |ui| {
-                let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
-                buttons.push(&ok_response, DialogButton::Ok);
-                if ok_response.clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-                let cancel_response = ui.button("Cancel");
-                buttons.push(&cancel_response, DialogButton::Cancel);
-                if cancel_response.clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-            });
+        dialog_button_row(ui, |ui| {
+            let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
+            buttons.push(&ok_response, DialogButton::Ok);
+            if ok_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
+            let cancel_response = ui.button("Cancel");
+            buttons.push(&cancel_response, DialogButton::Cancel);
+            if cancel_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
         });
+    });
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &[field_id]);
     buttons.store(ctx, main_dialog_scope());
     (outcome, focused_at_build)
 }
@@ -660,54 +883,55 @@ pub(crate) fn confirm_modal_with_yes_id(
     message: &str,
     just_opened: bool,
 ) -> (Option<DialogOutcome>, egui::Id, bool) {
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let mut outcome = None;
     let mut yes_id = id;
     let mut focused_at_build = false;
     let mut buttons = DialogButtons::default();
-    egui::Modal::new(id)
-        .frame(modal_frame(ctx))
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.heading(title);
-            ui.separator();
-            ui.label(message);
-            dialog_button_row(ui, |ui| {
-                if just_opened {
-                    // See this function's doc comment for why this (also)
-                    // happens *before* the button is built - this is the
-                    // repeat-open half of that fix. `ui.next_auto_id()` only
-                    // peeks the id the *next* widget built in this `Ui` will get
-                    // (`egui::widgets::Button`'s own `id = ui.next_auto_id()`),
-                    // without consuming it, so this is exactly the id "Yes"
-                    // gets a few lines down.
-                    let peeked_yes_id = ui.next_auto_id();
-                    ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
-                }
-                let yes_response = ui.button("Yes");
-                yes_id = yes_response.id;
-                focused_at_build = yes_response.has_focus();
-                if just_opened {
-                    // See this function's doc comment for why this (also)
-                    // happens *after* the button is built - this is the
-                    // first-ever-open half of that fix.
-                    yes_response.request_focus();
-                }
-                buttons.push(&yes_response, DialogButton::Yes);
-                if yes_response.clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-                let no_response = ui.button("No");
-                buttons.push(&no_response, DialogButton::No);
-                if no_response.clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-                let cancel_response = ui.button("Cancel");
-                buttons.push(&cancel_response, DialogButton::Cancel);
-                if cancel_response.clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-            });
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading(title);
+        ui.separator();
+        ui.label(message);
+        dialog_button_row(ui, |ui| {
+            if just_opened {
+                // See this function's doc comment for why this (also)
+                // happens *before* the button is built - this is the
+                // repeat-open half of that fix. `ui.next_auto_id()` only
+                // peeks the id the *next* widget built in this `Ui` will get
+                // (`egui::widgets::Button`'s own `id = ui.next_auto_id()`),
+                // without consuming it, so this is exactly the id "Yes"
+                // gets a few lines down.
+                let peeked_yes_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
+            }
+            let yes_response = ui.button("Yes");
+            yes_id = yes_response.id;
+            focused_at_build = yes_response.has_focus();
+            if just_opened {
+                // See this function's doc comment for why this (also)
+                // happens *after* the button is built - this is the
+                // first-ever-open half of that fix.
+                yes_response.request_focus();
+            }
+            buttons.push(&yes_response, DialogButton::Yes);
+            if yes_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
+            let no_response = ui.button("No");
+            buttons.push(&no_response, DialogButton::No);
+            if no_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
+            let cancel_response = ui.button("Cancel");
+            buttons.push(&cancel_response, DialogButton::Cancel);
+            if cancel_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
         });
+    });
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &[]);
     buttons.store(ctx, main_dialog_scope());
     (outcome, yes_id, focused_at_build)
 }
@@ -760,65 +984,75 @@ pub(crate) fn show_confirm_exit_with_ids(
     dont_ask: &mut bool,
     just_opened: bool,
 ) -> (Option<DialogOutcome>, egui::Id, egui::Id) {
+    let id = egui::Id::new("confirm_exit_dialog");
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let message = confirm_exit_message(in_progress);
     let mut outcome = None;
-    let mut yes_id = egui::Id::new("confirm_exit_dialog").with("yes");
-    let mut no_id = egui::Id::new("confirm_exit_dialog").with("no");
+    let mut yes_id = id.with("yes");
+    let mut no_id = id.with("no");
+    // The checkbox below has no explicit `.id()` (an auto id, like Yes/No),
+    // so unlike `field_id` in `text_input_modal_with_focus_snapshot`, its id
+    // is only known once built - captured here for
+    // `restore_focus_lost_to_forced_resize`'s own `extra_ids`, the same way
+    // `yes_id`/`no_id` are captured from their own `Response`s below.
+    let mut checkbox_id = None;
     let mut buttons = DialogButtons::default();
-    egui::Modal::new(egui::Id::new("confirm_exit_dialog"))
-        .frame(modal_frame(ctx))
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.heading("Close");
-            ui.separator();
-            ui.label(message);
-            // F17.2: "It has no 'don't ask again' option" - only F17.3's dialog
-            // (nothing in progress) offers it.
-            if !in_progress {
-                ui.add_space(4.0);
-                ui.checkbox(dont_ask, "Don't ask again");
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading("Close");
+        ui.separator();
+        ui.label(message);
+        // F17.2: "It has no 'don't ask again' option" - only F17.3's dialog
+        // (nothing in progress) offers it.
+        if !in_progress {
+            ui.add_space(4.0);
+            let checkbox_response = ui.checkbox(dont_ask, "Don't ask again");
+            checkbox_id = Some(checkbox_response.id);
+        }
+        dialog_button_row(ui, |ui| {
+            // F17.5: the default/focused button is No while an operation is
+            // in progress, Yes otherwise. `ui.next_auto_id()` only peeks the
+            // id the *next* widget built in this `Ui` will get (see
+            // `confirm_modal_with_yes_id`'s doc comment), so each pre-build
+            // peek below has to happen immediately before the button it's
+            // actually for is built, not both up front - Yes is built first,
+            // so its own peek comes first; No's peek then comes right before
+            // No, after Yes already exists.
+            if just_opened && !in_progress {
+                let peeked_yes_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
             }
-            dialog_button_row(ui, |ui| {
-                // F17.5: the default/focused button is No while an operation is
-                // in progress, Yes otherwise. `ui.next_auto_id()` only peeks the
-                // id the *next* widget built in this `Ui` will get (see
-                // `confirm_modal_with_yes_id`'s doc comment), so each pre-build
-                // peek below has to happen immediately before the button it's
-                // actually for is built, not both up front - Yes is built first,
-                // so its own peek comes first; No's peek then comes right before
-                // No, after Yes already exists.
-                if just_opened && !in_progress {
-                    let peeked_yes_id = ui.next_auto_id();
-                    ctx.memory_mut(|m| m.request_focus(peeked_yes_id));
-                }
-                let yes_response = ui.button("Yes");
-                yes_id = yes_response.id;
-                if just_opened && !in_progress {
-                    // See this function's doc comment for why this (also)
-                    // happens *after* the button is built - the first-ever-open
-                    // half of the fix `confirm_modal_with_yes_id` documents in
-                    // full.
-                    yes_response.request_focus();
-                }
-                buttons.push(&yes_response, DialogButton::Yes);
-                if yes_response.clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-                if just_opened && in_progress {
-                    let peeked_no_id = ui.next_auto_id();
-                    ctx.memory_mut(|m| m.request_focus(peeked_no_id));
-                }
-                let no_response = ui.button("No");
-                no_id = no_response.id;
-                if just_opened && in_progress {
-                    no_response.request_focus();
-                }
-                buttons.push(&no_response, DialogButton::No);
-                if no_response.clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-            });
+            let yes_response = ui.button("Yes");
+            yes_id = yes_response.id;
+            if just_opened && !in_progress {
+                // See this function's doc comment for why this (also)
+                // happens *after* the button is built - the first-ever-open
+                // half of the fix `confirm_modal_with_yes_id` documents in
+                // full.
+                yes_response.request_focus();
+            }
+            buttons.push(&yes_response, DialogButton::Yes);
+            if yes_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
+            }
+            if just_opened && in_progress {
+                let peeked_no_id = ui.next_auto_id();
+                ctx.memory_mut(|m| m.request_focus(peeked_no_id));
+            }
+            let no_response = ui.button("No");
+            no_id = no_response.id;
+            if just_opened && in_progress {
+                no_response.request_focus();
+            }
+            buttons.push(&no_response, DialogButton::No);
+            if no_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
         });
+    });
+    let extra_ids: Vec<egui::Id> = checkbox_id.into_iter().collect();
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &extra_ids);
     buttons.store(ctx, main_dialog_scope());
     (outcome, yes_id, no_id)
 }
@@ -896,10 +1130,13 @@ pub(crate) fn credentials_with_focus_snapshot(
     just_opened: bool,
     palette: &Palette,
 ) -> (Option<DialogOutcome>, bool, bool) {
+    let id = egui::Id::new("credentials_dialog");
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let ok_enabled = credentials_ok_enabled(user);
     let message = credentials_message(target);
-    let user_field_id = egui::Id::new("credentials_dialog").with("user");
-    let password_field_id = egui::Id::new("credentials_dialog").with("password");
+    let user_field_id = id.with("user");
+    let password_field_id = id.with("password");
     // F23.5: "Focus starts in `User name:` when it is empty, and otherwise
     // in `Password:`".
     let target_field_id = if user.is_empty() {
@@ -915,62 +1152,67 @@ pub(crate) fn credentials_with_focus_snapshot(
     let mut user_focused_at_build = false;
     let mut password_focused_at_build = false;
     let mut buttons = DialogButtons::default();
-    egui::Modal::new(egui::Id::new("credentials_dialog"))
-        .frame(modal_frame(ctx))
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            ui.heading("Connect to server");
-            ui.separator();
-            ui.label(message);
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading("Connect to server");
+        ui.separator();
+        ui.label(&message);
+        ui.add_space(4.0);
+        ui.label("User name:");
+        let user_response = ui
+            .scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                ui.add(egui::TextEdit::singleline(user).id(user_field_id))
+            })
+            .inner;
+        user_focused_at_build = user_response.has_focus();
+        if just_opened && target_field_id == user_field_id {
+            // First-ever-open half of the fix - see this function's own
+            // doc comment.
+            user_response.request_focus();
+        }
+        ui.add_space(4.0);
+        ui.label("Password:");
+        let password_response = ui
+            .scope(|ui| {
+                set_text_field_selection(ui.visuals_mut(), palette);
+                ui.add(
+                    egui::TextEdit::singleline(password)
+                        .id(password_field_id)
+                        .password(true),
+                )
+            })
+            .inner;
+        password_focused_at_build = password_response.has_focus();
+        if just_opened && target_field_id == password_field_id {
+            // First-ever-open half of the fix - see this function's own
+            // doc comment.
+            password_response.request_focus();
+        }
+        if let Some(message) = error {
             ui.add_space(4.0);
-            ui.label("User name:");
-            let user_response = ui
-                .scope(|ui| {
-                    set_text_field_selection(ui.visuals_mut(), palette);
-                    ui.add(egui::TextEdit::singleline(user).id(user_field_id))
-                })
-                .inner;
-            user_focused_at_build = user_response.has_focus();
-            if just_opened && target_field_id == user_field_id {
-                // First-ever-open half of the fix - see this function's own
-                // doc comment.
-                user_response.request_focus();
+            ui.colored_label(palette.error_text, message);
+        }
+        dialog_button_row(ui, |ui| {
+            let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
+            buttons.push(&ok_response, DialogButton::Ok);
+            if ok_response.clicked() {
+                outcome = Some(DialogOutcome::Confirm);
             }
-            ui.add_space(4.0);
-            ui.label("Password:");
-            let password_response = ui
-                .scope(|ui| {
-                    set_text_field_selection(ui.visuals_mut(), palette);
-                    ui.add(
-                        egui::TextEdit::singleline(password)
-                            .id(password_field_id)
-                            .password(true),
-                    )
-                })
-                .inner;
-            password_focused_at_build = password_response.has_focus();
-            if just_opened && target_field_id == password_field_id {
-                // First-ever-open half of the fix - see this function's own
-                // doc comment.
-                password_response.request_focus();
+            let cancel_response = ui.button("Cancel");
+            buttons.push(&cancel_response, DialogButton::Cancel);
+            if cancel_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
             }
-            if let Some(message) = error {
-                ui.add_space(4.0);
-                ui.colored_label(palette.error_text, message);
-            }
-            dialog_button_row(ui, |ui| {
-                let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
-                buttons.push(&ok_response, DialogButton::Ok);
-                if ok_response.clicked() {
-                    outcome = Some(DialogOutcome::Confirm);
-                }
-                let cancel_response = ui.button("Cancel");
-                buttons.push(&cancel_response, DialogButton::Cancel);
-                if cancel_response.clicked() {
-                    outcome = Some(DialogOutcome::Cancel);
-                }
-            });
         });
+    });
+    restore_focus_lost_to_forced_resize(
+        ctx,
+        forced_resize,
+        focused_before,
+        &buttons,
+        &[user_field_id, password_field_id],
+    );
     buttons.store(ctx, main_dialog_scope());
     (outcome, user_focused_at_build, password_focused_at_build)
 }
