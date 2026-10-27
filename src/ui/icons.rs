@@ -27,6 +27,15 @@ use crate::icons::{drive_icon_key, IconImage, IconKey, IconProvider, IconProvide
 /// still never grows to fit it.
 pub const ICON_SIZE: f32 = 16.0;
 
+/// `ICON_SIZE` points, rounded to the nearest whole pixel at `scale`, at
+/// least 1 (F25.11/T88): the pixel size the Windows provider is asked to
+/// fetch, so a higher-DPI monitor gets a sharper icon (as close as the
+/// provider can get, Q121) instead of a texture rasterized for a different
+/// scale being stretched or shrunk to fit.
+fn icon_px(scale: f32) -> u32 {
+    (ICON_SIZE * scale).round().max(1.0) as u32
+}
+
 /// The icon cache (5.12 "Cache and thread"): one answer per [`IconKey`] for
 /// the whole run (F25.4 - "nothing is evicted during the run"), fetched on a
 /// background thread so the UI thread never waits for the OS.
@@ -36,24 +45,56 @@ pub struct IconCache {
     enabled: bool,
     /// Every key that has been answered, `None` for "no icon" (F25.5) -
     /// file-type keys are never cleared (F25.4); answered `Drive` keys can be
-    /// forgotten by `retain_drives` (F26.5).
-    textures: HashMap<IconKey, Option<egui::TextureHandle>>,
+    /// forgotten by `retain_drives` (F26.5). The `u32` is the pixel size
+    /// (`icon_px`) the stored answer was actually fetched at (F25.11/T88): a
+    /// display-scale change does not evict this entry on its own (so the
+    /// slot keeps showing the old icon rather than going blank, ux-review
+    /// Finding 15); `get` notices the mismatch, starts a fresh lookup at the
+    /// current size, and this entry is simply overwritten - never
+    /// side-by-side with another size for the same key - once that answer
+    /// arrives, so nothing here outlives its own key's latest answer.
+    textures: HashMap<IconKey, (u32, Option<egui::TextureHandle>)>,
     /// Keys whose lookup was started (sent to the file thread, or given their
-    /// own drive thread), so a key is never looked up twice (F25.4) even when
-    /// it is asked for on many frames in a row before an answer arrives.
+    /// own drive thread) and has not yet been answered, so a key is never
+    /// looked up twice at once (F25.4) even when it is asked for on many
+    /// frames in a row, or its answer is discarded as stale (below) and
+    /// re-armed. The pixel size actually in flight is whatever `get` read
+    /// from `last_px` when it sent the request - not tracked here, since at
+    /// most one lookup per key is ever outstanding.
     requested: HashSet<IconKey>,
+    /// F25.11/T88 (MAJOR fix): keys in `requested` whose in-flight answer was
+    /// started before the most recent display-scale change, so it was fetched
+    /// at a now-stale pixel size. Tagging each cached texture with the `px`
+    /// it was answered at (`textures`' own `u32`) already stops `get` from
+    /// ever treating a wrong-size answer as valid on its own, so that is not
+    /// what `stale` is for. What `stale` actually guards against is the
+    /// scale oscillating faster than a lookup answers - e.g. B -> A -> B,
+    /// back to B before A's in-flight answer arrives: without `stale`, that
+    /// late A answer would land after the cache has already moved back to B
+    /// and overwrite the texture `textures[key]` already holds for B (which
+    /// is still correct and still current) with a wrong one, forcing a
+    /// needless extra fetch to put B back. `poll` discards such an answer
+    /// instead of storing it, and removes the key from both `stale` and
+    /// `requested`, freeing it for a fresh request at the current size on
+    /// the next `get` if the cache is not already up to date. A key is never
+    /// left in `stale` without also being in `requested` - that is what
+    /// stops a second lookup (and, for a `Drive` key, a second thread) from
+    /// starting for the same key while the stale one is still outstanding.
+    stale: HashSet<IconKey>,
     /// `None` only for a disabled cache; a send that fails because the
     /// thread has ended is silently ignored and the key stays in
     /// `requested` (5.12: "If the send fails ..., the key stays in
-    /// `requested`, and its slot stays empty").
-    request_tx: Option<Sender<IconKey>>,
-    /// `None` exactly when `request_tx` is (disabled, or never set up).
-    result_rx: Option<Receiver<(IconKey, Option<IconImage>)>>,
+    /// `requested`, and its slot stays empty"). The `u32` is the pixel size
+    /// this particular request was made at.
+    request_tx: Option<Sender<(IconKey, u32)>>,
+    /// `None` exactly when `request_tx` is (disabled, or never set up). The
+    /// `u32` is the pixel size the answer was actually fetched at.
+    result_rx: Option<Receiver<(IconKey, u32, Option<IconImage>)>>,
     /// F26.4/5.13 "Cache": a clone of the result channel's `Sender`, so a
     /// per-drive thread (there is no single shared drive thread, unlike the
     /// file thread above) can also send its answer on the very same channel
     /// `poll` already drains. `None` for a disabled cache.
-    drive_result_tx: Option<Sender<(IconKey, Option<IconImage>)>>,
+    drive_result_tx: Option<Sender<(IconKey, u32, Option<IconImage>)>>,
     /// F26.4/5.13 "Cache": a clone of the `egui::Context` given to `new`, so
     /// a drive thread can call `ctx.request_repaint()` too, the same as the
     /// shared file thread does. `None` for a disabled cache.
@@ -63,6 +104,18 @@ pub struct IconCache {
     /// all - `None` on a disabled cache, and `None` until `set_drive_provider`
     /// succeeds.
     drive_make: Option<IconProviderFactory>,
+    /// F25.11/T88: the pixel size (`icon_px`) last computed by `poll` from
+    /// `ctx.native_pixels_per_point()`, `None` before its first call. This is
+    /// the *native* scale - not `pixels_per_point()`, which also moves with
+    /// egui's own Ctrl+Plus/Minus/0 zoom (never disabled in this app) and
+    /// would otherwise make every zoom keystroke re-fetch every icon for no
+    /// benefit, since the OS bitmap size is tied to the native/system DPI,
+    /// not egui's zoom (code-review MINOR finding). When
+    /// `native_pixels_per_point()` is `None` (not reported by this backend),
+    /// the scale-change check is skipped entirely and `last_px` is left
+    /// untouched. Stays `None` forever on a disabled cache, which never
+    /// caches anything to begin with.
+    last_px: Option<u32>,
 }
 
 impl IconCache {
@@ -74,11 +127,13 @@ impl IconCache {
             enabled: false,
             textures: HashMap::new(),
             requested: HashSet::new(),
+            stale: HashSet::new(),
             request_tx: None,
             result_rx: None,
             drive_result_tx: None,
             ctx: None,
             drive_make: None,
+            last_px: None,
         }
     }
 
@@ -91,8 +146,8 @@ impl IconCache {
         if !provider.shows_icons() {
             return Self::disabled();
         }
-        let (request_tx, request_rx) = mpsc::channel::<IconKey>();
-        let (result_tx, result_rx) = mpsc::channel::<(IconKey, Option<IconImage>)>();
+        let (request_tx, request_rx) = mpsc::channel::<(IconKey, u32)>();
+        let (result_tx, result_rx) = mpsc::channel::<(IconKey, u32, Option<IconImage>)>();
         // A clone kept on `Self`, for drive threads (F26) to send on too -
         // see `drive_result_tx`'s own doc comment.
         let drive_result_tx = result_tx.clone();
@@ -103,9 +158,9 @@ impl IconCache {
             // `request_rx` - is dropped, which happens when the `IconCache`
             // that owns it is (5.12: "The loop ends when the cache, and so
             // its `Sender`, is dropped.").
-            for key in request_rx {
-                let image = provider.icon(&key).filter(IconImage::is_valid);
-                if result_tx.send((key, image)).is_err() {
+            for (key, px) in request_rx {
+                let image = provider.icon(&key, px).filter(IconImage::is_valid);
+                if result_tx.send((key, px, image)).is_err() {
                     // The cache (and so the matching `Receiver`) is gone.
                     break;
                 }
@@ -116,11 +171,13 @@ impl IconCache {
             enabled: true,
             textures: HashMap::new(),
             requested: HashSet::new(),
+            stale: HashSet::new(),
             request_tx: Some(request_tx),
             result_rx: Some(result_rx),
             drive_result_tx: Some(drive_result_tx),
             ctx: Some(ctx.clone()),
             drive_make: None,
+            last_px: None,
         }
     }
 
@@ -159,14 +216,35 @@ impl IconCache {
     /// (`None` stays `None`, F25.5's "no icon"). Called once per frame,
     /// before the panels are drawn, never blocking - only `try_recv`'d
     /// results already waiting are taken.
+    ///
+    /// Runs [`Self::sync_scale`] first (F25.11/T88). Then, for each drained
+    /// `(key, px, image)`: if `key` is in `stale` (its answer was started
+    /// before a display-scale change moved on to a different `px`), the
+    /// answer is discarded - not stored - and `key` leaves both `stale` and
+    /// `requested`, so the next `get` starts a fresh lookup at the current
+    /// size (the MAJOR fix: this stops a late answer from an earlier scale
+    /// from landing after the cache has already moved on - e.g. the scale
+    /// oscillating back to a size it had already settled on - and
+    /// overwriting a texture that is already current with a stale one,
+    /// wasting a further fetch just to put it back). Otherwise the key
+    /// simply leaves `requested`, and `textures[key]` becomes `(px,
+    /// handle)` - `None` `image` becomes `None` `handle` (F25.5's "no icon"),
+    /// replacing whatever was there before, if anything (so there is never
+    /// more than one pixel size cached per key at once, F25.11's own
+    /// no-leak rule).
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_scale(ctx);
         let Some(rx) = &self.result_rx else {
             return;
         };
-        while let Ok((key, image)) = rx.try_recv() {
+        while let Ok((key, px, image)) = rx.try_recv() {
+            if self.stale.remove(&key) {
+                self.requested.remove(&key);
+                continue;
+            }
             let handle = image.map(|img| {
                 ctx.load_texture(
-                    format!("icon:{key:?}"),
+                    format!("icon:{key:?}@{px}"),
                     egui::ColorImage::from_rgba_unmultiplied(
                         [img.width as usize, img.height as usize],
                         &img.rgba,
@@ -175,14 +253,58 @@ impl IconCache {
                 )
             });
             self.requested.remove(&key);
-            self.textures.insert(key, handle);
+            self.textures.insert(key, (px, handle));
         }
     }
 
-    /// Never blocks (F25.4, F26.4): a key that already has an answer returns
-    /// its texture id (or `None`, when the key has no icon); an unknown key
-    /// is sent off - at most once, ever, per key - and `None` is returned
-    /// for this frame (and every frame until the answer arrives).
+    /// F25.11/T88 (ux-review Finding 15): notices a display-scale change -
+    /// `ctx.native_pixels_per_point()` (deliberately not `pixels_per_point()`,
+    /// which also moves with egui's own un-disabled zoom, code-review MINOR
+    /// finding) differing from the pixel size `poll` last saw - so a window
+    /// dragged to (or the OS scale changing to) a different-DPI monitor ends
+    /// up fetching every icon that is asked for again at the new size,
+    /// instead of going on drawing a texture rasterized for the old one,
+    /// linearly stretched or shrunk to fit.
+    ///
+    /// Nothing here is cleared outright: `textures` keeps showing the old
+    /// answer (so the slot does not flash blank, ux-review Finding 15's own
+    /// "minor" point) until `get` notices the size mismatch and a fresh
+    /// answer actually arrives, at which point `poll`, above, overwrites it.
+    /// What this does do is overlay every key still in `requested` - i.e. an
+    /// answer already in flight - into `stale`, so that in-flight answer
+    /// (fetched at the old size) is discarded rather than stored once it
+    /// arrives (the MAJOR fix), while the key stays in `requested` too, so no
+    /// second lookup (and, for a `Drive` key, no second thread) is started
+    /// for it in the meantime.
+    ///
+    /// The very first call (`last_px` still `None`), and any call where
+    /// `native_pixels_per_point()` is `None`, only (or never) records the
+    /// scale - there is nothing to mark stale yet. A disabled cache
+    /// (`enabled == false`) never caches or requests anything to begin with,
+    /// so this is a no-op for it.
+    fn sync_scale(&mut self, ctx: &egui::Context) {
+        if !self.enabled {
+            return;
+        }
+        let Some(native) = ctx.native_pixels_per_point() else {
+            return;
+        };
+        let px = icon_px(native);
+        if self.last_px.is_some_and(|previous| previous != px) {
+            self.stale.extend(self.requested.iter().cloned());
+        }
+        self.last_px = Some(px);
+    }
+
+    /// Never blocks (F25.4, F26.4): a key answered at the current pixel size
+    /// (`icon_px` of the scale `poll` last saw) returns its texture id (or
+    /// `None`, when the key has no icon). A key with no answer at all, or
+    /// only an answer fetched at a different size (F25.11/T88: a
+    /// display-scale change since it was fetched), is (re-)sent - at most
+    /// once at a time per key, ever - and meanwhile this still returns
+    /// whatever answer, if any, is already cached for it (the old size, if
+    /// that is all there is), so the slot does not go blank just because a
+    /// fresher answer happens to be on the way (ux-review Finding 15).
     ///
     /// A `Drive` key never reaches the shared file thread (5.13 "Cache":
     /// "Drive keys never go there"; `Folder`/`Parent`/`File` keys are
@@ -196,21 +318,21 @@ impl IconCache {
         if matches!(key, IconKey::Drive(_)) && self.drive_make.is_none() {
             return None;
         }
-        if let Some(texture) = self.textures.get(key) {
-            return texture.as_ref().map(|t| t.id());
-        }
-        if matches!(key, IconKey::Drive(_)) {
-            if self.requested.insert(key.clone()) {
-                self.spawn_drive_lookup(key.clone());
-            }
-            return None;
-        }
-        if self.requested.insert(key.clone()) {
-            if let Some(tx) = &self.request_tx {
-                let _ = tx.send(key.clone());
+        let px = self.last_px.unwrap_or_else(|| icon_px(1.0));
+        let up_to_date = self
+            .textures
+            .get(key)
+            .is_some_and(|(cached_px, _)| *cached_px == px);
+        if !up_to_date && self.requested.insert(key.clone()) {
+            if matches!(key, IconKey::Drive(_)) {
+                self.spawn_drive_lookup(key.clone(), px);
+            } else if let Some(tx) = &self.request_tx {
+                let _ = tx.send((key.clone(), px));
             }
         }
-        None
+        self.textures
+            .get(key)
+            .and_then(|(_, texture)| texture.as_ref().map(|t| t.id()))
     }
 
     /// F26.4/Q125: one short-lived thread per drive lookup, never joined (a
@@ -223,7 +345,7 @@ impl IconCache {
     /// dropped meanwhile), simply leaves `key` in `requested` forever - its
     /// slot just stays empty (5.12's existing "failed send is ignored" rule,
     /// carried over to drive lookups).
-    fn spawn_drive_lookup(&self, key: IconKey) {
+    fn spawn_drive_lookup(&self, key: IconKey, px: u32) {
         let (Some(make), Some(tx), Some(ctx)) = (
             self.drive_make.clone(),
             self.drive_result_tx.clone(),
@@ -235,9 +357,9 @@ impl IconCache {
             .name("drive-icon".into())
             .spawn(move || {
                 let mut p = make();
-                let img = p.icon(&key).filter(IconImage::is_valid);
+                let img = p.icon(&key, px).filter(IconImage::is_valid);
                 drop(p);
-                if tx.send((key, img)).is_ok() {
+                if tx.send((key, px, img)).is_ok() {
                     ctx.request_repaint();
                 }
             });
@@ -397,7 +519,10 @@ pub(crate) mod test_support {
     }
 
     impl IconProvider for FakeIconProvider {
-        fn icon(&mut self, key: &IconKey) -> Option<IconImage> {
+        /// `px` is ignored - every scripted image is returned as-is
+        /// regardless of the pixel size asked for; the `IconCache`-level
+        /// tests below (not this fake) are what exercise `px` itself.
+        fn icon(&mut self, key: &IconKey, _px: u32) -> Option<IconImage> {
             if !self.released {
                 if let Some(release) = &self.release {
                     // Blocks until released; a closed channel (the test
@@ -553,7 +678,7 @@ mod tests {
             called: std::sync::Arc<std::sync::Mutex<bool>>,
         }
         impl IconProvider for OffProvider {
-            fn icon(&mut self, _key: &IconKey) -> Option<IconImage> {
+            fn icon(&mut self, _key: &IconKey, _px: u32) -> Option<IconImage> {
                 *self.called.lock().expect("called") = true;
                 None
             }
@@ -704,6 +829,498 @@ mod tests {
         );
     }
 
+    // --- F25.11/T88 (ux-review Finding 15): display-scale changes ------
+
+    /// Sets the ROOT viewport's `native_pixels_per_point` for the next pass
+    /// (code-review MINOR finding: `IconCache` reacts to this, not
+    /// `ctx.pixels_per_point()`, which also moves with egui's own
+    /// Ctrl+Plus/Minus/0 zoom - see `zoom_alone_never_triggers_a_rescan`
+    /// below). The same `raw_input.viewports.insert(ViewportId::ROOT, ..)`
+    /// pattern `ui/mod.rs`'s own `frame_with_viewport_info` test helper uses.
+    fn set_native_scale(ctx: &egui::Context, native_pixels_per_point: Option<f32>) {
+        let mut raw_input = egui::RawInput::default();
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point,
+                ..Default::default()
+            },
+        );
+        // `FullOutput::textures_delta` panics on drop if left unapplied
+        // (epaint's own debug check) - this pass paints nothing, but any
+        // texture this cache already loaded still shows up as a pending
+        // delta, so it must be cleared rather than just dropped.
+        let mut warmup = ctx.run_ui(raw_input, |_ui| {});
+        warmup.textures_delta.clear();
+        assert_eq!(
+            ctx.native_pixels_per_point(),
+            native_pixels_per_point,
+            "sanity: the new native scale should already be in effect"
+        );
+    }
+
+    /// The core Finding 15 regression, as redesigned for the MAJOR review
+    /// findings: once a key is answered and cached, a later
+    /// `native_pixels_per_point()` change must make the next `get` start a
+    /// fresh lookup - but, unlike the old (buggy) "clear everything at once"
+    /// design, the *old* texture must go on being returned, with no blank
+    /// gap, until the fresh answer actually arrives.
+    #[test]
+    fn get_re_requests_a_cached_texture_and_keeps_showing_the_old_one_until_the_new_one_arrives() {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([11, 22, 33]));
+        let (provider, calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        let old_id = cache.get(&IconKey::Folder).expect("answered at scale 1.0");
+        assert_eq!(calls.lock().expect("calls").as_slice(), [IconKey::Folder]);
+
+        set_native_scale(&ctx, Some(2.0));
+        cache.poll(&ctx);
+
+        // The old texture is still returned - no blank slot - even though a
+        // fresh lookup has now started for the new scale (ux-review Finding
+        // 15's "minor", no-flash point).
+        assert_eq!(
+            cache.get(&IconKey::Folder),
+            Some(old_id),
+            "the old texture must keep showing until the new one is ready"
+        );
+        assert!(cache.waiting(), "a fresh lookup must have started");
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        let new_id = cache
+            .get(&IconKey::Folder)
+            .expect("answered again at scale 2.0");
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            [IconKey::Folder, IconKey::Folder],
+            "the scale change must have re-asked the provider for the same key"
+        );
+        // Once the new answer is in, the old one is gone (no leak, F25.11).
+        assert_ne!(old_id, new_id, "sanity: a different texture was loaded");
+        for _ in 0..20 {
+            cache.poll(&ctx);
+            assert_eq!(cache.get(&IconKey::Folder), Some(new_id));
+        }
+    }
+
+    /// Same regression, for a key the provider has no icon for at all
+    /// (F25.5's cached "no icon" answer): it must be re-asked too, not just
+    /// a successfully-answered one.
+    #[test]
+    fn get_re_requests_a_cached_no_icon_answer_when_the_native_scale_changes() {
+        let (provider, calls) = FakeIconProvider::empty();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        let key = IconKey::File("mp4".to_string());
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&key), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert_eq!(cache.get(&key), None);
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            std::slice::from_ref(&key)
+        );
+
+        set_native_scale(&ctx, Some(1.5));
+        cache.poll(&ctx);
+        assert_eq!(
+            cache.get(&key),
+            None,
+            "still no icon, but this must be a fresh lookup, not just the old cached answer"
+        );
+        // `waiting()` becoming true here, then false once more below, is
+        // exactly what proves a fresh lookup actually ran rather than the
+        // old cached `None` simply still being there.
+        assert!(cache.waiting(), "the key must have been re-armed");
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert_eq!(cache.get(&key), None);
+        assert_eq!(calls.lock().expect("calls").as_slice(), [key.clone(), key]);
+    }
+
+    /// A drive key's answered texture (F26) must be re-asked by a native
+    /// scale change exactly as a file/folder one is.
+    #[test]
+    fn get_re_requests_a_cached_drive_texture_when_the_native_scale_changes() {
+        let ctx = egui::Context::default();
+        let (file_provider, _file_calls) = FakeIconProvider::empty();
+        let mut cache = IconCache::new(Box::new(file_provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        let key = IconKey::Drive("C:\\".to_string());
+        let mut images = HashMap::new();
+        images.insert(key.clone(), FakeIconProvider::solid_color([44, 55, 66]));
+        let (make, _calls, factory_calls, _gate) = FakeDriveFactory::build(images, None);
+        cache.set_drive_provider(make);
+        let after_probe = factory_calls.load(Ordering::SeqCst);
+
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&key), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        let old_id = cache.get(&key).expect("answered at scale 1.0");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), after_probe + 1);
+
+        set_native_scale(&ctx, Some(1.5));
+        cache.poll(&ctx);
+        assert_eq!(
+            cache.get(&key),
+            Some(old_id),
+            "the old drive texture must keep showing while the new lookup runs"
+        );
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert!(cache.get(&key).is_some());
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            after_probe + 2,
+            "the scale change must have re-asked the drive factory for the same key"
+        );
+    }
+
+    /// Regression guard the other way: `poll` running many times (as it does
+    /// every real frame) at an *unchanged* native scale must not re-request
+    /// anything - otherwise every one of this module's other tests, which
+    /// all poll in a loop, would themselves be hiding this bug by re-asking
+    /// so fast it looks like a cache hit. This pins "no change, no
+    /// re-request" directly: the same key asked across 50 polls at a steady
+    /// scale is still answered from just the one original call.
+    #[test]
+    fn poll_at_an_unchanged_native_scale_never_re_requests() {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([5, 6, 7]));
+        let (provider, calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert!(cache.get(&IconKey::Folder).is_some());
+
+        for _ in 0..50 {
+            cache.poll(&ctx);
+            assert!(cache.get(&IconKey::Folder).is_some());
+        }
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            [IconKey::Folder],
+            "an unchanged native scale must never re-ask an already-answered key"
+        );
+    }
+
+    /// Code-review MINOR finding: egui's own zoom (Ctrl+Plus/Minus/0, never
+    /// disabled in this app) changes `ctx.pixels_per_point()` without
+    /// touching `ctx.native_pixels_per_point()` at all. `IconCache` must
+    /// watch the latter, not the former, or every zoom keystroke would
+    /// re-fetch every icon for no benefit (the OS bitmap size is tied to the
+    /// native/system DPI, not egui's zoom).
+    #[test]
+    fn zoom_alone_never_triggers_a_rescan() {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([8, 8, 8]));
+        let (provider, calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert!(cache.get(&IconKey::Folder).is_some());
+
+        // Zooms egui itself, not the native/OS scale: `pixels_per_point()`
+        // changes, `native_pixels_per_point()` does not. `set_native_scale`
+        // is used for the warmup pass too (passing the *same* `Some(1.0)`
+        // again), rather than a bare default `RawInput`, because a backend
+        // reports its native scale every single frame - a real one would
+        // never suddenly stop doing so just because the user zoomed.
+        ctx.set_pixels_per_point(2.0);
+        set_native_scale(&ctx, Some(1.0));
+        assert_eq!(ctx.pixels_per_point(), 2.0, "sanity: egui's own zoom moved");
+
+        for _ in 0..20 {
+            cache.poll(&ctx);
+            assert!(cache.get(&IconKey::Folder).is_some());
+        }
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            [IconKey::Folder],
+            "egui's own zoom must never re-ask an already-answered key"
+        );
+    }
+
+    /// A cache whose backend never reports `native_pixels_per_point()` at
+    /// all (`None` forever, e.g. a backend that does not set it) must behave
+    /// exactly as before T88: the scale-change check is skipped entirely,
+    /// never clearing or re-requesting anything on its own.
+    #[test]
+    fn a_backend_that_never_reports_native_scale_never_triggers_a_rescan() {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([3, 1, 4]));
+        let (provider, calls) = FakeIconProvider::with_images(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+
+        for _ in 0..20 {
+            cache.poll(&ctx);
+            let _ = cache.get(&IconKey::Folder);
+        }
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        for _ in 0..20 {
+            cache.poll(&ctx);
+            assert!(cache.get(&IconKey::Folder).is_some());
+        }
+        assert_eq!(calls.lock().expect("calls").as_slice(), [IconKey::Folder]);
+    }
+
+    /// MAJOR review finding: an answer already in flight when the native
+    /// scale changes is discarded once it arrives rather than served, and
+    /// the key still ends up answered (by a second, fresh lookup) rather
+    /// than stuck forever. Uses `FakeIconProvider::blocking` to hold the
+    /// first (pre-scale-change) answer back until after the scale has
+    /// already changed, then releases it and checks both of those things.
+    ///
+    /// Note what this test does *not* prove: the key here has no earlier
+    /// cached texture, so the `px` tag `poll` stores alongside each texture
+    /// would, on its own, already force a second fetch once the discarded
+    /// answer's `px` fails to match the new scale - `calls` reaching 2 does
+    /// not depend on `stale` existing (removing `stale` entirely still
+    /// passes this test). What `stale` actually guards against - a late
+    /// answer overwriting a texture that is already current, when the scale
+    /// has oscillated back to a size it had already settled on - is covered
+    /// by `an_oscillating_scale_change_does_not_let_a_late_answer_overwrite_the_current_texture`
+    /// below.
+    #[test]
+    fn a_stale_in_flight_answer_from_before_a_scale_change_is_discarded_not_stored() {
+        let mut images = HashMap::new();
+        images.insert(IconKey::Folder, FakeIconProvider::solid_color([1, 2, 3]));
+        let (provider, calls, release) = FakeIconProvider::blocking(images);
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        // Starts the lookup; the fake blocks on `release` before answering
+        // (and before even recording the call), so nothing has arrived yet.
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), None);
+        assert!(cache.waiting());
+
+        // The scale changes while that lookup is still blocked: `Folder`'s
+        // in-flight (old-scale) answer is now marked stale.
+        set_native_scale(&ctx, Some(2.0));
+        cache.poll(&ctx);
+        assert_eq!(
+            cache.get(&IconKey::Folder),
+            None,
+            "no answer yet at either scale"
+        );
+        // Asking again, while the stale lookup is still outstanding, must
+        // not start a second one for the same key.
+        assert_eq!(cache.get(&IconKey::Folder), None);
+
+        // Release the fake: its first call (queued before the scale change)
+        // now answers `Folder` at the *old* scale. `poll` discards it
+        // rather than storing it, which frees the key for a fresh lookup -
+        // `get` is called every iteration below so that fresh lookup
+        // actually gets sent as soon as the key is free again. (As the
+        // function doc above notes, a second call would happen here either
+        // way, `stale` or not, since there is no earlier cached texture for
+        // the discard to protect - this loop only proves the key does not
+        // get stuck, not that `stale` itself did anything.)
+        release.send(()).expect("release");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cache.poll(&ctx);
+            let _ = cache.get(&IconKey::Folder);
+            if calls.lock().expect("calls").len() >= 2 {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("the key was never re-requested after its stale answer was discarded");
+            }
+            std::thread::yield_now();
+        }
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        assert!(
+            cache.get(&IconKey::Folder).is_some(),
+            "the key must end up answered by the fresh (second) lookup, not stuck forever"
+        );
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            [IconKey::Folder, IconKey::Folder],
+            "exactly two calls: the discarded stale one, then the fresh one - never more"
+        );
+    }
+
+    /// The actual, narrower race `stale` exists to prevent (code-review
+    /// MINOR finding, second round): not "a wrong-size answer could
+    /// otherwise be accepted as valid" - the `px` tag `poll` stores
+    /// alongside each texture already rules that out on its own - but a
+    /// *late* answer from a scale the cache has since moved away from, and
+    /// back to, overwriting a texture that is already correct and current.
+    ///
+    /// Scale B -> A -> B, all before A's in-flight answer arrives: by the
+    /// second switch back to B, `textures[Folder]` already holds a texture
+    /// fetched at B, so `get` is already up to date and starts no third
+    /// lookup. Releasing A's now-stale answer must not disturb any of
+    /// that: the cached texture (and its id) must stay exactly as it was,
+    /// and no third provider call must ever be made.
+    #[test]
+    fn an_oscillating_scale_change_does_not_let_a_late_answer_overwrite_the_current_texture() {
+        // A hand-rolled fake (rather than `FakeIconProvider::blocking`,
+        // which blocks only its very first call): this test needs the
+        // *first* call (scale B's) to answer at once, so there is already a
+        // cached texture by the time scale A's lookup - the *second* call -
+        // starts and blocks.
+        struct BlockSecondCall {
+            calls: std::sync::Arc<std::sync::Mutex<Vec<IconKey>>>,
+            count: AtomicUsize,
+            unblock_second: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl IconProvider for BlockSecondCall {
+            fn icon(&mut self, key: &IconKey, _px: u32) -> Option<IconImage> {
+                if self.count.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if let Some(rx) = self.unblock_second.lock().expect("unblock").take() {
+                        let _ = rx.recv();
+                    }
+                }
+                self.calls.lock().expect("calls").push(key.clone());
+                Some(FakeIconProvider::solid_color([9, 9, 9]))
+            }
+        }
+
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let provider = BlockSecondCall {
+            calls: calls.clone(),
+            count: AtomicUsize::new(0),
+            unblock_second: std::sync::Mutex::new(Some(release_rx)),
+        };
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+
+        // Scale B = 1.0: the first (unblocked) call answers `Folder`, and
+        // it is cached, tagged with B's own `px`.
+        set_native_scale(&ctx, Some(1.0));
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), None);
+        wait_until_ready(&mut cache, &ctx, Duration::from_secs(5));
+        let b_id = cache.get(&IconKey::Folder).expect("answered at scale B");
+        assert_eq!(calls.lock().expect("calls").as_slice(), [IconKey::Folder]);
+
+        // Scale changes to A = 2.0: `get` sees the cached texture's `px` no
+        // longer matches and starts a second lookup - the one that blocks.
+        set_native_scale(&ctx, Some(2.0));
+        cache.poll(&ctx);
+        assert_eq!(
+            cache.get(&IconKey::Folder),
+            Some(b_id),
+            "B's texture keeps showing while A's lookup is in flight"
+        );
+        assert!(cache.waiting(), "A's lookup must still be outstanding");
+
+        // Back to B, before A's answer has arrived: `textures[Folder]` is
+        // already current for B again, so `get` must not start a third
+        // lookup for it.
+        set_native_scale(&ctx, Some(1.0));
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&IconKey::Folder), Some(b_id));
+
+        // Release A's answer: `poll` must discard it as stale rather than
+        // store it.
+        release_tx.send(()).expect("release");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cache.poll(&ctx);
+            if calls.lock().expect("calls").len() >= 2 {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("A's blocked answer never arrived");
+            }
+            std::thread::yield_now();
+        }
+        // A few more frames, to give a wrongly-stored (or wrongly
+        // re-fetched) answer every chance to show up.
+        for _ in 0..20 {
+            cache.poll(&ctx);
+            assert_eq!(
+                cache.get(&IconKey::Folder),
+                Some(b_id),
+                "the cached B texture must be unchanged by A's late, stale answer"
+            );
+        }
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            [IconKey::Folder, IconKey::Folder],
+            "exactly two calls ever: B's original fetch and A's now-stale one - never a third"
+        );
+    }
+
+    /// Drive-thread-leak regression tied to the MAJOR review finding: a
+    /// drive lookup that never returns must not get a second thread spawned
+    /// for the same key just because the display scale changes meanwhile -
+    /// the pre-review design cleared `requested` outright on every scale
+    /// change, which re-armed a hung lookup and would spawn a fresh thread,
+    /// forever blocked on the same stuck state, every single time the scale
+    /// changed.
+    #[test]
+    fn a_hung_drive_lookup_is_not_re_spawned_by_a_scale_change() {
+        let ctx = egui::Context::default();
+        let (file_provider, _file_calls) = FakeIconProvider::empty();
+        let mut cache = IconCache::new(Box::new(file_provider), &ctx);
+        set_native_scale(&ctx, Some(1.0));
+
+        let key = IconKey::Drive("C:\\".to_string());
+        let mut images = HashMap::new();
+        images.insert(key.clone(), FakeIconProvider::solid_color([9, 9, 9]));
+        // `key` is the gated key, and its gate is never opened in this test
+        // - its lookup "hangs" forever, on purpose.
+        let (make, _calls, factory_calls, _gate) =
+            FakeDriveFactory::build(images, Some(key.clone()));
+        cache.set_drive_provider(make);
+        let after_probe = factory_calls.load(Ordering::SeqCst);
+
+        cache.poll(&ctx);
+        assert_eq!(cache.get(&key), None);
+        // Wait (deadline, not a fixed sleep) for the gated lookup's own
+        // thread to actually call `make()` - the same pattern
+        // `a_drive_key_asked_across_many_frames_starts_exactly_one_lookup`
+        // uses - before relying on `factory_calls` below.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while factory_calls.load(Ordering::SeqCst) == after_probe {
+            if Instant::now() > deadline {
+                panic!("the gated lookup's thread never called make()");
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(factory_calls.load(Ordering::SeqCst), after_probe + 1);
+
+        // Several scale changes, each followed by polling and re-asking,
+        // while the one lookup above is still (and stays) hung: not one of
+        // them must spawn a second thread for the same key.
+        for scale in [2.0, 1.0, 1.5, 3.0] {
+            set_native_scale(&ctx, Some(scale));
+            for _ in 0..10 {
+                cache.poll(&ctx);
+                assert_eq!(cache.get(&key), None);
+            }
+            assert_eq!(
+                factory_calls.load(Ordering::SeqCst),
+                after_probe + 1,
+                "a scale change must never spawn a second thread for a still-pending drive key"
+            );
+        }
+        assert!(cache.waiting(), "the hung lookup is still outstanding");
+    }
+
     // --- F26 (T91): drive lookups --------------------------------------
 
     #[test]
@@ -732,7 +1349,7 @@ mod tests {
             icon_calls: Arc<AtomicUsize>,
         }
         impl IconProvider for OffProvider {
-            fn icon(&mut self, _key: &IconKey) -> Option<IconImage> {
+            fn icon(&mut self, _key: &IconKey, _px: u32) -> Option<IconImage> {
                 self.icon_calls.fetch_add(1, Ordering::SeqCst);
                 None
             }
@@ -1148,7 +1765,7 @@ mod tests {
     fn set_drive_provider_called_again_with_a_failing_probe_keeps_the_previous_factory() {
         struct OffProvider;
         impl IconProvider for OffProvider {
-            fn icon(&mut self, _key: &IconKey) -> Option<IconImage> {
+            fn icon(&mut self, _key: &IconKey, _px: u32) -> Option<IconImage> {
                 None
             }
             fn shows_icons(&self) -> bool {

@@ -697,3 +697,63 @@ set.
   the scrollbar) plus the splitter - roughly 640 logical px at the default font - so the Date
   column/scrollbar overflow Finding 11/T58 narrowed can never recur at any window size the user
   can actually set.
+
+### 28. After T88, icons still render resampled for the most common mixed-DPI pairings (100% and 150%, 125% and 100%), because Windows only has two fixed icon sizes (Low-Medium, non-blocking follow-up to T88/Finding 15)
+
+**What's wrong:** Found while re-reviewing T88. T88 passes a target pixel size `px` (`ICON_SIZE`
+x `native_pixels_per_point`, rounded) to the provider, and `choose_small_icon`
+(`src/icons/windows.rs:160`) picks whichever of Windows' two icon sizes is numerically closer to
+it. Both sizes come from `GetSystemMetrics(SM_CXSMICON / SM_CXICON)`, and in this
+per-monitor-DPI-aware process both are fixed at the *system* DPI for the whole run. So T88 only
+changes what the user sees when the monitor scale is at least about 1.75x the system scale.
+Measured live on the test machine: system DPI 144, `SM_CXSMICON` = 24, `SM_CXICON` = 48, all
+three monitors at 150%. Worked out from the same formula:
+
+| System scale (small/large) | Window's monitor | `px` wanted | Bucket used | Drawn as | Changed by T88? |
+|---|---|---|---|---|---|
+| 100% (16/32) | 125% | 20 | 16 | 1.25x upscale | no |
+| 100% (16/32) | 150% | 24 | 16 (tie goes to small) | 1.5x upscale | no |
+| 100% (16/32) | 175% | 28 | 32 | 0.875x downscale | yes |
+| 100% (16/32) | 200% | 32 | 32 | 1:1 | yes |
+| 150% (24/48) | 100% | 16 | 24 | 0.67x downscale | no |
+| 150% (24/48) | 200% | 32 | 24 | 1.33x upscale | no |
+| 150% (24/48) | 250% | 40 | 48 | 0.83x downscale | yes |
+
+Finding 15's own repro used one 100% display and one 150% display. With either of them as the
+system DPI, that pairing still produces exactly the pre-T88 bitmap at exactly the pre-T88
+stretch, now drawn under `TextureOptions::LINEAR` (`src/ui/icons.rs:240`). T88 fully fixes
+100%+200% setups (for example a 1080p monitor next to a 4K one at 200%), and it does what it says
+on the no-blank-flash and Ctrl+Plus/Minus/0 points. The visible symptom in Finding 15's reported
+scenario is unchanged. Q121's wording in `docs/DESIGN.md` ("a real, visible improvement")
+overstates what most users will see.
+
+**Why it matters:** The most common mixed-DPI desktops pair 100% with 125% or 150% (a laptop
+panel next to an external monitor). Those users will still see soft icons after moving the
+window, and the finding that reported it will read as fixed.
+
+**Proposed fix (either one, both avoid the hand-rolled COM vtable T88 judged too risky):**
+1. *Pure Rust, no new OS calls:* ask for the smallest bucket that is at least `px` (the large
+   one when `px` is bigger than small; the small one otherwise). Then area-average (box-filter)
+   downsample the BGRA pixels on the icon thread to exactly `px` x `px` before building the
+   `IconImage`, so egui draws it 1:1 and never stretches it. This covers every row of the table
+   above except `px` above the large size (for example system 100% with a monitor at 250% or
+   more). For those, a 1.25x upscale of the large bucket is an acceptable leftover.
+2. *Also cover `px` above the large size:* `SHGetImageList(SHIL_EXTRALARGE /* 48 */ or
+   SHIL_JUMBO /* 256 */, IID_IImageList, &p)` is a plain exported `shell32` function. Microsoft
+   documents that the returned `IImageList*` can be cast to an `HIMAGELIST`, and
+   `ImageList_GetIcon(himl, sysIconIndex, ILD_TRANSPARENT)` is a plain `comctl32` C export. Get
+   the index from `SHGetFileInfoW(..., SHGFI_SYSICONINDEX)`. No vtable call is needed. Then
+   downsample on the CPU as in option 1.
+
+A cheaper stopgap, if neither is taken: make a tie in `choose_small_icon` (`src/icons/windows.rs:169`,
+`small_dist <= large_dist`) go to the *large* bucket. Then the 100%-system/150%-monitor case
+draws a 32px icon at 0.75x instead of a 16px one at 1.5x. That is a milder downscale rather than
+an upscale, but it is still not 1:1.
+
+- [ ] T119 (F25): Make the Windows icon provider return an image of exactly the requested `px`
+  size: fetch the smallest Windows icon size that is at least `px` (Windows' small or large icon,
+  or `SHGetImageList`'s extra-large one through the documented `HIMAGELIST` cast plus
+  `ImageList_GetIcon`, with no COM vtable call). Then area-average downsample it on the icon
+  thread to `px` x `px`, so a display-scale change between any two common scales (100/125/150/175/
+  200%) draws icons 1:1 instead of stretched. Correct Q121's "real, visible improvement" wording
+  to say which scale pairings T88 alone does and does not change.

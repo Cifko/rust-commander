@@ -90,9 +90,20 @@ impl IconImage {
 /// through, so a later icon source needs no change to the cache or the
 /// panels.
 pub trait IconProvider: Send + 'static {
-    /// One lookup. Called only on the icon thread (`ui::icons::IconCache`),
-    /// at most once per key per cache (F25.4).
-    fn icon(&mut self, key: &IconKey) -> Option<IconImage>;
+    /// One lookup, for an icon `px` pixels square (F25.11/T88: `IconCache`
+    /// computes this from `ICON_SIZE` and the display scale in effect at the
+    /// time, so a provider that can fetch different sizes - the Windows one
+    /// does, Q121 - returns a sharper image on a higher-DPI monitor instead
+    /// of the same bitmap stretched to fit). Called only on the icon thread
+    /// (`ui::icons::IconCache`), at most once *at a time* per key (F25.4) -
+    /// not once ever per `(key, px)` pair: only one size is cached per key
+    /// at a time (never two sizes side by side), so moving a window back and
+    /// forth between two differently-scaled monitors re-asks for each size
+    /// again every time the scale changes back to it. An answer already in
+    /// flight when the display scale changes is discarded rather than
+    /// cached, and the same key is asked again once, at whichever size is
+    /// current by then (F25.11).
+    fn icon(&mut self, key: &IconKey, px: u32) -> Option<IconImage>;
 
     /// `false` turns icons off: no slot is drawn, and no icon thread is
     /// started (F25.7). The default is `true`.
@@ -106,7 +117,7 @@ pub trait IconProvider: Send + 'static {
 pub struct NoIconProvider;
 
 impl IconProvider for NoIconProvider {
-    fn icon(&mut self, _key: &IconKey) -> Option<IconImage> {
+    fn icon(&mut self, _key: &IconKey, _px: u32) -> Option<IconImage> {
         None
     }
 
@@ -268,8 +279,8 @@ mod tests {
     fn no_icon_provider_is_off() {
         let mut provider = NoIconProvider;
         assert!(!provider.shows_icons());
-        assert_eq!(provider.icon(&IconKey::Folder), None);
-        assert_eq!(provider.icon(&IconKey::File("txt".to_string())), None);
+        assert_eq!(provider.icon(&IconKey::Folder, 16), None);
+        assert_eq!(provider.icon(&IconKey::File("txt".to_string()), 32), None);
     }
 
     #[test]

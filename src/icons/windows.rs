@@ -1,16 +1,29 @@
 //! Windows icon lookups (F25): the pure parts, built on every OS, plus the
 //! real `#[cfg(windows)]` provider (T85).
 //!
-//! [`shell_query`] and [`bgra_to_rgba`] only compute values - no OS API is
-//! called - so they are built and unit-tested on every platform, the same
-//! split `net::windows` uses for `classify_windows_error`. [`SystemIconProvider`]
-//! is the only part that actually calls into the OS
-//! (`SHGetFileInfoW`/`GetIconInfo`/`GetObjectW`/`GetDIBits`, plus COM
-//! init/teardown), so it alone is `#[cfg(windows)]`, the same split
-//! `net::windows`'s `SystemNetBackend` uses. No `windows-sys` crate is used
-//! (Q119): the handful of `shell32`/`user32`/`gdi32`/`ole32` entry points this
-//! needs are declared locally, the same local-`extern`-block pattern
-//! `net::windows`'s `win` module uses for `mpr`.
+//! [`shell_query`], [`bgra_to_rgba`] and [`choose_small_icon`] only compute
+//! values - no OS API is called - so they are built and unit-tested on every
+//! platform, the same split `net::windows` uses for
+//! `classify_windows_error`. [`SystemIconProvider`] is the only part that
+//! actually calls into the OS
+//! (`SHGetFileInfoW`/`GetIconInfo`/`GetObjectW`/`GetDIBits`/
+//! `GetSystemMetrics`, plus COM init/teardown), so it alone is
+//! `#[cfg(windows)]`, the same split `net::windows`'s `SystemNetBackend`
+//! uses. No `windows-sys` crate is used (Q119): the handful of
+//! `shell32`/`user32`/`gdi32`/`ole32` entry points this needs are declared
+//! locally, the same local-`extern`-block pattern `net::windows`'s `win`
+//! module uses for `mpr`.
+//!
+//! F25.11/T88 (ux-review Finding 15): `SHGetFileInfoW`'s small icon is
+//! sized from the *system* DPI, fixed for the life of this
+//! per-monitor-DPI-aware process, not the DPI of whatever monitor the window
+//! is currently on - so it alone cannot make a re-fetched icon look any
+//! different after a display-scale change. [`choose_small_icon`] is the
+//! fix that actually is size-aware: picking Windows' large icon instead of
+//! its small one, once the pixel size `ui::icons::IconCache` wants is closer
+//! to the large one's own actual size, is a real (if two-tier, not exact)
+//! improvement over "always the same bitmap, linearly stretched" - see
+//! [`SM_CXICON`]'s own doc comment, and Q121.
 
 use super::{IconImage, IconKey, IconProvider};
 
@@ -29,6 +42,24 @@ pub const SHGFI_SMALLICON: u32 = 0x1;
 /// (F25.3): included for every key except a drive root, whose real root is
 /// looked at instead (F26.2).
 pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+
+/// `GetSystemMetrics`' index for the large-icon side length in pixels
+/// (F25.11/T88, Q121): both this and [`SM_CXSMICON`] move with the system DPI
+/// that was in effect when this (per-monitor-DPI-aware) process started, not
+/// with the monitor the window is currently on - `SHGetFileInfoW` itself has
+/// that exact same limitation, which is why a display-scale change alone
+/// cannot make either bucket track the window across monitors. What *does*
+/// change live, as the window moves, is `ICON_SIZE * pixels_per_point` (the
+/// pixel size `ui::icons::IconCache` actually wants); picking whichever of
+/// the two fixed buckets below is numerically closer to that - plain
+/// [`SHGFI_ICON`] for the large one, [`SHGFI_SMALLICON`] for the small one -
+/// is the simplest improvement on "always small, always the same bitmap"
+/// available from already-linked `user32`/`shell32` calls, short of a COM
+/// image-list interface (Q121's own listed alternative).
+pub const SM_CXICON: i32 = 11;
+/// `GetSystemMetrics`' index for the small-icon side length in pixels - see
+/// [`SM_CXICON`]'s own doc comment.
+pub const SM_CXSMICON: i32 = 49;
 
 /// Characters a real Windows file name can never contain (plus NUL),
 /// checked by [`shell_query`] before it builds a `File(ext)` name: an
@@ -69,16 +100,48 @@ pub fn is_drive_root(text: &str) -> bool {
     bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
 }
 
-/// The `SHGetFileInfoW` flags for `key` (5.13, F26.2): a drive root needs
-/// only `SHGFI_ICON | SHGFI_SMALLICON`, so the shell resolves the real root
-/// and asks the drive for its icon; every other key keeps today's
-/// `SHGFI_USEFILEATTRIBUTES` too, so the made-up name is never resolved
-/// against anything real (F25.3).
-pub fn shell_flags(key: &IconKey) -> u32 {
+/// The `SHGetFileInfoW` flags for `key` (5.13, F26.2, F25.11/T88): a drive
+/// root needs only `SHGFI_ICON` (plus `SHGFI_SMALLICON` when `use_small`),
+/// so the shell resolves the real root and asks the drive for its icon;
+/// every other key keeps today's `SHGFI_USEFILEATTRIBUTES` too, so the
+/// made-up name is never resolved against anything real (F25.3).
+/// `use_small` is [`choose_small_icon`]'s own result - the caller's choice of
+/// which of Windows' two fixed icon sizes is closer to the pixel size this
+/// lookup actually wants.
+pub fn shell_flags(key: &IconKey, use_small: bool) -> u32 {
+    let size = if use_small { SHGFI_SMALLICON } else { 0 };
     match key {
-        IconKey::Drive(_) => SHGFI_ICON | SHGFI_SMALLICON,
+        IconKey::Drive(_) => SHGFI_ICON | size,
         IconKey::Folder | IconKey::Parent | IconKey::File(_) => {
-            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES
+            SHGFI_ICON | size | SHGFI_USEFILEATTRIBUTES
+        }
+    }
+}
+
+/// `true` picks Windows' small icon (`SHGFI_SMALLICON`), `false` its large
+/// one (plain `SHGFI_ICON`) - whichever of the two actual, fixed pixel sizes
+/// Windows currently hands out (`small_px`/`large_px`, each
+/// `GetSystemMetrics(SM_CXSMICON)`/`(SM_CXICON)` - see [`SM_CXICON`]'s own
+/// doc comment on why neither tracks a per-monitor DPI change by itself) is
+/// strictly closer to the requested `px`. A tie (including `small_px ==
+/// large_px`) picks the *large* icon: a tie only arises when the system is
+/// at 100% scale (the usual `small_px`/`large_px` of 16/32) and the target
+/// monitor is at 150% (`px` = 24, equidistant from both - ux-review Finding
+/// 15's own repro case); picking large there means a milder 0.75x downscale
+/// of the 32px icon rather than a 1.5x upscale of the 16px one.
+/// `GetSystemMetrics` failing is documented to return 0; a non-positive
+/// metric is treated as "infinitely far" so the other one wins, and both
+/// non-positive falls back to small.
+pub fn choose_small_icon(px: u32, small_px: i32, large_px: i32) -> bool {
+    let px = i64::from(px);
+    match (small_px > 0, large_px > 0) {
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => true,
+        (true, true) => {
+            let small_dist = (i64::from(small_px) - px).abs();
+            let large_dist = (i64::from(large_px) - px).abs();
+            small_dist < large_dist
         }
     }
 }
@@ -147,14 +210,15 @@ pub struct SystemIconProvider {
 #[cfg(windows)]
 impl IconProvider for SystemIconProvider {
     /// 5.12 "Windows provider": initializes COM on the first call only, then
-    /// looks `key` up through `win::lookup_icon`. Called only on the icon
-    /// thread (`ui::icons::IconCache`), never from the UI thread (Q120).
-    fn icon(&mut self, key: &IconKey) -> Option<IconImage> {
+    /// looks `key` up through `win::lookup_icon`, at the pixel size `px`
+    /// (F25.11/T88). Called only on the icon thread (`ui::icons::IconCache`),
+    /// never from the UI thread (Q120).
+    fn icon(&mut self, key: &IconKey, px: u32) -> Option<IconImage> {
         if !self.com_init_attempted {
             self.com_init_attempted = true;
             self.com_initialized = win::init_com();
         }
-        win::lookup_icon(key)
+        win::lookup_icon(key, px)
     }
 }
 
@@ -184,7 +248,10 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
 
-    use super::{bgra_to_rgba, is_drive_root, shell_flags, shell_query, IconImage, IconKey};
+    use super::{
+        bgra_to_rgba, choose_small_icon, is_drive_root, shell_flags, shell_query, IconImage,
+        IconKey, SM_CXICON, SM_CXSMICON,
+    };
 
     /// Serializes the whole OS icon-extraction sequence below
     /// (`SHGetFileInfoW` through `GetDIBits`, T94 bugfix): `SHGetFileInfoW`
@@ -292,6 +359,8 @@ mod win {
         fn GetDC(hwnd: *mut c_void) -> *mut c_void;
         #[allow(non_snake_case)]
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        #[allow(non_snake_case)]
+        fn GetSystemMetrics(nIndex: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -414,10 +483,13 @@ mod win {
         }
     }
 
-    /// One icon lookup (5.12 steps 2-8, plus F26.2's new step 0): a `Drive`
-    /// key whose root fails `is_drive_root` is refused immediately, before
-    /// any OS call. Otherwise `shell_query(key)` becomes a wide,
-    /// NUL-terminated name, looked up with `shell_flags(key)` through
+    /// One icon lookup (5.12 steps 2-8, plus F26.2's new step 0 and
+    /// F25.11/T88's new step 1.5): a `Drive` key whose root fails
+    /// `is_drive_root` is refused immediately, before any OS call.
+    /// Otherwise `shell_query(key)` becomes a wide, NUL-terminated name,
+    /// looked up with `shell_flags(key, use_small)` - `use_small` from
+    /// `choose_small_icon(px, ..)`, so the fetched icon is whichever of
+    /// Windows' two fixed sizes is closer to `px` - through
     /// `SHGetFileInfoW`, `GetIconInfo`, `GetObjectW` and `GetDIBits`, built
     /// into an `IconImage` with `bgra_to_rgba`. `None` on any failure along
     /// the way (step 3: a zero result or a null `hIcon`; step 4:
@@ -427,7 +499,7 @@ mod win {
     /// failing mask read is not a hard failure, just a `None` mask, F25.5).
     /// Every handle this acquires is freed by `guard` regardless of which
     /// path is taken (step 8).
-    pub(super) fn lookup_icon(key: &IconKey) -> Option<IconImage> {
+    pub(super) fn lookup_icon(key: &IconKey, px: u32) -> Option<IconImage> {
         // 5.13 "Windows provider" (F26.2, T93): a drive key can never
         // legitimately name a folder, a file or a UNC path, so a `Drive`
         // whose root fails `is_drive_root` is refused before any OS call -
@@ -450,6 +522,17 @@ mod win {
         let _lock = LOOKUP_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // F25.11/T88: which of Windows' two fixed icon sizes to ask for,
+        // picked by how close each one's *actual* current pixel size (not a
+        // hardcoded 16/32) is to `px` - see `SM_CXICON`'s own doc comment on
+        // why this still cannot track a per-monitor DPI change by itself.
+        //
+        // SAFETY: `GetSystemMetrics` has no precondition beyond a valid
+        // index constant; both constants used here are from the Win32 SDK.
+        let small_px = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        let large_px = unsafe { GetSystemMetrics(SM_CXICON) };
+        let use_small = choose_small_icon(px, small_px, large_px);
 
         let mut info = ShFileInfoW {
             hIcon: std::ptr::null_mut(),
@@ -475,7 +558,7 @@ mod win {
                 attrs,
                 &mut info,
                 std::mem::size_of::<ShFileInfoW>() as u32,
-                shell_flags(key),
+                shell_flags(key, use_small),
             )
         };
         let mut guard = HandleGuard {
@@ -717,15 +800,29 @@ mod tests {
         assert!(!is_drive_root("\u{c4}:\\"));
     }
 
-    // T90's exact shell_flags examples: 0x101 for a drive, 0x111 for
-    // everything else.
+    // T90's original examples, now parameterized on `use_small` (F25.11/T88):
+    // 0x101/0x111 when it is set (Windows' small icon), 0x100/0x110 - i.e.
+    // with `SHGFI_SMALLICON`'s own bit cleared - when it is not (the large
+    // one).
     #[test]
     fn shell_flags_examples() {
-        assert_eq!(shell_flags(&IconKey::Drive("D:\\".to_string())), 0x101);
-        assert_eq!(shell_flags(&IconKey::Folder), 0x111);
-        assert_eq!(shell_flags(&IconKey::Parent), 0x111);
-        assert_eq!(shell_flags(&IconKey::File(String::new())), 0x111);
-        assert_eq!(shell_flags(&IconKey::File("txt".to_string())), 0x111);
+        assert_eq!(
+            shell_flags(&IconKey::Drive("D:\\".to_string()), true),
+            0x101
+        );
+        assert_eq!(shell_flags(&IconKey::Folder, true), 0x111);
+        assert_eq!(shell_flags(&IconKey::Parent, true), 0x111);
+        assert_eq!(shell_flags(&IconKey::File(String::new()), true), 0x111);
+        assert_eq!(shell_flags(&IconKey::File("txt".to_string()), true), 0x111);
+
+        assert_eq!(
+            shell_flags(&IconKey::Drive("D:\\".to_string()), false),
+            0x100
+        );
+        assert_eq!(shell_flags(&IconKey::Folder, false), 0x110);
+        assert_eq!(shell_flags(&IconKey::Parent, false), 0x110);
+        assert_eq!(shell_flags(&IconKey::File(String::new()), false), 0x110);
+        assert_eq!(shell_flags(&IconKey::File("txt".to_string()), false), 0x110);
     }
 
     // Beyond is_drive_root's own listed cases: an empty string, and a
@@ -758,35 +855,82 @@ mod tests {
         ];
         for key in keys {
             let (name, attrs) = shell_query(&key);
-            let flags = shell_flags(&key);
-            let uses_attrs = flags & SHGFI_USEFILEATTRIBUTES != 0;
-            match &key {
-                IconKey::Drive(root) => {
-                    // The real root is resolved: attrs are ignored, and the
-                    // name sent is exactly the key's own root, unchanged.
-                    assert!(
-                        !uses_attrs,
-                        "a Drive key must not set SHGFI_USEFILEATTRIBUTES"
-                    );
-                    assert_eq!(attrs, 0);
-                    assert_eq!(&name, root);
+            for use_small in [true, false] {
+                let flags = shell_flags(&key, use_small);
+                let uses_attrs = flags & SHGFI_USEFILEATTRIBUTES != 0;
+                match &key {
+                    IconKey::Drive(root) => {
+                        // The real root is resolved: attrs are ignored, and
+                        // the name sent is exactly the key's own root,
+                        // unchanged.
+                        assert!(
+                            !uses_attrs,
+                            "a Drive key must not set SHGFI_USEFILEATTRIBUTES"
+                        );
+                        assert_eq!(attrs, 0);
+                        assert_eq!(&name, root);
+                    }
+                    _ => {
+                        // A made-up name/attrs pair is only meaningful
+                        // together with SHGFI_USEFILEATTRIBUTES; without it,
+                        // Windows would instead try to resolve `name` as a
+                        // real path.
+                        assert!(
+                            uses_attrs,
+                            "a non-Drive key must set SHGFI_USEFILEATTRIBUTES"
+                        );
+                        assert_ne!(attrs, 0);
+                        assert!(name == "folder" || name == "file" || name.starts_with("file."));
+                    }
                 }
-                _ => {
-                    // A made-up name/attrs pair is only meaningful together
-                    // with SHGFI_USEFILEATTRIBUTES; without it, Windows
-                    // would instead try to resolve `name` as a real path.
-                    assert!(
-                        uses_attrs,
-                        "a non-Drive key must set SHGFI_USEFILEATTRIBUTES"
-                    );
-                    assert_ne!(attrs, 0);
-                    assert!(name == "folder" || name == "file" || name.starts_with("file."));
-                }
+                // Every key always asks for an icon, and exactly the
+                // requested size (F25.11/T88: no longer hardcoded small).
+                assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
+                assert_eq!(
+                    flags & SHGFI_SMALLICON != 0,
+                    use_small,
+                    "SHGFI_SMALLICON's bit must match `use_small` exactly"
+                );
             }
-            // Every key always asks for an icon, and the small one.
-            assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
-            assert_eq!(flags & SHGFI_SMALLICON, SHGFI_SMALLICON);
         }
+    }
+
+    // F25.11/T88: the strictly closer metric wins; a tie, or equal metrics,
+    // picks large (code-review MINOR finding, second round: see
+    // `choose_small_icon`'s own doc comment for why large, not small).
+    #[test]
+    fn choose_small_icon_exact_matches() {
+        assert!(choose_small_icon(16, 16, 32));
+        assert!(!choose_small_icon(32, 16, 32));
+    }
+
+    #[test]
+    fn choose_small_icon_picks_whichever_side_is_closer() {
+        // 20 is 4 away from 16, 12 away from 32: small wins.
+        assert!(choose_small_icon(20, 16, 32));
+        // 28 is 12 away from 16, 4 away from 32: large wins.
+        assert!(!choose_small_icon(28, 16, 32));
+    }
+
+    #[test]
+    fn choose_small_icon_ties_pick_large() {
+        // 24 is equidistant from 16 and 32 - the system-100%/monitor-150%
+        // repro case (Finding 15) - and now picks large.
+        assert!(!choose_small_icon(24, 16, 32));
+        // Equal metrics (a theoretical/defensive case): still a tie.
+        assert!(!choose_small_icon(16, 20, 20));
+    }
+
+    #[test]
+    fn choose_small_icon_falls_back_when_a_metric_is_non_positive() {
+        // `GetSystemMetrics` failing is documented to return 0; treated as
+        // "infinitely far", so the other, valid metric wins outright,
+        // regardless of how far `px` is from it.
+        assert!(!choose_small_icon(200, 0, 32), "only large is usable");
+        assert!(choose_small_icon(5, 16, 0), "only small is usable");
+        // Neither usable: falls back to small.
+        assert!(choose_small_icon(16, 0, 0));
+        assert!(choose_small_icon(16, -1, -1));
     }
 
     #[test]

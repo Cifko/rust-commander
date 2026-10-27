@@ -3472,17 +3472,44 @@ Acceptance criteria:
 - F25.3 **Network files.** Rows in a share (F23) get their icons exactly as local rows do, by
   extension. Getting an icon never contacts a share or a server.
 - F25.4 **Caching and responsiveness.**
-  - The OS is asked once per distinct key per run: one key for directories, one for `[..]`, one
-    per extension, and one for "no extension". Rows, frames, both panels, other folders and theme
-    changes reuse the answer. Nothing is evicted during the run.
+  - The OS is asked once per distinct key per run, at whatever pixel size is currently wanted
+    (F25.11): one key for directories, one for `[..]`, one per extension, and one for "no
+    extension". Rows, frames, both panels, other folders and theme changes reuse the answer.
+    Nothing is evicted during the run *except* that F25.11's display-scale check can make a key
+    be asked again, at a different size, in place of its old answer.
   - The OS is asked on a background thread. The UI thread never calls an OS icon function and
     never waits for one.
-  - While a key's icon is pending, its slot is empty, and the row is otherwise drawn normally.
-    When the icon arrives, the panel repaints without any input.
+  - While a key's icon is pending for the first time ever, its slot is empty, and the row is
+    otherwise drawn normally. When the icon arrives, the panel repaints without any input.
   - Only the keys of rows that are drawn are asked for (the table is virtualised, F1.7).
+- F25.11 **Display-scale changes (T88, ux-review Finding 15).** Windows' icon is sized in actual
+  pixels (Q121), so a texture fetched for one size looks soft - stretched or shrunk - once the
+  window's monitor DPI changes under it (the window moved to, or the OS scale changed to, a
+  different-DPI monitor).
+  - Every frame, before draining any result, the cache compares `ICON_SIZE` points at the current
+    `egui::Context::native_pixels_per_point()` (rounded to the nearest pixel) to the pixel size it
+    last saw. Unchanged (including the very first frame, or a backend that never reports a native
+    scale at all), nothing happens. Changed: every key whose lookup is still in flight is marked so
+    that its eventual answer - fetched at the old size - is discarded rather than cached once it
+    arrives, instead of being asked again right away (below handles that once it is free).
+    `pixels_per_point()` is deliberately not used here: it also moves with egui's own
+    Ctrl+Plus/Minus/0 zoom, which is not disabled in this app and does not change the OS bitmap
+    size, so a zoom change alone must not re-fetch anything.
+  - `get` compares the pixel size a key was last answered at to the size wanted now. A mismatch
+    (including "never answered") starts a fresh lookup for that key, unless one is already
+    outstanding (either still genuinely pending, or marked stale per the point above) - so a key
+    already in flight is never asked twice at once. Until the fresh answer arrives, `get` goes on
+    returning whatever answer is already cached, even though it was fetched at the old size, so a
+    slot never flashes blank purely because of a display-scale change (ux-review Finding 15's
+    "minor" point); once the fresh answer does arrive, it replaces the old one outright, so at most
+    one size is ever cached per key at a time (no unbounded growth).
+  - The Windows provider does not perfectly match the requested pixel size (Q121): it picks
+    whichever of Windows' two fixed icon sizes (its small one, or its large one) is numerically
+    closer, via `GetSystemMetrics`. A disabled cache tracks no scale and does nothing here, since
+    it never caches anything to begin with.
 - F25.5 **Failure.** When Windows gives no icon for a key, or one that cannot be converted, the
-  slot stays empty for that key for the rest of the run. The key is not asked again. No error is
-  shown, and nothing is logged.
+  slot stays empty for that key for the rest of the run. The key is not asked again (except after
+  a display-scale change, F25.11). No error is shown, and nothing is logged.
 - F25.6 **Look.** The icon is drawn in its own colours, unchanged, on every row: normal, striped,
   the cursor row and marked rows, in every theme. Hidden items are not dimmed (Q118). The slot
   is part of its row: a click, double-click or Ctrl+click on the icon acts as on the row (Q3).
@@ -6488,8 +6515,12 @@ pub enum IconKey {
 pub struct IconImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> } // top-down rows, straight alpha
 impl IconImage { pub fn is_valid(&self) -> bool; }  // each side 1..=256, rgba.len() == w * h * 4
 pub trait IconProvider: Send + 'static {
-    /// One lookup. Called only on the icon thread, at most once per key per cache.
-    fn icon(&mut self, key: &IconKey) -> Option<IconImage>;
+    /// One lookup, for an icon `px` pixels square (F25.11/T88). Called only on the icon thread,
+    /// at most once *at a time* per key - not once ever per `(key, px)` pair: only one size is
+    /// cached per key at a time, so moving between two differently-scaled displays re-asks for
+    /// each size again every time the scale changes back to it. An in-flight answer discarded by
+    /// a display-scale change is asked for again at whichever size is current by then (F25.11).
+    fn icon(&mut self, key: &IconKey, px: u32) -> Option<IconImage>;
     /// `false`: icons are off (no slot, no thread). The default is `true`.
     fn shows_icons(&self) -> bool { true }
 }
@@ -6508,20 +6539,27 @@ pub fn shell_query(key: &IconKey) -> (String, u32);
 /// alpha channel), alpha comes from `mask`, the AND mask as 32-bit BGRA rows of the same size: a
 /// black mask pixel gives 255 (opaque), any other gives 0. With no usable mask, alpha is 255.
 pub fn bgra_to_rgba(bgra: &[u8], mask: Option<&[u8]>) -> Vec<u8>;
+/// F25.11/T88 (Q121): `true` when Windows' small icon (`small_px`, `GetSystemMetrics(SM_CXSMICON)`)
+/// is strictly closer to `px` than the large one (`large_px`, `SM_CXICON`); a tie (including
+/// equal metrics), or a non-positive metric on one side only, resolves as documented in the
+/// function itself (a tie now picks large, not small - code-review MINOR finding, second round).
+pub fn choose_small_icon(px: u32, small_px: i32, large_px: i32) -> bool;
 #[cfg(windows)]
 #[derive(Default)]
 pub struct SystemIconProvider { /* com_initialized: bool */ }
 
 // ui/icons.rs
 pub const ICON_SIZE: f32 = 16.0;
-pub struct IconCache { /* enabled, textures: HashMap<IconKey, Option<egui::TextureHandle>>,
-                          requested: HashSet<IconKey>, Sender<IconKey>, Receiver<(IconKey, Option<IconImage>)> */ }
+pub struct IconCache { /* enabled,
+                          textures: HashMap<IconKey, (u32, Option<egui::TextureHandle>)>, // (px, answer)
+                          requested: HashSet<IconKey>, stale: HashSet<IconKey>,
+                          Sender<(IconKey, u32)>, Receiver<(IconKey, u32, Option<IconImage>)> */ }
 impl IconCache {
     pub fn disabled() -> Self;                                        // icons off, no thread
     pub fn new(provider: Box<dyn IconProvider>, ctx: &egui::Context) -> Self; // disabled() when !shows_icons()
     pub fn shows_icons(&self) -> bool;
     pub fn poll(&mut self, ctx: &egui::Context);                      // every frame, before the panels
-    pub fn get(&mut self, key: &IconKey) -> Option<egui::TextureId>;  // never blocks; asks once per key
+    pub fn get(&mut self, key: &IconKey) -> Option<egui::TextureId>;  // never blocks; asks once per key at a time
     pub fn waiting(&self) -> bool;                                    // a request is unanswered (for tests)
 }
 
@@ -6536,21 +6574,50 @@ impl CommanderApp {
 ```
 
 Rules:
-- **Cache and thread (F25.4, F25.5).**
+- **Cache and thread (F25.4, F25.5, F25.11).**
   - `IconCache::new` spawns one thread that owns the provider. It loops on its
-    `Receiver<IconKey>`. For each key it calls `provider.icon(&key)`, keeps the image only if
-    `is_valid()`, sends `(key, Option<IconImage>)`, and calls `ctx.request_repaint()`. The loop
-    ends when the cache, and so its `Sender`, is dropped. The provider is then dropped on that
-    thread.
-  - `get(key)`: a known key returns its texture id, or `None` when it has no icon. An unknown
-    key is added to `requested`, sent to the thread, and `None` is returned. A key is never sent
-    twice.
-  - `poll(ctx)`: takes every result with `try_recv`. `Some(img)` becomes
-    `ctx.load_texture(format!("icon:{key:?}"), ColorImage::from_rgba_unmultiplied([w, h], &rgba),
-    TextureOptions::LINEAR)`, stored as `Some(handle)`. `None` is stored as `None`. Either way
-    the key leaves `requested`.
-  - The map is never cleared during a run. If the send fails (the thread is gone), the key stays
-    in `requested`, and its slot stays empty.
+    `Receiver<(IconKey, u32)>`. For each `(key, px)` it calls `provider.icon(&key, px)`, keeps the
+    image only if `is_valid()`, sends `(key, px, Option<IconImage>)`, and calls
+    `ctx.request_repaint()`. The loop ends when the cache, and so its `Sender`, is dropped. The
+    provider is then dropped on that thread.
+  - `get(key)`: `let px = last_px.unwrap_or_else(|| icon_px(1.0));` (`icon_px(scale)` is
+    `(ICON_SIZE * scale).round().max(1.0) as u32`). If `textures[key]`'s own `px` already equals
+    this, its texture id (or `None`, when it has no icon) is returned. Otherwise, if
+    `requested.insert(key.clone())` is `true` (i.e. no lookup for this key is already
+    outstanding), a fresh lookup is sent at the current `px`; either way, whatever is already in
+    `textures[key]` - even if it is for a different, now-stale `px` - is still returned this
+    frame, so a display-scale change never makes a slot flash blank (ux-review Finding 15's
+    "minor" point). A key already outstanding is never asked twice at once.
+  - `poll(ctx)`: first, F25.11/T88's display-scale check (below) runs; then takes every result
+    with `try_recv`. For each `(key, px, image)`: if `key` is in `stale`, the answer is discarded
+    - it is removed from both `stale` and `requested`, and nothing is stored, so the next `get`
+      starts a fresh lookup at whatever `px` is current by then. Note what `stale` is, and is not,
+      for: `get`'s own `px` tag on `textures[key]` already stops a wrong-size answer from ever
+      being treated as valid on its own, so that is not the point. What `stale` actually prevents
+      is narrower - the scale oscillating faster than a lookup answers (e.g. B -> A -> B, back to B
+      before A's in-flight answer arrives): without it, that late A answer would land after
+      `textures[key]` is already current for B again and overwrite it with a wrong one, forcing a
+      needless extra fetch to put B back.
+    - otherwise, `key` leaves `requested`, and `Some(img)` becomes `ctx.load_texture(format!(
+      "icon:{key:?}@{px}"), ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+      TextureOptions::LINEAR)`, stored as `textures[key] = (px, Some(handle))`. `None` is stored
+      as `(px, None)`. Either way this replaces whatever was in `textures[key]` before, so at most
+      one `px` is ever cached per key (no unbounded growth).
+  - The map is never cleared outright during a run; a key's entry is only ever replaced by a
+    newer answer for that same key (above). If a send fails (the thread is gone), the key stays
+    in `requested` forever, and its slot just keeps showing whatever (if anything) it already had.
+  - **Display-scale check (F25.11, T88).** The cache remembers the pixel size (`icon_px`) it
+    computed the previous time `poll` ran, in a `last_px: Option<u32>` field (`None` before the
+    first call). Each `poll`, when enabled: if `ctx.native_pixels_per_point()` is `None`, nothing
+    happens at all (deliberately not `pixels_per_point()`, which also moves with egui's own
+    un-disabled Ctrl+Plus/Minus/0 zoom and would otherwise re-fetch every icon for no benefit, since
+    the OS bitmap size is tied to the native/system DPI, not egui's zoom). Otherwise, `px =
+    icon_px(native)`; if `last_px` is `Some(previous)` and `previous != px`, every key still in
+    `requested` (i.e. a lookup already in flight, fetched at the old `px`) is also added to
+    `stale` - note it stays in `requested` too, so `get` does not start a second, concurrent
+    lookup for it in the meantime (this is what stops a hung `Drive` lookup, F26.4, from getting a
+    second thread spawned for it on every further scale change). Either way, `last_px` is then set
+    to `px`. A disabled cache never runs this.
 - **Name cell (F25.1, F25.6).** In `panel_view::show`'s row closure, the Name column's cell
   becomes:
   - if `icons` is `Some(c)` and `c.shows_icons()`:
@@ -6581,15 +6648,21 @@ Rules:
     A bundled set is another `IconProvider` that maps each `IconKey` to an embedded image (for
     example `Parent` to an up arrow). `IconKey` is the vocabulary every source maps. The cache
     and the panels do not change.
-- **Windows provider (T85).** `SystemIconProvider::icon(key)` runs on the icon thread:
+- **Windows provider (T85, F25.11/T88).** `SystemIconProvider::icon(key, px)` runs on the icon
+  thread:
   1. On the first call only: `CoInitializeEx(null, COINIT_APARTMENTTHREADED (0x2) |
      COINIT_DISABLE_OLE1DDE (0x4))`. `S_OK` (0) or `S_FALSE` (1): remember to call
      `CoUninitialize` in `Drop`, which runs on the same thread when the cache's loop ends.
      `RPC_E_CHANGED_MODE` (`0x8001_0106`): go on without it.
   2. `(name, attrs) = shell_query(key)`, as a NUL-terminated wide string.
-  3. `SHGetFileInfoW(name, attrs, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON (0x100) |
-     SHGFI_SMALLICON (0x1) | SHGFI_USEFILEATTRIBUTES (0x10))`. A zero result or a null `hIcon`
-     gives `None`.
+  2.5. **F25.11/T88:** `small_px = GetSystemMetrics(SM_CXSMICON (49))`,
+     `large_px = GetSystemMetrics(SM_CXICON (11))`, `use_small = choose_small_icon(px, small_px,
+     large_px)` - Windows' own actual small/large icon pixel sizes (fixed for this process's
+     life, same caveat as Q121), not hardcoded 16/32, so whichever is numerically closer to `px`
+     is picked.
+  3. `SHGetFileInfoW(name, attrs, &mut info, size_of::<SHFILEINFOW>() as u32, shell_flags(key,
+     use_small))`, where `shell_flags` now ORs in `SHGFI_SMALLICON (0x1)` only when `use_small` -
+     a zero result or a null `hIcon` gives `None`.
   4. `GetIconInfo(hIcon, &mut ii)`. On failure, or when `ii.hbmColor` is null (a monochrome
      icon), the result is `None`.
   5. `GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm)`. `w = bm.bmWidth` and
@@ -6614,15 +6687,28 @@ Rules:
       bmBitsPixel: u16, bmBits: *mut c_void }`;
     - `BITMAPINFOHEADER`, the 11 standard fields (40 bytes).
   - Functions: `shell32`: `SHGetFileInfoW`. `user32`: `GetIconInfo`, `DestroyIcon`, `GetDC`,
-    `ReleaseDC`. `gdi32`: `GetObjectW`, `GetDIBits`, `DeleteObject`. `ole32`: `CoInitializeEx`,
-    `CoUninitialize`. Each `unsafe` block has a `// SAFETY:` comment.
-  - The icon is Windows' small icon for the current DPI (16 px at 100 % scaling, 24 px at 150 %).
-    It is drawn at `ICON_SIZE` points, so it is sharp when the two match and scaled linearly
-    otherwise (Q121).
+    `ReleaseDC`, `GetSystemMetrics`. `gdi32`: `GetObjectW`, `GetDIBits`, `DeleteObject`. `ole32`:
+    `CoInitializeEx`, `CoUninitialize`. Each `unsafe` block has a `// SAFETY:` comment.
+  - The icon is whichever of Windows' small or large icon `choose_small_icon` (step 2.5) picked.
+    It is drawn at `ICON_SIZE` points scaled to the current display scale, so it is sharp when
+    that matches the icon's own actual size and scaled linearly otherwise (Q121) - two-tier, not
+    an exact match for every possible `px`.
 - **Test seam.** No test constructs `SystemIconProvider` or calls its FFI (F25.7). The pure
-  helpers are tested on every OS. UI tests use a fake provider that is `Send`, returns scripted
-  images, records its calls in an `Arc<Mutex<Vec<IconKey>>>`, and can block on a channel. They
-  run frames until `!icons.waiting()`, with a deadline, and never sleep a fixed time.
+  helpers (including `choose_small_icon`) are tested on every OS. UI tests use a fake provider
+  that is `Send`, returns scripted images regardless of `px`, records its calls (by key only) in
+  an `Arc<Mutex<Vec<IconKey>>>`, and can block on a channel. They run frames until
+  `!icons.waiting()`, with a deadline, and never sleep a fixed time. `native_pixels_per_point()`
+  is set for a test pass via `raw_input.viewports.insert(ViewportId::ROOT, ViewportInfo {
+  native_pixels_per_point, ..Default::default() })` (the same pattern `ui/mod.rs`'s own
+  `frame_with_viewport_info` helper uses), not `ctx.set_pixels_per_point()` (which moves
+  `pixels_per_point()` instead, exercising the "must not retrigger" case, not the "must
+  retrigger" one). F25.11/T88's own tests additionally cover: the old texture going on being
+  served (no blank gap) while a fresh lookup after a scale change is still pending; a stale
+  in-flight answer (held up with `FakeIconProvider::blocking`, released only after the scale has
+  already changed) being discarded rather than stored, and the key still ending up answered by a
+  second, fresh lookup; a hung `Drive` lookup never getting a second thread spawned for the same
+  key across several further scale changes; and `pixels_per_point()` changing alone (egui's own
+  zoom) never retriggering anything.
 - **Spacing invariant (F19.7).** F25 changes no `Style::spacing` field, margin, panel, column,
   row or window size. The slot is allocated inside the Name cell only. With icons off, the Name
   cell is built exactly as before.
@@ -6668,9 +6754,10 @@ pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
 pub fn is_drive_root(text: &str) -> bool;
 /// shell_query gains: Drive(root) -> (root.clone(), 0). The attributes are ignored without
 /// SHGFI_USEFILEATTRIBUTES. Folder, Parent and File are unchanged.
-/// Drive(_) -> SHGFI_ICON | SHGFI_SMALLICON (the real root is looked at, F26.2);
-/// every other key -> SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES (F25, unchanged).
-pub fn shell_flags(key: &IconKey) -> u32;
+/// `use_small` (F25.11/T88's `choose_small_icon`) picks which of Windows' two fixed icon sizes to
+/// ask for: Drive(_) -> SHGFI_ICON | (SHGFI_SMALLICON if use_small) (the real root is looked at,
+/// F26.2); every other key additionally ORs in SHGFI_USEFILEATTRIBUTES (F25, unchanged).
+pub fn shell_flags(key: &IconKey, use_small: bool) -> u32;
 
 // ui/icons.rs
 impl IconCache {
@@ -6712,22 +6799,28 @@ Rules:
     Drive keys never go there;
   - `get(Drive(k))`:
     - drive icons off: `None`, and nothing is asked;
-    - answered: as 5.12;
+    - answered at the current `px`: as 5.12;
     - otherwise, if `requested.insert(key)` is true, spawn one thread
       (`std::thread::Builder::new().name("drive-icon".into())`). The thread runs
-      `let mut p = make(); let img = p.icon(&key).filter(IconImage::is_valid);`, then
-      `drop(p)` (so COM is uninitialised on that thread), sends `(key, img)` on the result
+      `let mut p = make(); let img = p.icon(&key, px).filter(IconImage::is_valid);`, then
+      `drop(p)` (so COM is uninitialised on that thread), sends `(key, px, img)` on the result
       channel and calls `ctx.request_repaint()`. A failed spawn or send leaves the key in
-      `requested`, so its slot stays empty (5.12's rule);
+      `requested`, so its slot stays empty (5.12's rule). Either way, whatever is already in
+      `textures[key]` - even a different, now-stale `px` - is still returned this frame (5.12's
+      no-blank-flash rule);
   - `poll` is unchanged and handles both kinds;
   - `retain_drives(drives)`: build the set of `drive_icon_key(d)` for `d` in `drives`. Remove from
     `textures` every `Drive` key not in the set, which drops its texture. `requested` is not
     touched (F26.5). With the same list it removes nothing;
   - bound on threads: one pending lookup per drive key, at most 26. A thread that never returns
     keeps its key pending, so that key is never asked again and no second thread is started for
-    it. Drive threads are not joined. At exit the process ends with them still blocked. Nothing
-    waits for them, so exit is not delayed (F26.4);
-  - T88 (`docs/UX_REVIEW.md`, display scale) applies to drive keys the same way when it lands.
+    it - **this still holds across a display-scale change (F25.11/T88): a scale change marks a
+    pending drive key `stale`, so its eventual (discarded) answer frees it for a fresh lookup once
+    it arrives, but does not itself start one, and `get` does not either while the key is still in
+    `requested`.** A thread that never returns at all therefore still never gets a second one
+    spawned for it, no matter how many times the scale changes meanwhile. Drive threads are not
+    joined. At exit the process ends with them still blocked. Nothing waits for them, so exit is
+    not delayed (F26.4).
 - **Retain triggers (F26.5).** A drive list counts as "freshly read" in exactly two places:
   1. `path_header_shown`'s combo branch, right after `let fresh = list_drives();` (the frame the
      list opens): `if let Some(c) = icons.as_deref_mut() { c.retain_drives(&fresh) }`;
@@ -6793,14 +6886,15 @@ Rules:
     still wins. The height is the text row height, which `leading_space` does not change. T92's
     test asserts the equality, so a future font change that broke it would fail there;
   - with drive icons off, the combo is built exactly as today (plain `String` text, no painting).
-- **Windows provider (F26.2, T93).** `win::lookup_icon(key)`:
+- **Windows provider (F26.2, T93).** `win::lookup_icon(key, px)`:
   1. **New:** for `IconKey::Drive(root)`, if `!is_drive_root(root)`, return `None` before any OS
      call. A drive key can never name a folder, a file or a UNC path.
-  2. Step 3 of 5.12 passes `shell_flags(key)` instead of the fixed flags. For a drive this is
-     `SHGFI_ICON | SHGFI_SMALLICON` with attributes 0: the shell resolves the real root and asks
-     the drive for its icon. That can read the medium, `autorun.inf` or the network. That is why
-     it only ever runs on a drive thread (F26.4). The `// SAFETY:` comment is updated: the
-     pointer rules are unchanged, and the call may now touch the drive.
+  2. Step 3 of 5.12 passes `shell_flags(key, use_small)` instead of the fixed flags, with
+     `use_small` from `choose_small_icon(px, ..)` as in 5.12's own step 2.5. For a drive this is
+     `SHGFI_ICON | (SHGFI_SMALLICON if use_small)` with attributes 0: the shell resolves the real
+     root and asks the drive for its icon. That can read the medium, `autorun.inf` or the
+     network. That is why it only ever runs on a drive thread (F26.4). The `// SAFETY:` comment is
+     updated: the pointer rules are unchanged, and the call may now touch the drive.
   3. Every other step (COM on first use, `GetIconInfo`, `GetObjectW`, `GetDIBits`, the
      `HandleGuard`) is unchanged. Each drive thread builds its own `SystemIconProvider`, so COM
      is initialised and uninitialised on that thread (5.12 step 1).
@@ -9759,6 +9853,15 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   sees the small pre-fix frame grow to full screen at launch. Check first that eframe's
   first-frame show logic actually respects `ViewportBuilder::with_visible(false)` before relying
   on it.
+- [ ] T119 (F25): Finding 28 (discovered during T88's ux-review). Make the Windows icon provider
+  return an image of exactly the requested `px` size - fetch the smallest Windows icon size that
+  is at least `px` (Windows' small or large icon, or `SHGetImageList`'s extra-large one through
+  the documented `HIMAGELIST` cast plus `ImageList_GetIcon`, no COM vtable call needed), then
+  area-average downsample it on the icon thread to `px` x `px` - so a display-scale change between
+  any two common scales (100/125/150/175/200%) draws icons 1:1 instead of stretched. T88's
+  two-bucket (small/large) choice only fixes 100%+200%-class pairings; the common 100%/125%/150%
+  pairings are unchanged by T88 alone. Also correct Q121's "real, visible improvement" wording to
+  say which scale pairings T88 alone does and does not change.
 
 ## 7. Open questions (resolved)
 
@@ -10902,10 +11005,41 @@ Q115 is a fact found while analysing `reference/` and the code (like Q69 and Q80
   until the icons arrive.
   *Alternative:* look up on the UI thread: simpler and no empty slots, but the first lookup can
   take tens of milliseconds while shell extensions load.
-- **Q121 - Icon size and DPI.** *Assumption:* Windows' small icon (16 px at 100 % scaling, larger
-  at higher scaling), drawn at 16 points, or at the row height if that is smaller.
-  *Alternative:* ask the system image list for an exact pixel size per DPI (`SHGetImageList`),
-  which needs COM interfaces.
+- **Q121 - Icon size and DPI.** *Assumption (revised by T88's review):* the Windows provider is
+  size-aware: `IconCache` computes a target pixel size (`ICON_SIZE` points rounded to the nearest
+  pixel at `ctx.native_pixels_per_point()`) and asks for it explicitly. It is not a compound `(key,
+  px)` map key, though: there is one `textures` entry per `IconKey`, each tagged with the `px` it
+  was last answered at, so a texture is only ever treated as current for the pixel size it was
+  actually fetched at (and only one size is ever cached per key at a time - moving back and forth
+  between two differently-scaled displays re-fetches each size again every time the scale changes
+  back to it, rather than every `(key, px)` pair it has ever seen being asked for only once ever).
+  On a display-scale change (the window moved to a different-DPI monitor, or the OS scale changed),
+  a key whose cached answer no longer matches the wanted size is asked for again at the new size
+  (F25.11) - the old texture goes on being shown in the meantime, so there is no blank gap. The
+  Windows provider itself picks whichever of Windows' two fixed icon sizes
+  (`GetSystemMetrics(SM_CXSMICON)`/`SM_CXICON`) is numerically closer to the wanted pixel size
+  (`choose_small_icon`) - a real, visible improvement over always fetching the small icon
+  regardless of scale, but only for scale pairings roughly 1.75x apart or more (e.g. a 100%+200%
+  pairing, where the switch crosses the small/large threshold); it does *not* change anything for
+  the common 100%/125%/150% pairings, which all land on the same bucket before and after - see
+  Finding 28/T119 in `docs/UX_REVIEW.md` for the fix that does cover those. Even within the
+  pairings it does help, this is still only two tiers, not an exact per-pixel match, and still
+  unable to track a per-monitor DPI change *by itself*: both `GetSystemMetrics` calls, like
+  `SHGetFileInfoW`'s own icon size, are fixed for the life of this per-monitor-DPI-aware process,
+  tied to the system DPI at sign-in rather than the monitor the window is currently on. What makes
+  this still a real improvement is that the pixel size `IconCache` *asks for* does track the live
+  per-monitor scale (via `native_pixels_per_point()`), so crossing the small/large threshold still
+  picks a different, better-fitting bitmap - it is Windows' *own two buckets* that do not move, not
+  the size requested of them.
+  *Alternative (not taken, deliberately):* ask the system image list for an exact pixel size per
+  DPI bucket (`SHGetFileInfoW(SHGFI_SYSICONINDEX)` + `SHGetImageList`/`IImageList::GetIcon`, or
+  `IExtractIconW`/`SHDefExtractIconW`), which would offer more size tiers (`SHIL_EXTRALARGE`,
+  `SHIL_JUMBO`) but needs a hand-rolled COM vtable call with no `windows`/`winapi` crate dependency
+  in this project to fall back on (Q119) - risky to get the vtable's method order exactly right
+  with no way in this environment to verify it against a real multi-monitor, mixed-DPI setup.
+  `GetSystemMetrics` achieves a meaningfully similar result (two real, currently-correct size
+  tiers to choose between) from an already-linked, already-used `user32` call with no new surface
+  to get wrong.
 - **Q122 - File associations that change while the app runs.** *Assumption:* icons are cached for
   the whole run, so a new association shows its icon after a restart.
   *Alternative:* clear the cache when the main window regains focus (F18.5's drive-list
