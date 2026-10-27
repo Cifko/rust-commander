@@ -663,3 +663,33 @@ relying on this.
 - [ ] T117 (F33): When the saved spot is off every monitor and `saved.maximized` is true, keep
   the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never sees the
   small pre-fix frame grow to full screen at launch.
+
+### 27. The main window has no minimum size, so below about 633 logical px wide the Date-column overflow (Finding 11/T58) comes back (Low, non-blocking; found live during T58's review)
+
+**What's wrong:** T58 (Finding 11) moved the point where the table overflows its panel from
+roughly 750 logical px of window width down to about 633, by letting the Date column shrink
+(with an ellipsis) once the Name column is already at its own floor. But once the window gets
+narrower still - confirmed live down to 900px physical (600 logical) and below - Date itself
+reaches ITS floor too, and the table goes back to being wider than the panel: the date text gets
+hard-clipped mid-glyph with no ellipsis, the header text is cut (`Dat`), and the scrollbar is
+pushed out of the panel or disappears entirely, by 800px physical the whole Date column and
+scrollbar sit outside the panel. `src/main.rs`'s `NativeOptions` sets no `min_inner_size`, unlike
+the Settings (`settings_view.rs:145`) and Queue (`queue_view.rs:94`) windows, which both have
+one - so nothing stops the user from reaching this width, e.g. by half-snapping a window on a
+1280px-wide screen at 125% scaling.
+
+**Why it matters:** T58 narrowed the window of the bug, it didn't close it - a user can still
+reach a state where the scrollbar is unreachable and the date is unreadable, just at a more
+extreme width than before.
+
+**Proposed fix:** give the main window a minimum inner width - no narrower than two panels at
+their full floors (`NAME_MIN_WIDTH + ext_width + size_width + min_date_w + 3 * item_spacing.x +
+scrollbar` per panel) plus the splitter, which works out to roughly 640 logical px at the
+default font - so the table can never be wider than its panel at any size the user can actually
+set.
+
+- [ ] T118 (F1): Give the main window's `NativeOptions` a `min_inner_size` matching the width
+  both panels need at their full floors (Name, Ext, Size, Date-at-its-floor, column gaps, and
+  the scrollbar) plus the splitter - roughly 640 logical px at the default font - so the Date
+  column/scrollbar overflow Finding 11/T58 narrowed can never recur at any window size the user
+  can actually set.

@@ -424,6 +424,9 @@ Not observed: the wording for several items or for directories, a permanent-dele
   and Date have **fixed widths**. **Name is the only flexible column** and fills the rest of the
   panel width. When a vertical scrollbar appears, the columns **shift** so they do not sit under
   the scrollbar (the scrollbar takes real layout space and the Name column shrinks).
+  *(Exception, T58/F1.6: below a narrow panel-width threshold, once Name is already at its own
+  floor, Date also shrinks and its text is cut off with an ellipsis instead of staying fixed at
+  its full width - see F1.6/F1.7 for the exact condition.)*
 - Copy progress is always shown **inside the main window** and must not block (no modal progress
   dialog). The user can keep navigating while it runs.
 - The UI may be more modern, but it must keep the same functionality.
@@ -1539,13 +1542,24 @@ Acceptance criteria:
 - F1.5 The Size column shows files with thousands separators (`1234` -> `1,234`, `0` -> `0`,
   `1234567890` -> `1,234,567,890`) and directories and `..` as `<DIR>`.
 - F1.6 The Date column shows local modification time as `dd-mm-yyyy HH:MM`, e.g.
-  `2026-09-23 14:05 local` -> `23-09-2026 14:05`. It is never truncated.
+  `2026-09-23 14:05 local` -> `23-09-2026 14:05`. It is not truncated at an ordinary window width.
+  *(T58, UX review finding 11: at a narrow window width - once the panel is too narrow to fit the
+  Name column at its own F1.7 floor plus the full Ext, Size and Date widths side by side - the Date
+  column shrinks and its text is cut off with an ellipsis instead, down to a floor of its own (just
+  enough for one ellipsis character); Ext and Size never shrink. Precisely: Date shrinks once the
+  table's available width (the panel's content width, minus the scrollbar's own allocated width
+  when a scrollbar is shown) drops below `name_min_width (40) + ext_width + size_width +
+  full_date_width + 3 * item_spacing.x`. In practice this is somewhere around 365-370px of panel
+  content width with no scrollbar, slightly wider when a scrollbar is shown.)*
 - F1.7 Columns: Name (flexible, fills the rest), Ext, Size, Date (fixed widths, each wide enough
   for its widest possible value in the current font: Ext for about 6 characters, Size for
   `999,999,999,999`, Date for `00-00-0000 00:00`). There is no Attr column. Resizing the window
-  changes only the Name width. When the list is taller than the panel, a vertical scrollbar
-  appears and takes layout space, so the fixed columns move left by the scrollbar width instead of
-  being covered. Names longer than the Name column are cut off with an ellipsis.
+  changes only the Name width until Name reaches its 40px floor; below that the Date column
+  shrinks (F1.6) down to its own floor, and only once both are at their floors may the table end
+  up wider than the panel (scrollbar included). When the list is taller
+  than the panel, a vertical scrollbar appears and takes layout space, so the fixed columns move
+  left by the scrollbar width instead of being covered. Names longer than the Name column are cut
+  off with an ellipsis.
 - F1.8 Up/Down move the cursor by one row and stop at the first/last row (no wrap-around).
   PageUp/PageDown move by one visible page. Home/End jump to the first/last row. The cursor row is
   always scrolled into view.
@@ -4391,7 +4405,10 @@ impl AppState {
   *(Changed by F32: while a dialog is open, Tab and Shift+Tab move the focus inside it, and Enter
   on a focused button presses that button, see 5.18 "Dialog focus (F32)".)*
 - **Table layout:** `egui_extras::TableBuilder` with `Column::remainder()` for Name and
-  `Column::exact(w)` for Ext/Size/Date. The widths are measured once from the font (F1.7). The
+  `Column::exact(w)` for Ext/Size/Date. The widths are measured once from the font (F1.7).
+  *(Changed by T58/F1.6: Date's `Column::exact` width is no longer just that one-time measurement -
+  it is recomputed every frame via `shrink_date_width`, which shrinks it down to a narrower floor
+  once the panel is too narrow for the full fixed width, instead of staying fixed.)* The
   scroll style must be **solid, not floating** (`ctx.style_mut(|s| s.spacing.scroll = ScrollStyle::solid())`)
   so the scrollbar takes layout width (F1.7). The table's row count is `entries.len()` (virtualised
   rows).

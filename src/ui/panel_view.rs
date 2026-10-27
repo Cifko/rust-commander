@@ -20,7 +20,7 @@ use egui::{Align, Color32, FontId, Layout, RichText, TextStyle, Ui};
 use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 
 use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
-use crate::format::{elide_path_front, format_date, format_size, format_status};
+use crate::format::{elide_path_front, format_date, format_size, format_status, ELLIPSIS};
 use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
 use crate::panel::PanelState;
@@ -49,6 +49,13 @@ const EXT_SAMPLE: &str = "MMMMMM";
 const SIZE_SAMPLE: &str = "999,999,999,999";
 /// The widest possible Date value (F1.7): `00-00-0000 00:00`.
 const DATE_SAMPLE: &str = "00-00-0000 00:00";
+
+/// The Name column's own floor (F1.7: `Column::remainder().at_least(..)`
+/// below) - below this width the Name column stops shrinking any further.
+/// Also used by [`shrink_date_width`] (T58/F1.6, UX review finding 11) to
+/// work out how much of the panel's width is left for the Date column once
+/// Name's own floor and the Ext/Size columns are accounted for.
+const NAME_MIN_WIDTH: f32 = 40.0;
 
 /// F28.7's header mark geometry: the gap, in px, between the title's right
 /// edge and the mark's left edge.
@@ -293,7 +300,14 @@ pub fn show(
     let font_id = TextStyle::Body.resolve(ui.style());
     let ext_w = column_width(measure_text(ui, EXT_SAMPLE, font_id.clone()));
     let size_w = column_width(measure_text(ui, SIZE_SAMPLE, font_id.clone()));
-    let date_w = column_width(measure_text(ui, DATE_SAMPLE, font_id));
+    let full_date_w = column_width(measure_text(ui, DATE_SAMPLE, font_id.clone()));
+    // T58/F1.6 (UX review finding 11): the smallest the Date column may
+    // shrink to at a narrow panel width - just enough for one `ELLIPSIS`
+    // character plus the same cell padding every fixed column gets
+    // (`column_width`), so it never disappears outright, mirroring the Name
+    // column's own `NAME_MIN_WIDTH` floor. Computed from the same font as
+    // the other samples above, before that `font_id` is consumed.
+    let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
 
     let row_height = ui.text_style_height(&TextStyle::Body) + ROW_PADDING;
     // `egui_extras::TableBuilder` spaces successive rows `row_height +
@@ -399,6 +413,46 @@ pub fn show(
                     table_body_height,
                 );
 
+                // T58/F1.6 (UX review finding 11): shrink the Date column
+                // into whatever width is actually left once the Name
+                // column's own floor and the Ext/Size columns are
+                // accounted for, instead of leaving it at its full fixed
+                // width and letting the table end up wider than the panel
+                // (the pre-T58 bug: the table-wide clip then cut the Date
+                // text off hard, with no ellipsis, and could also push the
+                // scrollbar out of view). `ui.available_width()` here is
+                // the same width `TableBuilder::available_width` will see
+                // below (nothing between here and `TableBuilder::new`
+                // changes it); subtracting the scrollbar's own reserved
+                // width when one is shown (`needs_scroll`, just computed
+                // above) mirrors exactly what `TableBuilder::vscroll` does
+                // internally, so Date doesn't shrink past what the
+                // scrollbar will actually leave it.
+                let scrollbar_w = if needs_scroll {
+                    ui.spacing().scroll.allocated_width()
+                } else {
+                    0.0
+                };
+                // `egui_extras::Sizing::to_lengths` (what `TableBuilder`
+                // uses internally to turn each column's `Size` into a
+                // width) treats the gaps between columns - one
+                // `item_spacing.x` between each of the 4 columns, 3 gaps in
+                // total - as part of what the Name column's own remainder
+                // arithmetic must leave room for, the same as every other
+                // column's width; subtracting it here too keeps Date's own
+                // shrink budget consistent with that, so the 4 columns plus
+                // their 3 gaps add up to no more than the panel's width
+                // once Name is at its own `NAME_MIN_WIDTH` floor.
+                let column_gaps = 3.0 * ui.spacing().item_spacing.x;
+                let date_w = shrink_date_width(
+                    ui.available_width() - scrollbar_w - column_gaps,
+                    NAME_MIN_WIDTH,
+                    ext_w,
+                    size_w,
+                    full_date_w,
+                    min_date_w,
+                );
+
                 // DESIGN.md 5.2 "Colours (F9)": inside the table's `Ui` only,
                 // `selection.bg_fill` (what `egui_extras::TableBuilder` paints
                 // a `set_selected(true)` row's background with) becomes
@@ -488,7 +542,7 @@ pub fn show(
                     // horizontally in `table_cell_centered`.
                     .cell_layout(Layout::left_to_right(Align::Center))
                     .vscroll(needs_scroll)
-                    .column(Column::remainder().at_least(40.0).clip(true))
+                    .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true))
                     .column(Column::exact(ext_w))
                     .column(Column::exact(size_w))
                     .column(Column::exact(date_w))
@@ -1954,6 +2008,39 @@ pub fn column_width(text_width: f32) -> f32 {
     (text_width + COLUMN_PADDING).max(0.0)
 }
 
+/// T58/F1.6 (UX review finding 11): the Date column's width for this frame.
+/// Normally the column stays at its full, fixed [`DATE_SAMPLE`] width
+/// (`full_date_w`) - but when the panel is too narrow to fit the Name
+/// column at its own [`NAME_MIN_WIDTH`] floor (`name_min_w`) plus the Ext,
+/// Size and full Date widths side by side (`available_for_columns`, the
+/// table's own available width minus the scrollbar's reserved width when
+/// one is shown), the Date column shrinks into whatever is left, down to
+/// `min_date_w` at the smallest so it never disappears outright - mirroring
+/// the Name column's own floor. Only Date shrinks, never Ext or Size: Date
+/// is the widest fixed column, so it's the one this fallback gives up first
+/// when the panel physically can't fit the full Name-at-its-floor, Ext,
+/// Size and Date widths side by side - this is not an attempt to mimic the
+/// reference app's own truncation behaviour (SPEC.md says not to copy that),
+/// just what's left once there's nowhere else to take the space from.
+///
+/// This only picks the width; it does no truncation itself. `Column::
+/// exact`'s own `clip(true)` (set unconditionally by `egui_extras`,
+/// independent of this function) makes the cell's `Ui` truncate its actual
+/// date text with an ellipsis to fit whatever width this returns, the same
+/// way the Name column already truncates long names - see the `show` call
+/// site.
+pub fn shrink_date_width(
+    available_for_columns: f32,
+    name_min_w: f32,
+    ext_w: f32,
+    size_w: f32,
+    full_date_w: f32,
+    min_date_w: f32,
+) -> f32 {
+    let budget = available_for_columns - name_min_w - ext_w - size_w;
+    full_date_w.min(budget.max(min_date_w))
+}
+
 /// How many full rows fit in `available_height`, used to keep
 /// `AppState::page_rows` (PageUp/PageDown, F1.8) in sync with the actual
 /// visible height. `egui_extras::TableBuilder` places rows `row_height +
@@ -2091,6 +2178,39 @@ mod tests {
         assert_eq!(column_width(0.0), COLUMN_PADDING);
         assert_eq!(column_width(50.0), 50.0 + COLUMN_PADDING);
         assert_eq!(column_width(-100.0), 0.0);
+    }
+
+    #[test]
+    fn shrink_date_width_examples() {
+        // name_min_w = 40.0, ext_w = 30.0, size_w = 80.0 throughout (so the
+        // fixed part of the budget - everything `shrink_date_width`
+        // subtracts before comparing against `full_date_w`/`min_date_w` -
+        // is always 150.0), full_date_w = 120.0, min_date_w = 20.0.
+        for (label, available_for_columns, expected) in [
+            // Plenty of room (budget 250.0, well above full_date_w): Date
+            // stays at its full fixed width.
+            ("wide panel", 400.0, 120.0),
+            // Boundary: budget exactly equals full_date_w.
+            ("budget == full_date_w", 270.0, 120.0),
+            // Mid-range (budget 70.0, strictly between min_date_w and
+            // full_date_w): Date shrinks to exactly that budget.
+            ("mid-range panel", 220.0, 70.0),
+            // Boundary: budget exactly equals min_date_w.
+            ("budget == min_date_w", 170.0, 20.0),
+            // Sub-floor (budget 10.0, below min_date_w): Date never goes
+            // below its own floor.
+            ("narrow panel", 160.0, 20.0),
+            // Deeply sub-floor (negative budget): still clamped at the
+            // floor, never negative.
+            ("degenerate panel", 0.0, 20.0),
+        ] {
+            let actual = shrink_date_width(available_for_columns, 40.0, 30.0, 80.0, 120.0, 20.0);
+            assert_eq!(
+                actual, expected,
+                "{label}: shrink_date_width({available_for_columns}, ..) should be {expected}, \
+                 got {actual}"
+            );
+        }
     }
 
     #[test]
@@ -8908,6 +9028,160 @@ mod tests {
             (mark_clip.right() - 40.0).abs() <= 1.0,
             "the mark's clip rect should end at the Name column's 40px \
              floor, got {mark_clip:?}"
+        );
+    }
+
+    /// The actual, painted (possibly elided) text of the first `Shape::Text`
+    /// shape (walking into `Shape::Vec` nesting, same as [`text_rect`]/
+    /// [`collect_texts`]) whose *un-truncated source* text (`galley.job.
+    /// text`, which egui keeps in full regardless of elision - see
+    /// `epaint::Galley::text`'s own doc comment) is exactly `source_text` -
+    /// i.e. what actually ends up on screen, by joining every row's own
+    /// glyphs (`Row::text()`, which include egui's `…` overflow character
+    /// when elided) - or `None` if no such shape was painted at all (e.g.
+    /// clipped away entirely in a sub-floor panel width, see
+    /// [`shrink_date_width`]'s own doc comment). T58/F1.6 (UX review
+    /// finding 11)'s own test seam, mirroring [`text_rect`]/[`text_color`].
+    fn painted_rendered_text(
+        shapes: &[egui::epaint::ClippedShape],
+        source_text: &str,
+    ) -> Option<String> {
+        fn walk(shape: &egui::Shape, source_text: &str) -> Option<String> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == source_text => Some(
+                    text_shape
+                        .galley
+                        .rows
+                        .iter()
+                        .map(|r| r.text())
+                        .collect::<String>(),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, source_text)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, source_text))
+    }
+
+    /// T58/F1.6 (UX review finding 11): at a comfortably wide panel width
+    /// the Date column is painted in full, unelided (sanity check, so the
+    /// narrow-width assertion below is known to actually exercise the new
+    /// shrinking behaviour rather than always-on truncation) - but at a
+    /// narrow one (310px, matching the 640x420 width the finding was
+    /// reproduced at, split into two ~310px-wide panels) the same date text
+    /// is truncated with egui's own end-ellipsis, the same mechanism the
+    /// Name column already uses for an over-long name (F1.7).
+    #[test]
+    fn date_column_truncates_with_an_ellipsis_at_a_narrow_panel_width() {
+        let (_dir, panel) = panel_with_files(5);
+        let palette = test_palette();
+        let entry = panel
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, EntryKind::File))
+            .expect("at least one file entry");
+        let full_date = row_date_text(entry);
+        assert!(
+            !full_date.is_empty(),
+            "a real file should have a modification time to format"
+        );
+
+        let wide_ctx = egui::Context::default();
+        let wide_shapes = render_header_frame_at_width(&wide_ctx, &panel, 500.0, &palette);
+        assert_eq!(
+            painted_rendered_text(&wide_shapes, &full_date),
+            Some(full_date.clone()),
+            "at a comfortably wide panel width the full Date text should be \
+             painted unelided"
+        );
+
+        let narrow_ctx = egui::Context::default();
+        let narrow_shapes = render_header_frame_at_width(&narrow_ctx, &panel, 310.0, &palette);
+        let rendered = painted_rendered_text(&narrow_shapes, &full_date).unwrap_or_else(|| {
+            panic!("the Date column should still paint something at 310px, got nothing")
+        });
+        assert!(
+            rendered.ends_with(ELLIPSIS),
+            "the Date column's text should be truncated with an ellipsis at \
+             a narrow panel width, got {rendered:?}"
+        );
+        assert!(
+            rendered.len() < full_date.len(),
+            "the truncated Date text ({rendered:?}) should be shorter than \
+             the full text ({full_date:?})"
+        );
+    }
+
+    /// T58/F1.6 (UX review finding 11): the Date column shrinking into the
+    /// available width (previous test) must not come at the cost of the
+    /// panel scrollbar - with enough rows to actually need one
+    /// (`needs_vscroll`, F1.7's "if there is a scrollbar the column size
+    /// should shift"), the scrollbar's track/thumb (Q68, [`scrollbar_track_
+    /// rects`]) must still be painted, and stay inside the panel's own
+    /// width - not pushed out past its right edge the way the pre-T58 bug
+    /// (UX review finding 11) did.
+    #[test]
+    fn scrollbar_stays_visible_inside_the_panel_at_a_narrow_width_with_overflow() {
+        let (_dir, panel) = panel_with_files(40);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        const NARROW_WIDTH: f32 = 310.0;
+        // `show_until_scroll_settles`'s own 40-pass settle (its own doc
+        // comment), at `NARROW_WIDTH` instead of its hardcoded 500px, so
+        // `TableBuilder`'s column widths (and so the scrollbar) have
+        // converged, the same way that helper already does for its own
+        // (wide) scrollbar tests.
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(NARROW_WIDTH, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        true,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+
+        let tracks = scrollbar_track_rects(&shapes, &palette);
+        assert_eq!(
+            tracks.len(),
+            1,
+            "expected exactly one scrollbar track to be painted with this \
+             many entries, got {tracks:?}"
+        );
+        let track = tracks[0];
+        assert!(
+            track.right() <= NARROW_WIDTH + 0.5,
+            "the scrollbar track's right edge ({}) should stay inside the \
+             panel's own width ({NARROW_WIDTH}), not be pushed past it",
+            track.right()
+        );
+        assert!(
+            track.width() > 1.0,
+            "the scrollbar track should have real, visible width, got \
+             {track:?}"
         );
     }
 }
