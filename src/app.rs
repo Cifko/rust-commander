@@ -3618,8 +3618,30 @@ impl AppState {
     }
 
     /// DESIGN.md 5.4 "Close handling" steps 1-2 (F17.1-F17.4, F17.8):
-    /// `ui/mod.rs` calls this once, in pass 0 of the root viewport, whenever
-    /// `ctx.input(|i| i.viewport().close_requested())` is true this frame.
+    /// `ui/mod.rs::frame` (`App::ui`) calls this in pass 0 of the root
+    /// viewport whenever `ctx.input(|i| i.viewport().close_requested())` is
+    /// true that pass, and `ui/mod.rs::CommanderApp::handle_close_while_
+    /// minimized` (`App::logic`, T115/Finding 24) calls it too whenever the
+    /// root viewport is not visible (minimized or occluded) and a close was
+    /// requested. eframe always calls `App::logic` immediately before
+    /// `App::ui` within the same pass, so **this function must stay
+    /// idempotent within a single pass**: if a visible child viewport (the
+    /// Settings or Queue window) keeps a pass alive while the root itself is
+    /// not visible, both call sites can run for the very same close request
+    /// in that one pass. This function never calls `disconnect_all` itself -
+    /// each call site's own `approved_at_frame_start` snapshot (read fresh
+    /// right before calling this, *after* the other call site may already
+    /// have run this same pass) plus `disconnect_all`'s own idempotency
+    /// (it early-returns once `mounts.take_owned()` is already empty) are
+    /// what keep a second call in the same pass from disconnecting twice -
+    /// see each call site's own doc comment. What the guards below
+    /// (`exit_approved` and "a `Dialog::ConfirmExit` is already open") make
+    /// a no-op instead is a second, redundant *dialog swap* - without the
+    /// "already open" guard specifically, a second call this pass would
+    /// `replace_dialog` a fresh, default `Dialog::ConfirmExit` over one
+    /// already open, silently resetting a ticked "Don't ask again" (F17.6)
+    /// back to unticked. Do not remove either guard on the assumption only
+    /// one call site ever runs per pass.
     ///
     /// - Already approved (`exit_approved`, e.g. a previous frame's Yes, or a
     ///   previous close request that needed no dialog at all): `Close` at

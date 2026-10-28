@@ -674,6 +674,20 @@ showing the dialog so the dialog itself is visible.
   `App::logic`, or by restoring the window first. Add a test exercising a close request while
   `ViewportInfo::minimized == Some(true)`.
 
+**T115 review (APPROVE).** I checked this in the real app (debug build, 1000x600, Light). I
+minimized the window with `WM_SYSCOMMAND/SC_MINIMIZE`, then closed it with `WM_SYSCOMMAND/SC_CLOSE`,
+which is what the taskbar's "Close window" sends. With nothing running and `confirm_exit` at its
+default, the window restored within one 15 ms sample and became the foreground window. F17.3's
+dialog was already in the first visible frame of Windows' restore animation, fading in as usual,
+with Yes focused, and a real Enter exited at once. With a 32 GB copy running, F17.2's dialog
+appeared the same way with No focused. The copy kept going behind the dialog (51% then 83% after
+Enter = No), and the app stayed open. With `confirm_exit = false` and nothing running, the window
+was never restored: it went straight from minimized to closed in about 140 ms, so nothing flashed.
+Three more cases also behaved correctly. A window maximized before it was minimized came back
+maximized. Two `SC_CLOSE` messages plus one `WM_CLOSE` sent back to back gave a single dialog, and
+Esc kept the app open. A Create-directory dialog that was open while minimized was swapped for
+F17.3 with Yes focused. Closing a normal, non-minimized window works as before.
+
 ### 25. A saved window larger than any connected monitor can open with its bottom off-screen (Low, non-blocking; found live during T111's review)
 
 **What's wrong:** F33.7 says a saved window whose position is off every monitor still uses the

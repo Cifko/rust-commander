@@ -5044,7 +5044,17 @@ pub fn show(ui: &mut egui::Ui, text: &mut String, prompt: &str, palette: &Palett
 - **Close handling (F17):**
   1. In pass 0 of the root viewport, if `ctx.input(|i| i.viewport().close_requested())`, call
      `state.on_close_requested()`. On `Wait`, send `ViewportCommand::CancelClose`. On `Close`,
-     do nothing, and eframe closes the window.
+     do nothing, and eframe closes the window. Separately (T115, Finding 24), `App::logic` - which
+     eframe calls every pass, including the pass(es) it runs no `App::ui`/egui UI for at all because
+     the root viewport is not visible (`ctx.input(|i| i.viewport().visible()).unwrap_or(true)` is
+     `false`: minimized, or occluded - fully covered by another window, X11/macOS only) - does the
+     same `on_close_requested()` call for a close request arriving in that state, since step 1 above
+     would otherwise never run for it. On its own `Wait`, besides `CancelClose`, it also sends
+     `Minimized(false)` and `Focus` so the restored window actually shows the dialog step 1 would
+     otherwise paint. `on_close_requested` must stay idempotent within a single pass: eframe calls
+     `App::logic` immediately before `App::ui` in the same pass, so if a visible child viewport (the
+     Settings or Queue window) keeps a pass alive while the root is not visible, both this and step 1
+     can run for the very same close request in that one pass.
   2. `on_close_requested`:
      - if `exit_approved`: `Close`;
      - if `dialog` is `ConfirmExit`: `Wait`;

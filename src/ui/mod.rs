@@ -312,7 +312,12 @@ impl CommanderApp {
         // discard-and-repeat pass (e.g. `ThemeSync`'s own, below) carries no
         // new `RawInput`, so `close_requested()` would otherwise still read
         // `true` on the repeat pass from the very same close event and call
-        // `on_close_requested` a second time for it.
+        // `on_close_requested` a second time for it. T115/Finding 24: this
+        // same-pass guard does *not* mean `handle_close_while_minimized`
+        // (`App::logic`, run just before this, `App::ui`) never sees the
+        // same close request too - see that function's own doc comment for
+        // why `on_close_requested` must tolerate (and does) being called
+        // from both in one pass.
         //
         // `on_close_requested`'s `has_work_in_progress` and `confirm_exit`
         // branches can each *swap* an already-open, non-`ConfirmExit` dialog
@@ -1067,9 +1072,106 @@ impl CommanderApp {
         self.theme_sync
             .end_pass(&ctx, &built_with, &self.state.current_theme());
     }
+
+    /// The body of `eframe::App::logic`, minus the `eframe::Frame` parameter
+    /// that method takes but this never needs (mirroring `frame` above,
+    /// T32) - split out (T115, Finding 24) so headless tests can drive it
+    /// via `ctx.run_logic(input, |ctx| app.handle_close_while_minimized(ctx))`,
+    /// without needing a real `eframe::Frame`.
+    ///
+    /// eframe calls `App::logic` every pass, but only calls `App::ui`
+    /// (`frame`'s caller, right after `App::logic` within that same pass,
+    /// per `EpiIntegration::update`) when the root viewport's own
+    /// `ViewportInfo::visible()` is not `Some(false)` - i.e. not minimized
+    /// *and* not occluded (fully covered by another window - reported on
+    /// X11/macOS, though never on Windows, where `occluded` stays `None`).
+    /// When it is `Some(false)`, with no visible child viewport to keep the
+    /// pass alive (see below), eframe runs no egui pass at all
+    /// (`EpiIntegration::update_logic_only`), so `frame`'s own close-request
+    /// handling (5.4 "Close handling" step 1) never gets a chance to run,
+    /// and a close request arriving in that state (Close from the taskbar,
+    /// Alt+F4 sent to a minimized window, or the same sent to a window
+    /// that's merely occluded) would otherwise fall straight through to
+    /// eframe's default "close unless cancelled" behaviour, bypassing F17
+    /// entirely regardless of `confirm_exit` or whether a job is running.
+    /// The guard below mirrors that exact `visible()` rule rather than just
+    /// `minimized`, so the occluded case (Finding 24's follow-up MAJOR) is
+    /// covered too, not just minimization.
+    ///
+    /// This mirrors `frame`'s own close-request handling, and
+    /// `AppState::on_close_requested` is written to tolerate being called
+    /// more than once for the very same close request - the two are *not*
+    /// mutually exclusive: if a child viewport (the separate Settings or
+    /// Queue window, each a real OS window opened via `show_viewport_
+    /// immediate`) is still visible while the root is not, eframe keeps the
+    /// pass alive and calls the full `EpiIntegration::update` anyway, which
+    /// runs `App::logic` (this function) immediately followed by `App::ui`
+    /// (`frame`, with its own close handling) in that same pass, against
+    /// the same `RawInput`. Neither call site lets this run `disconnect_
+    /// all` twice: each snapshots `exit_approved` into its own `approved_
+    /// at_frame_start` right before calling `on_close_requested` (so
+    /// whichever call site runs second already sees whatever the first one
+    /// just set), and `disconnect_all` itself early-returns once `mounts.
+    /// take_owned()` is already empty regardless. What `on_close_
+    /// requested`'s own guards - `exit_approved` and "a `Dialog::
+    /// ConfirmExit` is already open" - actually make a no-op on a second
+    /// call in the same pass is a second, redundant dialog swap: without
+    /// the "already open" guard, that second call would `replace_dialog` a
+    /// fresh, default `Dialog::ConfirmExit` over one already open, silently
+    /// resetting a ticked "Don't ask again" (F17.6) back to unticked. So
+    /// this stays correct either way, but that idempotency is the real
+    /// invariant to preserve, not an assumption that this ever runs alone.
+    pub fn handle_close_while_minimized(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().visible()).unwrap_or(true) {
+            return;
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let approved_at_frame_start = self.state.exit_approved;
+        let confirm_exit_open_before =
+            matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }));
+        let dialog_before_close_request = self.state.dialog.clone();
+        match self.state.on_close_requested() {
+            CloseDecision::Wait => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // A minimized window paints nothing, the confirmation
+                // dialog `on_close_requested` just opened (`self.state.
+                // dialog`) included - bring the window back so `frame`
+                // actually gets to show it once eframe runs a real pass
+                // again.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            CloseDecision::Close => {
+                // F23.10 (5.9 "Exit"): mirrors `frame`'s own call site for
+                // this branch - nothing else runs this pass to do it
+                // instead, since `frame` itself does not run while
+                // minimized.
+                if !approved_at_frame_start {
+                    self.state.disconnect_all(std::time::Duration::from_secs(2));
+                }
+            }
+        }
+        discard_stale_dialog_buttons_on_swap(ctx, &self.state, &dialog_before_close_request);
+        if !confirm_exit_open_before
+            && matches!(self.state.dialog, Some(Dialog::ConfirmExit { .. }))
+        {
+            self.dialog_was_open = false;
+        }
+    }
 }
 
 impl eframe::App for CommanderApp {
+    /// Called every pass, including (unlike `ui`, below) while the root
+    /// viewport is not visible (minimized or occluded) - see `handle_close_
+    /// while_minimized`'s own doc comment (T115, Finding 24) for why a close
+    /// request needs handling here too, and for why that can still run in
+    /// the very same pass as `ui`/`frame` below (not only instead of it).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_while_minimized(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }
@@ -11833,6 +11935,405 @@ mod close_confirmation_tests {
             app.state.exit_approved,
             "a real Space on Yes should approve the exit"
         );
+    }
+
+    /// T115 (F17), Finding 24: headless tests for `CommanderApp::
+    /// handle_close_while_minimized` - the `App::logic` half of F17's close
+    /// confirmation, exercised the same way the tests above exercise the
+    /// `App::ui`/`frame` half, but through `egui::Context::run_logic` (what
+    /// eframe actually calls while the root viewport is minimized,
+    /// `EpiIntegration::update_logic_only`) instead of `run_ui`. Nested here
+    /// (rather than a sibling module) so it can reuse this module's own
+    /// private helpers (`app_over_one_dir`, `windowed_input`, `close_
+    /// request_input`, ...) via `use super::*`.
+    mod close_while_minimized_tests {
+        use super::*;
+
+        /// A `RawInput` reporting a close request (`ViewportEvent::Close`) on a
+        /// root viewport whose `ViewportInfo::minimized` is `Some(true)` -
+        /// exactly what a real close request (the taskbar's "Close window", or
+        /// Alt+F4) delivered to a minimized window looks like.
+        fn minimized_close_request_input() -> egui::RawInput {
+            let mut input = windowed_input();
+            input.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    events: vec![egui::ViewportEvent::Close],
+                    minimized: Some(true),
+                    ..Default::default()
+                },
+            );
+            input
+        }
+
+        /// MAJOR (T115 review round): a `RawInput` reporting a close request
+        /// on a root viewport that is explicitly *not* minimized
+        /// (`minimized: Some(false)`) but fully occluded by another window
+        /// (`occluded: Some(true)`) - what X11/macOS report for a window
+        /// closed from the taskbar/pager/dock while completely covered,
+        /// never minimized. `ViewportInfo::visible()` is `Some(false)` here
+        /// exactly as it is for `minimized_close_request_input` above, which
+        /// is the behaviour `handle_close_while_minimized`'s guard must
+        /// match - a guard that only checked `minimized` would wrongly do
+        /// nothing for this input at all.
+        fn occluded_close_request_input() -> egui::RawInput {
+            let mut input = windowed_input();
+            input.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    events: vec![egui::ViewportEvent::Close],
+                    minimized: Some(false),
+                    occluded: Some(true),
+                    ..Default::default()
+                },
+            );
+            input
+        }
+
+        /// A `RawInput` reporting the window as minimized but with no close
+        /// request - the common case `handle_close_while_minimized` must do
+        /// nothing for (every other frame spent minimized).
+        fn minimized_idle_input() -> egui::RawInput {
+            let mut input = windowed_input();
+            input.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    minimized: Some(true),
+                    ..Default::default()
+                },
+            );
+            input
+        }
+
+        /// Runs `app.handle_close_while_minimized` through `egui::Context::
+        /// run_logic`, the same entry point eframe's `update_logic_only` uses
+        /// while the root viewport is minimized, and returns the commands it
+        /// sent the root viewport (if any).
+        fn run_logic_commands(
+            ctx: &egui::Context,
+            app: &mut CommanderApp,
+            input: egui::RawInput,
+        ) -> Vec<egui::ViewportCommand> {
+            let logic_output = ctx.run_logic(&input, |ctx| app.handle_close_while_minimized(ctx));
+            logic_output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// No close request: a minimized idle frame must leave everything
+        /// alone - no dialog opens, no viewport command is sent, and (unlike a
+        /// close request) nothing about `exit_approved` changes either.
+        #[test]
+        fn minimized_idle_frame_does_nothing() {
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, minimized_idle_input());
+
+            assert!(
+                commands.is_empty(),
+                "an idle minimized frame must send no viewport commands, got {commands:?}"
+            );
+            assert!(app.state.dialog.is_none());
+            assert!(!app.state.exit_approved);
+        }
+
+        /// Finding 24's exact repro, nothing running: a close request delivered
+        /// while minimized (confirm_exit at its F17.6 default of `true`) must
+        /// cancel the automatic close, un-minimize and focus the window, and
+        /// open F17.3's dialog - exactly like `close_confirmation_tests::
+        /// close_request_with_nothing_in_progress_is_cancelled_then_enter_
+        /// approves_and_closes`'s first half, just reached through `App::logic`
+        /// instead of `App::ui`.
+        #[test]
+        fn close_request_while_minimized_with_nothing_in_progress_opens_f17_3_and_restores() {
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, minimized_close_request_input());
+
+            assert!(
+                commands.contains(&egui::ViewportCommand::CancelClose),
+                "the close must be cancelled while F17.3 still needs \
+             answering, got {commands:?}"
+            );
+            assert!(
+                commands.contains(&egui::ViewportCommand::Minimized(false)),
+                "the window must be restored so the dialog is actually \
+             visible, got {commands:?}"
+            );
+            assert!(
+                commands.contains(&egui::ViewportCommand::Focus),
+                "the restored window should also be focused, got {commands:?}"
+            );
+            assert!(
+                matches!(
+                    app.state.dialog,
+                    Some(Dialog::ConfirmExit {
+                        in_progress: false,
+                        dont_ask: false
+                    })
+                ),
+                "no work in progress and confirm_exit at its default should \
+             open F17.3's dialog, got {:?}",
+                app.state.dialog
+            );
+            assert!(
+                !app.state.exit_approved,
+                "the exit must wait for a real answer, not self-approve"
+            );
+        }
+
+        /// MAJOR (T115 review round): the occlusion counterpart of the test
+        /// above - `minimized: Some(false)`, `occluded: Some(true)` - must
+        /// behave identically, since `ViewportInfo::visible()` treats the two
+        /// the same and eframe itself skips `App::ui` for either. A guard
+        /// that only checked `minimized` would wrongly let this close request
+        /// fall through with no `CancelClose` and no dialog at all - exactly
+        /// Finding 24's bug, just reached via occlusion (X11/macOS) instead
+        /// of minimization.
+        #[test]
+        fn close_request_while_occluded_with_nothing_in_progress_opens_f17_3_and_restores() {
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, occluded_close_request_input());
+
+            assert!(
+                commands.contains(&egui::ViewportCommand::CancelClose),
+                "the close must be cancelled while F17.3 still needs \
+             answering, got {commands:?}"
+            );
+            assert!(
+                commands.contains(&egui::ViewportCommand::Minimized(false)),
+                "the window must be restored so the dialog is actually \
+             visible, got {commands:?}"
+            );
+            assert!(
+                commands.contains(&egui::ViewportCommand::Focus),
+                "the restored window should also be focused, got {commands:?}"
+            );
+            assert!(
+                matches!(
+                    app.state.dialog,
+                    Some(Dialog::ConfirmExit {
+                        in_progress: false,
+                        dont_ask: false
+                    })
+                ),
+                "no work in progress and confirm_exit at its default should \
+             open F17.3's dialog even while merely occluded (not minimized), \
+             got {:?}",
+                app.state.dialog
+            );
+            assert!(
+                !app.state.exit_approved,
+                "the exit must wait for a real answer, not self-approve"
+            );
+        }
+
+        /// Finding 24's exact repro, with a job running: a close request
+        /// delivered while minimized must open F17.2's always-ask dialog
+        /// (`in_progress: true`) instead of silently letting the app close with
+        /// a job in progress, and the job itself must be left running.
+        #[test]
+        fn close_request_while_minimized_with_a_running_job_opens_f17_2_and_restores() {
+            let (_dir, mut app) = app_over_one_dir();
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+            app.state.submit_job(
+                JobMeta {
+                    kind: OpKind::Copy,
+                    sources: vec![PathBuf::from("src")],
+                    destination: None,
+                },
+                Box::new(move |_ctx| {
+                    let _ = gate_rx.recv();
+                    JobOutcome {
+                        cancelled: false,
+                        errors: Vec::new(),
+                        completed: Vec::new(),
+                    }
+                }),
+            );
+            let start = Instant::now();
+            while app.state.ops.running.is_none() {
+                let events = app.state.jobs.poll();
+                app.state.on_job_events(events);
+                if app.state.ops.running.is_some() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "timed out waiting for the job to start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let ctx = egui::Context::default();
+            let commands = run_logic_commands(&ctx, &mut app, minimized_close_request_input());
+
+            assert!(
+                commands.contains(&egui::ViewportCommand::CancelClose),
+                "the close must be cancelled while F17.2 still needs \
+             answering, got {commands:?}"
+            );
+            assert!(
+                commands.contains(&egui::ViewportCommand::Minimized(false)),
+                "the window must be restored so the dialog is actually \
+             visible, got {commands:?}"
+            );
+            assert!(
+                matches!(
+                    app.state.dialog,
+                    Some(Dialog::ConfirmExit {
+                        in_progress: true,
+                        ..
+                    })
+                ),
+                "a running job should give F17.2's dialog even while \
+             minimized, got {:?}",
+                app.state.dialog
+            );
+            assert!(
+                app.state.ops.running.is_some(),
+                "the running job must be left untouched - this must never \
+             cancel it"
+            );
+            assert!(
+                !app.state.exit_approved,
+                "the exit must wait for a real answer, not self-approve"
+            );
+
+            let _ = gate_tx.send(());
+        }
+
+        /// Already approved (an earlier frame's real Yes click/Enter):
+        /// `on_close_requested`'s first check still applies while minimized -
+        /// the close must be let through with no `CancelClose` and no dialog,
+        /// exactly as it would via `App::ui`.
+        #[test]
+        fn close_request_while_minimized_already_approved_closes_with_no_dialog() {
+            let (_dir, mut app) = app_over_one_dir();
+            app.state.exit_approved = true;
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, minimized_close_request_input());
+
+            assert!(
+                !commands.contains(&egui::ViewportCommand::CancelClose),
+                "an already-approved exit must be let through, got {commands:?}"
+            );
+            assert!(
+                !commands.contains(&egui::ViewportCommand::Minimized(false)),
+                "no need to restore the window for a close that is just \
+             going to proceed, got {commands:?}"
+            );
+            assert!(app.state.dialog.is_none());
+        }
+
+        /// MINOR (T115 review round), F17.4 while minimized: with `confirm_
+        /// exit` off and nothing running, a close request delivered while
+        /// minimized must approve the exit at once and let it through - no
+        /// `CancelClose`, no restoring the window (there is nothing to show
+        /// it), and no dialog, exactly like the live, not-minimized F17.4
+        /// path (`close_confirmation_tests::...`, covered in `tests/app.rs`'s
+        /// `f17_4_close_path_disconnects_owned_mounts_through_the_real_ui_
+        /// wiring`), just reached through `App::logic` instead of `App::ui`.
+        #[test]
+        fn close_request_while_minimized_with_confirm_exit_off_closes_with_no_dialog() {
+            let (_dir, mut app) = app_over_one_dir();
+            app.state.settings.general.confirm_exit = false;
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, minimized_close_request_input());
+
+            assert!(
+                commands.is_empty(),
+                "F17.4's fast path needs no viewport command at all - the \
+             close is simply let through, got {commands:?}"
+            );
+            assert!(
+                app.state.exit_approved,
+                "confirm_exit off and nothing in progress must self-approve \
+             the exit (F17.4)"
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "F17.4 never opens a dialog, got {:?}",
+                app.state.dialog
+            );
+        }
+
+        /// Not minimized and not occluded (`ViewportInfo::visible()` reads
+        /// `true`, or `None` on a platform that reports neither):
+        /// `handle_close_while_minimized` must do nothing at all for this
+        /// input, even for a live close request - that case is `frame`'s
+        /// (`App::ui`'s) job. This does *not* mean the two can never both run
+        /// for the same close request in the same pass (they can, if a
+        /// visible child viewport keeps the pass alive while the root is
+        /// not visible - see `handle_close_while_minimized`'s own doc
+        /// comment, and `tests/app.rs`'s `handle_close_while_minimized_and_
+        /// frame_in_the_same_pass_*` tests for that scenario) - only that
+        /// this specific, ordinary input (root fully visible) gives this
+        /// function nothing to do.
+        #[test]
+        fn close_request_while_not_minimized_is_left_to_frame() {
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+
+            let commands = run_logic_commands(&ctx, &mut app, close_request_input());
+
+            assert!(
+                commands.is_empty(),
+                "a close request on a window that isn't minimized must be \
+             left for `frame` to handle, got {commands:?}"
+            );
+            assert!(
+                app.state.dialog.is_none(),
+                "handle_close_while_minimized must not itself open a dialog \
+             while the window is not minimized"
+            );
+        }
+
+        /// MINOR (T115 review round): every test above drives `CommanderApp::
+        /// handle_close_while_minimized` directly - none of them would catch
+        /// `eframe::App::logic`'s body being unwired from it entirely (e.g.
+        /// reverted to the default, no-op `App::logic`). This instead goes
+        /// through the real trait method, `<CommanderApp as eframe::App>::
+        /// logic`, via `egui::Context::run_logic` - the same entry point
+        /// `EpiIntegration::update_logic_only` calls in a real build - using
+        /// `eframe::Frame::_new_kittest()` (a `#[doc(hidden)]` but public
+        /// constructor eframe itself ships for exactly this: driving an
+        /// `App` in tests with no real window) in place of the `&mut
+        /// eframe::Frame` eframe would otherwise own.
+        #[test]
+        fn eframe_app_logic_is_actually_wired_to_handle_close_while_minimized() {
+            let (_dir, mut app) = app_over_one_dir();
+            let ctx = egui::Context::default();
+            let mut frame = eframe::Frame::_new_kittest();
+
+            let logic_output = ctx.run_logic(&minimized_close_request_input(), |ctx| {
+                <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut frame);
+            });
+
+            let commands = logic_output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                commands.contains(&egui::ViewportCommand::CancelClose),
+                "eframe::App::logic must still reach handle_close_while_\
+             minimized through the real trait method, got {commands:?}"
+            );
+            assert!(
+                matches!(app.state.dialog, Some(Dialog::ConfirmExit { .. })),
+                "got {:?}",
+                app.state.dialog
+            );
+        }
     }
 }
 

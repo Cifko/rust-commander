@@ -7284,6 +7284,15 @@ fn f17_8_a_close_request_replaces_an_open_mkdir_dialog_with_no_side_effect() {
 fn f17_8_a_close_request_while_the_confirmation_is_already_open_changes_nothing() {
     let (_left, _right, mut state) = two_panel_state();
     assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    // Tick "Don't ask again" (F17.6) on the now-open dialog before the
+    // second close request. Comparing two identical, still-default
+    // `ConfirmExit` instances (as this test used to) would pass whether or
+    // not the "already open" guard exists - a ticked checkbox is the one
+    // piece of state a wrongly-let-through second call would visibly reset.
+    match &mut state.dialog {
+        Some(Dialog::ConfirmExit { dont_ask, .. }) => *dont_ask = true,
+        other => panic!("expected F17.3's dialog to already be open, got {other:?}"),
+    }
     let dialog_before = state.dialog.clone();
 
     assert_eq!(state.on_close_requested(), CloseDecision::Wait);
@@ -7291,7 +7300,7 @@ fn f17_8_a_close_request_while_the_confirmation_is_already_open_changes_nothing(
     assert_eq!(
         state.dialog, dialog_before,
         "a second close request while ConfirmExit is already open must not \
-         touch it"
+         touch it, including a ticked \"Don't ask again\""
     );
 }
 
@@ -13658,6 +13667,186 @@ fn f17_4_close_path_disconnects_owned_mounts_through_the_real_ui_wiring() {
         "the F17.4 close path must disconnect the owned mount through \
          ui/mod.rs's real close-handling wiring, not just a direct \
          AppState::disconnect_all call"
+    );
+}
+
+/// MINOR (T115 review round): `CommanderApp::handle_close_while_minimized`
+/// (`App::logic`) and `CommanderApp::frame`'s own close handling (`App::ui`)
+/// are not mutually exclusive - eframe calls `App::logic` immediately before
+/// `App::ui` within the very same pass (`EpiIntegration::update`), and does
+/// so even while the root viewport is not visible if a child viewport (the
+/// Settings or Queue window) keeps the pass alive. This reproduces exactly
+/// that: both close-handling call sites run, in order, against one
+/// `RawInput` reporting the root as minimized with a close request, for the
+/// F17.4 fast path (`confirm_exit` off, nothing running). Each call site
+/// snapshots `exit_approved` as `approved_at_frame_start` right before
+/// calling `on_close_requested`, so whichever call runs second can tell the
+/// first one already approved the exit this pass; `disconnect_all` is also
+/// idempotent on its own (it no-ops once there's nothing left to disconnect).
+/// Together those are what keep the fake's `disconnect` to exactly once per
+/// owned mount, not twice - `on_close_requested`'s own guards play no part
+/// in that (see `AppState::on_close_requested`'s doc comment).
+#[test]
+fn handle_close_while_minimized_and_frame_in_the_same_pass_disconnect_only_once() {
+    let mut net = net_rig(None, true);
+    net.state
+        .start_open(Side::Left, unc(r"\\srv\share"), None, Landing::Top);
+    await_result(&mut net, 1);
+    assert!(
+        net.state.mounts.by_share(&srv_share()).is_some(),
+        "sanity: the owned mount is connected"
+    );
+    net.state.settings.general.confirm_exit = false;
+    let disconnects = net.disconnects.clone();
+
+    let ctx = egui::Context::default();
+    let mut app = CommanderApp::new(net.state);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    input.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            events: vec![egui::ViewportEvent::Close],
+            minimized: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let mut out = ctx.run_ui(input, |ui| {
+        // Mirrors `EpiIntegration::update`'s own call order exactly:
+        // `App::logic` immediately followed by `App::ui`, in one pass.
+        app.handle_close_while_minimized(ui.ctx());
+        app.frame(ui);
+    });
+    out.textures_delta.clear();
+
+    assert!(
+        app.state.exit_approved,
+        "sanity: F17.4 (nothing running, confirm_exit off) must approve the \
+         exit at once"
+    );
+    assert_eq!(
+        *disconnects.lock().unwrap_or_else(|p| p.into_inner()),
+        vec!["share".to_string()],
+        "the approved_at_frame_start snapshot plus disconnect_all's own \
+         idempotency must keep this to one disconnect per owned mount, not \
+         one per call site"
+    );
+    let root_commands = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vp| vp.commands.clone())
+        .unwrap_or_default();
+    assert!(
+        !root_commands.contains(&egui::ViewportCommand::Close),
+        "neither call site sends an explicit Close for a close request \
+         that is just being let through - eframe's own default handling \
+         closes the window once this pass ends, got {root_commands:?}"
+    );
+}
+
+/// MAJOR (T115 second review round, Finding 24): `on_close_requested`'s
+/// own doc comment and `handle_close_while_minimized`'s both name the
+/// "a `Dialog::ConfirmExit` is already open" guard as what keeps a
+/// same-pass double call (`handle_close_while_minimized` immediately
+/// followed by `frame`'s own close handling, exactly as T115 makes
+/// possible) from being a second, redundant dialog swap - not, as an
+/// earlier version of this doc comment wrongly claimed, a second
+/// `disconnect_all` (`on_close_requested` never calls that at all). This
+/// test exercises exactly that: with `confirm_exit` at its default
+/// (`true`) and nothing running, F17.3's dialog is already open *and* has
+/// "Don't ask again" (F17.6) ticked - as if the user ticked it on an
+/// earlier frame - before a close request arrives that both call sites see
+/// in the very same pass. Without the guard, *either* call (not only the
+/// second) would `replace_dialog` a brand-new, default `ConfirmExit`
+/// instance over the one already open, silently discarding the tick and
+/// breaking F17.8's "a close request while the confirmation is already
+/// open changes nothing". The test this replaced only ever compared two
+/// identical, still-default `ConfirmExit` instances, so it passed whether
+/// or not the guard existed - mutation-tested by deleting the guard and
+/// confirming the whole suite, including that test, stayed green.
+#[test]
+fn handle_close_while_minimized_and_frame_in_the_same_pass_leave_an_already_ticked_confirm_exit_untouched(
+) {
+    let left = PanelState::open(std::env::temp_dir()).expect("open left");
+    let right = PanelState::open(std::env::temp_dir()).expect("open right");
+    let mut state = AppState::new(left, right);
+    assert!(
+        state.settings.general.confirm_exit,
+        "sanity: confirm_exit defaults to true (F17.6)"
+    );
+
+    // Open F17.3's dialog exactly as an earlier, ordinary close request
+    // already would, then simulate the user ticking "Don't ask again" on
+    // it - the state this guard must protect.
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    match &mut state.dialog {
+        Some(Dialog::ConfirmExit { dont_ask, .. }) => *dont_ask = true,
+        other => panic!("expected F17.3's dialog to already be open, got {other:?}"),
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = CommanderApp::new(state);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    input.viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            events: vec![egui::ViewportEvent::Close],
+            minimized: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let mut out = ctx.run_ui(input, |ui| {
+        // Mirrors `EpiIntegration::update`'s own call order exactly:
+        // `App::logic` immediately followed by `App::ui`, in one pass -
+        // both see the very same close request.
+        app.handle_close_while_minimized(ui.ctx());
+        app.frame(ui);
+    });
+    out.textures_delta.clear();
+
+    assert!(
+        matches!(
+            app.state.dialog,
+            Some(Dialog::ConfirmExit {
+                in_progress: false,
+                dont_ask: true
+            })
+        ),
+        "neither call site may touch an already-open ConfirmExit dialog - \
+         the ticked checkbox must survive both calls in this pass, got {:?}",
+        app.state.dialog
+    );
+    assert!(
+        !app.state.exit_approved,
+        "the exit must still wait for a real answer"
+    );
+    let root_commands = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vp| vp.commands.clone())
+        .unwrap_or_default();
+    assert!(
+        root_commands.contains(&egui::ViewportCommand::CancelClose),
+        "both call sites must cancel this close while F17.3 is still \
+         waiting for an answer, got {root_commands:?}"
+    );
+    assert!(
+        !root_commands.contains(&egui::ViewportCommand::Close),
+        "no close should be let through while F17.3 still needs answering, \
+         got {root_commands:?}"
     );
 }
 
