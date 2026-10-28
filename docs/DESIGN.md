@@ -10121,8 +10121,10 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   code. Fixed with a one-shot `pending_dialog_enter_wrap_grace_used` flag: when the one-frame
   countdown reaches 0 but `ctx.memory(|m| m.focused())` is still `None`, wait one more frame before
   resolving instead of falling back to the default immediately. See 5.18 "Keyboard".)*
-- [ ] T115 (F17): Finding 24. Make the close-request/F17 confirmation check run even while the
-  main window is minimized (eframe calls `App::logic` but not `App::ui` then).
+- [x] T115 (F17): Finding 24. Make the close-request/F17 confirmation check run even while the
+  main window is minimized (eframe calls `App::logic` but not `App::ui` then). *(Done - also
+  covers occluded, since eframe skips `App::ui` on `!visible()`, not just `minimized`. See 5.4
+  "Close handling".)*
 - [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
   size exceeds the fallback monitor's work area, clamp the requested size to the work area (minus
   the window's frame) instead of the monitor's full size.

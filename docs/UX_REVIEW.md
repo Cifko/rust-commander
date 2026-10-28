@@ -669,10 +669,11 @@ this and correctly saves the state from before minimizing either way.
 call while minimized) instead of only from `App::ui`/`frame`, or restore the window before
 showing the dialog so the dialog itself is visible.
 
-- [ ] T115 (F17): Make the close-request/F17 confirmation check run even while the main window is
+- [x] T115 (F17): Make the close-request/F17 confirmation check run even while the main window is
   minimized (eframe calls `App::logic` but not `App::ui` then) - either by moving the check into
   `App::logic`, or by restoring the window first. Add a test exercising a close request while
-  `ViewportInfo::minimized == Some(true)`.
+  `ViewportInfo::minimized == Some(true)`. *(Done - confirmed live on Windows; also fixed for the
+  occluded case, relevant on Linux/macOS.)*
 
 **T115 review (APPROVE).** I checked this in the real app (debug build, 1000x600, Light). I
 minimized the window with `WM_SYSCOMMAND/SC_MINIMIZE`, then closed it with `WM_SYSCOMMAND/SC_CLOSE`,
