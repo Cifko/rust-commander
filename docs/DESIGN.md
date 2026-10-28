@@ -10218,7 +10218,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   main window is minimized (eframe calls `App::logic` but not `App::ui` then). *(Done - also
   covers occluded, since eframe skips `App::ui` on `!visible()`, not just `minimized`. See 5.4
   "Close handling".)*
-- [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
+- [x] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
   size exceeds the fallback monitor's work area, clamp the requested size to the work area (minus
   the window's frame) instead of the monitor's full size, and reposition the window inside that
   work area so its bottom edge stays reachable. *(Confirmed the premise was still real against the

@@ -707,9 +707,11 @@ they resize or move it themselves.
 monitor's work area (excluding the taskbar) minus the window's frame, not the monitor's full
 size.
 
-- [ ] T116 (F33): When a saved window's position is off every monitor and its saved size exceeds
+- [x] T116 (F33): When a saved window's position is off every monitor and its saved size exceeds
   the fallback monitor's work area, clamp the requested size to the work area (minus the window's
-  frame) instead of the monitor's full size, so the window's bottom edge stays reachable.
+  frame) instead of the monitor's full size, so the window's bottom edge stays reachable. *(Done -
+  also repositions the window to the work area's own top-left, since clamping the size alone left
+  it at Windows' default offset placement, still partly unreachable.)*
 
 ### 26. The off-screen-maximized re-maximize fix (F33.7) briefly shows a small window growing to full screen on launch (Low, non-blocking; found live during T111's final review)
 
