@@ -10407,6 +10407,54 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   pairings are unchanged by T88 alone. Also correct Q121's "real, visible improvement" wording to
   say which scale pairings T88 alone does and does not change.
 
+### New feature requests (F34, F35)
+
+- [ ] T126 (F34): Ctrl+Shift+Enter copies the full path of the active panel's cursor entry to the
+  OS clipboard. New `Command::CopyCurrentPath`, mapped from Ctrl+Shift+Enter in `ui/keys.rs::
+  map_key` (check it doesn't collide with any existing Ctrl+Shift combination there first).
+  `AppState::dispatch`'s arm: for `EntryKind::Dir`/`EntryKind::File`, `panel.path.join(&entry.name)`;
+  for `EntryKind::Parent`, the resolved parent path via `panel.plan_up().map(|(p, _)| p)`, falling
+  back to `panel.path.clone()` at a root with no parent (same fallback `plan_up` already returns
+  `None` for); for an empty panel (`entries.get(cursor)` is `None`), `panel.path.clone()`. Ignored
+  while a dialog is open (same guard every other `dispatch` arm that touches the active panel
+  already has - check `Command::Enter`/`Command::GoUp`'s own guard, if any, for the exact
+  precedent). The resolved `PathBuf`'s `Display` (native separators) is what gets copied - store it
+  on a new one-shot field on `AppState` (e.g. `pending_clipboard_text: Option<String>`, following
+  the same "`dispatch` sets a field, `ui/mod.rs` drains it where `ctx` is available" convention
+  `settings_focus_request`/`pending_dialog_enter` already use) and drain it once, at the point in
+  `ui/mod.rs` that already has `ctx` available each frame, with `ctx.copy_text(text)` (egui 0.36.2's
+  own clipboard API - no new dependency). Headless tests: for each `EntryKind`
+  (`Dir`/`File`/`Parent`-with-a-parent/`Parent`-at-a-root/empty-panel), dispatch the command and
+  assert the exact `pending_clipboard_text` value, then a drain test (through `CommanderApp::frame`
+  or equivalent) confirming it reaches `ctx.copy_text` and is cleared afterward (so a second,
+  unrelated frame doesn't re-copy stale text).
+- [ ] T127 (F35): Ctrl+Left/Ctrl+Right sync one panel's path to the other. New
+  `Command::SyncPanelPath(Side)` (the `Side` is the *destination* panel - the one whose path
+  changes), mapped from Ctrl+ArrowLeft -> `SyncPanelPath(Side::Left)` and Ctrl+ArrowRight ->
+  `SyncPanelPath(Side::Right)` in `ui/keys.rs::map_key` (check neither collides with an existing
+  Ctrl+Arrow mapping - T101's Ctrl+ArrowUp/Down for the history popup is the only existing one;
+  Ctrl+Left/Right are currently unmapped). `AppState::dispatch`'s arm: let `source` be the side
+  opposite `dest`; the path to copy is `self.side_panel(source).plan_enter().map(|(p, _)| p)`
+  *only if* `self.active == source` (the exception: the source pane is also the active one, so its
+  cursor is meaningful) - `plan_enter()` already does exactly the right thing for every
+  `EntryKind`: `Dir` gives the subfolder's path, `Parent` gives the resolved parent path (or `None`
+  at a root, same as T126), `File` gives `None`. Whenever that's `None` (source isn't active, or
+  `plan_enter` itself returned `None`), fall back to `self.side_panel(source).path.clone()` (the
+  source panel's own current path, unchanged). Then `self.navigate(dest, target, Landing::Top)`
+  (same method `select_drive`/`navigate_plan` already use to change a panel's path), showing
+  `Dialog::Error` on `Err` exactly like `navigate_plan` does. `self.active` is *not* changed by this
+  command (focus stays wherever it was - confirmed with the user: no pane switch). Ignored while a
+  dialog is open, same guard as T126. Headless tests, for both directions (`Side::Left`/
+  `Side::Right` as destination) crossed with: (a) source is active, cursor on a subfolder -> dest
+  gets the subfolder; (b) source is active, cursor on `..` with a parent -> dest gets the resolved
+  parent; (c) source is active, cursor on `..` at a root (no parent) -> dest gets source's own
+  current path unchanged; (d) source is active, cursor on a file -> dest gets source's own current
+  path unchanged; (e) source is *not* active (dest is active, or - if there's a third state -
+  neither) -> dest gets source's own current path regardless of what source's cursor sits on; (f)
+  `self.active` is unchanged by the command in every case above; (g) a navigation failure (e.g. the
+  source's path no longer exists) shows `Dialog::Error` and leaves `dest`'s panel untouched, same
+  as the existing `navigate_plan` failure tests.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
