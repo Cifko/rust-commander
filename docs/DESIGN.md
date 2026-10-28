@@ -10338,7 +10338,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   need Win32 monitor calls only safe after the event loop exists, `main.rs` makes both from inside
   the `window_builder` hook, while `startup_size_raw` is set directly on `native_options.viewport.
   inner_size` before `run_native`, same as before T116. See 5.18 "Window geometry".)*
-- [ ] T117 (F33): Finding 26. When the saved spot is off every monitor and `saved.maximized` is
+- [x] T117 (F33): Finding 26. When the saved spot is off every monitor and `saved.maximized` is
   true, keep the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never
   sees the small pre-fix frame grow to full screen at launch. Check first that eframe's
   first-frame show logic actually respects `ViewportBuilder::with_visible(false)` before relying

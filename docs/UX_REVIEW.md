@@ -733,9 +733,11 @@ append `ViewportCommand::Visible(true)` after `[Maximized(false), Maximized(true
 that eframe's first-frame show logic actually respects the builder's `visible` setting before
 relying on this.
 
-- [ ] T117 (F33): When the saved spot is off every monitor and `saved.maximized` is true, keep
+- [x] T117 (F33): When the saved spot is off every monitor and `saved.maximized` is true, keep
   the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never sees the
-  small pre-fix frame grow to full screen at launch.
+  small pre-fix frame grow to full screen at launch. *(Done - via a DWM cloak, not `Visible`
+  commands, after an earlier attempt measured a real foreground-focus regression. Live-verified:
+  0/19 visible flashes vs 18/18 on the baseline, no focus regression.)*
 
 ### 27. The main window has no minimum size, so below about 633 logical px wide the Date-column overflow (Finding 11/T58) comes back (Low, non-blocking; found live during T58's review)
 
@@ -982,3 +984,36 @@ old field this frame. *(Ctrl+H/K/U/W and Ctrl+Z/Ctrl+Y are already covered - T11
   focus-moving arrow, hold those events (and any later Enter) for the next frame so they reach the
   field the focus moved to. Headless tests: Credentials `[b, o, b, Tab, p, w, Enter]` in one batch
   connects as `bob`/`pw`; Create directory `[Shift+Tab, r, Enter]` from OK creates `newdir`.
+
+### 34. Every launch with `maximized = true` shows and hides the window three times before its first frame is painted (Low, pre-existing, not yet seen on screen; found during T117's review)
+
+**What's wrong:** At window creation, egui-winit's `apply_viewport_builder_to_window`
+(egui-winit 0.36.2 `src/lib.rs:2231-2280`) calls `request_inner_size`, `set_outer_position` and
+`set_maximized(true)` on the still-hidden window. winit 0.30.13's Windows `apply_diff`
+(`platform_impl/windows/window_state.rs:362-367`) calls `ShowWindow(SW_MAXIMIZE)` or
+`ShowWindow(SW_RESTORE)` on every flag change while the window is maximized. Both of those show
+the window, and `SW_HIDE` (line 392-395) hides it again afterwards. Logged with
+`IsWindowVisible`/`GetWindowRect` polling from a second process (HEAD build and T117 build, saved
+spot both on-screen and off-screen): within about 30-110ms of launch, before the GPU device even
+exists, the window is visible about 25ms at the maximized rect, then about 7ms at the normal rect,
+then about 10ms maximized again. Each show also takes the foreground. I could not check what
+DWM actually draws, because this machine's displays were asleep during the review (screen
+capture returned a frozen frame).
+
+**Why it matters:** if DWM draws any of these, the user sees an empty frame blink before the real
+window appears, on every launch of a window that was saved maximized. This is the most common
+saved state for a file manager. It also limits what any `startup_fix`-level fix for Finding 26 can
+achieve, because these shows happen before any app code runs after `window_builder`.
+
+**Proposed fix:** first look at a real screen at high frame rate (ffmpeg `ddagrab` at 120+ fps,
+display awake) to see whether anything is drawn. If something is, create the window
+non-maximized at the saved normal rect in the `window_builder` hook. Then, in the creation
+closure (`main.rs`, where `cc` already gives the window handle), cloak it with
+`DwmSetWindowAttribute(DWMWA_CLOAK)`, maximize it with a first-frame `Maximized(true)`, and
+uncloak it after that frame is applied. Cloaking keeps USER32 visibility and activation
+unchanged, so focus is not affected.
+
+- [ ] T125 (F33): Verify on a live display whether the creation-time show/hide toggles of a
+  saved-maximized window are visible. If they are, create the window non-maximized and do the
+  maximize under a DWM cloak that is lifted after the first frame's commands have been applied,
+  so the first thing drawn is the final maximized window.
