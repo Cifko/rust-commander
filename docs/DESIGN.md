@@ -10409,7 +10409,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
 
 ### New feature requests (F34, F35)
 
-- [ ] T126 (F34): Ctrl+Shift+Enter copies the full path of the active panel's cursor entry to the
+- [x] T126 (F34): Ctrl+Shift+Enter copies the full path of the active panel's cursor entry to the
   OS clipboard. New `Command::CopyCurrentPath`, mapped from Ctrl+Shift+Enter in `ui/keys.rs::
   map_key` (check it doesn't collide with any existing Ctrl+Shift combination there first).
   `AppState::dispatch`'s arm: for `EntryKind::Dir`/`EntryKind::File`, `panel.path.join(&entry.name)`;
