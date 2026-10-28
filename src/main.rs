@@ -86,11 +86,17 @@ fn main() -> anyhow::Result<()> {
     let mut native_options = eframe::NativeOptions::default();
     #[cfg(windows)]
     {
-        // F33.4: the requested content size, clamped to the largest monitor
-        // by eframe itself - left untouched (`None`) without a usable saved
-        // normal placement (F33.3), so winit's own default size applies, as
-        // before F33.
-        if let Some(size) = window_geometry::startup_size(&saved) {
+        // F33.4/T116 MAJOR 1 (code reviewer, re-review of T116): the
+        // requested content size is set directly on
+        // `native_options.viewport.inner_size` here, before `run_native` is
+        // even called - not from inside the `window_builder` hook below -
+        // so that eframe's own built-in "clamp to the largest connected
+        // monitor" pass (which runs on this value before `window_builder` is
+        // even called) still applies in the ordinary (on-screen) case.
+        // Computing the raw saved size needs no Win32 monitor call, so,
+        // unlike the hook below, this is safe to do before the event loop
+        // exists.
+        if let Some(size) = window_geometry::startup_size_raw(&saved) {
             native_options.viewport.inner_size = Some(size);
         }
         // F33.5: requesting `maximized` up front here (rather than only via
@@ -99,15 +105,35 @@ fn main() -> anyhow::Result<()> {
         if saved.maximized {
             native_options.viewport.maximized = Some(true);
         }
-        // F33.4/F33.7: the position, in points at the *saved* monitor's
-        // scale - `None` (left to winit's own `CW_USEDEFAULT` placement)
-        // without a usable placement or when its title-bar strip touches no
-        // connected monitor. This hook runs after the event loop exists, so
-        // the process is per-monitor DPI aware here (2.31) and `
-        // rect_on_any_monitor` is safe to call.
+        // F33.4/F33.7/T116: the position, and the off-screen-fallback size
+        // *cap* (T116 MAJOR 1/2), both requested from inside this hook
+        // rather than directly on `native_options.viewport` - both need
+        // Win32 monitor calls (`rect_on_any_monitor`/
+        // `primary_monitor_work_area`) that are only safe once the event
+        // loop exists, so the process is per-monitor DPI aware (2.31).
+        // `fallback_size_clamp` only ever returns `Some` in the F33.7
+        // off-screen fallback case, where a monitor's work area is also
+        // known - so `window_geometry::narrow_inner_size` NARROWS whatever
+        // eframe's own upfront pass already put in `b.inner_size` only
+        // there; in the ordinary on-screen case `fallback_size_clamp`
+        // returns `None` and that narrowing is a true no-op, leaving
+        // eframe's own upfront clamp (above) as the only one that ran.
         native_options.window_builder = Some(Box::new(move |b| {
-            match window_geometry::startup_position(&saved, &window_geometry::rect_on_any_monitor) {
+            let b = match window_geometry::startup_position(
+                &saved,
+                &window_geometry::rect_on_any_monitor,
+                &window_geometry::primary_monitor_work_area,
+            ) {
                 Some(p) => b.with_position(p),
+                None => b,
+            };
+            let cap = window_geometry::fallback_size_clamp(
+                &saved,
+                &window_geometry::rect_on_any_monitor,
+                &window_geometry::primary_monitor_work_area,
+            );
+            match window_geometry::narrow_inner_size(b.inner_size, cap) {
+                Some(size) => b.with_inner_size(size),
                 None => b,
             }
         }));

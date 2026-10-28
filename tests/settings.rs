@@ -1355,20 +1355,21 @@ fn window_table_wrong_types_are_invalid() {
 /// values (default size and place, no error)" - run through the FULL chain a
 /// real start uses, not just `WindowSettings::normal()`'s own boundary tests
 /// (T110, `src/settings.rs`) or `window_geometry.rs`'s own unit tests (which
-/// only ever feed `startup_size`/`startup_position` a `WindowSettings` with
-/// every field *missing* - `WindowSettings::default()` - never one with a
-/// value *present* but out of `normal()`'s range). A hand-edited file with
-/// `width = 50` (just under `normal()`'s 100 minimum, F33.3) and every other
-/// placement value in range still loads successfully with no error (F33.3:
-/// "a value of the wrong type makes the file invalid ... [an out-of-range
-/// one] opens at the default size and place, as today, with no error") - and
-/// the resulting `WindowSettings`, pushed through `startup_size`/
-/// `startup_position` exactly as `main.rs` would, gives `None` for both, so
-/// `NativeOptions` is left untouched and winit's own default size/place
-/// apply, same as a freshly installed app with no `[window]` table at all.
-/// `startup_position` must also never call `on_screen` here - `normal()`'s
-/// own range check must be what stops it, not `on_screen` happening to
-/// reject the strip.
+/// only ever feed `startup_size_raw`/`fallback_size_clamp`/
+/// `startup_position` a `WindowSettings` with every field *missing* -
+/// `WindowSettings::default()` - never one with a value *present* but out of
+/// `normal()`'s range). A hand-edited file with `width = 50` (just under
+/// `normal()`'s 100 minimum, F33.3) and every other placement value in range
+/// still loads successfully with no error (F33.3: "a value of the wrong type
+/// makes the file invalid ... [an out-of-range one] opens at the default
+/// size and place, as today, with no error") - and the resulting
+/// `WindowSettings`, pushed through `startup_size_raw`/`fallback_size_clamp`/
+/// `startup_position` exactly as `main.rs` would, gives `None` for all
+/// three, so `NativeOptions` is left untouched and winit's own default
+/// size/place apply, same as a freshly installed app with no `[window]`
+/// table at all. `fallback_size_clamp`/`startup_position` must also never
+/// call `on_screen` here - `normal()`'s own range check must be what stops
+/// it, not `on_screen` happening to reject the strip.
 #[test]
 fn window_table_out_of_range_value_loads_but_gives_no_startup_placement() {
     let body =
@@ -1382,17 +1383,26 @@ fn window_table_out_of_range_value_loads_but_gives_no_startup_placement() {
     );
 
     assert_eq!(
-        commander::window_geometry::startup_size(&loaded.window),
+        commander::window_geometry::startup_size_raw(&loaded.window),
         None,
-        "startup_size must leave NativeOptions.viewport.inner_size untouched"
+        "startup_size_raw must leave NativeOptions.viewport.inner_size untouched"
+    );
+    assert_eq!(
+        commander::window_geometry::fallback_size_clamp(&loaded.window, &|_| true, &|| None),
+        None,
+        "fallback_size_clamp must leave the window_builder narrowing step untouched"
     );
 
     let on_screen_called = std::cell::Cell::new(false);
     assert_eq!(
-        commander::window_geometry::startup_position(&loaded.window, &|_| {
-            on_screen_called.set(true);
-            true
-        }),
+        commander::window_geometry::startup_position(
+            &loaded.window,
+            &|_| {
+                on_screen_called.set(true);
+                true
+            },
+            &|| None,
+        ),
         None,
         "startup_position must leave the window_builder position hook untouched"
     );
@@ -1411,7 +1421,7 @@ fn window_table_out_of_range_value_loads_but_gives_no_startup_placement() {
         LoadOutcome::Loaded(settings) => {
             assert_eq!(settings.window.normal(), None);
             assert_eq!(
-                commander::window_geometry::startup_size(&settings.window),
+                commander::window_geometry::startup_size_raw(&settings.window),
                 None
             );
         }

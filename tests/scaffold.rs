@@ -137,6 +137,37 @@ fn eframe_egui_egui_extras_share_one_version() {
     );
 }
 
+/// T116 review (code reviewer, optional suggestion): closes the remaining
+/// small gap no unit test in `window_geometry.rs` can reach - that
+/// `startup_size_raw`'s result actually reaches
+/// `native_options.viewport.inner_size`, and does so *before* `run_native`
+/// is called, not merely somewhere in the file. `window_geometry.rs`'s own
+/// tests can only check `startup_size_raw`'s return value in isolation; this
+/// textual check is the only thing that would catch that upfront assignment
+/// being silently removed from `main.rs` (which would leave eframe's own
+/// "clamp to the largest connected monitor" pass nothing to clamp, per
+/// `startup_size_raw`'s doc comment).
+#[test]
+fn main_rs_assigns_startup_size_raw_before_run_native() {
+    let main_rs = read_main_rs();
+    let assign_pos = main_rs
+        .find("native_options.viewport.inner_size = Some(size)")
+        .unwrap_or_else(|| {
+            panic!(
+                "src/main.rs should assign startup_size_raw's result to \
+                 native_options.viewport.inner_size, got:\n{main_rs}"
+            )
+        });
+    let run_native_pos = main_rs
+        .find("eframe::run_native(")
+        .unwrap_or_else(|| panic!("src/main.rs should call eframe::run_native, got:\n{main_rs}"));
+    assert!(
+        assign_pos < run_native_pos,
+        "src/main.rs should assign native_options.viewport.inner_size before calling \
+         eframe::run_native, got:\n{main_rs}"
+    );
+}
+
 #[test]
 fn main_rs_sets_the_required_window_title() {
     // T1: `main.rs` opens a window titled "Commander" (not the reference

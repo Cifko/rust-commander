@@ -273,7 +273,8 @@ pub struct WindowSettings {
 /// on. Returned by [`WindowSettings::normal`] only once every field has
 /// passed its F33.3 range check, so code that holds a `NormalPlacement`
 /// never has to re-check those ranges itself (`window_geometry.rs`'s
-/// `title_bar_rect`, `startup_size`, `startup_position`).
+/// `title_bar_rect`, `startup_size_raw`, `fallback_size_clamp`,
+/// `startup_position`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NormalPlacement {
     pub x: i32,

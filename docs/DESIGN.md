@@ -4262,10 +4262,30 @@ Acceptance criteria:
   touches a connected monitor. The strip runs from `x` to `x + width x dpi / 96` and from `y` to
   `y + 32 x dpi / 96`, in physical pixels. If it touches none (the monitor was disconnected, or
   the arrangement or the resolution changed so that the place is off every screen):
-  - the saved position is not used, and Windows places the window as on a first start;
-  - the saved size is still used, limited to the size of the largest monitor;
+  - the saved position is not used; when the *fallback monitor's work area* (see below) is known,
+    the window is requested at that work area's own top-left corner instead, converted to logical
+    pixels at the work area's own DPI (T116 MAJOR 2, Finding 25's own live repro: Windows' own
+    default placement, `CW_USEDEFAULT`, is an arbitrary offset from the monitor's top-left - not
+    from its work area's - measured at physical (342, 342), which on its own still pushed even a
+    correctly size-clamped window's bottom edge 342 physical pixels past the bottom of the work
+    area). Only when no work area is known at all does Windows place the window as on a first
+    start, unmoved;
+  - the saved size is still used, limited to that *fallback monitor's work area* (its full
+    rectangle minus any taskbar) minus the window's frame - not the monitor's full size (T116,
+    Finding 25: the un-narrowed size could otherwise request a window taller than the usable area,
+    leaving its bottom edge, including the status bar, below the taskbar and unreachable until the
+    user resized or moved it themselves). The fallback monitor is the primary monitor (the closest
+    a pure function can get, before the window exists, to the monitor `CW_USEDEFAULT` actually
+    uses - see 5.18); "the window's frame" here models the title bar for height (F33.7's own
+    32-logical-pixel `title_bar_rect` term) and a modest side-border allowance for width - 8
+    logical pixels on each side (16 total), standing in for winit's invisible resize border, since
+    winit's requested position is the window's *outer* corner, not its content's: capping width at
+    the work area's full size, with nothing subtracted, would otherwise still let the content's
+    right edge land 8 logical pixels past the work area once the window is placed at that corner;
   - `maximized` still applies, on that monitor;
-  - there is no first-frame move, but see the exception just below for a maximized window.
+  - there is no first-frame move from `startup_fix` (the creation-time position/size request above
+    is a separate mechanism - see 5.18 "Window geometry"), but see the exception just below for a
+    maximized window.
   A window that is only partly off-screen, with its title-bar strip still on a monitor, opens
   where it was saved.
   - **The one first-frame exception, found during T111's review.** Requesting both a size and
@@ -7637,8 +7657,11 @@ src/
     mod.rs            # + pub mod volume;
     volume.rs         # new (F31), egui-free: drive_key(), clean_label(), LabelLookup, VolumeLabels;
                       #   #[cfg(windows)] system_volume_label() (kernel32)
-  window_geometry.rs  # new (F33): PxRect, title_bar_rect(), GeometryTracker, startup_size(),
-                      #   startup_position(), startup_fix(); #[cfg(windows)] rect_on_any_monitor() (user32)
+  window_geometry.rs  # new (F33): PxRect, title_bar_rect(), GeometryTracker, startup_size_raw(),
+                      #   startup_position(), startup_fix(); #[cfg(windows)] rect_on_any_monitor()
+                      #   (user32); + MonitorWorkArea, #[cfg(windows)] primary_monitor_work_area()
+                      #   (user32 + shcore), fallback_size_clamp() (T116's F33.7 fallback size
+                      #   cap) and startup_position()'s T116 fallback-position case
   settings.rs         # + WindowSettings ([window]), NormalPlacement, Settings::window
   app.rs              # + DriveMenu::labels, AppState::volume_labels, set_volume_label_lookup(),
                       #   poll_volume_labels(); DriveMenu dispatch refreshes the labels;
@@ -7757,13 +7780,23 @@ impl GeometryTracker {
     pub fn observe(&mut self, info: &egui::ViewportInfo, zoom_factor: f32); // F33.1, below
     pub fn current(&self) -> WindowSettings;
 }
-pub fn startup_size(saved: &WindowSettings) -> Option<egui::Vec2>;   // F33.4: (width, height)
-pub fn startup_position(saved: &WindowSettings, on_screen: &dyn Fn(PxRect) -> bool)
-    -> Option<egui::Pos2>;                                            // F33.4, F33.7
+pub fn startup_size_raw(saved: &WindowSettings) -> Option<egui::Vec2>; // F33.4: (width, height)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorWorkArea { pub rect: PxRect, pub dpi: u32 }          // T116
+pub fn fallback_size_clamp(saved: &WindowSettings, on_screen: &dyn Fn(PxRect) -> bool,
+    fallback_work_area: &dyn Fn() -> Option<MonitorWorkArea>) -> Option<egui::Vec2>; // F33.7/T116
+pub fn narrow_inner_size(current: Option<egui::Vec2>,
+    cap: Option<egui::Vec2>) -> Option<egui::Vec2>;      // T116 review: main.rs's narrowing step
+pub fn startup_position(saved: &WindowSettings, on_screen: &dyn Fn(PxRect) -> bool,
+    fallback_work_area: &dyn Fn() -> Option<MonitorWorkArea>) -> Option<egui::Pos2>;
+                                                                        // F33.4, F33.7, T116
 pub fn startup_fix(saved: &WindowSettings, info: &egui::ViewportInfo, pixels_per_point: f32,
                    on_screen: &dyn Fn(PxRect) -> bool) -> Vec<egui::ViewportCommand>; // F33.6
 #[cfg(windows)]
 pub fn rect_on_any_monitor(rect: PxRect) -> bool;                     // MonitorFromRect
+#[cfg(windows)]
+pub fn primary_monitor_work_area() -> Option<MonitorWorkArea>;        // T116: MonitorFromPoint +
+                                                                        //   GetMonitorInfoW + GetDpiForMonitor
 
 // ui/mod.rs
 impl CommanderApp {
@@ -8008,20 +8041,74 @@ Rules:
     history, so OK can never undo it.
   - **Restoring (main.rs, `#[cfg(windows)]`, before `run_native`).** With `saved =
     settings.window` (loaded above it):
-    - `if let Some(size) = startup_size(&saved) { native_options.viewport.inner_size = Some(size) }`
-      (eframe then clamps it to the largest monitor);
+    - `if let Some(size) = startup_size_raw(&saved) { native_options.viewport.inner_size =
+      Some(size) }` - set directly on `NativeOptions`, **before** `run_native` is called, not from
+      inside the `window_builder` hook below (T116 MAJOR 1, code reviewer, re-review of T116):
+      eframe's own `viewport_builder` (`native/epi_integration.rs`) clamps whatever
+      `NativeOptions.viewport.inner_size` already holds to the largest connected monitor's *full*
+      size (taskbar included) **before** it ever calls the `window_builder` hook, so this ordering
+      is what keeps that upfront clamp running in the ordinary (on-screen) case. Computing this
+      raw size needs no Win32 monitor call, so, unlike the hook below, it is safe before the event
+      loop exists;
     - `if saved.maximized { native_options.viewport.maximized = Some(true) }`;
-    - `native_options.window_builder = Some(Box::new(move |b| match startup_position(&saved,
-      &rect_on_any_monitor) { Some(p) => b.with_position(p), None => b }))`. The hook runs after
-      the event loop exists, so the process is DPI aware there (2.31).
+    - `native_options.window_builder = Some(Box::new(move |b| { let b = match
+      startup_position(&saved, &rect_on_any_monitor, &primary_monitor_work_area) { Some(p) =>
+      b.with_position(p), None => b }; let cap = fallback_size_clamp(&saved, &rect_on_any_monitor,
+      &primary_monitor_work_area); match narrow_inner_size(b.inner_size, cap) { Some(size) =>
+      b.with_inner_size(size), None => b } }))`. Both calls are made from inside this one hook, not
+      directly on `native_options.viewport`, since both need Win32 monitor calls that are only safe
+      once the event loop exists, so the process is DPI aware there (2.31). `fallback_size_clamp`
+      only returns `Some` in F33.7's off-screen fallback case (T116), so `narrow_inner_size`
+      *narrows* whatever `b.inner_size` eframe's own upfront clamp already put there only in that
+      case, and is a **true no-op** - not merely a cap that happens not to bind - everywhere else,
+      including the ordinary on-screen case. `narrow_inner_size` is pulled out as its own function
+      (T116 review, MINOR 2, code reviewer) purely so a unit test can call the real narrowing logic
+      instead of a copy of it.
     - The title is left to eframe (`run_native`'s `"Commander"`), as today.
     - In the creation closure: `app.set_window_tracker(saved)` and
       `app.set_startup_fix(saved, rect_on_any_monitor)`.
-  - **`startup_size(saved)`**: `normal()` mapped to `vec2(width, height)` (points equal logical
-    pixels at start, when the zoom is 1).
-  - **`startup_position(saved, on_screen)`**: `normal()` and `on_screen(title_bar_rect(p))`, then
-    `pos2(x * 96 / dpi, y * 96 / dpi)` (logical pixels at the saved scale, exact when the
-    creation scale is the same). Otherwise None.
+  - **`startup_size_raw(saved)`**: `normal()` mapped to `vec2(width, height)` (points equal logical
+    pixels at start, when the zoom is 1), always unclamped. `None` with no usable normal
+    placement (F33.3), which leaves `NativeOptions.viewport.inner_size` untouched so winit's own
+    default size applies.
+  - **`fallback_size_clamp(saved, on_screen, fallback_work_area)`**: the size **cap**, not the size
+    itself, for `main.rs`'s `window_builder` hook to narrow `b.inner_size` with (T116, Finding 25).
+    `None` (so the hook's narrowing step is skipped entirely) unless `normal()` is Some,
+    `on_screen(title_bar_rect(p))` is false (F33.7's "monitor is gone" fallback) and
+    `fallback_work_area()` returns `Some(MonitorWorkArea { rect, dpi })`; otherwise (usable
+    placement, `on_screen` true) the on-screen case is deliberately left alone - F33.7's fallback
+    clamp is scoped to the "monitor is gone" case only. The cap is `rect`'s width in logical
+    pixels at `dpi` (`(rect.right - rect.left) * 96 / dpi`), minus 16 logical pixels (an 8-logical-
+    pixel side-border allowance per side, T116 review MINOR 1 - winit's position is the window's
+    *outer* corner, not its content's, so a width cap at the work area's full size would otherwise
+    still land the content's right edge, and the window's own invisible resize border past it,
+    outside the work area once placed at its left edge), for `x`; and that same work-area height
+    minus 32 logical pixels (the title bar, `title_bar_rect`'s own constant - a plain `32`, not
+    scaled, since a title bar's *logical* height does not change with the monitor's scale) for
+    `y`; both floored at 100 logical pixels (`normal()`'s own minimum).
+  - **`narrow_inner_size(current, cap)`**: `cap = None`: `current` unchanged (the true no-op the
+    on-screen case relies on). `cap = Some`: `current.map(|s| s.min(cap)).unwrap_or(cap)` - `current`
+    narrowed down to `cap` on each axis, or `cap` itself when `current` is `None`.
+  - **`primary_monitor_work_area()`**: the primary monitor's work area and DPI, via
+    `MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY)` (Windows always places the
+    primary monitor's top-left at `(0, 0)`), then `GetMonitorInfoW` for `rcWork` and
+    `GetDpiForMonitor` (`shcore`, `MDT_EFFECTIVE_DPI`) for the DPI; `None` if any of the three
+    calls fails. The primary monitor is `fallback_size_clamp`'s and `startup_position`'s fallback
+    monitor because it is the closest a pure function can get, before the window exists, to the
+    monitor `CW_USEDEFAULT` actually creates it on (the primary monitor or the monitor the app was
+    launched from, 2.31).
+  - **`startup_position(saved, on_screen, fallback_work_area)`**: with a usable normal placement
+    (F33.3) whose strip touches a connected monitor (`on_screen(title_bar_rect(p))` true),
+    `pos2(x * 96 / dpi, y * 96 / dpi)` (logical pixels at the saved scale, exact when the creation
+    scale is the same). Otherwise, when `on_screen` is false (F33.7's fallback) but
+    `fallback_work_area()` returns `Some(MonitorWorkArea { rect, dpi })` (T116 MAJOR 2, code
+    reviewer, re-review of T116): that work area's own top-left, `pos2(rect.left * 96 / dpi,
+    rect.top * 96 / dpi)` - **not** the stale saved position, and **not** left to winit's own
+    default placement either, since Finding 25's own live repro measured that default
+    (`CW_USEDEFAULT`) at physical (342, 342), an offset from the monitor's top-left rather than
+    from its work area's, which on its own still pushed a correctly size-clamped window's bottom
+    edge 342 physical pixels past the bottom of the work area. Every other case (no usable
+    placement, or `on_screen` false with no fallback work area known): `None`.
   - **`startup_fix(saved, info, ppp, on_screen)`**: returns no command if `normal()` is None, or
     if `info.outer_rect` or `info.native_pixels_per_point` is None.
     - `on_screen(title_bar_rect(p))` is false (F33.7's off-screen case): no command, UNLESS
@@ -8044,11 +8131,17 @@ Rules:
     `!MonitorFromRect(&rect, MONITOR_DEFAULTTONULL /* 0 */).is_null()`. `// SAFETY:` the pointer
     is to a live local for the call. Its doc comment says it must only be called after the event
     loop exists (the hook, or a frame); before that the process may not be DPI aware yet.
-  - **Test seam.** No test creates a window or calls `rect_on_any_monitor` except the one
-    Windows-only unit test in T111. Headless tests feed a `ViewportInfo` through
-    `raw_input.viewports.insert(egui::ViewportId::ROOT, info)`, call `CommanderApp::frame`, read
-    commands from `output.viewport_output[&egui::ViewportId::ROOT].commands`, and call
-    `eframe::App::on_exit(&mut app)` directly. `on_screen` is a closure or fn the test chooses.
+    `primary_monitor_work_area()` (T116) extends the same private `win` module with
+    `MonitorFromPoint(pt: Point, flags: u32) -> *mut c_void` and `GetMonitorInfoW(hmonitor: *mut
+    c_void, lpmi: *mut MonitorInfo) -> i32` (both `user32`), plus a second
+    `#[link(name = "shcore")]` block for `GetDpiForMonitor(hmonitor: *mut c_void, dpi_type: u32,
+    dpi_x: *mut u32, dpi_y: *mut u32) -> i32`; same "only after the event loop exists" rule.
+  - **Test seam.** No test creates a window or calls `rect_on_any_monitor`/
+    `primary_monitor_work_area` except the Windows-only unit tests in T111/T116. Headless tests
+    feed a `ViewportInfo` through `raw_input.viewports.insert(egui::ViewportId::ROOT, info)`, call
+    `CommanderApp::frame`, read commands from
+    `output.viewport_output[&egui::ViewportId::ROOT].commands`, and call `eframe::App::on_exit(&mut
+    app)` directly. `on_screen` and `fallback_work_area` are closures or fns the test chooses.
 - **Spacing invariant (F19.7).** F31 changes only the drive menu overlay's width (it can grow to
   fit a label, as F26.8 already lets it grow for icons). F32 and F33 draw nothing new. No
   `Style::spacing` field, margin, panel, column or row size changes.
@@ -10127,7 +10220,39 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   "Close handling".)*
 - [ ] T116 (F33): Finding 25. When a saved window's position is off every monitor and its saved
   size exceeds the fallback monitor's work area, clamp the requested size to the work area (minus
-  the window's frame) instead of the monitor's full size.
+  the window's frame) instead of the monitor's full size, and reposition the window inside that
+  work area so its bottom edge stays reachable. *(Confirmed the premise was still real against the
+  current, post-T115 code: `startup_size` returned `saved`'s width/height unclamped, relying
+  entirely on eframe's own built-in `clamp_size_to_monitor_size` - which limits the request to the
+  creation monitor's *full* size, taskbar included, not its work area - exactly Finding 25's bug.
+  First fix attempt moved the whole size request into the `window_builder` hook, which the code
+  reviewer caught two problems with on review (CHANGES_REQUESTED):
+  - MAJOR 1: that move accidentally skipped eframe's own upfront "clamp to the largest connected
+    monitor" pass for the ordinary on-screen case too (it runs on `NativeOptions.viewport.
+    inner_size` **before** `window_builder` is ever called, so moving the whole request into the
+    hook ran too late for it to see). Fixed by splitting the size work in two: `startup_size_raw`
+    (the plain, unclamped mapping, restored to `NativeOptions.viewport.inner_size` before
+    `run_native`, so eframe's own clamp still runs) and `fallback_size_clamp` (a new function
+    returning only the off-screen-fallback **cap**, `None` everywhere else including on-screen,
+    consulted from inside the `window_builder` hook to *narrow* `b.inner_size` with
+    `b.inner_size.map(|s| s.min(cap))` - a true no-op on-screen, not just one that happens not to
+    bind).
+  - MAJOR 2: even with the size correctly capped, Windows' own default placement
+    (`CW_USEDEFAULT`) is an arbitrary offset from the monitor's top-left (measured live at
+    physical (342, 342)), not from the work area's - so the clamped window's bottom edge could
+    still sit hundreds of pixels past the work area. Fixed by having `startup_position` request
+    the fallback work area's own top-left (converted to logical pixels at the work area's DPI)
+    whenever the off-screen fallback applies and a work area is known, instead of leaving the
+    position to winit's default.
+  `fallback_size_clamp`/`startup_position` take `on_screen` (the same F33.7 check each already
+  made) and `fallback_work_area` (`primary_monitor_work_area` for real, via
+  `MonitorFromPoint`/`GetMonitorInfoW`/`GetDpiForMonitor`); the size cap is `width`/`height`
+  clamped down to the fallback monitor's work-area size in logical pixels, height further reduced
+  by the 32-logical-pixel title bar `title_bar_rect` already models as "the frame", both floored
+  at `normal()`'s own 100-logical-pixel minimum. Since `startup_position`/`fallback_size_clamp`
+  need Win32 monitor calls only safe after the event loop exists, `main.rs` makes both from inside
+  the `window_builder` hook, while `startup_size_raw` is set directly on `native_options.viewport.
+  inner_size` before `run_native`, same as before T116. See 5.18 "Window geometry".)*
 - [ ] T117 (F33): Finding 26. When the saved spot is off every monitor and `saved.maximized` is
   true, keep the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never
   sees the small pre-fix frame grow to full screen at launch. Check first that eframe's
@@ -11702,10 +11827,12 @@ while analysing `reference/` and the code, not a choice.
   persistence does this); save everything in egui points.
 - **Q164 - A saved place that is no longer on any monitor.** *Assumption:* the position is used
   only if the window's title-bar strip touches a connected monitor, so the user can always reach
-  the window to move it. Otherwise Windows places it as on a first start, with the saved size
-  (limited to the largest monitor) and the saved maximized state. There is no per-monitor
-  identity: a position on a monitor that is still connected restores there, whatever changed
-  elsewhere.
+  the window to move it. Otherwise, with the saved maximized state still applying: when a
+  fallback monitor's work area is known (T116), the window is placed at that work area's own
+  top-left, with the saved size clamped to fit the work area (minus the title bar) so its bottom
+  edge stays reachable too; only when no work area is known at all does Windows place it as on a
+  first start, with the saved size unclamped. There is no per-monitor identity: a position on a
+  monitor that is still connected restores there, whatever changed elsewhere.
   *Alternatives:* move the window onto the nearest monitor, keeping its position as far as
   possible (eframe's own clamping); require the whole window to be on one monitor; remember a
   monitor id and its rectangle.
