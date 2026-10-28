@@ -789,6 +789,15 @@ pub struct AppState {
     /// panel's header is in edit mode. `begin_path_edit`/`confirm_path_edit`/
     /// `cancel_path_edit` are the only writers.
     pub path_edit: Option<PathEdit>,
+    /// F34/T126: set by `Command::CopyCurrentPath`'s dispatch arm to the
+    /// `Display`-formatted path it resolved, asking `ui/mod.rs` to hand it to
+    /// `egui::Context::copy_text` - the same one-shot "`dispatch` sets a
+    /// field, `ui/mod.rs` drains it where `ctx` is available" convention
+    /// `settings_focus_request`/`command_line_focus_request` already use.
+    /// `ui/mod.rs` clears this back to `None` once it has copied the text, so
+    /// a later, unrelated frame never re-copies stale text. `AppState::new`/
+    /// `new_with_repaint` leave this `None`.
+    pub pending_clipboard_text: Option<String>,
     /// The pending background read of each panel, by [`net_slot`] (F23.9).
     net_pending: [Option<PendingNav>; 2],
     /// The id the next background read gets. Results with another id are stale.
@@ -1060,6 +1069,7 @@ impl AppState {
             mounts: Mounts::default(),
             net_timeout: NET_TIMEOUT,
             path_edit: None,
+            pending_clipboard_text: None,
             net_pending: [None, None],
             net_next_id: 1,
             net_tx,
@@ -1600,6 +1610,27 @@ impl AppState {
             Command::HistoryClose => {
                 self.sync_history_filter();
                 self.close_history_menu();
+            }
+            // F34 (T126): the cursor row's full path, regardless of marks -
+            // a directory/file joins its name onto the panel's path, `..`
+            // resolves through `plan_up` (falling back to the panel's own
+            // path at a root, the same case `plan_up` already returns `None`
+            // for), and an empty panel also falls back to the panel's own
+            // path. `ui/mod.rs` drains `pending_clipboard_text` into
+            // `egui::Context::copy_text` and clears it back to `None`.
+            Command::CopyCurrentPath => {
+                let panel = self.active_panel();
+                let path = match panel.entries.get(panel.cursor) {
+                    Some(entry) => match entry.kind {
+                        EntryKind::Dir | EntryKind::File => panel.path.join(&entry.name),
+                        EntryKind::Parent => panel
+                            .plan_up()
+                            .map(|(parent, _)| parent)
+                            .unwrap_or_else(|| panel.path.clone()),
+                    },
+                    None => panel.path.clone(),
+                };
+                self.pending_clipboard_text = Some(path.display().to_string());
             }
         }
     }
@@ -4309,6 +4340,7 @@ pub fn combine_startup_errors(messages: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::Entry;
     use crate::net::Mount;
     use crate::theme::{DARK, LIGHT};
 
@@ -5470,5 +5502,139 @@ mod tests {
             !err.contains("is not open"),
             "a parse failure must not be reported as the \"is not open\" error: {err}"
         );
+    }
+
+    // ---- T126 (F34): `Command::CopyCurrentPath` --------------------------
+
+    /// A directory under the cursor: the resolved path joins the entry's
+    /// name onto the panel's own path.
+    #[test]
+    fn copy_current_path_on_a_directory_joins_its_name() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.left.cursor = idx;
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(
+            state.pending_clipboard_text,
+            Some(left_dir.path().join("sub").display().to_string())
+        );
+    }
+
+    /// A file under the cursor: same join rule as a directory.
+    #[test]
+    fn copy_current_path_on_a_file_joins_its_name() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").expect("write a.txt");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::File)
+            .expect("the panel should list the new file");
+        state.left.cursor = idx;
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(
+            state.pending_clipboard_text,
+            Some(left_dir.path().join("a.txt").display().to_string())
+        );
+    }
+
+    /// `..` with a real parent: the resolved path is `plan_up`'s own parent,
+    /// not the panel's current path.
+    #[test]
+    fn copy_current_path_on_parent_with_a_parent_resolves_the_parent() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("a tempdir always has a real parent, so `..` is listed");
+        state.left.cursor = idx;
+        let expected = state.left.plan_up().expect("tempdir has a real parent").0;
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(
+            state.pending_clipboard_text,
+            Some(expected.display().to_string())
+        );
+    }
+
+    /// `..` at a root with no parent (`plan_up` returns `None`): falls back
+    /// to the panel's own path. The real app never actually lists a `..`
+    /// row where `plan_up` is `None` (`read_dir`/`has_parent_row`/
+    /// `share_entries` all leave it out there) - this hand-inserts a
+    /// synthetic `..` row on the same share-list-shaped state
+    /// `refresh_side_returns_ok_at_once_for_a_share_list_side` above uses,
+    /// purely to exercise the defensive fallback this task's design calls
+    /// for.
+    #[test]
+    fn copy_current_path_on_parent_at_a_root_falls_back_to_the_panels_own_path() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.left.path = share_root.clone();
+        state.left.floor = Some(share_root.clone());
+        state.left.entries = vec![Entry {
+            name: "..".to_string(),
+            kind: EntryKind::Parent,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.left.cursor = 0;
+        assert_eq!(state.left.plan_up(), None, "floor == path must give None");
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(
+            state.pending_clipboard_text,
+            Some(share_root.display().to_string())
+        );
+    }
+
+    /// An empty panel: falls back to the panel's own path, same as `..` at a
+    /// root.
+    #[test]
+    fn copy_current_path_on_an_empty_panel_falls_back_to_the_panels_own_path() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.left.entries = Vec::new();
+        state.left.cursor = 0;
+        let expected = state.left.path.clone();
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(
+            state.pending_clipboard_text,
+            Some(expected.display().to_string())
+        );
+    }
+
+    /// Ignored while a dialog is open, the same early-return guard every
+    /// other `dispatch` arm already gets (`dispatch`'s own `if self.dialog.
+    /// is_some() { return; }` at the top).
+    #[test]
+    fn copy_current_path_does_nothing_while_a_dialog_is_open() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        state.dispatch(Command::CopyCurrentPath);
+
+        assert_eq!(state.pending_clipboard_text, None);
     }
 }

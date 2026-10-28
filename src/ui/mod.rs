@@ -488,6 +488,13 @@ impl CommanderApp {
         // below).
         apply_command_line_focus_request(&ctx, &mut self.state);
 
+        // F34 (T126): a `Command::CopyCurrentPath` dispatched just above (by
+        // `handle_keyboard`) may have left a path in `pending_clipboard_
+        // text` - handed to the OS clipboard right here, the one place this
+        // frame already has `ctx` in scope, mirroring `apply_command_line_
+        // focus_request` just above it.
+        apply_pending_clipboard_text(&ctx, &mut self.state);
+
         // F20.5 (T61): a dialog closes the drive menu, with no change. This
         // runs after the close-request handling above, so the F17 close
         // confirmation closes it too, and before anything below draws the
@@ -1996,6 +2003,19 @@ fn apply_command_line_focus_request(ctx: &egui::Context, state: &mut AppState) {
     if state.command_line_focus_request {
         command_line::focus_and_move_cursor_to_end(ctx, &state.command_line);
         state.command_line_focus_request = false;
+    }
+}
+
+/// F34/T126: drains `AppState::pending_clipboard_text`, set by
+/// `Command::CopyCurrentPath`'s dispatch arm, into the OS clipboard via
+/// `egui::Context::copy_text`, then clears the field back to `None` so a
+/// later, unrelated frame never re-copies stale text. `CommanderApp::frame`
+/// calls this right after `handle_keyboard`, the same "`dispatch` sets a
+/// field, drained here where `ctx` is available" convention `apply_
+/// command_line_focus_request` just above it already follows.
+fn apply_pending_clipboard_text(ctx: &egui::Context, state: &mut AppState) {
+    if let Some(text) = state.pending_clipboard_text.take() {
+        ctx.copy_text(text);
     }
 }
 
@@ -8400,6 +8420,103 @@ mod ctrl_navigation_keyboard_tests {
             "Ctrl+\\ must have ended the sweep, so this new Shift+Down \
              recomputes s fresh (row 0 unmarked -> s = true) instead of \
              reusing the previous sweep's stale s = false"
+        );
+    }
+}
+
+/// F34/T126: `Command::CopyCurrentPath`'s end-to-end path - unlike
+/// `app::tests`' dispatch-level tests (which only prove `dispatch` sets
+/// `pending_clipboard_text`), these drive a real Ctrl+Shift+Enter key event
+/// through [`CommanderApp::frame`] to prove `apply_pending_clipboard_text`
+/// actually hands the text to `egui::Context::copy_text` (read back from
+/// `egui::FullOutput::platform_output.commands`) and clears the field
+/// afterwards.
+#[cfg(test)]
+mod copy_current_path_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn ctrl_shift() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+    }
+
+    /// A tempdir with one subdirectory (`sub`), the active (left) panel's
+    /// cursor already on it.
+    fn app_with_cursor_on_a_dir() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        left.focus_name("sub");
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// Ctrl+Shift+Enter, driven through a real frame, copies the cursor
+    /// directory's full path to the clipboard (`OutputCommand::CopyText`,
+    /// read from this frame's own `FullOutput::platform_output.commands`)
+    /// and clears `pending_clipboard_text` back to `None` so the text is
+    /// handed over exactly once.
+    #[test]
+    fn ctrl_shift_enter_copies_the_cursor_path_and_clears_the_pending_field() {
+        let (dir, mut app) = app_with_cursor_on_a_dir();
+        let ctx = egui::Context::default();
+
+        // Frame 0: idle, matching the app's normal startup.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Frame 1: Ctrl+Shift+Enter.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, ctrl_shift()));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        let expected = dir.path().join("sub").display().to_string();
+        assert!(
+            out.platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(expected.clone())),
+            "Ctrl+Shift+Enter should have copied {expected:?} to the OS \
+             clipboard via egui::Context::copy_text, but the frame's \
+             platform_output.commands were {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            app.state.pending_clipboard_text, None,
+            "apply_pending_clipboard_text must clear the field once it has \
+             copied the text, so a later frame never re-copies it"
+        );
+
+        // Frame 2: nothing pressed - the clipboard command must not repeat.
+        let out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        assert!(
+            !out.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))),
+            "a later, unrelated frame must not re-copy stale clipboard text"
         );
     }
 }

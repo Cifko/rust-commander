@@ -161,4 +161,14 @@ pub enum Command {
     /// (`AppState::close_history_menu`) with no other change. Ignored while
     /// no popup is open.
     HistoryClose,
+    /// F34: Ctrl+Shift+Enter copies the full path of the active panel's
+    /// cursor entry to the OS clipboard - the cursor row regardless of
+    /// marks. `ui/keys.rs::map_key` maps Ctrl+Shift+Enter to this from T126
+    /// onward; nothing else produces it yet. `AppState::dispatch` resolves
+    /// the path (joining the entry's name for `Dir`/`File`, the resolved
+    /// parent for `Parent`, or the panel's own path for `Parent` at a root or
+    /// an empty panel) and stores its `Display`-formatted text in
+    /// `pending_clipboard_text`, drained by `ui/mod.rs` into
+    /// `egui::Context::copy_text`.
+    CopyCurrentPath,
 }

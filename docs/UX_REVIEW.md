@@ -1017,3 +1017,57 @@ unchanged, so focus is not affected.
   saved-maximized window are visible. If they are, create the window non-maximized and do the
   maximize under a DWM cloak that is lifted after the first frame's commands have been applied,
   so the first thing drawn is the final maximized window.
+
+### 35. Ctrl+Shift+Enter does nothing while the command line has focus (Low, non-blocking follow-up to T126)
+
+**What's wrong:** T126's copy-path shortcut is mapped only in `ui/keys.rs::map_key`, which runs
+only when the panels have keyboard focus. While the command line has focus,
+`handle_command_line_keyboard` (`src/ui/mod.rs:2453`) asks `map_command_line_key` only, which does
+not map Ctrl+Shift+Enter, so the key goes to the `TextEdit`, which ignores it. Checked live during
+T126's review: with `a` typed in the command line and the cursor on `gamma.log`, Ctrl+Shift+Enter
+left the clipboard unchanged and the field unchanged, with no feedback.
+
+**Why it matters:** the usual reason to copy a file's path is to paste it into a command, and the
+command line is where the user is typing at that moment. Other Ctrl shortcuts that act on the
+panels already work from the command line (Ctrl+PageUp/PageDown, Ctrl+\, Ctrl+D, Ctrl+F3-F6,
+Ctrl+Up/Down; see `map_command_line_key`'s doc comment). The `TextEdit` gives no meaning to
+Ctrl+Shift+Enter, so nothing would be lost. As it stands, the key fails silently, and the user
+pastes whatever was on the clipboard before.
+
+**Proposed fix:** in `map_command_line_key`, map Ctrl+Shift (exact) + Enter to
+`Command::CopyCurrentPath`, as `map_key` does. The field keeps its text and its focus. This is
+checked before the plain-Enter `run_command_line` arm, which only matches `Modifiers::NONE`
+anyway.
+
+- [ ] T128 (F34): Ctrl+Shift+Enter also copies the cursor entry's path while the command line has
+  focus. The field keeps its text and its focus, and the command line does not run. Headless test:
+  command line focused with text `abc`, cursor on a file, Ctrl+Shift+Enter gives
+  `OutputCommand::CopyText(<file path>)`, the field still reads `abc` and still has focus, and no
+  command ran.
+
+### 36. File names in scripts the default egui font lacks (Chinese, Japanese, Korean, Hebrew, Arabic and others) are drawn as empty boxes (Medium, pre-existing; noticed live during T126's review)
+
+**What's wrong:** the app never installs fonts of its own (`src/` has no `FontDefinitions` or
+`set_fonts`), so egui uses only its built-in Ubuntu-Light and emoji fonts. Any character those fonts
+lack is drawn as a box. Seen live: a file named `ünïcőd中.txt` (U+4E2D) is shown as `ünïcőd□` in
+both panels. Latin-1 and Latin Extended-A (`ü`, `ï`, `ő`) draw correctly. The underlying data is
+correct: T126 copied that file's path to the clipboard with every code point intact.
+
+**Why it matters:** this is a file manager, and the file name is the main thing it shows. A user
+with CJK, Hebrew, Arabic, Thai, Devanagari or similar names (egui's Ubuntu font already covers Latin, Greek and Cyrillic) cannot tell two such files
+apart (every unknown glyph is the same box), cannot quick-search them visually, and cannot check
+what a Copy, Move or Delete dialog is about to touch. Windows Explorer shows all of these
+correctly.
+
+**Proposed fix:** at startup (`main.rs`'s creation closure, next to the `selectable_labels`
+style), add the system's own fallback fonts after egui's defaults, in both the `Proportional`
+and `Monospace` families. On Windows, read `%WINDIR%\Fonts\` Segoe UI (`segoeui.ttf`, Latin,
+Greek, Cyrillic, Hebrew and Arabic), Microsoft YaHei (`msyh.ttc`), Yu Gothic (`YuGothR.ttc`),
+Malgun Gothic (`malgun.ttf`) and Nirmala UI (`Nirmala.ttf`). Skip any that are missing, and do
+not bundle them. Load them lazily or only once, because the CJK files are large.
+
+- [ ] T129 (new): Add the system's fallback fonts (Windows: Segoe UI, Microsoft YaHei, Yu Gothic,
+  Malgun Gothic, Nirmala UI, read from `%WINDIR%\Fonts`, each optional) after egui's default fonts
+  at startup, so file names in non-Latin scripts render. Test: a headless check that the font
+  set includes the fallback when the file exists and starts cleanly when it does not. Live check:
+  `中文.txt`, `日本語.txt`, `한국어.txt`, `עברית.txt` and `हिन्दी.txt` render with no boxes.

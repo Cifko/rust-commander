@@ -25,8 +25,10 @@ use crate::fs::SortColumn;
 /// (F28.2, T98); **Ctrl (only) + Up/Down** opens the history popup (F30.3,
 /// T101); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
 /// PageDown marks and moves (F7, T24); plain F3/F4 view and edit the
-/// cursor's file (F22.1); every other modifier combination (Shift+Alt,
-/// Ctrl+Alt, Ctrl+Shift, Ctrl+anything-else,
+/// cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the active
+/// panel's cursor entry's full path to the clipboard (F34, T126); every
+/// other modifier combination (Shift+Alt, Ctrl+Alt,
+/// Ctrl+Shift-with-anything-else, Ctrl+anything-else,
 /// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
 /// quick search's own key handling (F8) lives in `map_search_key`/
 /// `handle_keyboard`, not here.
@@ -88,6 +90,16 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
             Key::ArrowDown => Some(Command::SelectDown),
             Key::PageUp => Some(Command::SelectPageUp),
             Key::PageDown => Some(Command::SelectPageDown),
+            _ => None,
+        };
+    }
+
+    // Ctrl+Shift (only): F34's Ctrl+Shift+Enter (T126), the only Ctrl+Shift
+    // combination `map_key` assigns a meaning to - every other key with this
+    // exact combination still falls through to `None` below.
+    if mods.matches_exact(Modifiers::CTRL | Modifiers::SHIFT) {
+        return match key {
+            Key::Enter => Some(Command::CopyCurrentPath),
             _ => None,
         };
     }
@@ -521,6 +533,21 @@ mod tests {
             map_key(Key::Comma, Modifiers::CTRL | Modifiers::SHIFT),
             None
         );
+    }
+
+    /// F34/T126: Ctrl+Shift (only) + Enter copies the active panel's cursor
+    /// entry's full path to the clipboard - the one Ctrl+Shift combination
+    /// `map_key` assigns a meaning to. Every other key with this exact
+    /// combination still gives `None`.
+    #[test]
+    fn ctrl_shift_enter_copies_current_path_and_other_keys_give_none() {
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(
+            map_key(Key::Enter, ctrl_shift),
+            Some(Command::CopyCurrentPath)
+        );
+        assert_eq!(map_key(Key::A, ctrl_shift), None);
+        assert_eq!(map_key(Key::Comma, ctrl_shift), None);
     }
 
     /// Regression check (the task's "existing behaviour is unchanged"
