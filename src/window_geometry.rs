@@ -4,7 +4,13 @@
 //! at startup ([`startup_size_raw`], [`fallback_size_clamp`],
 //! [`narrow_inner_size`], [`startup_position`], [`startup_fix`],
 //! [`rect_on_any_monitor`], T111, and [`primary_monitor_work_area`], T116) -
-//! see docs/DESIGN.md section 5.18 "Window geometry (F33)".
+//! see docs/DESIGN.md section 5.18 "Window geometry (F33)". T117 (Finding
+//! 26) adds [`should_cloak_at_creation`] (the pure "does this window need
+//! the DWM-cloak workaround" decision) and [`set_window_cloaked`] (the Win32
+//! FFI that applies it) - `main.rs` and `ui/mod.rs` call both to keep
+//! `startup_fix`'s off-screen-and-maximized re-maximize cycle invisible
+//! without the foreground-focus regression a `ViewportCommand::Visible`
+//! hide/show bracket caused.
 //!
 //! This module uses `egui` types (`GeometryTracker::observe` takes an
 //! `egui::ViewportInfo`, and the startup functions take/return
@@ -361,10 +367,33 @@ pub fn startup_position(
 /// `[Maximized(false), Maximized(true)]` is sent anyway: a one-time,
 /// same-monitor re-maximize cycle that forces winit's internal "is this
 /// window maximized" bookkeeping to reconcile with the real OS state (it
-/// otherwise diverges, because `NativeOptions`'s up-front `maximized` request
-/// together with its up-front `inner_size` request leaves winit believing
-/// the later `set_maximized(true)` is a no-op, when the real window's rect
-/// is not actually the maximized one).
+/// otherwise diverges, because `NativeOptions`'s up-front `maximized`
+/// request together with its up-front `inner_size` request leaves winit
+/// believing the later `set_maximized(true)` is a no-op, when the real
+/// window's rect is not actually the maximized one).
+///
+/// T117 (F33, Finding 26): this cycle is *not* bracketed with
+/// `ViewportCommand::Visible` here (an earlier version of this fix was, and
+/// that was the bug both reviewers converged on reverting: `winit`'s own
+/// `apply_diff` - `platform_impl/windows/window_state.rs` - calls Win32
+/// `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` for every `Maximized`
+/// change regardless of any prior `Visible(false)`, and both of those calls
+/// show *and activate* the window; hiding it again afterward then handed
+/// window-manager activation to whatever window was previously in the
+/// foreground, and Windows' foreground-lock rules could not reliably
+/// reclaim it - measured live as Commander losing keyboard focus on every
+/// launch with a saved off-screen-maximized window, worse than the cosmetic
+/// flash it was meant to fix). The real fix is a DWM window-cloak instead,
+/// entirely outside this function: `main.rs`'s window-creation closure calls
+/// [`should_cloak_at_creation`] with the same `saved`/`on_screen` this
+/// function is called with, and if it answers `true`, cloaks the real
+/// window via [`set_window_cloaked`] (`DWMWA_CLOAK`) *before* this function
+/// ever runs - a cloaked window is invisible to the user but Win32 still
+/// considers it shown for activation/z-order purposes, so the `ShowWindow`
+/// calls this cycle triggers can proceed (and leave Commander activated)
+/// without anything appearing on screen. `CommanderApp` (`ui/mod.rs`)
+/// uncloaks it again one frame later, once this cycle has actually reached
+/// the real window.
 ///
 /// Otherwise, with `target = pos2(x / pixels_per_point, y / pixels_per_point)`
 /// (the saved physical position, converted to this frame's own points):
@@ -412,6 +441,13 @@ pub fn startup_fix(
         // == Some(true)` - since that is the only situation the bug occurs
         // in; otherwise (saved not maximized, or maximized but not yet
         // reported as such) nothing is sent, as before.
+        //
+        // T117 (Finding 26): no `Visible` bracket here - see this function's
+        // own doc comment for why that caused a foreground-focus regression,
+        // and why a DWM window-cloak outside this function
+        // (`should_cloak_at_creation`/`set_window_cloaked`, applied by
+        // `main.rs`/`ui/mod.rs`) is what actually keeps this cycle invisible
+        // now.
         if saved.maximized && info.maximized == Some(true) {
             return vec![
                 egui::ViewportCommand::Maximized(false),
@@ -450,6 +486,30 @@ pub fn startup_fix(
         egui::ViewportCommand::OuterPosition(target),
         egui::ViewportCommand::Maximized(true),
     ]
+}
+
+/// T117 (F33, Finding 26): true exactly when the window about to be created
+/// will hit `startup_fix`'s off-screen-and-maximized branch - `saved` has a
+/// usable normal placement, `saved.maximized` is true, and the saved spot's
+/// title-bar strip touches no connected monitor (`on_screen` rejects
+/// `title_bar_rect`, the same check `startup_fix` itself makes). `main.rs`'s
+/// window-creation closure calls this (with the same `saved`/`on_screen`
+/// `set_startup_fix` is given) before the window can be shown at all, and
+/// cloaks it via [`set_window_cloaked`] when this answers `true` -
+/// `startup_fix`'s own doc comment explains why a cloak, not a
+/// `ViewportCommand::Visible` bracket, is what has to do this job. `false`
+/// when `saved.normal()` is `None` (nothing for the re-maximize cycle to fix
+/// either), matching `startup_fix`'s own first check. Platform-independent
+/// and pure (unlike [`set_window_cloaked`]) so it can be unit-tested
+/// headlessly with a fake `on_screen`.
+pub fn should_cloak_at_creation(
+    saved: &WindowSettings,
+    on_screen: &dyn Fn(PxRect) -> bool,
+) -> bool {
+    let Some(p) = saved.normal() else {
+        return false;
+    };
+    saved.maximized && !on_screen(title_bar_rect(&p))
 }
 
 /// F33.6/F33.7/T116 (5.18 "Monitor check (Windows)"): the Win32 FFI itself -
@@ -506,6 +566,12 @@ mod win {
     /// the "raw"/"angular" types also defined by `MDT_MONITOR_DPI_TYPE`).
     pub(super) const MDT_EFFECTIVE_DPI: u32 = 0;
 
+    /// T117 (F33, Finding 26): `DwmSetWindowAttribute`'s "cloak/uncloak this
+    /// window" attribute (`DWMWA_CLOAK`, value 13 in `dwmapi.h`'s own
+    /// `DWMWINDOWATTRIBUTE` enum). Takes a `BOOL` (a 4-byte `i32` in Win32,
+    /// not a Rust `bool`) through `pvAttribute`.
+    pub(super) const DWMWA_CLOAK: u32 = 13;
+
     #[link(name = "user32")]
     extern "system" {
         pub(super) fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
@@ -520,6 +586,16 @@ mod win {
             dpi_type: u32,
             dpi_x: *mut u32,
             dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub(super) fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
         ) -> i32;
     }
 }
@@ -599,6 +675,69 @@ pub fn primary_monitor_work_area() -> Option<MonitorWorkArea> {
         },
         dpi: dpi_x,
     })
+}
+
+/// T117 (F33, Finding 26): cloaks (`cloaked = true`) or uncloaks
+/// (`cloaked = false`) the real window behind `handle`, via
+/// `DwmSetWindowAttribute`'s `DWMWA_CLOAK`. A cloaked window is invisible to
+/// the user but Win32 still considers it shown for activation/z-order
+/// purposes - unlike a real `ShowWindow`-based hide (a `ViewportCommand::
+/// Visible(false)`), which [`startup_fix`]'s own doc comment explains
+/// caused a foreground-focus regression - so `startup_fix`'s re-maximize
+/// cycle (each `Maximized` change makes winit call Win32
+/// `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)`, both of which show
+/// *and activate* the window) can run against a cloaked window and still
+/// leave it correctly activated once uncloaked, without ever handing
+/// activation away to another window in between. `main.rs`'s
+/// window-creation closure calls this with `cloaked = true` (via the
+/// `eframe::CreationContext`, which implements `HasWindowHandle`) when
+/// [`should_cloak_at_creation`] answers `true`; `ui/mod.rs`'s
+/// `CommanderApp` (an `eframe::App`, whose `logic`/`ui` hooks are given a
+/// real `eframe::Frame`, also `HasWindowHandle`) calls it again with
+/// `cloaked = false` one frame later, once `startup_fix`'s cycle has had a
+/// frame boundary to actually reach the real window.
+///
+/// Returns `true` only when a real Win32 call was actually made *and*
+/// succeeded (`hr >= 0`); `false` both when `DwmSetWindowAttribute` itself
+/// failed and when `handle` cannot produce a `Win32WindowHandle` at all (not
+/// a Win32 backend, or the handle is temporarily unavailable) - "fail open"
+/// the same shape as [`rect_on_any_monitor`]'s own null-handle case, except
+/// the caller now learns which happened. T117 review (code reviewer, MINOR
+/// 2): both call sites treat `false` as "nothing was actually
+/// cloaked/uncloaked" - `main.rs` skips `CommanderApp::set_cloaked_at_
+/// creation` entirely when the initial cloak call reports `false` (no cloak
+/// was applied, so there is nothing to undo later), and `ui/mod.rs`'s
+/// `logic` only resets `cloak_state` to `NotCloaked` when the uncloak call
+/// reports `true`, retrying on a later frame otherwise - see that call
+/// site's own comment for why a failed uncloak must never be treated as
+/// done. Needs a real OS window, so this cannot be unit-tested headlessly
+/// (unlike [`should_cloak_at_creation`]'s pure decision, above) - see
+/// `ui/mod.rs`'s own test module for what it tests instead (a seam around
+/// this function, not this function itself).
+#[cfg(windows)]
+pub fn set_window_cloaked<H: raw_window_handle::HasWindowHandle>(handle: H, cloaked: bool) -> bool {
+    use raw_window_handle::RawWindowHandle;
+
+    let Ok(window_handle) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = window_handle.as_raw() else {
+        return false;
+    };
+    let value: i32 = i32::from(cloaked);
+    // SAFETY: `win32.hwnd` names the real window `handle` is attached to,
+    // guaranteed valid for this call by `WindowHandle`'s own safety
+    // contract; `value` is a live local for the duration of the call, and
+    // `DwmSetWindowAttribute` only reads through the pointer to it.
+    let hr = unsafe {
+        win::DwmSetWindowAttribute(
+            win32.hwnd.get() as *mut std::ffi::c_void,
+            win::DWMWA_CLOAK,
+            &value as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    hr >= 0
 }
 
 #[cfg(test)]
@@ -1577,7 +1716,11 @@ mod tests {
     /// two-command re-maximize cycle, with no `OuterPosition` at all (there
     /// is genuinely no valid position to move to, so this must stay a
     /// same-monitor state fix, not a move - F33.7: "there is no first-frame
-    /// move").
+    /// move") and no `Visible` bracket (T117, Finding 26: that bracket
+    /// caused a foreground-focus regression - see `startup_fix`'s own doc
+    /// comment - and keeping the cycle invisible is now `main.rs`'s/
+    /// `ui/mod.rs`'s job, via a DWM window-cloak, entirely outside this
+    /// function).
     #[test]
     fn startup_fix_off_screen_saved_maximized_and_reported_maximized_forces_remaximize() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
@@ -1715,6 +1858,49 @@ mod tests {
         let outer = egui::Rect::from_min_size(egui::pos2(3000.0, 200.0), egui::vec2(800.0, 600.0));
         let info = viewport_info(outer, outer, 1.0, Some(false));
         assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
+    }
+
+    // ---- should_cloak_at_creation (T117, F33, Finding 26) ------------------
+
+    /// The exact shape `startup_fix`'s own re-maximize branch fires for:
+    /// `saved.maximized` true, and the saved spot's title-bar strip touches
+    /// no connected monitor.
+    #[test]
+    fn should_cloak_at_creation_true_for_off_screen_saved_maximized() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
+        assert!(should_cloak_at_creation(&saved, &|_| false));
+    }
+
+    /// `saved.maximized` false: nothing for the re-maximize cycle to fix
+    /// even if the spot is off-screen, so no cloak either.
+    #[test]
+    fn should_cloak_at_creation_false_when_not_maximized() {
+        let saved = window_settings(placement(50000, 50000, 1000, 700, 144), false);
+        assert!(!should_cloak_at_creation(&saved, &|_| false));
+    }
+
+    /// `on_screen` accepts the strip: the saved spot is usable as-is, so
+    /// `startup_fix`'s off-screen branch (and so its re-maximize cycle)
+    /// never runs - no cloak needed.
+    #[test]
+    fn should_cloak_at_creation_false_when_on_screen() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        assert!(!should_cloak_at_creation(&saved, &|_| true));
+    }
+
+    /// No usable normal placement at all (`saved.normal()` is `None`), even
+    /// with `maximized` true and an `on_screen` that would otherwise reject
+    /// the strip: `startup_fix` itself would return no command regardless,
+    /// so there is nothing to hide either - matches `startup_fix`'s own
+    /// first check, and confirms this is checked before `saved.maximized`,
+    /// not short-circuited by it.
+    #[test]
+    fn should_cloak_at_creation_false_without_a_valid_placement() {
+        let saved = WindowSettings {
+            maximized: true,
+            ..Default::default()
+        };
+        assert!(!should_cloak_at_creation(&saved, &|_| false));
     }
 
     // ---- rect_on_any_monitor (Windows only) --------------------------------

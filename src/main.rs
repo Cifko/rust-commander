@@ -249,6 +249,45 @@ fn main() -> anyhow::Result<()> {
                 // installed, so every test and every non-Windows build sends
                 // no startup-fix command (F33.8).
                 app.set_startup_fix(saved, window_geometry::rect_on_any_monitor);
+                // T117 (F33, Finding 26): cloaks the real window right now,
+                // before it can ever be shown, when `startup_fix`'s
+                // off-screen-and-maximized re-maximize cycle is about to run
+                // for it (`should_cloak_at_creation` makes the exact same
+                // check `startup_fix` itself will, on the first frame) -
+                // `set_cloaked_at_creation` then tells `app` so its `logic`
+                // knows to uncloak it again, one frame later, once that
+                // cycle has actually reached the real window. See
+                // `window_geometry::set_window_cloaked`'s own doc comment
+                // for why a DWM cloak, not a `ViewportCommand::Visible`
+                // bracket (the earlier version of this fix), is what keeps
+                // that cycle invisible without handing window-manager
+                // activation to whatever window was previously in the
+                // foreground. `cc` (an `eframe::CreationContext`) is the
+                // only place in this closure with a window handle to cloak
+                // through - `HasWindowHandle::window_handle`, via the real
+                // Win32 `HWND` winit has already created the window with by
+                // the time this closure runs.
+                //
+                // T117 MINOR 2 (code reviewer, review round 2): `app.
+                // set_cloaked_at_creation()` only runs when the cloak call
+                // itself reports success - if it reports `false` (either a
+                // failed `DwmSetWindowAttribute` call, or no Win32 window
+                // handle at all), nothing was actually cloaked, so telling
+                // `app` to expect an uncloak later would otherwise leave
+                // `CloakState` waiting forever for a cloak that never
+                // happened. Falling back to "never cloaked" here is exactly
+                // the pre-T117 behaviour (the window might show the old
+                // cosmetic re-maximize flash), strictly better than ending up
+                // stuck. This branch depends on a real Win32 call's actual
+                // success/failure, which cannot be driven from this crate's
+                // test suite - verified live only.
+                if window_geometry::should_cloak_at_creation(
+                    &saved,
+                    &window_geometry::rect_on_any_monitor,
+                ) && window_geometry::set_window_cloaked(cc, true)
+                {
+                    app.set_cloaked_at_creation();
+                }
             }
             Ok(Box::new(app))
         }),

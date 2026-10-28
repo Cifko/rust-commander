@@ -14,7 +14,7 @@ pub mod queue_view;
 pub mod settings_view;
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -156,6 +156,41 @@ pub struct CommanderApp {
     /// once ever, whether or not that frame's `ViewportInfo` was complete
     /// enough to compute anything from (5.18 "The fix runs once").
     startup_fix: Option<StartupFix>,
+    /// T117 (F33, Finding 26): bookkeeping for the DWM window-cloak
+    /// `main.rs`'s window-creation closure applies when `window_geometry::
+    /// should_cloak_at_creation` says the saved spot is off every monitor
+    /// and `saved.maximized` is true - see [`CloakState`]'s own doc comment
+    /// for the exact state machine. `NotCloaked` in `new`, so every test and
+    /// every non-Windows build (neither of which ever calls
+    /// `set_cloaked_at_creation`) leaves this alone and `logic` never
+    /// attempts the (Windows-only) uncloak call.
+    cloak_state: CloakState,
+    /// T117 MAJOR (code reviewer, review round 2): the actual Win32 uncloak
+    /// call `logic` makes once `cloak_state` reaches `CloakState::
+    /// ReadyToUncloak` - a seam, not a direct call to `window_geometry::
+    /// set_window_cloaked`, so a test can drive the real `<CommanderApp as
+    /// eframe::App>::logic` trait method itself (not just this struct's own
+    /// helpers) without a real Win32 window handle, which `eframe::Frame::
+    /// _new_kittest()` (every headless test's only `eframe::Frame`) never
+    /// has - `window_geometry::set_window_cloaked` would always answer
+    /// `false` for one (no `Win32WindowHandle` to cloak/uncloak through),
+    /// which would make this field's own default indistinguishable, in a
+    /// test, from a real failed `DwmSetWindowAttribute` call. Defaults to
+    /// [`real_uncloak_window`], a thin wrapper around the real `window_
+    /// geometry::set_window_cloaked`; nothing in this crate overrides it
+    /// except the `logic`-uncloak tests in `window_geometry_wiring_tests`
+    /// (below), which swap in a fake reporting success or failure without
+    /// needing a real window.
+    #[cfg(windows)]
+    uncloak_window: fn(&mut eframe::Frame) -> bool,
+}
+
+/// T117 MAJOR (review): [`CommanderApp`]'s default `uncloak_window` - just
+/// forwards to the real `window_geometry::set_window_cloaked` with `cloaked
+/// = false`, matching `logic`'s own call before this seam was added.
+#[cfg(windows)]
+fn real_uncloak_window(frame: &mut eframe::Frame) -> bool {
+    window_geometry::set_window_cloaked(frame, false)
 }
 
 /// What `CommanderApp::set_startup_fix` installs: the `WindowSettings`
@@ -168,6 +203,36 @@ pub struct CommanderApp {
 struct StartupFix {
     saved: crate::settings::WindowSettings,
     on_screen: fn(window_geometry::PxRect) -> bool,
+}
+
+/// T117 (F33, Finding 26): the DWM-cloak state machine `cloak_state` tracks.
+/// `main.rs`'s window-creation closure cloaks the real window (`window_
+/// geometry::set_window_cloaked`) immediately at creation, before
+/// `startup_fix`'s own `[Maximized(false), Maximized(true)]` re-maximize
+/// cycle has had any chance to run - that cycle only reaches the real
+/// window after the egui pass that requested it returns (winit applies
+/// `ViewportCommand`s once per frame, not mid-pass), so the window cannot
+/// be uncloaked on the very same frame `startup_fix` fires on.
+/// `set_cloaked_at_creation` starts this at `WaitingForFix`; `frame`
+/// (`ui/mod.rs`, below) advances it to `ReadyToUncloak` the instant it
+/// `take()`s `startup_fix` (win or lose, same "fires at most once ever"
+/// shape `startup_fix` itself has - a frame that never becomes maximized,
+/// or whose `ViewportInfo` is incomplete, still must not leave the window
+/// cloaked forever); `logic` (the only place with a real `eframe::Frame`,
+/// and so a real window handle, to call `window_geometry::
+/// set_window_cloaked` through) uncloaks it on the next frame and resets
+/// this to `NotCloaked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CloakState {
+    /// No cloak is pending - the default, and the state once an uncloak has
+    /// actually run.
+    #[default]
+    NotCloaked,
+    /// Cloaked at creation; `startup_fix` has not fired yet this run.
+    WaitingForFix,
+    /// `startup_fix` has fired (on some earlier pass of this same frame);
+    /// safe to uncloak starting the *next* frame.
+    ReadyToUncloak,
 }
 
 impl CommanderApp {
@@ -196,6 +261,9 @@ impl CommanderApp {
             ops_strip_panel_rect: None,
             window_tracker: None,
             startup_fix: None,
+            cloak_state: CloakState::NotCloaked,
+            #[cfg(windows)]
+            uncloak_window: real_uncloak_window,
         }
     }
 
@@ -228,6 +296,21 @@ impl CommanderApp {
         on_screen: fn(window_geometry::PxRect) -> bool,
     ) {
         self.startup_fix = Some(StartupFix { saved, on_screen });
+    }
+
+    /// T117 (F33, Finding 26): tells `logic` (below) that `main.rs`'s
+    /// window-creation closure has just cloaked the real window (`window_
+    /// geometry::set_window_cloaked`, called there via the `eframe::
+    /// CreationContext` - not available here) because `window_geometry::
+    /// should_cloak_at_creation` answered `true` for the same `saved`/
+    /// `on_screen` just passed to `set_startup_fix`. Sets `cloak_state` to
+    /// `CloakState::WaitingForFix`; see that type's own doc comment for the
+    /// rest of the state machine. `main.rs` calls this (Windows only) right
+    /// after `set_startup_fix`, only when `should_cloak_at_creation` says
+    /// to; nothing else in this crate calls it, so every test and every
+    /// non-Windows build leaves `cloak_state` at its default `NotCloaked`.
+    pub fn set_cloaked_at_creation(&mut self) {
+        self.cloak_state = CloakState::WaitingForFix;
     }
 
     /// Replaces `icons` with a cache backed by `provider` (5.12 "Wiring"):
@@ -708,6 +791,28 @@ impl CommanderApp {
                 for command in commands {
                     ctx.send_viewport_cmd(command);
                 }
+                // T117 (F33, Finding 26): `startup_fix` has now had its one
+                // and only chance to run (win or lose - `self.startup_fix`
+                // is gone either way) - see `CloakState`'s own doc comment
+                // for why the actual uncloak must still wait one more
+                // frame, done in `logic` below, not here.
+                if self.cloak_state == CloakState::WaitingForFix {
+                    self.cloak_state = CloakState::ReadyToUncloak;
+                    // T117 MINOR 1 (code reviewer, review round 2): the
+                    // uncloak itself only happens on some *later* frame's
+                    // `logic` (above), which only runs again if eframe
+                    // actually schedules a repaint. `startup_fix`'s own
+                    // commands (if any) usually cause one as a side effect
+                    // (e.g. a resize/focus event from the `Maximized` cycle),
+                    // but when `commands` is empty - the saved spot's
+                    // predicted off-screen-and-maximized condition no longer
+                    // held once this frame actually ran - there would
+                    // otherwise be no guaranteed trigger at all, leaving the
+                    // window cloaked (invisible) indefinitely. Requesting a
+                    // repaint unconditionally here closes that gap
+                    // regardless of what `commands` turned out to be.
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -1168,8 +1273,57 @@ impl eframe::App for CommanderApp {
     /// while_minimized`'s own doc comment (T115, Finding 24) for why a close
     /// request needs handling here too, and for why that can still run in
     /// the very same pass as `ui`/`frame` below (not only instead of it).
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.handle_close_while_minimized(ctx);
+
+        // T117 (F33, Finding 26): the uncloak half of the DWM-cloak
+        // workaround - see `CloakState`'s own doc comment for the full
+        // state machine. This needs a real `eframe::Frame` (and so a real
+        // window handle) to call `window_geometry::set_window_cloaked`
+        // through, which is why it cannot live in `CommanderApp::frame`
+        // (headless tests drive that through `ctx.run_ui` with no
+        // `eframe::Frame` at all - see that method's own doc comment).
+        // Guarded to pass 0: `cloak_state` reaches `ReadyToUncloak` *during*
+        // `frame`'s own pass-0 handling of the fix-taking frame (`ui` runs
+        // right after `logic`, in that same pass, per `EpiIntegration::
+        // update`) - so without this guard, a discard-and-repeat pass of
+        // that very same frame (e.g. `ThemeSync`'s own) would see `logic`
+        // called a second time, now with `cloak_state` already
+        // `ReadyToUncloak`, and uncloak the window one whole frame too early
+        // - before `startup_fix`'s `ViewportCommand`s have had a frame
+        // boundary to actually reach the real window (winit applies them
+        // once per frame, not mid-pass). Windows only - every test and every
+        // non-Windows build never reaches `ReadyToUncloak` in the first
+        // place (`set_cloaked_at_creation` is never called there), so this
+        // never fires on them.
+        #[cfg(windows)]
+        if ctx.current_pass_index() == 0 && self.cloak_state == CloakState::ReadyToUncloak {
+            // T117 MINOR 2 (code reviewer, review round 2): only consume
+            // `ReadyToUncloak` once the uncloak call actually succeeds. A
+            // failed `DwmSetWindowAttribute` call here is dangerous, unlike
+            // a failed *cloak* call (harmless - at worst the old cosmetic
+            // flash this task fixed): if the window is never actually
+            // uncloaked, it stays invisible to the user forever. There is no
+            // logger in this crate to report the failure, so this simply
+            // retries on every later frame's pass 0 until it succeeds,
+            // rather than silently giving up with the window stuck cloaked.
+            if (self.uncloak_window)(frame) {
+                self.cloak_state = CloakState::NotCloaked;
+            } else {
+                // T117 MINOR (code reviewer, review round 3): the retry
+                // above only happens on a *later* frame's pass 0 if
+                // something else actually causes one - with no mouse input
+                // and no other pending repaint, eframe might otherwise never
+                // schedule another frame, leaving the window invisible
+                // indefinitely. Request one explicitly, bounded by a short
+                // fixed delay rather than a bare `request_repaint` (which
+                // would busy-loop): this is a rare failure path, not a hot
+                // one, so a short delay is cheap insurance.
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -21240,6 +21394,8 @@ mod window_geometry_wiring_tests {
     use crate::app::AppState;
     use crate::panel::PanelState;
     use crate::settings::{self, SettingsLocation, WindowSettings};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
@@ -21573,6 +21729,14 @@ mod window_geometry_wiring_tests {
         true
     }
 
+    /// T117 (F33, Finding 26)'s own counterpart: "no" for every strip,
+    /// standing in for `rect_on_any_monitor` when a test wants the saved
+    /// spot to be off every connected monitor (F33.7's "monitor is gone"
+    /// fallback).
+    fn never_on_screen(_: window_geometry::PxRect) -> bool {
+        false
+    }
+
     /// One frame of `app` with `info` fed as the root viewport's
     /// `ViewportInfo`, returning the `ViewportCommand`s that frame's output
     /// carries for the root viewport (5.18 "Test seam": `output.
@@ -21634,6 +21798,505 @@ mod window_geometry_wiring_tests {
         assert!(
             second.is_empty(),
             "the fix must not retry on a later frame, even a still-mismatching one"
+        );
+    }
+
+    /// T117 (F33, Finding 26): a fix installed with the saved spot off every
+    /// monitor (`never_on_screen`) and `saved.maximized` true, whose first
+    /// frame already reports the window maximized, produces the
+    /// `[Maximized(false), Maximized(true)]` re-maximize cycle through
+    /// `CommanderApp::frame` itself - not just `window_geometry::
+    /// startup_fix` in isolation (`window_geometry.rs`'s own `startup_fix_
+    /// off_screen_saved_maximized_and_reported_maximized_forces_remaximize`
+    /// covers that) - confirming the wiring in `frame` forwards every
+    /// command `startup_fix` returns, in order, with none dropped or
+    /// reordered. No `Visible` bracket (T117, Finding 26's own revert: see
+    /// `window_geometry::startup_fix`'s doc comment for why that bracket
+    /// was a foreground-focus regression, not a fix) - keeping the cycle
+    /// invisible is `main.rs`'s/`logic`'s DWM-cloak job now, covered
+    /// separately below (`cloak_state_*`), not this one. A second frame
+    /// produces nothing, same one-shot guarantee as the mismatching-position
+    /// case above.
+    #[test]
+    fn startup_fix_off_screen_maximized_sends_remaximize_cycle_through_frame() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        let ctx = egui::Context::default();
+
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let info = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let first = commands_from_frame(&ctx, &mut app, info.clone());
+        assert_eq!(
+            first,
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::Maximized(true),
+            ]
+        );
+
+        let second = commands_from_frame(&ctx, &mut app, info);
+        assert!(second.is_empty(), "the fix must not retry on a later frame");
+    }
+
+    /// T117 (F33, Finding 26): `set_cloaked_at_creation` starts `cloak_state`
+    /// at `WaitingForFix`; once `frame` has `take()`n `startup_fix` on the
+    /// first root frame's pass 0 - the exact same off-screen-and-maximized
+    /// case the test above drives - `cloak_state` advances to
+    /// `ReadyToUncloak`. The actual uncloak Win32 call (`logic`, Windows
+    /// only) needs a real `eframe::Frame`/window handle and so cannot be
+    /// driven from this headless test - see `window_geometry::
+    /// set_window_cloaked`'s own doc comment for why that half is untestable
+    /// here; this only proves the state machine's own transition, which
+    /// `frame` alone drives.
+    #[test]
+    fn cloak_state_advances_to_ready_once_startup_fix_has_run() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+        assert_eq!(app.cloak_state, CloakState::WaitingForFix);
+
+        let ctx = egui::Context::default();
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let info = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame(&ctx, &mut app, info);
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "startup_fix has now fired once (win or lose), so the next \
+             frame's `logic` must be told it is safe to uncloak"
+        );
+    }
+
+    /// The same transition fires even when `startup_fix` ends up sending no
+    /// command at all (e.g. an incomplete `ViewportInfo`) - `cloak_state`
+    /// must still advance, or a window cloaked at creation would otherwise
+    /// stay invisible forever once `startup_fix`'s own one-shot has been
+    /// spent with nothing to show for it.
+    #[test]
+    fn cloak_state_advances_to_ready_even_when_startup_fix_sends_nothing() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+
+        let ctx = egui::Context::default();
+        // No `outer_rect`: `window_geometry::startup_fix` returns no
+        // command for this frame (minimized/incomplete info), but the fix
+        // is still `take()`n.
+        let info = egui::ViewportInfo {
+            outer_rect: None,
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(true),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let commands = commands_from_frame(&ctx, &mut app, info);
+        assert!(commands.is_empty());
+        assert_eq!(app.cloak_state, CloakState::ReadyToUncloak);
+    }
+
+    /// T117 MINOR 1 (code reviewer, review round 2): the actual uncloak only
+    /// happens on some *later* frame's `logic` (Windows only), which only
+    /// runs again if eframe schedules a repaint for it. When `startup_fix`
+    /// sends no command at all (this test's exact setup, matching the one
+    /// above) there is no resize/focus event from a `Maximized` cycle to
+    /// trigger one some other way, so the transition to `ReadyToUncloak`
+    /// must itself request an immediate repaint, or a window cloaked at
+    /// creation could stay invisible forever with nothing left to wake it
+    /// up. `startup_frames` (3) is drained first (same idiom as
+    /// `tab_press_while_a_dialog_is_open_requests_an_immediate_repaint`) so
+    /// its own unrelated startup repaint request cannot mask this one.
+    #[test]
+    fn cloak_state_frame_requests_a_repaint_even_when_startup_fix_sends_nothing() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+
+        let mut raw_input = windowed_input();
+        // No `outer_rect`: `window_geometry::startup_fix` returns no
+        // command for this frame (minimized/incomplete info), but the fix
+        // is still `take()`n - the exact "nothing else would schedule the
+        // uncloaking frame" case this test targets.
+        let info = egui::ViewportInfo {
+            outer_rect: None,
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(true),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        raw_input.viewports.insert(egui::ViewportId::ROOT, info);
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(app.cloak_state, CloakState::ReadyToUncloak);
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay,
+            std::time::Duration::ZERO,
+            "transitioning to ReadyToUncloak must request an immediate \
+             repaint even though startup_fix sent no command, got {delay:?}"
+        );
+    }
+
+    /// Without `set_cloaked_at_creation` ever called (`CommanderApp::new`'s
+    /// own default, every test and every non-Windows build), `cloak_state`
+    /// stays `NotCloaked` regardless of what `startup_fix` does - `logic`
+    /// must never attempt the (Windows-only) uncloak call in that case.
+    #[test]
+    fn cloak_state_stays_not_cloaked_without_set_cloaked_at_creation() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+
+        let ctx = egui::Context::default();
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let info = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame(&ctx, &mut app, info);
+        assert_eq!(app.cloak_state, CloakState::NotCloaked);
+    }
+
+    // ---- T117 MAJOR (code reviewer, review round 2): `logic`'s own
+    // uncloak branch, driven through the real `<CommanderApp as
+    // eframe::App>::logic` trait method -------------------------------
+
+    /// A fake `uncloak_window` that always reports success, without needing
+    /// a real Win32 window handle - `eframe::Frame::_new_kittest()` (every
+    /// test's only `eframe::Frame`) never has one, so the real `window_
+    /// geometry::set_window_cloaked` would always report failure here
+    /// regardless of what this test is actually trying to check.
+    #[cfg(windows)]
+    fn fake_uncloak_succeeds(_frame: &mut eframe::Frame) -> bool {
+        true
+    }
+
+    /// A fake `uncloak_window` that always reports failure - T117 MINOR 2's
+    /// own "the real Win32 call failed" case.
+    #[cfg(windows)]
+    fn fake_uncloak_fails(_frame: &mut eframe::Frame) -> bool {
+        false
+    }
+
+    /// T117 MAJOR, test (b) (code reviewer, review round 2): calling the
+    /// real `<CommanderApp as eframe::App>::logic` while `cloak_state` is
+    /// still `WaitingForFix` (before the fix-taking frame's own `frame` call
+    /// has run) must leave it unchanged - no premature uncloak.
+    /// `uncloak_window` is set to `fake_uncloak_succeeds` (deliberately *not*
+    /// a sentinel that panics if called - panicking from inside egui's own
+    /// pass machinery, several frames up the call stack from here, risks an
+    /// unrelated double-panic abort instead of a clean test failure): if the
+    /// reviewer's own named mutation (`== WaitingForFix` instead of `==
+    /// ReadyToUncloak`) were present, the branch would wrongly fire here,
+    /// `fake_uncloak_succeeds` would report success, and the assertion below
+    /// would see `NotCloaked` instead of `WaitingForFix` and fail normally.
+    #[cfg(windows)]
+    #[test]
+    fn eframe_app_logic_does_not_uncloak_while_still_waiting_for_the_fix() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        app.set_cloaked_at_creation();
+        assert_eq!(app.cloak_state, CloakState::WaitingForFix);
+        app.uncloak_window = fake_uncloak_succeeds;
+
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&windowed_input(), |ctx| {
+            <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut frame);
+        });
+
+        assert_eq!(app.cloak_state, CloakState::WaitingForFix);
+    }
+
+    /// T117 MAJOR, tests (a) and (c) (code reviewer, review round 2): drives
+    /// the real `<CommanderApp as eframe::App>::logic` trait method through
+    /// the exact two-call-site order `EpiIntegration::update` uses every
+    /// pass - `app.logic(ctx, frame)` immediately followed by `app.ui(ui,
+    /// frame)` (`frame`, here), inside the very same `ctx.run_ui` closure -
+    /// end to end: FRAME 1 (the fix-taking frame) must leave `cloak_state`
+    /// at `ReadyToUncloak`, *not* `NotCloaked` (its own `logic` call runs
+    /// *before* `frame` advances the state that same pass, so there is
+    /// nothing yet for it to uncloak); only FRAME 2's `logic` actually
+    /// uncloaks, and only because `uncloak_window` is swapped for a fake
+    /// that reports success (the real Win32 call cannot succeed against
+    /// `eframe::Frame::_new_kittest()`'s nonexistent window handle). Catches
+    /// every mutation the code reviewer named: the `== ReadyToUncloak`
+    /// check, the pass-0 guard, or deleting the branch outright would all
+    /// leave the final assertion at `ReadyToUncloak` instead of
+    /// `NotCloaked`.
+    #[cfg(windows)]
+    #[test]
+    fn eframe_app_logic_uncloaks_one_frame_after_the_fix_not_the_same_frame() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+        assert_eq!(app.cloak_state, CloakState::WaitingForFix);
+
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+
+        // FRAME 1: the fix-taking frame. `logic` runs first, while
+        // `cloak_state` is still `WaitingForFix`, so this branch must not
+        // fire yet regardless of what `uncloak_window` would report -
+        // `fake_uncloak_succeeds` is set from the start so a premature fire
+        // (the reviewer's named `== WaitingForFix` mutation) shows up as a
+        // wrong *state* below rather than needing a panicking sentinel.
+        app.uncloak_window = fake_uncloak_succeeds;
+        let mut raw_input = windowed_input();
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(outer),
+                inner_rect: Some(outer),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(true),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "the window must not be uncloaked in the very same frame \
+             startup_fix ran"
+        );
+
+        // FRAME 2: `logic` alone (no `App::ui`, matching eframe's own
+        // `update_logic_only`) actually uncloaks.
+        app.uncloak_window = fake_uncloak_succeeds;
+        let _ = ctx.run_logic(&windowed_input(), |ctx| {
+            <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut frame);
+        });
+        assert_eq!(
+            app.cloak_state,
+            CloakState::NotCloaked,
+            "a successful uncloak call on frame 2's logic must reset \
+             cloak_state"
+        );
+    }
+
+    /// T117 MAJOR, test (c)'s discard variant (code reviewer, review round
+    /// 2): exercises the pass-0-specifically guard in `logic`'s uncloak
+    /// branch - the one piece the test above cannot distinguish, since
+    /// `cloak_state` only ever reaches `ReadyToUncloak` on pass 0 of the
+    /// fix-taking frame there. Forcing a discard-and-repeat pass on that
+    /// very frame (`ctx.request_discard`, the same mechanism a real
+    /// `ThemeSync` change can trigger) makes `logic` run a *second* time
+    /// still within frame 1, now with `cloak_state` already `ReadyToUncloak`
+    /// but `current_pass_index() == 1` - which must still not uncloak:
+    /// `startup_fix`'s `Maximized` cycle has not reached the real window yet
+    /// (winit only applies `ViewportCommand`s once per frame, not
+    /// mid-pass). Mutating the pass-0 guard (e.g. to `!= 0`, or deleting it)
+    /// would uncloak right here instead, one whole frame too early.
+    /// `uncloak_window` is `fake_uncloak_succeeds` throughout (not a
+    /// panicking sentinel - see the "still waiting for the fix" test above
+    /// for why), so a broken guard shows up as the final assertion seeing
+    /// `NotCloaked` instead of `ReadyToUncloak`.
+    #[cfg(windows)]
+    #[test]
+    fn eframe_app_logic_does_not_uncloak_on_a_discarded_repeat_pass_of_the_fix_frame() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+        app.uncloak_window = fake_uncloak_succeeds;
+
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let mut raw_input = windowed_input();
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(outer),
+                inner_rect: Some(outer),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(true),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx()
+                    .request_discard("force a repeat pass for this test");
+            }
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the discard was actually honoured"
+        );
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "a discarded repeat pass of the very frame that just advanced \
+             to ReadyToUncloak must not itself uncloak the window"
+        );
+    }
+
+    /// T117 MINOR 2 (code reviewer, review round 2): a failed uncloak call
+    /// (`uncloak_window` reporting `false`) must leave `cloak_state` at
+    /// `ReadyToUncloak` so a later frame retries it, rather than resetting
+    /// to `NotCloaked` regardless - the dangerous failure mode MINOR 2
+    /// names: a window that would otherwise silently stay invisible forever
+    /// once the state machine gives up on it.
+    ///
+    /// T117 MINOR (code reviewer, review round 3): that retry is only real
+    /// if something actually schedules the later frame - with no mouse
+    /// input and no other pending repaint, eframe might never call `logic`
+    /// again. `set_request_repaint_callback` is egui's own hook for
+    /// observing a `request_repaint_after` call without a real event loop
+    /// (`run_logic`'s own `LogicOutput` carries no repaint-timing
+    /// information, unlike `run_ui`'s `FullOutput`), so this test installs
+    /// one before calling `logic` and asserts the captured delay is short
+    /// and bounded - not `Duration::ZERO` (that would mean a busy-loop, the
+    /// thing the fix explicitly avoids) and not left uncaptured (that would
+    /// mean nothing requested a repaint at all, leaving the window cloaked
+    /// until some unrelated frame happens to come along).
+    #[cfg(windows)]
+    #[test]
+    fn eframe_app_logic_retries_the_uncloak_next_frame_when_it_fails() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+
+        let ctx = egui::Context::default();
+        // A brand-new `egui::Context` unconditionally schedules a
+        // zero-delay repaint for its very first pass regardless of what
+        // app code does (egui's own "let's run a couple of frames at the
+        // start" warm-up, `ViewportRepaintInfo::default`'s `outstanding:
+        // 1`) - consume that here with a no-op pass before installing the
+        // callback below, so the assertions after it only see the delay
+        // `request_repaint_after` below actually asks for, not this
+        // unrelated startup noise.
+        let mut warm_up_frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&windowed_input(), |ctx| {
+            <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut warm_up_frame);
+        });
+
+        app.cloak_state = CloakState::ReadyToUncloak;
+        app.uncloak_window = fake_uncloak_fails;
+
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&windowed_input(), |ctx| {
+            <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut frame);
+        });
+
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "a failed uncloak call must retry on a later frame, not give up"
+        );
+
+        let delay = requested_delay.lock().unwrap().expect(
+            "a failed uncloak must explicitly request a repaint (via \
+             `ctx.request_repaint_after`), not rely on something else to \
+             wake eframe up",
+        );
+        assert!(
+            delay > Duration::ZERO && delay <= Duration::from_secs(1),
+            "expected a short, bounded retry delay (not an immediate, \
+             busy-looping `request_repaint`, and not an unbounded wait), \
+             got {delay:?}"
         );
     }
 

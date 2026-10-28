@@ -673,6 +673,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "raw-window-handle",
  "regex",
  "serde",
  "tempfile",

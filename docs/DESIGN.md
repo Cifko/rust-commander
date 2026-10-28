@@ -4301,6 +4301,37 @@ Acceptance criteria:
     Maximized(true)]` - a same-monitor re-maximize cycle to force winit to reconcile its
     bookkeeping with the real OS state. This is not a position move (F33.7's "no first-frame
     move" still holds), just a state fix.
+  - **T117, Finding 26: hiding the cycle.** Without hiding it somehow, the window is shown at the
+    small, wrongly-placed frame *before* the re-maximize cycle's commands reach it, then visibly
+    grows to full screen as Windows animates the `Maximized(true)` call (measured live at roughly
+    200-270ms) - cosmetic, but janky, and repeats on every launch until the user manually
+    restores the window once. `ViewportBuilder::with_visible(false)` on `NativeOptions` cannot
+    fix this on its own: eframe's own native backends already force every window hidden at
+    creation *and* unconditionally show it again right after the first frame's content is
+    rendered (upstream's own fix for a white flash on startup, `EpiIntegration::post_rendering`),
+    both independent of whatever `visible` the `ViewportBuilder` requested, and both happening
+    *before* this same first frame's own `ViewportCommand`s (the ones `startup_fix` returns) are
+    applied to the real window. A first version of this fix bracketed the cycle with
+    `ViewportCommand::Visible(false)`/`Visible(true)` instead - reviewed and reverted: winit's own
+    `apply_diff` (`platform_impl/windows/window_state.rs`) calls Win32
+    `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` for every `Maximized` change regardless of
+    any prior `Visible(false)`, and both of those calls show *and activate* the window - so hiding
+    it again afterward handed window-manager activation to whatever window was previously in the
+    foreground, and Windows' foreground-lock rules then could not reliably reclaim it. Measured
+    live: Commander ended up in the foreground 0 times in 12 runs with that fix, versus 10 of 12
+    on the pre-fix baseline - a real regression, worse than the cosmetic flash it was meant to
+    fix. The real fix is a DWM window-cloak instead, entirely outside `startup_fix`:
+    `window_geometry::should_cloak_at_creation` makes the same off-screen-and-maximized check
+    `startup_fix` itself does, and if it answers `true`, `main.rs`'s window-creation closure
+    cloaks the real window via `window_geometry::set_window_cloaked` (`DwmSetWindowAttribute`,
+    `DWMWA_CLOAK`) *before* the window can ever be shown. A cloaked window is invisible to the
+    user but Win32 still considers it shown for activation/z-order purposes, so the `ShowWindow`
+    calls `startup_fix`'s cycle triggers can proceed - and leave Commander activated - without
+    anything appearing on screen. `ui/mod.rs`'s `CommanderApp` uncloaks it again
+    (`set_window_cloaked` with `cloaked = false`) one frame later, from `eframe::App::logic` (the
+    only place with a real `eframe::Frame`/window handle to call it through), once `startup_fix`'s
+    cycle has had a frame boundary to actually reach the real window - see 5.18 "Window geometry"
+    for the exact state machine (`CommanderApp::set_cloaked_at_creation`, `CloakState`).
 - F33.8 **Scope.** Only the main window. The Settings and Queue windows open as before (Q42,
   Q46). The app has no fullscreen command, so fullscreen is not handled. There is no setting and
   nothing in the Settings window. Windows only in this pass: on macOS and Linux nothing is saved
@@ -8114,7 +8145,10 @@ Rules:
     - `on_screen(title_bar_rect(p))` is false (F33.7's off-screen case): no command, UNLESS
       `saved.maximized` and `info.maximized == Some(true)`, in which case return
       `[Maximized(false), Maximized(true)]` (the winit-reconciliation fix described in F33.7).
-      Otherwise, with `target = pos2(x / ppp, y / ppp)`:
+      This cycle carries no `Visible` bracket of its own (T117/Finding 26: see below for why the
+      window still never visibly shows the small pre-fix frame regardless, and why an earlier
+      version of this fix that *did* bracket it with `Visible(false)`/`Visible(true)` was reverted
+      as a foreground-focus regression). Otherwise, with `target = pos2(x / ppp, y / ppp)`:
     - not `saved.maximized`: if `|outer.min.x * ppp - x| > 2` or `|outer.min.y * ppp - y| > 2`,
       return `[OuterPosition(target)]`;
     - `saved.maximized`: let `c` be the centre of the normal placement in physical pixels,
@@ -8125,6 +8159,57 @@ Rules:
     frame, `take()` it, compute the commands with `ctx.pixels_per_point()`, and send each with
     `ctx.send_viewport_cmd`. If that frame's info is incomplete, nothing is sent and nothing is
     retried. With no fix installed (tests by default, other platforms), nothing happens.
+  - **Hiding the re-maximize cycle (T117/Finding 26).** `should_cloak_at_creation(saved,
+    on_screen)`: pure, platform-independent, makes the exact same check `startup_fix`'s
+    off-screen-and-maximized branch does (`saved.normal()` is `Some` and `saved.maximized` and
+    `!on_screen(title_bar_rect(p))`) - `true` when the window about to be created is going to need
+    `startup_fix`'s re-maximize cycle. `main.rs`'s window-creation closure calls it with the same
+    `saved`/`on_screen` given to `set_startup_fix`, and only when it returns `true` AND
+    `set_window_cloaked(cc, true)` (Windows only) itself returns `true` (cloaking actually
+    succeeded) does it call `app.set_cloaked_at_creation()` - if cloaking failed, the state
+    machine below is never armed, and the window falls back to the old (merely cosmetic)
+    re-maximize flash rather than being armed for an uncloak that would never be needed.
+    `set_window_cloaked<H: HasWindowHandle>(handle, cloaked) -> bool`: resolves
+    `handle.window_handle()?.as_raw()`, returns `false` (no-op) unless it is
+    `RawWindowHandle::Win32(Win32WindowHandle { hwnd, .. })`; otherwise calls
+    `DwmSetWindowAttribute` (`#[link(name = "dwmapi")]`, added to the same private `win` module
+    below) with `DWMWA_CLOAK` (13) and a `BOOL` (`i32`) `pv_attribute`, returning `true` only when
+    the returned `HRESULT` is `>= 0`. Cloaking (`cloaked = true`) hides the real window from the
+    user while leaving Win32's own shown/activated bookkeeping untouched, so the
+    `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` calls winit's `apply_diff` makes for
+    `startup_fix`'s `[Maximized(false), Maximized(true)]` cycle can run - and leave the window
+    activated - without anything appearing on screen; this is why a cloak, not a
+    `ViewportCommand::Visible` bracket, is the fix (see F33.7's own "T117, Finding 26" bullet for
+    the regression that bracket caused - a real `Visible`/`ShowWindow`-based hide/show cycle lost
+    Commander the OS foreground/keyboard focus on every launch, measured 0/12 vs 10/12 against the
+    pre-T117 baseline). `CommanderApp::set_cloaked_at_creation()` sets a new `cloak_state:
+    CloakState` field to `CloakState::WaitingForFix` (`CloakState` also has `NotCloaked`, the
+    default, and `ReadyToUncloak`). `CommanderApp::frame`, on the same pass-0 `take()` as "the fix
+    runs once" above, advances `WaitingForFix` to `ReadyToUncloak` unconditionally once
+    `startup_fix` has been taken - whether or not it produced any command (a window cloaked at
+    creation must eventually be uncloaked even if that frame's info turned out incomplete) - and
+    calls `ctx.request_repaint()` on that same transition, so the uncloak's own frame is
+    guaranteed to run rather than depending on some other repaint trigger (e.g. a resize event
+    from the re-maximize cycle) that might not fire if `startup_fix` sent nothing. `eframe::App::
+    logic` (`CommanderApp`'s `logic`, which - unlike `ui`/`frame` - is given a real `eframe::
+    Frame`, and so a real window handle) checks, on pass 0 only, `cloak_state == ReadyToUncloak`;
+    if so, calls `(self.uncloak_window)(frame)` - a `fn(&mut eframe::Frame) -> bool` field on
+    `CommanderApp`, defaulting to `real_uncloak_window` (a thin wrapper around
+    `set_window_cloaked(frame, false)`), swappable in tests so they can drive the real `logic`
+    trait method without a live Win32 window. Only on `true` (the uncloak genuinely succeeded)
+    does it reset `cloak_state` to `NotCloaked`; on `false` it stays at `ReadyToUncloak` and calls
+    `ctx.request_repaint_after(Duration::from_millis(250))` so a failed uncloak retries on a
+    bounded schedule rather than only if something else happens to wake the event loop again. This
+    one-frame delay before the first uncloak attempt matters: `startup_fix`'s `ViewportCommand`s
+    are only applied to the real window once the egui pass that requested them returns, so
+    uncloaking on the very same frame would reveal the cycle before it has run. The real
+    `DwmSetWindowAttribute` call (both its cloak-at-creation and uncloak-in-`logic` uses) needs a
+    real OS window and so its actual success/failure on a live window cannot be unit-tested
+    headlessly - everything else (`should_cloak_at_creation`, the `cloak_state` state machine's
+    transitions including the pass-0-only and success-gated-reset rules, and the repaint-request
+    timing, all driven through the real `eframe::App::logic`/`ui` trait methods via `eframe::
+    Frame::_new_kittest()` and the `uncloak_window` test seam) is covered headlessly in
+    `window_geometry.rs`'s and `ui/mod.rs`'s own test modules.
   - **Monitor check (Windows).** `rect_on_any_monitor(r)`: a private `#[link(name = "user32")]`
     `extern "system"` block with `MonitorFromRect(lprc: *const Rect, flags: u32) -> *mut c_void`
     and a `#[repr(C)] struct Rect { left, top, right, bottom: i32 }`; returns
@@ -10257,7 +10342,61 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   true, keep the window hidden until `startup_fix`'s re-maximize cycle has run, so the user never
   sees the small pre-fix frame grow to full screen at launch. Check first that eframe's
   first-frame show logic actually respects `ViewportBuilder::with_visible(false)` before relying
-  on it.
+  on it. *(Checked: it does not. eframe's own native backends (`glow_integration`/
+  `wgpu_integration`) already force every window hidden at creation, independent of whatever
+  `visible` the `window_builder` hook's `ViewportBuilder` requests, AND unconditionally call
+  `window.set_visible(true)` right after rendering the first frame's content
+  (`EpiIntegration::post_rendering`, upstream's own white-flash-on-startup fix) - both before this
+  same first frame's own `ViewportCommand`s (the ones `startup_fix` returns, sent via `ctx.
+  send_viewport_cmd` from `CommanderApp::frame`) are applied to the real window. So
+  `ViewportBuilder::with_visible(false)` on `NativeOptions`/the `window_builder` hook cannot do
+  this job - the window would be shown by eframe itself regardless.
+  A first version of this fix bracketed `startup_fix`'s existing off-screen-maximized branch with
+  `ViewportCommand::Visible(false)`/`Visible(true)` instead of returning just the two `Maximized`
+  commands. Both the code reviewer and the ux-reviewer independently found, from winit 0.30.13's
+  own `apply_diff` (`platform_impl/windows/window_state.rs`), that this does not work: every
+  `Maximized` change makes winit call Win32 `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)`,
+  and both show *and activate* the window regardless of any prior `Visible(false)` - so the real
+  sequence was four separate show/hide/activate transitions, not one hidden cycle, and hiding the
+  active window again handed window-manager activation to whatever window was previously in the
+  foreground; Windows' foreground-lock rules then could not reliably reclaim it. The ux-reviewer
+  measured this live: Commander ended up in the foreground 0 times in 12 runs of that build,
+  versus 10 of 12 on the pre-T117 baseline - a real, measured regression, worse than the cosmetic
+  flash Finding 26 originally reported. That bracket has been reverted; `startup_fix`'s
+  off-screen-maximized branch returns just `[Maximized(false), Maximized(true)]` again.
+  Fixed instead with a DWM window-cloak, entirely outside `startup_fix`: `window_geometry::
+  should_cloak_at_creation(saved, on_screen)` makes the same off-screen-and-maximized check
+  `startup_fix` itself does; `main.rs`'s window-creation closure calls it (with the same `saved`/
+  `on_screen` given to `set_startup_fix`) and, only if it's `true` AND `window_geometry::
+  set_window_cloaked(cc, true)` (`DwmSetWindowAttribute`, `DWMWA_CLOAK` - a new Win32 FFI
+  declaration in `window_geometry.rs`'s existing private `win` module) itself returns `true`
+  (the cloak genuinely succeeded), calls `app.set_cloaked_at_creation()` - if cloaking fails, the
+  state machine below is never armed, so the window falls back to the old, merely cosmetic flash
+  rather than being left waiting for an uncloak that will never come. A cloaked window is
+  invisible to the user but Win32 still considers it shown for activation/z-order purposes, so the
+  `ShowWindow` calls `startup_fix`'s re-maximize cycle triggers can proceed - and leave Commander
+  activated - without anything appearing on screen; cloaking never touches activation/z-order
+  itself, so it cannot cause the foreground-loss regression a real hide/show cycle did.
+  `CommanderApp` tracks a `cloak_state: CloakState` (`NotCloaked`/`WaitingForFix`/
+  `ReadyToUncloak`); `frame` advances it to `ReadyToUncloak` the instant it has `take()`n
+  `startup_fix` (win or lose) and calls `ctx.request_repaint()` on that transition, guaranteeing
+  the uncloak's own frame actually runs rather than depending on some other repaint trigger that
+  might not fire. `eframe::App::logic` (the only place with a real `eframe::Frame`/window handle)
+  then attempts the uncloak, through a swappable `uncloak_window: fn(&mut eframe::Frame) -> bool`
+  field (defaulting to a thin `set_window_cloaked(frame, false)` wrapper, overridable in tests),
+  on the next frame's pass 0, once the re-maximize cycle has had a frame boundary to actually
+  reach the real window - resetting to `NotCloaked` only if the uncloak itself returns `true`;
+  on `false` it stays at `ReadyToUncloak` and calls `ctx.request_repaint_after(250ms)` so a failed
+  uncloak retries on a bounded schedule rather than risking the window staying invisible
+  indefinitely. No change to `main.rs`'s `window_builder` hook (this all happens later, in the
+  window-creation closure and `CommanderApp` itself). `should_cloak_at_creation`, every
+  `cloak_state` transition (including the pass-0-only and success-gated-reset rules) and the
+  repaint-request timing are all unit-tested headlessly, driven through the real `eframe::App::
+  logic`/`ui` trait methods via `eframe::Frame::_new_kittest()` and the `uncloak_window` seam;
+  only the real `DwmSetWindowAttribute` call's actual success/failure on a live window cannot be.
+  Whether this cloak-based build actually eliminates both the visible flash and the
+  foreground-focus regression still needs the ux-reviewer's own live re-verification, the same way
+  the regression itself was found. See 5.18 "Window geometry".)*
 - [ ] T119 (F25): Finding 28 (discovered during T88's ux-review). Make the Windows icon provider
   return an image of exactly the requested `px` size - fetch the smallest Windows icon size that
   is at least `px` (Windows' small or large icon, or `SHGetImageList`'s extra-large one through
