@@ -10428,7 +10428,7 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   assert the exact `pending_clipboard_text` value, then a drain test (through `CommanderApp::frame`
   or equivalent) confirming it reaches `ctx.copy_text` and is cleared afterward (so a second,
   unrelated frame doesn't re-copy stale text).
-- [ ] T127 (F35): Ctrl+Left/Ctrl+Right sync one panel's path to the other. New
+- [x] T127 (F35): Ctrl+Left/Ctrl+Right sync one panel's path to the other. New
   `Command::SyncPanelPath(Side)` (the `Side` is the *destination* panel - the one whose path
   changes), mapped from Ctrl+ArrowLeft -> `SyncPanelPath(Side::Left)` and Ctrl+ArrowRight ->
   `SyncPanelPath(Side::Right)` in `ui/keys.rs::map_key` (check neither collides with an existing
@@ -10453,7 +10453,16 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   neither) -> dest gets source's own current path regardless of what source's cursor sits on; (f)
   `self.active` is unchanged by the command in every case above; (g) a navigation failure (e.g. the
   source's path no longer exists) shows `Dialog::Error` and leaves `dest`'s panel untouched, same
-  as the existing `navigate_plan` failure tests.
+  as the existing `navigate_plan` failure tests. *(Done - with two fixes caught in review: (h) a
+  source panel showing a server's share list (`share_list_server(source)` is `Some`) bypasses
+  `plan_enter`/`navigate` entirely, since neither handles a bare `\\srv` path or a share row's
+  proper connect/credentials flow - it mirrors `enter_row`'s own handling instead: an active
+  source with its cursor on a share row goes through `open_unc`, everything else (source not
+  active, or active with no share row under the cursor) goes through `open_server`; (i) the
+  original test matrix happened to never distinguish `Landing::Top` from `Landing::Keep` (every
+  case started `dest` already at row 0, or synced into a near-empty listing) - added a test with
+  `dest` starting on a marked, non-zero row to prove `Landing::Top` (row 0, marks cleared) is what
+  actually runs.)*
 
 ## 7. Open questions (resolved)
 
