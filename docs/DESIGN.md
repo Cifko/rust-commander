@@ -10723,7 +10723,18 @@ largest single `read` buffer it was asked to fill.
   - an 8 GiB `SyntheticSource`: 1 KiB reads at 0, at 4 GiB and at `len - 1024` load exactly 3
     pages, at most 192 KiB handed out in total;
   - `open` on a real `tempfile` file, and `open` on a missing path returns `Err`.
-  Deps: none.
+  Deps: none. *(Done - with fixes caught in two review rounds: (1) `SyntheticSource`'s
+  `bytes_read`/`max_single_read` counters were unreachable once boxed inside a `FileSource` (no
+  `Any`/downcast) - fixed with a cloneable `SyntheticStats` handle (`Rc<Cell<..>>`) taken via
+  `stats()` before boxing, so tests can assert real bytes read through the `FileSource`, not just
+  cache size; (2) the 20-page eviction test didn't actually prove eviction correctness (it would
+  pass even with the wrong entry evicted) - fixed by asserting the exact cached indices and adding
+  a recency-vs-insertion-order test; (3) the "no read exceeds PAGE_SIZE" test discarded its result
+  and would pass on a no-op reader - fixed to assert the real byte count; (4) a 0-byte page read
+  only set `len = page_start`, a lower bound that converges on the true end one page at a time -
+  fixed to seek the real end (`SeekFrom::End(0)`) and converge in one step. Tester added one more
+  case (far-past-end 0-byte page) and mutation-tested it against the old buggy formula to confirm
+  it actually catches the regression.)*
 - [ ] T131 (F36): F3 opens a viewer window, with its plumbing and the window itself. The content
   area stays empty until T132/T133.
   - **Model** (`src/viewer/mod.rs`):

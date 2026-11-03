@@ -24,4 +24,5 @@ pub mod search;
 pub mod settings;
 pub mod theme;
 pub mod ui;
+pub mod viewer;
 pub mod window_geometry;
