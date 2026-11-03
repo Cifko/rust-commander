@@ -1632,6 +1632,56 @@ impl AppState {
                 };
                 self.pending_clipboard_text = Some(path.display().to_string());
             }
+            // F35 (T127): `dest` is the panel whose path changes; `source` is
+            // the other one. The path copied into `dest` is `source`'s own
+            // current path, *unless* `source` is also the active panel, in
+            // which case its cursor's directory (via `plan_enter`, which
+            // already resolves `..` to the parent and gives `None` for a
+            // file/empty panel/root-with-no-parent) is used instead. `self.
+            // active` is left exactly as it was either way (no pane switch).
+            //
+            // A share-list `source` (review fix-up, T127 finding 1) is
+            // special-cased the same way `enter_row` already special-cases
+            // it: `source`'s own path/floor is `\\server`, which `navigate`
+            // cannot parse as a share, and a share row under it needs the
+            // full connect/credentials/mount-resolution flow `open_unc`
+            // gives, not a plain network read. So this mirrors `enter_row`
+            // instead of falling through to `plan_enter`/`navigate` below.
+            Command::SyncPanelPath(dest) => {
+                let source = match dest {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                };
+                if let Some(server) = self.share_list_server(source) {
+                    let share_row = (self.active == source)
+                        .then(|| self.side_panel(source))
+                        .and_then(|panel| panel.entries.get(panel.cursor))
+                        .filter(|entry| entry.kind == EntryKind::Dir)
+                        .map(|entry| entry.name.clone());
+                    match share_row {
+                        Some(share) => {
+                            let unc = UncPath {
+                                share: ShareName { server, share },
+                                rest: Vec::new(),
+                            };
+                            if let Err(message) = self.open_unc(dest, unc) {
+                                self.show_error(message);
+                            }
+                        }
+                        None => self.open_server(dest, server),
+                    }
+                    return;
+                }
+                let target = if self.active == source {
+                    self.side_panel(source).plan_enter().map(|(p, _)| p)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| self.side_panel(source).path.clone());
+                if let Err(message) = self.navigate(dest, target, Landing::Top) {
+                    self.show_error(message);
+                }
+            }
         }
     }
 
@@ -5636,5 +5686,557 @@ mod tests {
         state.dispatch(Command::CopyCurrentPath);
 
         assert_eq!(state.pending_clipboard_text, None);
+    }
+
+    // ---- T127 (F35): `Command::SyncPanelPath` -----------------------------
+
+    /// (a) dest = Left, source = Right: the source panel is active and its
+    /// cursor sits on a subfolder, so the subfolder's own path - not the
+    /// source's current folder - goes into `dest`. `self.active` (f) is
+    /// untouched.
+    #[test]
+    fn sync_panel_path_left_uses_active_sources_subfolder_cursor() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::create_dir(right_dir.path().join("sub")).expect("mkdir sub");
+        state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+        let idx = state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.right.cursor = idx;
+        state.active = Side::Right;
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, right_dir.path().join("sub"));
+        assert_eq!(
+            state.active,
+            Side::Right,
+            "SyncPanelPath must never switch the active panel"
+        );
+    }
+
+    /// (a) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_uses_active_sources_subfolder_cursor() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.left.cursor = idx;
+        state.active = Side::Left;
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(state.right.path, left_dir.path().join("sub"));
+        assert_eq!(
+            state.active,
+            Side::Left,
+            "SyncPanelPath must never switch the active panel"
+        );
+    }
+
+    /// (b) dest = Left, source = Right: the source is active and its cursor
+    /// sits on `..` with a real parent - `dest` gets the resolved parent,
+    /// not the source's current folder.
+    #[test]
+    fn sync_panel_path_left_uses_active_sources_parent_cursor() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let idx = state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("a tempdir always has a real parent, so `..` is listed");
+        state.right.cursor = idx;
+        let expected = state.right.plan_up().expect("tempdir has a real parent").0;
+        state.active = Side::Right;
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, expected);
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (b) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_uses_active_sources_parent_cursor() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("a tempdir always has a real parent, so `..` is listed");
+        state.left.cursor = idx;
+        let expected = state.left.plan_up().expect("tempdir has a real parent").0;
+        state.active = Side::Left;
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(state.right.path, expected);
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (c) dest = Left, source = Right: the source is active but its cursor
+    /// sits on `..` at a drive root, where `plan_up` is `None` (same case
+    /// T126's own `copy_current_path_on_parent_at_a_root_...` test exercises)
+    /// - `dest` falls back to the source's own current path, unchanged.
+    #[test]
+    fn sync_panel_path_left_source_active_parent_at_root_falls_back_to_sources_path() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        let root = right_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a path always has a root")
+            .to_path_buf();
+        state.right.path = root.clone();
+        state.right.floor = None;
+        state.right.entries = vec![Entry {
+            name: "..".to_string(),
+            kind: EntryKind::Parent,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.right.cursor = 0;
+        assert_eq!(state.right.plan_up(), None, "a drive root has no parent");
+        state.active = Side::Right;
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, root);
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (c) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_source_active_parent_at_root_falls_back_to_sources_path() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let root = left_dir
+            .path()
+            .ancestors()
+            .last()
+            .expect("a path always has a root")
+            .to_path_buf();
+        state.left.path = root.clone();
+        state.left.floor = None;
+        state.left.entries = vec![Entry {
+            name: "..".to_string(),
+            kind: EntryKind::Parent,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.left.cursor = 0;
+        assert_eq!(state.left.plan_up(), None, "a drive root has no parent");
+        state.active = Side::Left;
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(state.right.path, root);
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (d) dest = Left, source = Right: the source is active but its cursor
+    /// sits on a file - `dest` falls back to the source's own current path,
+    /// unchanged.
+    #[test]
+    fn sync_panel_path_left_source_active_file_cursor_falls_back_to_sources_path() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::write(right_dir.path().join("a.txt"), b"x").expect("write a.txt");
+        state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+        let idx = state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::File)
+            .expect("the panel should list the new file");
+        state.right.cursor = idx;
+        state.active = Side::Right;
+        let expected = state.right.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, expected);
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (d) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_source_active_file_cursor_falls_back_to_sources_path() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        std::fs::write(left_dir.path().join("a.txt"), b"x").expect("write a.txt");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::File)
+            .expect("the panel should list the new file");
+        state.left.cursor = idx;
+        state.active = Side::Left;
+        let expected = state.left.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(state.right.path, expected);
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (e) dest = Left, source = Right: `dest` (Left) is active instead of
+    /// the source, so the source's cursor - even sitting on a subfolder - is
+    /// ignored entirely: `dest` gets the source's own current path.
+    #[test]
+    fn sync_panel_path_left_source_not_active_uses_sources_own_path_despite_subfolder_cursor() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::create_dir(right_dir.path().join("sub")).expect("mkdir sub");
+        state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+        let idx = state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.right.cursor = idx; // a subfolder cursor that must be ignored
+        state.active = Side::Left; // dest is active, source is not
+        let expected = state.right.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(
+            state.left.path, expected,
+            "the source's cursor must be ignored when the source isn't active"
+        );
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (e) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_source_not_active_uses_sources_own_path_despite_subfolder_cursor() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir sub");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.left.cursor = idx; // a subfolder cursor that must be ignored
+        state.active = Side::Right; // dest is active, source is not
+        let expected = state.left.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(
+            state.right.path, expected,
+            "the source's cursor must be ignored when the source isn't active"
+        );
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (g) dest = Left, source = Right: the source's path no longer exists
+    /// on disk, so `navigate` fails - `Dialog::Error` opens and `dest`'s
+    /// panel is left untouched, exactly like `navigate_plan`'s own failures.
+    #[test]
+    fn sync_panel_path_left_navigate_failure_shows_error_and_leaves_dest_untouched() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        let gone = right_dir.path().to_path_buf();
+        right_dir.close().expect("remove tempdir");
+        state.active = Side::Left; // source (Right) is not active either
+        let original_left_path = state.left.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        match &state.dialog {
+            Some(Dialog::Error { message }) => {
+                assert!(
+                    message.contains(&gone.display().to_string()),
+                    "expected the error to mention the missing path, got {message:?}"
+                );
+            }
+            other => panic!("expected Dialog::Error, got {other:?}"),
+        }
+        assert_eq!(state.left.path, original_left_path);
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (g) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_navigate_failure_shows_error_and_leaves_dest_untouched() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let gone = left_dir.path().to_path_buf();
+        left_dir.close().expect("remove tempdir");
+        state.active = Side::Right; // source (Left) is not active either
+        let original_right_path = state.right.path.clone();
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        match &state.dialog {
+            Some(Dialog::Error { message }) => {
+                assert!(
+                    message.contains(&gone.display().to_string()),
+                    "expected the error to mention the missing path, got {message:?}"
+                );
+            }
+            other => panic!("expected Dialog::Error, got {other:?}"),
+        }
+        assert_eq!(state.right.path, original_right_path);
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// Ignored while a dialog is open, the same early-return guard
+    /// `Command::CopyCurrentPath` (T126) already gets.
+    #[test]
+    fn sync_panel_path_does_nothing_while_a_dialog_is_open() {
+        let (_left_dir, right_dir, mut state) = two_panel_state();
+        let original_left_path = state.left.path.clone();
+        state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, original_left_path);
+        assert_eq!(state.right.path, right_dir.path());
+    }
+
+    /// `navigate`'s `Landing::Top` (F1.10, same as `select_drive`/
+    /// `navigate_plan`) means `dest` lands on row 0 with marks cleared, not
+    /// `Landing::Keep`'s "same index/name, marks on gone names dropped"
+    /// refresh behaviour - the two are indistinguishable whenever `dest`'s
+    /// pre-sync cursor is already 0 or the new listing has only one row, so
+    /// this test deliberately avoids both: `dest` starts with its cursor on
+    /// row 1 (marked), and the folder it syncs into has more than one row,
+    /// so `Landing::Keep` would have clamped the old index to 1 unchanged
+    /// instead of resetting it to 0.
+    #[test]
+    fn sync_panel_path_lands_dest_on_row_0_with_marks_cleared_not_keep() {
+        let (left_dir, right_dir, mut state) = two_panel_state();
+        std::fs::write(left_dir.path().join("old.txt"), b"x").expect("write old.txt");
+        state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen left");
+        let old_idx = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "old.txt")
+            .expect("old.txt listed");
+        state.left.cursor = old_idx;
+        state.left.toggle_mark_at(old_idx);
+        assert!(state.left.is_marked(old_idx));
+        assert_ne!(old_idx, 0, "the pre-sync cursor must not already be row 0");
+
+        let sub = right_dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir sub");
+        std::fs::write(sub.join("x.txt"), b"x").expect("write x.txt");
+        std::fs::write(sub.join("y.txt"), b"y").expect("write y.txt");
+        state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+        let sub_idx = state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Dir)
+            .expect("the panel should list the new subdirectory");
+        state.right.cursor = sub_idx;
+        state.active = Side::Right; // source is active, cursor on the subfolder
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.left.path, sub);
+        assert!(
+            state.left.entries.len() >= 2,
+            "the new listing must have more than one row for this test to be meaningful"
+        );
+        assert_eq!(
+            state.left.cursor, 0,
+            "Landing::Top must land dest on row 0, not keep the old index"
+        );
+        assert!(
+            !state.left.is_marked(0),
+            "Landing::Top must clear dest's marks"
+        );
+    }
+
+    // ---- Review fix-up (T127 finding 1): `source` showing a share list
+    // (`\\srv`, `floor == path`) must mirror `enter_row`'s own handling of
+    // that shape, not fall through to `plan_enter`/`navigate` ------------
+
+    /// (h) dest = Left, source = Right: the source is a share-list panel but
+    /// is *not* active, so its cursor (wherever it sits) is irrelevant - the
+    /// fallback target is the share list itself (`\\srv`). Before the fix,
+    /// this fell through to plain `navigate`, which cannot parse a bare
+    /// server path and opened `Dialog::Error` instead; after the fix, `dest`
+    /// gets the same `PendingKind::Shares` read `open_server`/`enter_row` on
+    /// a server row would start, and no error dialog opens.
+    #[test]
+    fn sync_panel_path_left_source_share_list_not_active_starts_share_list_read() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.right.path = share_root.clone();
+        state.right.floor = Some(share_root);
+        state.right.entries = vec![Entry {
+            name: "share".to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.right.cursor = 0;
+        state.active = Side::Left; // dest is active, source (Right) is not
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(
+            state.dialog, None,
+            "a share list must not produce an error dialog"
+        );
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(pending.kind, PendingKind::Shares("srv".to_string())),
+            None => panic!("expected a pending Shares read on the dest side"),
+        }
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (h) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_source_share_list_not_active_starts_share_list_read() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.left.path = share_root.clone();
+        state.left.floor = Some(share_root);
+        state.left.entries = vec![Entry {
+            name: "share".to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.left.cursor = 0;
+        state.active = Side::Right; // dest is active, source (Left) is not
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(
+            state.dialog, None,
+            "a share list must not produce an error dialog"
+        );
+        match &state.net_pending[net_slot(Side::Right)] {
+            Some(pending) => assert_eq!(pending.kind, PendingKind::Shares("srv".to_string())),
+            None => panic!("expected a pending Shares read on the dest side"),
+        }
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (i) dest = Left, source = Right: the source is a share-list panel and
+    /// *is* active, with its cursor on a share row (`EntryKind::Dir`) - the
+    /// same shape `enter_row` resolves via `open_unc`. Before the fix, this
+    /// fell through to `plan_enter`/plain `navigate`, skipping the
+    /// connect/credentials/mount-resolution flow `open_unc` gives; after the
+    /// fix, `dest` gets the same `PendingKind::Open` read `enter_row` on
+    /// that row would start.
+    #[test]
+    fn sync_panel_path_left_source_share_list_active_on_share_row_starts_open_unc() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.right.path = share_root.clone();
+        state.right.floor = Some(share_root);
+        state.right.entries = vec![Entry {
+            name: "share".to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.right.cursor = 0;
+        state.active = Side::Right; // source is active, cursor on the share row
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(state.dialog, None, "a known share row must not error");
+        let expected_unc = UncPath {
+            share: ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            rest: Vec::new(),
+        };
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(pending.kind, PendingKind::Open(expected_unc)),
+            None => panic!("expected a pending Open read on the dest side"),
+        }
+        assert_eq!(state.active, Side::Right);
+    }
+
+    /// (i) mirrored: dest = Right, source = Left.
+    #[test]
+    fn sync_panel_path_right_source_share_list_active_on_share_row_starts_open_unc() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.left.path = share_root.clone();
+        state.left.floor = Some(share_root);
+        state.left.entries = vec![Entry {
+            name: "share".to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        state.left.cursor = 0;
+        state.active = Side::Left; // source is active, cursor on the share row
+
+        state.dispatch(Command::SyncPanelPath(Side::Right));
+
+        assert_eq!(state.dialog, None, "a known share row must not error");
+        let expected_unc = UncPath {
+            share: ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            rest: Vec::new(),
+        };
+        match &state.net_pending[net_slot(Side::Right)] {
+            Some(pending) => assert_eq!(pending.kind, PendingKind::Open(expected_unc)),
+            None => panic!("expected a pending Open read on the dest side"),
+        }
+        assert_eq!(state.active, Side::Left);
+    }
+
+    /// (i) variant: the source is a share-list panel and *is* active (unlike
+    /// (h)), but its cursor is not on a share row - an empty share list, the
+    /// shape distinct from (h) (`self.active == source` is `true` here, so
+    /// the `.then()` closure in the dispatch arm actually runs, unlike (h)
+    /// where it short-circuits on `false`) - so `share_row` is `None` just
+    /// like (h), and `dest` falls through to the same `open_server` read.
+    #[test]
+    fn sync_panel_path_left_source_share_list_active_with_no_share_row_starts_share_list_read() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv");
+        state.right.path = share_root.clone();
+        state.right.floor = Some(share_root);
+        state.right.entries = Vec::new(); // an empty share list: no rows at all
+        state.right.cursor = 0;
+        state.active = Side::Right; // source IS active, unlike (h)
+
+        state.dispatch(Command::SyncPanelPath(Side::Left));
+
+        assert_eq!(
+            state.dialog, None,
+            "a share list must not produce an error dialog"
+        );
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(pending.kind, PendingKind::Shares("srv".to_string())),
+            None => panic!("expected a pending Shares read on the dest side"),
+        }
+        assert_eq!(state.active, Side::Right);
     }
 }

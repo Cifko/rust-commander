@@ -23,7 +23,8 @@ use crate::fs::SortColumn;
 /// or closes the bookmark popup on the active panel (F24.1, T77); **Ctrl
 /// (only) + F3/F4/F5/F6** sorts the active panel by Name/Ext/Date/Size
 /// (F28.2, T98); **Ctrl (only) + Up/Down** opens the history popup (F30.3,
-/// T101); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
+/// T101); **Ctrl (only) + Left/Right** syncs one panel's path to the other
+/// (F35, T127); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
 /// PageDown marks and moves (F7, T24); plain F3/F4 view and edit the
 /// cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the active
 /// panel's cursor entry's full path to the clipboard (F34, T126); every
@@ -78,6 +79,14 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
             // new").
             Key::ArrowUp => Some(Command::HistoryMenu),
             Key::ArrowDown => Some(Command::HistoryMenu),
+            // F35 (T127): Ctrl+Left/Ctrl+Right (only) sync one panel's path
+            // to the other - Left sets the left panel's path to match the
+            // right's, Right sets the right panel's to match the left's
+            // (`Command::SyncPanelPath`'s doc comment has the exact rule).
+            // Both keys were previously unmapped here (only Ctrl+Up/Down had
+            // a meaning, F30.3).
+            Key::ArrowLeft => Some(Command::SyncPanelPath(Side::Left)),
+            Key::ArrowRight => Some(Command::SyncPanelPath(Side::Right)),
             _ => None,
         };
     }
@@ -514,6 +523,25 @@ mod tests {
             map_key(Key::ArrowUp, Modifiers::CTRL),
             Some(Command::CursorUp)
         );
+    }
+
+    /// F35 (T127): Ctrl+Left/Ctrl+Right (only) map to `SyncPanelPath`, the
+    /// `Side` being the *destination* panel - Left syncs the left panel,
+    /// Right syncs the right one - and this is independent of a plain
+    /// ArrowLeft/ArrowRight, which `map_key` never assigns a meaning to
+    /// (there's no plain-key fallback to collide with).
+    #[test]
+    fn ctrl_arrow_left_right_sync_panel_paths() {
+        assert_eq!(
+            map_key(Key::ArrowLeft, Modifiers::CTRL),
+            Some(Command::SyncPanelPath(Side::Left))
+        );
+        assert_eq!(
+            map_key(Key::ArrowRight, Modifiers::CTRL),
+            Some(Command::SyncPanelPath(Side::Right))
+        );
+        assert_eq!(map_key(Key::ArrowLeft, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::ArrowRight, Modifiers::NONE), None);
     }
 
     /// Ctrl held together with a key other than Comma is still just "Ctrl",

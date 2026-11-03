@@ -171,4 +171,23 @@ pub enum Command {
     /// `pending_clipboard_text`, drained by `ui/mod.rs` into
     /// `egui::Context::copy_text`.
     CopyCurrentPath,
+    /// F35: Ctrl+ArrowLeft/Ctrl+ArrowRight sync one panel's path to the
+    /// other. The `Side` is the *destination* panel - the one whose path
+    /// changes - so `ui/keys.rs::map_key` maps Ctrl+ArrowLeft to
+    /// `SyncPanelPath(Side::Left)` and Ctrl+ArrowRight to
+    /// `SyncPanelPath(Side::Right)` from T127 onward; nothing else produces
+    /// it yet. `AppState::dispatch` copies the *source* (the opposite side's)
+    /// current path into `dest` - unless the source is also the active
+    /// panel, in which case its cursor's directory (via `PanelState::
+    /// plan_enter`, including the resolved parent for `..`) is used instead,
+    /// falling back to the source's own path when `plan_enter` gives `None`
+    /// (a file, an empty panel, or `..` at a root). `self.active` is left
+    /// untouched either way. A navigation failure shows `Dialog::Error` and
+    /// leaves `dest`'s panel untouched, exactly like `navigate_plan`. When
+    /// the source is a share-list panel (F23.14, `share_list_server`),
+    /// `plan_enter`/`navigate` are bypassed entirely: an active source with
+    /// its cursor on a share row goes through `open_unc` (the same path
+    /// `enter_row` uses to enter a share), and every other case goes through
+    /// `open_server`, mirroring the source's own share-list state on `dest`.
+    SyncPanelPath(Side),
 }
