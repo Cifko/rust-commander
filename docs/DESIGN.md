@@ -4364,6 +4364,220 @@ Acceptance criteria:
     start; monitors at 100 % and 150 %; close while minimized from the taskbar; exit through the
     F17 confirmation.
 
+### F36 - Built-in file viewer (F3)
+Source: SPEC item 36 only. Nothing in `reference/` shows the reference app's own viewer, so every
+layout detail below is our own choice (Q168-Q178, just below the examples). The mechanism is in
+tasks T130-T134.
+
+F3 now opens the cursor's file in a viewer built into the app, in a separate OS window, instead of
+using the file's Windows association. A `Viewer` program set in Settings still takes precedence
+and is started exactly as F22.4 says. Every F3 opens one more independent window showing one
+file. The window opens in Text mode (UTF-8, wrapped to the window width), and F2 switches it to
+Hex mode (offset / 16 hex bytes / ASCII) and back. Both modes are read-only and read the file from
+disk in 64 KiB pages, never all at once, so multi-GB files open at once and scroll smoothly. F4
+is completely unchanged. For F3 only, this replaces F22.2, F22.3 and F22.7's Viewer hint text.
+F22.1, F22.4, F22.5 and F22.6 still apply to F3 as written.
+
+Acceptance criteria:
+- F36.1 **Opening.** When the `Viewer` setting is empty (`launch::program_text` gives `None`: blank,
+  whitespace only, or just `""`), F3 on the cursor's file opens a new viewer window for it. The
+  window is in Text mode, scrolled to the start, and no program is started. F22.1's rules for when
+  F3 acts are unchanged: the cursor's file only, marks ignored, nothing on a directory, `[..]` or
+  an empty panel, ignored while a modal dialog is open or the command line has focus, nothing in
+  a share list (F23.14), and it ends a Shift sweep and closes a quick search first. The F22.3
+  program-file check does not apply to the built-in viewer, because it never runs anything. With
+  default settings, F3 on `setup.exe` opens it in the viewer and shows no error.
+- F36.2 **An external viewer still works.** With `Viewer` = `notepad.exe`, F3 starts
+  `notepad.exe "<file>"` exactly as in F22.4 and F22.8, and no viewer window opens.
+- F36.3 **Errors** are shown in the main window's Error dialog, and then no viewer opens:
+  - a file deleted since the last refresh gives F22.6's `The file "<path>" does not exist.`, as
+    before;
+  - a file that exists but cannot be opened for reading (access denied, or locked by a program
+    that shares no read access) gives `Cannot open "<path>": <reason>`, where `<reason>` is the
+    OS error's own text.
+- F36.4 **Windows.**
+  - Each viewer is a separate top-level OS window with the title `<full path> - Viewer`, an
+    initial content size of 900 x 640 and a minimum of 480 x 320. It gets keyboard focus when it
+    opens.
+  - Any number of viewers can be open at once, several on the same file included (F3 twice gives
+    two windows).
+  - Esc, the window's own close button, or Alt+F4 while it has focus closes only that window.
+    Nothing else changes: not the main window, the other viewers, the panels, dialogs or jobs.
+  - Keys pressed in a viewer never reach the main window: F3 there does not open another viewer,
+    and Tab does not switch panels. Keys pressed in the main window never reach a viewer.
+  - A viewer keeps working while the main window is minimized.
+  - Closing the main window (after F17, which does not count viewers) closes every viewer.
+  - Viewers follow the app's theme live, like Settings and Queue do (F10.5, F13).
+- F36.5 **Keys and scrolling, in both modes.**
+  - F2 switches between Text and Hex.
+  - Up/Down move one line (Text) or one row (Hex).
+  - PageUp/PageDown move one window-full.
+  - Home or Ctrl+Home goes to the start. End or Ctrl+End goes to the last window-full.
+  - The mouse wheel moves 3 lines or rows per notch.
+  - A vertical scroll bar shows the top of the view as a fraction of the file's size. Dragging
+    the thumb jumps there, and a click on the track above or below the thumb is PageUp/PageDown.
+  - Scrolling down stops once the end of the file is fully visible. Scrolling up stops at the
+    start.
+  - Any other key does nothing.
+- F36.6 **Text mode.**
+  - Lines end at LF or CRLF, and the terminator is not shown. A lone CR is treated as a control
+    character (below).
+  - A UTF-8 BOM (`EF BB BF`) at offset 0 is not shown.
+  - Valid UTF-8 is shown as text. Each maximal invalid byte sequence is shown as one U+FFFD `�`,
+    which is the rule `String::from_utf8_lossy` follows. Examples: the bytes
+    `6F 6B 20 FF FE 20 65 6E 64` show as `ok �� end`, and a file holding only `E2 82` shows `�`.
+  - A TAB expands to the next multiple of 8 columns, counting characters from the start of the
+    line. Every other C0 control character, DEL and the C1 controls (U+0080-U+009F) show as `·`
+    (U+00B7).
+  - Lines wrap at the window's width, and there is no horizontal scrolling. A line longer than
+    1024 bytes is split into display lines of at most 1024 bytes each, never inside a UTF-8
+    character. Each display line counts as one line for Up/Down.
+- F36.7 **Hex mode.** Each row shows 16 bytes:
+  - the row's offset in uppercase hex, zero-padded to 8 digits, or to as many digits as the file's
+    last offset needs if that is more;
+  - two spaces;
+  - 16 cells, each two uppercase hex digits, with one space between cells and one more space
+    after the 8th cell. On a short last row, missing cells are spaces, so the ASCII column stays
+    aligned;
+  - two spaces;
+  - one character per byte that is present: 0x20-0x7E as itself, any other byte as `.`.
+  Rows never wrap. In a narrow window the rows scroll sideways. Examples:
+  - bytes 00-0F at offset 0x10: `00000010  00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  ................`;
+  - `Hello, world!` followed by LF (14 bytes) at offset 0:
+    `00000000  48 65 6C 6C 6F 2C 20 77  6F 72 6C 64 21 0A`, then 8 spaces (two missing cells
+    with their separators, then the usual two spaces), then `Hello, world!.`;
+  - an empty file has no rows;
+  - an 8 GiB (`0x2_0000_0000`-byte) file uses 9 offset digits on every row, and its last row's
+    offset is `1FFFFFFF0`.
+- F36.8 **Switching modes keeps the place.**
+  - Text to Hex: the top row is the one that holds the first visible byte, so the top offset is
+    rounded down to a multiple of 16.
+  - Hex to Text: the first line is the display line that holds the top row's first byte.
+  - Example, for a file of 8-byte lines `line 00`...`line 99`, each ending in LF: Text at
+    `line 12` (offset 96) gives Hex row `00000060`, and F2 again gives Text at `line 12`. Text at
+    `line 13` (offset 104) gives Hex row `00000060`, and F2 again gives Text at `line 12`.
+- F36.9 **Reading from disk.**
+  - No single read asks for more than one 64 KiB page, and each window caches at most 16 pages.
+  - On a synthetic 8 GiB file, opening it, showing the first window-full, pressing End, and
+    switching to Hex reads less than 2 MiB in total.
+  - The file is opened once, sharing read, write and delete access, so other programs can still
+    change or delete it while it is shown. Its size is read when it opens:
+    - if the file shrinks later, the viewer treats the new end as the end of the file;
+    - growth and changes are not picked up, because there is no reload in this pass;
+    - deleting the file outside the app leaves the open window showing what it read.
+  - A read error shows `Cannot read "<path>": <reason>` in the error colour in place of the
+    content. The window stays open, and the next frame tries the read again.
+- F36.10 **Unicode coverage.**
+  - The first time a viewer opens, a few system fonts from `%WINDIR%\Fonts` are added as
+    lowest-priority fallbacks of egui's Monospace family (Q177).
+  - On a standard Windows 10/11 install, CJK, Hangul, Hebrew, Arabic and Devanagari text gets
+    real glyphs, not boxes. Emoji use egui's bundled emoji font.
+  - Combining marks and Arabic letter joining are shaped, because egui 0.36.2 shapes text with
+    `harfrust`.
+  - **Known limitation:** egui 0.36.2 has no bidi reordering (a `TODO` in `epaint`'s
+    `text/font.rs`). A phrase of several Hebrew or Arabic words therefore shows its words in
+    left-to-right order, though each word on its own displays correctly.
+- F36.11 **Status bar**, along the bottom of the window, left to right:
+  - `Text` or `Hex`;
+  - `<size> bytes`, in F1.5's format, for example `1,234,567 bytes`;
+  - `<p>%`, how far through the file the end of the visible part is: rounded down, and 100 when
+    the end of the file is visible or the file is empty;
+  - a hint, `F2 Hex` in Text mode or `F2 Text` in Hex mode, then `Esc Close`, in the muted text
+    colour.
+- F36.12 **Settings.** The grey hint of the `Viewer (F3)` field becomes `Built-in viewer`. The
+  `Editor (F4)` field keeps `Default application for the file type`. Storage is unchanged
+  (F22.7).
+
+Judgment calls (SPEC item 36 and the user's four settled decisions leave these open; each is an
+assumption, not a confirmed answer):
+- **Q168 - The mode key.** *Settled by the user:* F2 switches Text/Hex inside a viewer. Plain F2
+  has no meaning in the main window (`ui/keys.rs::map_key` maps only Alt+F2), and a viewer reads
+  only its own window's input, so it cannot collide either way. This is not checked against the
+  reference app (nothing in `reference/` covers its viewer), so "matches the original's
+  convention" is not claimed here. *Alternatives:* add digit keys (`1` Text, `3` Hex) as well.
+- **Q169 - Invalid UTF-8 and control characters.** *Assumption:* one U+FFFD per maximal invalid
+  sequence, the standard lossy rule, which needs no new crate. Control characters show as `·`, a
+  UTF-8 BOM is hidden, and UTF-16 files are not detected (they show as lossy UTF-8; Hex mode shows
+  their real bytes). SPEC asks only for UTF-8 with "a reasonable fallback", and guessing a legacy
+  code page per file is unreliable. *Alternatives:* decode files that aren't valid UTF-8 with
+  Windows-1252 or the system ANSI code page through `encoding_rs` (a new crate); detect UTF-16
+  BOMs.
+- **Q170 - Text layout.** *Assumption:* wrap to the window width, hard-split at 1024 bytes, and
+  treat LF/CRLF as line ends. Wrapping removes horizontal scrolling. The split bounds how much one
+  display line can cost to read and lay out (a minified or binary file can have no LF for
+  megabytes). With wrapping on, a hard split looks the same as a soft wrap. A line over 1024 bytes
+  can split at slightly different points when reached from above than from below (Q171). Lone-CR
+  (classic Mac) files show as one long line. *Alternatives:* no wrapping plus a horizontal scroll
+  bar; CR as a third line end.
+- **Q171 - Scrolling model.** *Assumption:* the view's position is a byte offset, not a line
+  number. Nothing ever scans the whole file: going down reads forward from the top, and going up
+  searches back up to 1025 bytes for the previous LF. The scroll bar is therefore proportional to
+  bytes, not lines, there are no line numbers, and End steps back from the end of the file by the
+  previous frame's page height. That page height is approximate when long lines wrap; Down still
+  reaches the true end. egui's `ScrollArea` is not used vertically: it measures content in `f32`
+  points, which loses precision past about 16 million rows and would need every line's height.
+  *Alternatives:* build a line index (a full newline scan) on a background thread for line
+  numbers and a line-proportional scroll bar.
+- **Q172 - Hex layout.** *Assumption:* 16 bytes per row, uppercase, a double space after the 8th
+  byte, an ASCII-only right column, and the offset widened past 8 digits only for files over
+  4 GiB. *Alternatives:* 8 or 32 bytes per row, or a row width that follows the window.
+- **Q173 - Page size and where reads run.** *Assumption:* 64 KiB pages, an LRU cache of 16 pages
+  (1 MiB) per window, and synchronous reads on the UI thread. One frame reads at most about 1 MiB
+  in the worst case, and from the cache in the usual case. A slow or hung SMB share (F23) can
+  therefore stall the UI while a page loads, unlike panel listings, which read in the background
+  (F23.9). This is accepted for this pass. *Alternatives:* a reader thread per viewer that fills
+  pages asynchronously, with "loading" rows and a timeout like F23.8.
+- **Q174 - How the windows are made.** *Assumption:* egui immediate viewports
+  (`ctx.show_viewport_immediate`), one per viewer, with the id
+  `ViewportId::from_hash_of(("viewer_window", id))`. This is the same pattern as Settings and
+  Queue (section 3, 5.4). Every immediate viewport repaints along with the main window, which is
+  cheap here because only the visible lines are laid out. `show_viewport_deferred` is still not
+  used: it needs `Send + Sync + 'static` callbacks and shared `Arc<Mutex<..>>` state, against
+  5.4's "Deferred viewports are not used". Each window's own input is read inside its callback
+  (5.4 "Windows"), which gives F36.4's key separation. eframe keeps passes running while any child
+  viewport is visible (see `handle_close_while_minimized`'s doc comment), which gives "works while
+  the main window is minimized". F3 on a file that is already open opens a second window rather
+  than focusing the first. Closing the main window closes the viewers without asking, because
+  nothing in them can be lost. *Alternatives:* deferred viewports, with each `Viewer` in its own
+  `Arc<Mutex<..>>`, so a viewer repaints alone; focusing an existing window for the same file;
+  keeping the process alive until the last viewer closes.
+- **Q175 - The file changing while it is shown.** *Assumption:* the size is read once at open,
+  there is no auto-reload, a shrink is treated as end of file (a short page read), and there is no
+  file mapping. Rust's `std::fs::File::open` already opens with read, write and delete sharing on
+  Windows, so the viewer never blocks other programs. A memory-mapped file (`memmap2`) would block
+  other programs from truncating it, and reading a mapping whose file was truncated through
+  another path faults. *Alternatives:* a reload key; watching the file's size or modified time;
+  `memmap2` for Hex mode.
+- **Q176 - The program-file check and the Settings hint.** *Assumption:* F22.3 existed only
+  because an association would *run* a program file. The built-in viewer runs nothing, so F3 with
+  the default setting views `.exe`/`.bat`/`.lnk` files like any other file (a `.lnk` shows its own
+  bytes, not its target's). F3's F22.3 message can no longer appear, and F4's is unchanged. The
+  `Viewer (F3)` hint changes to `Built-in viewer`, because "Default application for the file
+  type" would now be false. *Alternatives:* keep the hint text; keep refusing program files.
+- **Q177 - Fonts.** *Assumption:*
+  - egui's bundled fonts cover Latin, Greek, Cyrillic and emoji only, so CJK, Hebrew and Arabic
+    would show as boxes. On the first viewer open, these files are read from `%WINDIR%\Fonts`
+    (environment variable `WINDIR`, default `C:\Windows`) and added with
+    `ctx.add_font(FontInsert { .. Monospace, FontPriority::Lowest })`, in this order:
+    `segoeui.ttf` (Hebrew, Arabic, extended Latin), `seguisym.ttf` (symbols), `msyh.ttc` face 0
+    (CJK), `malgun.ttf` (Hangul), and `Nirmala.ttc` face 0 (or `Nirmala.ttf`, Indic scripts).
+    Missing files are skipped silently.
+  - The fonts are added to Monospace only (the viewer's family). The main window uses
+    Proportional, and Monospace is otherwise used only for Settings' hex colour codes, so nothing
+    the main window already shows changes.
+  - They are loaded lazily so that startup does not pay for reading about 30 MB of font files
+    when no viewer is ever opened.
+  - Nothing is installed on non-Windows builds.
+  - Bidi is the egui limitation stated in F36.10.
+  *Alternatives:* load them at startup, and into Proportional too, so CJK/RTL file names in the
+  panels render as well (a separate improvement SPEC doesn't ask for); bundle a Noto font; reorder
+  RTL runs with the `unicode-bidi` crate before layout.
+- **Q178 - Window chrome.** *Assumption:* the title `<full path> - Viewer`, a 900 x 640 content
+  size, a 480 x 320 minimum, the OS's default placement, and window positions not remembered
+  (F33 covers only the main window). The status bar of F36.11, and no menu or toolbar. There is
+  no search, copy, encoding switch or word-wrap toggle in this pass, since SPEC item 36 asks for
+  none. *Alternatives:* a different title format; remembering the last viewer window's size.
+
 ## 5. Architecture
 
 ```
@@ -10463,6 +10677,268 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   case started `dest` already at row 0, or synced into a near-empty listing) - added a test with
   `dest` starting on a marked, non-zero row to prove `Landing::Top` (row 0, marks cleared) is what
   actually runs.)*
+
+### Built-in file viewer (F36)
+
+Five tasks, in order. They add no new crates: everything uses `std`, the pinned egui/eframe
+0.36.2, and the existing `format::format_size`/`launch::program_text`. The settled decisions are
+SPEC item 36 plus the user's four answers: F3 opens the built-in viewer when `Viewer` is unset,
+an explicit `Viewer` program still wins, one window per opened file with F2 switching Text/Hex,
+both modes read in chunks, and both are read-only with F4 unchanged. Every other choice is
+Q168-Q178 in F36. T131-T134 touch `src/ui/**`, so each also needs the ux-reviewer's
+`VERDICT: APPROVE`. Test helper shared by T130, T132 and T133: a `#[cfg(test)] pub(crate)`
+`SyntheticSource` in `viewer/source.rs`. It is a `Read + Seek` of any `len` that computes every
+byte from its position and never allocates the file: `b'\n'` when `pos % 64 == 63`, otherwise
+`b'a' + (pos % 26) as u8`, so 64-byte lines. It counts the bytes it hands out and records the
+largest single `read` buffer it was asked to fill.
+
+- [ ] T130 (F36): Chunked, cached file reader. New egui-free module `src/viewer/mod.rs`
+  (`pub mod viewer;` in `lib.rs`; its module doc points at F36) with `src/viewer/source.rs`:
+  - `pub trait ReadSeek: Read + Seek {}`, with a blanket impl.
+  - `pub const PAGE_SIZE: usize = 64 * 1024;` and `pub const MAX_CACHED_PAGES: usize = 16;`.
+  - `pub struct FileSource`, holding `Box<dyn ReadSeek>`, `len: u64` and a small LRU of
+    `(page_index, Vec<u8>, last_used_tick)`.
+  - `FileSource::open(path: &Path) -> io::Result<Self>`: `std::fs::File::open` plus
+    `metadata()?.len()`. std's Windows default share mode already allows read, write and delete
+    by others (Q175), so no `OpenOptionsExt` is needed.
+  - `FileSource::new(reader: Box<dyn ReadSeek>, len: u64)`, the test seam.
+  - `len(&self) -> u64`.
+  - `read(&mut self, start: u64, max: usize) -> io::Result<Vec<u8>>`: returns the bytes
+    `[start, min(start + max, len))`, assembled from pages.
+    - A missing page loads with one `seek` and a read loop that fills at most `PAGE_SIZE` bytes,
+      stopping early on `Ok(0)`. When the cache is over `MAX_CACHED_PAGES`, the least recently
+      used page is evicted.
+    - A page that comes back shorter than `len` says it should be (the file shrank) sets `len` to
+      the real end, with no error (F36.9).
+    - `start >= len` returns an empty `Vec`.
+    - An `io::Error` is returned as is, and nothing is cached for that page.
+  No `memmap2` (Q175). Unit tests, using `Cursor<Vec<u8>>` and `SyntheticSource`:
+  - a read inside one page, a read across a page boundary, at and after EOF, and `max` past the
+    end;
+  - a repeated identical read makes no new reader call;
+  - reading 20 distinct pages leaves 16 cached, and re-reading page 0 reloads it;
+  - no underlying `read` is ever asked for more than `PAGE_SIZE` bytes;
+  - shrink detection: `new(reader of 70_000 bytes, 200_000)`, then `read(65_536, 10_000)` returns
+    4_464 bytes and `len()` becomes 70_000;
+  - an 8 GiB `SyntheticSource`: 1 KiB reads at 0, at 4 GiB and at `len - 1024` load exactly 3
+    pages, at most 192 KiB handed out in total;
+  - `open` on a real `tempfile` file, and `open` on a missing path returns `Err`.
+  Deps: none.
+- [ ] T131 (F36): F3 opens a viewer window, with its plumbing and the window itself. The content
+  area stays empty until T132/T133.
+  - **Model** (`src/viewer/mod.rs`):
+    - `pub enum ViewMode { Text, Hex }`.
+    - `pub enum ViewerAction { ToggleMode, Close, LineUp, LineDown, PageUp, PageDown, Top, Bottom }`.
+    - `pub struct Viewer { pub id: u64, pub path: PathBuf, pub mode: ViewMode, pub source: FileSource, pub focus_pending: bool }`.
+    - `Viewer::open(id, path) -> io::Result<Self>`, which uses `FileSource::open`, starts in
+      `Text` with `focus_pending: true`.
+    - `Viewer::from_source(id, path, source)`, the test seam.
+    - `Viewer::apply(&mut self, action)`: only `ToggleMode` does anything for now (it flips
+      `mode`). The movement actions are no-ops until T132/T133. `Close` is handled by the caller.
+  - **`AppState`** (`app.rs`): `pub viewers: Vec<Viewer>`, a private `next_viewer_id: u64`
+    (starts at 1, never reused), and `pub fn close_viewer(&mut self, id: u64)`, which removes
+    only that id. In `open_cursor_file`, right after `setting` is computed and *before* the
+    F22.3 program-file check: when `key` is `OpenKey::View` and
+    `launch::program_text(&setting).is_none()`, call the new `open_internal_viewer(path)` and
+    return. It pushes `Viewer::open(..)` on success, or on `Err(e)` calls
+    `show_error(format!("Cannot open \"{}\": {e}", path.display()))` (F36.3). Everything else in
+    `open_cursor_file` stays as it is: the existence check before it, and F4 and an explicit
+    viewer program after it. The `dispatch` guards (dialog open, share list via
+    `is_blocked_in_share_list`, Shift sweep, quick search) already cover F36.1. Update the doc
+    comments of `Command::View` and `open_cursor_file`.
+  - **Keys**: `ui/keys.rs::map_viewer_key(key, mods) -> Option<ViewerAction>`, mapping:
+    - plain F2 to `ToggleMode`;
+    - plain Esc to `Close`;
+    - plain ArrowUp/ArrowDown to `LineUp`/`LineDown`;
+    - plain PageUp/PageDown to `PageUp`/`PageDown`;
+    - Home or Ctrl+Home to `Top`;
+    - End or Ctrl+End to `Bottom`;
+    - anything else to `None`.
+  - **Window**: new `src/ui/viewer_view.rs` with
+    `pub fn show_windows(ctx, state: &mut AppState, theme_sync: &mut ThemeSync)`.
+    `CommanderApp::frame` calls it right after `queue_view::show_window` and before the final
+    `theme_sync.end_pass`. For each viewer id (snapshot the ids first), call
+    `ctx.show_viewport_immediate(ViewportId::from_hash_of(("viewer_window", id)), builder, ..)`.
+    The builder has the title `<path.display()> - Viewer`, `with_inner_size([900.0, 640.0])`
+    and `with_min_inner_size([480.0, 320.0])`. The callback follows `queue_view::show_window`
+    line for line:
+    - a `begin_pass`/`end_pass` pair around the content, with `end_pass` skipped when the window
+      is closing this frame;
+    - when `focus_pending` is set, send `ViewportCommand::Focus` to this viewport and clear the
+      flag;
+    - keys come from this viewport's own input with `consume_key`, through `map_viewer_key`, and
+      only when `ctx.current_pass_index() == 0` (5.4 "Repeat passes");
+    - `close_requested()` is read only on `Immediate`/`Deferred`;
+    - `CentralPanel` wraps the content except on `EmbeddedWindow`.
+    The content is a bottom status bar (F36.11: mode, `format_size(len)` + ` bytes`, a fixed
+    `100%` until T132, and the `F2 Hex`/`F2 Text`, `Esc Close` hint in `palette.muted_text`) and
+    an empty central area. The callback returns whether to close (Esc or close requested), and
+    `show_windows` then calls `state.close_viewer(id)` *outside* the closure. Not calling
+    `show_viewport_immediate` again is what closes the native window, and dropping the `Viewer`
+    drops its file handle.
+  - **Settings**: in `settings_view.rs`, the `Viewer (F3)` hint becomes `Built-in viewer`
+    (F36.12). The Editor hint stays.
+  - **Tests**:
+    - Update the F3-default tests in `tests/app.rs` to the new behaviour: they now expect one
+      viewer for the right path, in `Text`, no launcher request and no dialog. They are
+      `view_on_a_file_opens_it_with_its_association` (about line 9689),
+      `view_ignores_marks_and_uses_the_cursor_file` (about 9746), the F3 `setup.exe` test (about
+      9837, now: the viewer opens, no error), the F3 case around 9938, and the share-path F3 test
+      around 13472 (now: a viewer for `root\a.txt`). F4 tests stay unchanged.
+    - New in `tests/app.rs`:
+      - `Viewer` = `notepad.exe` gives a `Program` request and `viewers.is_empty()`;
+      - `Viewer` = `"  "` and `"\"\""` both open the built-in viewer;
+      - F3 twice gives two viewers with different ids;
+      - `close_viewer` removes exactly one;
+      - F3 while a dialog is open does nothing;
+      - `#[cfg(windows)]`: a file held open by the test with
+        `OpenOptionsExt::share_mode(0)` gives an Error starting `Cannot open "<path>": ` and
+        no viewer.
+    - In `keys.rs`: the `map_viewer_key` table, including `None` for F3, F4, Tab, Enter,
+      Alt+F2 and Shift+F2.
+    - Headless UI (the `EmbeddedWindow` fallback): with one viewer, a frame shows `Text` and
+      `<n> bytes`; an F2 event gives `Hex`; Esc removes that viewer and leaves a second one.
+      Drive the viewer's input through a `ctx.run` that calls `viewer_view::show_windows` alone,
+      like the `render_window` helper for `settings_view`, so the main window's own key
+      handling, which shares input under the embedded fallback, cannot interfere.
+    - Update `settings_view`'s hint-text test (about line 2995).
+  - **Manual check** (real windows): two viewers plus the main window. Esc, the X button and
+    Alt+F4 each close only their own viewer. F3 and Tab inside a viewer do nothing. A viewer
+    still responds while the main window is minimized. Closing the main window closes all of
+    them.
+  Deps: T130.
+- [ ] T132 (F36): Text mode. New `src/viewer/text.rs`:
+  - `pub const MAX_LINE_BYTES: usize = 1024; pub const TAB_WIDTH: usize = 8;`
+  - `pub struct DisplayLine { pub start: u64, pub content_end: u64, pub next: u64 }`
+  - `line_at(src, start) -> io::Result<DisplayLine>`: reads up to `MAX_LINE_BYTES + 1` bytes and
+    ends the line at the first LF (`content_end` drops a CR just before it; `next` is after the
+    LF), or at EOF. With no LF within `MAX_LINE_BYTES`, it splits at
+    `start + MAX_LINE_BYTES`, moved back over at most 3 UTF-8 continuation bytes
+    (`0b10xx_xxxx`), and `content_end == next` there.
+  - `prev_line_start(src, start) -> io::Result<u64>`: 0 stays 0. Otherwise it searches back from
+    `start - 2`, so a LF at `start - 1` is skipped, through at most `MAX_LINE_BYTES` bytes for a
+    LF. The result is the byte after that LF, or `start - MAX_LINE_BYTES` moved forward to a
+    UTF-8 boundary, or 0 (Q170 accepts that long lines can split differently in each direction).
+  - `line_start_containing(src, offset) -> io::Result<u64>`: a LF belongs to the line it ends.
+  - `decode_line(bytes: &[u8], at_file_start: bool) -> String`: drops a leading BOM at the file's
+    start, applies the `from_utf8_lossy` rule, expands TABs to multiples of 8 columns, and maps C0
+    controls other than TAB, DEL and U+0080-U+009F to `·`.
+  - **Model**: `Viewer` gains:
+    - `top: u64`, always a display-line start in Text mode;
+    - `layout: PageLayout { page_lines: usize, page_end: u64, eof_visible: bool }`, set by the
+      renderer through `note_layout(..)`. It starts as `{ 1, 0, false }`;
+    - `error: Option<String>`;
+    - `wheel_remainder: f32`.
+    `apply` in Text mode:
+    - `LineDown`: `top = line_at(top).next`, unless `eof_visible`;
+    - `LineUp`: `prev_line_start`;
+    - `PageDown`: `top = page_end`, unless `eof_visible`;
+    - `PageUp`: `prev_line_start`, `page_lines` times;
+    - `Top`: 0;
+    - `Bottom`: `line_start_containing(len - 1)`, then `prev_line_start` `page_lines - 1` times
+      (0 for an empty file).
+    Add `scroll_to_fraction(f: f64)`: `Bottom` when `f >= 1.0`, otherwise
+    `line_start_containing(floor(f * len))`, computed in `f64`. An `io::Error` from any of these
+    sets `error = Some(format!("Cannot read \"{}\": {e}", path.display()))` and leaves `top`
+    unchanged. A later successful read clears it.
+  - **Rendering** (`viewer_view.rs`): the content rect minus a scroll-bar strip on the right
+    (`ui.spacing().scroll.bar_width` wide).
+    - From `top`, lay out `decode_line` text in `TextStyle::Monospace`, wrapped to the strip's
+      width, one display line after another, until the next one would not fully fit. A first
+      line taller than the area is still drawn, clipped, and counts as 1.
+    - Then call `note_layout`:
+      - `page_lines`: the fully shown lines, at least 1;
+      - `page_end`: the `next` of the last fully shown line;
+      - `eof_visible`: the last shown line reached `len`, or `len == 0`.
+    - Draw `error` in `palette.error_text` instead of the content when it is set.
+    - The status bar's `%` (F36.11) is `page_end * 100 / len`, or 100 when `eof_visible`.
+    - Mouse wheel: read `egui::Event::MouseWheel { unit, delta, .. }` from this viewport's
+      input. `Line` is 3 lines per unit, `Point` is `delta.y / row_height` with the remainder
+      kept in `wheel_remainder`, and `Page` is `page_lines` per unit. A positive `delta.y`
+      scrolls up.
+    - Scroll bar: a custom-painted track and thumb, because egui's `ScrollArea` cannot measure
+      multi-GB content (Q171). The thumb's top is at `top / len` and its height is
+      `max(16 px, (page_end - top) / len * track)`. Dragging calls `scroll_to_fraction`, and a
+      click on the track above or below the thumb is `PageUp`/`PageDown`.
+  - **Tests** (unit, in `text.rs` and `viewer/mod.rs`):
+    - `"a\r\nb\nc"` gives lines `{0,1,3}`, `{3,4,5}`, `{5,6,6}`;
+    - `prev_line_start` of 5 is 3, of 3 is 0, of 0 is 0;
+    - `line_start_containing` of 4 is 3, and of 1 (the CR) is 0;
+    - a BOM is hidden only at the file's start;
+    - lossy decoding: `6F 6B 20 FF FE 20 65 6E 64` gives `"ok \u{FFFD}\u{FFFD} end"`, and
+      `E2 82` at EOF gives one U+FFFD;
+    - `"日本語 שלום مرحبا 👍 e\u{301}"` round-trips unchanged;
+    - `"a\tb"` gives `a`, 7 spaces, then `b`, and `"12345678\tx"` gives 8 spaces before `x`;
+    - `00 07 1B 7F` and U+0085 all become `·`;
+    - 3000 bytes of `a` with no LF give lines `0..1024`, `1024..2048`, `2048..3000`;
+    - with `€` (3 bytes) at 1022..1025, the first line ends at 1022;
+    - on 100 lines `line NN\n` with `note_layout(10, 80, false)`: `PageDown` gives `top` 80,
+      `Bottom` gives 720 (line 90), `LineDown` with `eof_visible` set does nothing, and
+      `scroll_to_fraction(0.5)` gives 400;
+    - an 8 GiB `SyntheticSource`: open, lay out 60 lines, `Bottom`, lay out 60 lines; `top` is a
+      multiple of 64, the source handed out less than 1 MiB, and no read was larger than
+      `PAGE_SIZE`;
+    - headless UI: a 1000-line file shows `line 0` at the top; a Down event makes `top` the
+      start of line 1.
+  Deps: T131.
+- [ ] T133 (F36): Hex mode, and keeping the place when switching. New `src/viewer/hex.rs`:
+  - `pub const BYTES_PER_ROW: u64 = 16;`
+  - `offset_width(len) -> usize`: 8, or the hex digit count of `len - 1` when larger.
+  - `format_row(offset, bytes: &[u8], width) -> String`, in exactly F36.7's layout, with
+    `ascii_char(b)` giving `0x20..=0x7E` as itself and `.` for anything else.
+  - **Model**: in Hex mode `top` is a multiple of 16, with `rows = ceil(len / 16)` and
+    `max_top = rows.saturating_sub(page_lines) * 16`.
+    - `LineUp`/`LineDown` move `top` by 16, and `PageUp`/`PageDown` by `page_lines * 16`, clamped
+      to `0..=max_top`.
+    - `Top` gives 0, and `Bottom` gives `max_top`.
+    - `scroll_to_fraction` gives `min(floor(f * rows), max_top / 16) * 16`.
+    - `ToggleMode` (replacing T131's bare flip): Text to Hex sets `top -= top % 16`. Hex to Text
+      sets `top = line_start_containing(top)`. Both are F36.8.
+  - **Rendering**: rows in `TextStyle::Monospace`, no wrap, inside `ScrollArea::horizontal()`
+    only, so a narrow window can scroll sideways. As many rows as fully fit set `page_lines`,
+    `page_end = min(len, top + page_lines * 16)` and
+    `eof_visible = page_end == len`. The same scroll bar and wheel handling as T132, with rows in
+    place of lines.
+  - **Tests**:
+    - both F36.7 example rows, byte for byte;
+    - `offset_width` gives 8 for 0, 1 and `0x1_0000_0000`, and 9 for `0x1_0000_0001`;
+    - an empty file has 0 rows, and 17 bytes give 2 rows;
+    - `ascii_char` of 0x7F, 0x80 and 0xFF is `.`;
+    - F36.8's two worked examples (96 to 96 to 96; 104 to 96 to 96), and F2 twice from any
+      Text position lands on a line start;
+    - Hex `Bottom` with `page_lines` 10 on a 1000-byte file gives `top` 848 (63 rows, minus 10,
+      times 16);
+    - `LineDown` at `max_top` does nothing;
+    - an 8 GiB `SyntheticSource`: open, `Bottom` in Text, switch to Hex, format the visible rows;
+      the last row starts `1FFFFFFF0  `, under 2 MiB was handed out in total (F36.9), and no read
+      was larger than `PAGE_SIZE`;
+    - headless UI: after F2 the first row starts `00000000  `, and the status bar shows `Hex`
+      and `F2 Text`.
+  Deps: T132.
+- [ ] T134 (F36): Unicode glyph coverage through system font fallbacks (F36.10, Q177).
+  - Egui-free `src/viewer/fonts.rs`:
+    - `fonts_dir() -> PathBuf`: `WINDIR` from the environment, else `C:\Windows`, plus `Fonts`.
+    - `fallback_font_files(dir: &Path) -> Vec<(PathBuf, u32)>`: the Q177 list in its order,
+      keeping only files that exist (`Nirmala.ttc` face 0, else `Nirmala.ttf`).
+  - In `viewer_view.rs` (or `CommanderApp`): a `viewer_fonts_installed: bool` field. On the first
+    frame where `state.viewers` is non-empty, `std::fs::read` each file, skipping any that fail.
+    Call `ctx.add_font(FontInsert::new(name, FontData { font: bytes.into(), index, tweak: Default::default() }, vec![InsertFontFamily { family: FontFamily::Monospace, priority: FontPriority::Lowest }]))`.
+    Set the flag whatever happened, so there are no retries, and `ctx.request_repaint()`, since
+    new fonts apply from the next pass.
+  - `#[cfg(windows)]` only. Elsewhere it is a no-op.
+  - **Tests**:
+    - `fallback_font_files` on a temp dir holding only `msyh.ttc` and `Nirmala.ttf` returns
+      exactly those two, in Q177's order, with face index 0;
+    - the install runs once (two frames with a viewer read the files once; use a counting
+      loader seam, `fn(&Path) -> io::Result<Vec<u8>>`);
+    - `#[cfg(windows)]`: after installing from the real `fonts_dir()`, for each script whose font
+      file exists, `ctx.fonts_mut(|f| f.has_glyphs(&FontId::monospace(14.0), sample))` is true
+      (samples: `日本語`, `한국어`, `שלום`, `مرحبا`, `हिन्दी`), and is false before the install for
+      at least `日本語`.
+  - **Manual check**: a UTF-8 file mixing CJK, Hebrew, Arabic, emoji and `e\u{301}`. Check real
+    glyphs, Arabic joining, the accent placed on its `e`, and RTL words in left-to-right word
+    order (the documented limitation).
+  Deps: T131 (can be done any time after it, in parallel with T132/T133).
 
 ## 7. Open questions (resolved)
 
