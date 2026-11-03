@@ -11000,7 +11000,7 @@ largest single `read` buffer it was asked to fill.
   column) plus an unconfirmed, out-of-scope aside about Text mode possibly under-filling the
   window on some binary files - not reproduced against this diff, logged separately for a later
   look.)*
-- [ ] T134 (F36): Unicode glyph coverage through system font fallbacks (F36.10, Q177).
+- [x] T134 (F36): Unicode glyph coverage through system font fallbacks (F36.10, Q177).
   - Egui-free `src/viewer/fonts.rs`:
     - `fonts_dir() -> PathBuf`: `WINDIR` from the environment, else `C:\Windows`, plus `Fonts`.
     - `fallback_font_files(dir: &Path) -> Vec<(PathBuf, u32)>`: the Q177 list in its order,
@@ -11028,7 +11028,24 @@ largest single `read` buffer it was asked to fill.
     the same file - add a line with an invalid byte and a line with `✓` to this manual check, and
     confirm Segoe UI/Segoe UI Symbol (already in this task's font list) give U+FFFD a real glyph
     so the two cases become visually distinct.
-  Deps: T131 (can be done any time after it, in parallel with T132/T133).
+  Deps: T131 (can be done any time after it, in parallel with T132/T133). *(Done - one fix
+  round: the production wrapper checked its "already installed / no viewer open" guard only
+  inside the install loop, so the font-file lookup itself (a `WINDIR` read plus several
+  file-existence checks) ran on every single frame forever instead of at most once per run,
+  defeating Q177's whole point of lazy-loading to avoid paying this cost when no viewer is ever
+  opened - fixed by moving the guard to wrap the lookup itself. A test's doc comment also claimed
+  more than it proved (that files after a failing one still get attempted) - strengthened to
+  actually verify the no-short-circuit behavior and that both sides of a failure install
+  correctly. UX review ran the full manual check live and confirmed: real glyphs for
+  CJK/Hangul/Hebrew/Arabic/Devanagari, correct combining-mark shaping and Arabic letter joining,
+  no change to the main window (fonts are Monospace-only), no noticeable stall on first open -
+  and specifically confirmed the task's own addendum: U+FFFD now renders as a real glyph from
+  Segoe UI Symbol, visually distinct from a genuinely-unsupported character's box (verified with
+  Ethiopic/Thai/Tibetan, since the originally-suggested `✓` example turned out to now be covered
+  by the installed fonts too). One cosmetic finding logged non-blocking as Finding 43/T144
+  (Segoe UI's fallback glyphs sit ~2px below the text baseline, an egui font-mixing artifact).
+  Tester's mutation pass found the guard-order regression wasn't actually caught by any existing
+  test (a correctness-preserving, performance-only bug) and added one that catches it.)*
 
 ## 7. Open questions (resolved)
 

@@ -1216,3 +1216,26 @@ backward-correction loop's conditions - unconfirmed either way.
   binary file whose lines wrap into several display rows each, at a window size where the next
   line would almost-but-not-quite fit; confirm whether the space is unavoidable (correctly
   deferring a line that doesn't fully fit) or a real gap, and fix only if it's the latter.
+
+### 43. The viewer's Segoe UI/Segoe UI Symbol fallbacks sit about 2px below the line's text baseline (Low, non-blocking; found live during T134's review)
+
+**What's wrong:** egui centres a mixed-in fallback font by the difference in font ascent/descent
+rather than aligning baselines (`epaint-0.36.2/src/text/text_layout.rs:977-983`). Segoe UI's tall
+ascent/descent pushes its glyphs down relative to the rest of the line. Measured live: in
+"Hebrew word: שלום", the Hebrew letters sit about 2px lower than the surrounding Latin lowercase
+of the same height; the U+FFFD replacement-character glyph (drawn from Segoe UI Symbol) hangs
+3-4px below the brackets around it. Microsoft YaHei (CJK) is unaffected, within ~1px.
+
+**Why it matters:** cosmetic only - legible at normal size, only visible zoomed in - but worth a
+quick, cheap fix since the mechanism (`FontTweak`) already exists for exactly this.
+
+**Proposed fix:** give `segoeui.ttf` and `seguisym.ttf` a negative `FontTweak::y_offset_factor`
+(start around -0.12, about -2px at the viewer's text size) when installing them in
+`install_viewer_fonts_from`; leave the other fallback fonts at the default tweak. Tune by
+measuring a screenshot, not by eye.
+
+- [ ] T144 (F36): Baseline-align the viewer's Segoe UI fallbacks by giving `segoeui.ttf` and
+  `seguisym.ttf` a negative `FontTweak::y_offset_factor` (~-0.12 to start) in
+  `install_viewer_fonts_from` (`src/ui/viewer_view.rs`). Acceptance: in a line mixing Hebrew and
+  Latin text, the bottom of the Hebrew letters is within 1px of the bottom of the Latin
+  lowercase, and the U+FFFD glyph no longer drops more than 1px below surrounding brackets.

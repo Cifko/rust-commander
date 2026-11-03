@@ -48,6 +48,17 @@
 //! [`apply_viewer_wheel`] reads the same viewport's `Event::MouseWheel`
 //! events under the same guard, for the same reason (F36.5's wheel scrolling
 //! is not idempotent either).
+//!
+//! [`install_viewer_fonts`] (T134, F36.10, Q177) is unrelated to any single
+//! viewer window: `ui/mod.rs::CommanderApp::frame` calls it once per frame,
+//! right before [`show_windows`], passing `CommanderApp`'s own
+//! `viewer_fonts_installed` flag and whether `state.viewers` is non-empty -
+//! the first such frame reads a short list of system font files
+//! (`crate::viewer::fonts::fallback_font_files`) and adds them as
+//! lowest-priority fallbacks of egui's Monospace family, so CJK/Hebrew/
+//! Arabic/Devanagari text in either mode gets real glyphs instead of boxes.
+//! `#[cfg(windows)]` only; the `#[cfg(not(windows))]` twin right below it is
+//! a plain no-op (Q177: "Nothing is installed on non-Windows builds").
 
 use std::io;
 use std::sync::Arc;
@@ -59,6 +70,111 @@ use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
 use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
+
+/// T134 (F36.10, Q177): the `#[cfg(windows)]`-only half of
+/// [`install_viewer_fonts`]'s own work - `(path, index)` pairs and a loader
+/// `fn`, rather than reading `crate::viewer::fonts::fallback_font_files(&
+/// crate::viewer::fonts::fonts_dir())` and calling `std::fs::read` directly,
+/// so a test can swap in a fixed file list and a counting fake for both
+/// without touching the real `%WINDIR%\Fonts` (the same "test seam" shape
+/// `Viewer::from_source`/`FileSource::new` already use for their own real
+/// counterparts). `load` is a plain `fn` pointer, not a closure, since
+/// nothing here needs to capture anything - matching `ui/mod.rs::
+/// StartupFix::on_screen`'s own reason for the same shape.
+///
+/// Installs each file that reads successfully (`load`'s failures are
+/// skipped silently, matching Q177: "Missing files are skipped silently")
+/// as a lowest-priority fallback of egui's Monospace family (F36.10: "The
+/// fonts are added to Monospace only"), then requests a repaint - `egui::
+/// Context::add_font`'s own doc comment: "The new font will become active
+/// at the start of the next pass." Sets `*installed = true` whatever
+/// happened, even if every file failed to read or `files` was empty, so
+/// this never retries (this task's own text: "Set the flag whatever
+/// happened, so there are no retries"). Does nothing at all, without even
+/// touching `*installed`'s value further, once `*installed` is already
+/// `true` or no viewer is currently open (`viewers_open`).
+#[cfg(windows)]
+fn install_viewer_fonts_from(
+    ctx: &egui::Context,
+    installed: &mut bool,
+    viewers_open: bool,
+    files: &[(std::path::PathBuf, u32)],
+    load: fn(&std::path::Path) -> io::Result<Vec<u8>>,
+) {
+    if *installed || !viewers_open {
+        return;
+    }
+    *installed = true;
+    for (path, index) in files {
+        let Ok(bytes) = load(path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("viewer-fallback-font")
+            .to_string();
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            &name,
+            egui::FontData {
+                font: bytes.into(),
+                index: *index,
+                tweak: Default::default(),
+            },
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: egui::epaint::text::FontPriority::Lowest,
+            }],
+        ));
+    }
+    ctx.request_repaint();
+}
+
+/// T134 (F36.10, Q177): `CommanderApp::frame`'s own call site, once per
+/// frame, right before [`show_windows`] - `viewers_open` is `!state.viewers.
+/// is_empty()`, `installed` is `CommanderApp`'s own `viewer_fonts_installed`
+/// field. Checks the same `*installed || !viewers_open` guard
+/// [`install_viewer_fonts_from`] checks internally *before* even reading the
+/// real file list (`crate::viewer::fonts::fallback_font_files(&crate::
+/// viewer::fonts::fonts_dir())`) - without this earlier guard, that file
+/// list lookup (a `%WINDIR%` env read plus a handful of file-existence
+/// checks) would run on the UI thread every single frame, forever, rather
+/// than on at most the one frame this task calls for (code review round 1
+/// MAJOR). Once past the guard, combines that file list and the real loader
+/// (`std::fs::read`) and hands both to [`install_viewer_fonts_from`], which
+/// does the actual installation work (and re-checks the same guard itself,
+/// so the two checks must always agree - this module's own doc comment has
+/// the full picture); the `#[cfg(not(windows))]` twin right below is the
+/// "elsewhere it is a no-op" half (Q177).
+#[cfg(windows)]
+pub(crate) fn install_viewer_fonts(ctx: &egui::Context, installed: &mut bool, viewers_open: bool) {
+    if *installed || !viewers_open {
+        return;
+    }
+    let files = crate::viewer::fonts::fallback_font_files(&crate::viewer::fonts::fonts_dir());
+    install_viewer_fonts_from(ctx, installed, viewers_open, &files, read_font_file);
+}
+
+/// A thin, non-generic wrapper around `std::fs::read` (`fn` item, not a
+/// closure) - needed because `std::fs::read` itself is generic over `impl
+/// AsRef<Path>`, and a bare generic function item does not coerce to the
+/// concrete, higher-ranked `fn(&Path) -> io::Result<Vec<u8>>` pointer type
+/// [`install_viewer_fonts_from`]'s `load` parameter needs.
+#[cfg(windows)]
+fn read_font_file(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// Q177: "Nothing is installed on non-Windows builds" - [`install_viewer_
+/// fonts`]'s `#[cfg(windows)]` twin above is this task's only real
+/// implementation.
+#[cfg(not(windows))]
+pub(crate) fn install_viewer_fonts(
+    _ctx: &egui::Context,
+    _installed: &mut bool,
+    _viewers_open: bool,
+) {
+}
 
 /// DESIGN.md section 5.4 "Windows": shows one viewport per currently open
 /// viewer (F36.4), following `ui/queue_view.rs::show_window`'s pattern (see
@@ -2660,6 +2776,306 @@ mod tests {
             !colored.iter().any(|(t, _)| t.starts_with("00000000")),
             "no hex row text must be painted while the error message is shown instead, \
              got {colored:?}"
+        );
+    }
+
+    // T134's own test seam for `install_viewer_fonts_from`: a plain `fn`
+    // (not a closure - the real `load` parameter is a bare fn pointer,
+    // matching `std::fs::read`'s own shape), counting its own calls through
+    // a thread-local rather than a captured variable, so it works alongside
+    // every other test's own counter running on its own thread (`cargo
+    // test`'s default).
+    #[cfg(windows)]
+    thread_local! {
+        static FONT_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(windows)]
+    fn counting_font_loader(_path: &std::path::Path) -> io::Result<Vec<u8>> {
+        FONT_LOAD_COUNT.with(|count| count.set(count.get() + 1));
+        Ok(Vec::new())
+    }
+
+    /// T134's own task text: "the install runs once (two frames with a
+    /// viewer read the files once)". Two separate calls to
+    /// `install_viewer_fonts_from` (standing in for two frames, each with a
+    /// viewer open) must read the given files exactly once in total, not
+    /// once per call - the first call already sets `installed` to `true`,
+    /// which the second call's own `if *installed { return; }` check must
+    /// honour.
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_from_reads_each_file_only_once_across_two_frames() {
+        FONT_LOAD_COUNT.with(|count| count.set(0));
+        let ctx = egui::Context::default();
+        let mut installed = false;
+        let files = vec![
+            (PathBuf::from(r"D:\x\one.ttf"), 0),
+            (PathBuf::from(r"D:\x\two.ttc"), 0),
+        ];
+
+        install_viewer_fonts_from(&ctx, &mut installed, true, &files, counting_font_loader);
+        assert!(installed);
+        assert_eq!(FONT_LOAD_COUNT.with(|count| count.get()), 2);
+
+        // Second frame: `installed` is already `true`, so this must not
+        // read either file again.
+        install_viewer_fonts_from(&ctx, &mut installed, true, &files, counting_font_loader);
+        assert_eq!(
+            FONT_LOAD_COUNT.with(|count| count.get()),
+            2,
+            "a second frame must not re-read the already-installed files"
+        );
+    }
+
+    /// Neither `installed` nor the files are touched while no viewer is
+    /// open yet (`viewers_open: false`) - the lazy-loading half of T134's
+    /// own task text ("most sessions may never open a viewer").
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_from_does_nothing_while_no_viewer_is_open() {
+        FONT_LOAD_COUNT.with(|count| count.set(0));
+        let ctx = egui::Context::default();
+        let mut installed = false;
+        let files = vec![(PathBuf::from(r"D:\x\one.ttf"), 0)];
+
+        install_viewer_fonts_from(&ctx, &mut installed, false, &files, counting_font_loader);
+
+        assert!(!installed);
+        assert_eq!(FONT_LOAD_COUNT.with(|count| count.get()), 0);
+    }
+
+    /// Code review round 1 MAJOR: unlike [`install_viewer_fonts_from`] above
+    /// (which only ever sees an already-materialized `files` slice, so it
+    /// can't exercise this), the *outer* [`install_viewer_fonts`] must check
+    /// `*installed || !viewers_open` **before** calling `crate::viewer::
+    /// fonts::fallback_font_files(&crate::viewer::fonts::fonts_dir())`, not
+    /// after - otherwise that lookup (a `%WINDIR%` env read plus several
+    /// `Path::is_file` syscalls) would run on the UI thread every single
+    /// frame forever, rather than on at most the one frame this task calls
+    /// for. Neither the `installed` flag nor real glyph coverage can tell
+    /// these two orderings apart (both still only *install* once - the
+    /// inner guard in `install_viewer_fonts_from` already prevents a second
+    /// install either way), so this test instead compares wall-clock cost:
+    /// many already-installed/closed calls to `install_viewer_fonts` must
+    /// be far cheaper in total than that many real discovery passes, which
+    /// is only true if the cheap bool check runs first. A generous 4x
+    /// margin (not the ~1000x the guard should actually give) keeps this
+    /// robust against system noise while still failing hard if the
+    /// discovery call were ever unconditional again.
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_does_not_rerun_file_discovery_once_installed_or_while_closed() {
+        use std::time::{Duration, Instant};
+
+        let dir = crate::viewer::fonts::fonts_dir();
+        // Baseline: the real cost of one `fallback_font_files` pass on this
+        // machine, measured over several runs and taking the minimum to
+        // reduce noise, with a floor so a near-zero measurement can never
+        // make the margin below collapse to zero.
+        let mut single_lookup_cost = Duration::from_secs(1);
+        for _ in 0..5 {
+            let start = Instant::now();
+            let _ = crate::viewer::fonts::fallback_font_files(&dir);
+            single_lookup_cost = single_lookup_cost.min(start.elapsed());
+        }
+        single_lookup_cost = single_lookup_cost.max(Duration::from_micros(1));
+
+        let ctx = egui::Context::default();
+        let iterations: u32 = 3000;
+
+        // Already installed, viewer open: must be `iterations` cheap bool
+        // checks, not `iterations` real lookups.
+        let mut installed = true;
+        let start = Instant::now();
+        for _ in 0..iterations {
+            install_viewer_fonts(&ctx, &mut installed, true);
+        }
+        let installed_elapsed = start.elapsed();
+
+        // Not yet installed, but no viewer open: same guard, same
+        // short-circuit requirement.
+        let mut installed_2 = false;
+        let start = Instant::now();
+        for _ in 0..iterations {
+            install_viewer_fonts(&ctx, &mut installed_2, false);
+        }
+        let closed_elapsed = start.elapsed();
+
+        let budget = single_lookup_cost * iterations / 4;
+        assert!(
+            installed_elapsed < budget,
+            "install_viewer_fonts took {installed_elapsed:?} for {iterations} \
+             already-installed calls, vs a single file-discovery pass costing \
+             {single_lookup_cost:?} - the lazy-install guard no longer short- \
+             circuits before the fallback_font_files lookup"
+        );
+        assert!(
+            closed_elapsed < budget,
+            "install_viewer_fonts took {closed_elapsed:?} for {iterations} \
+             calls with no viewer open, vs a single file-discovery pass \
+             costing {single_lookup_cost:?} - the lazy-install guard no \
+             longer short-circuits before the fallback_font_files lookup"
+        );
+        assert!(
+            !installed_2,
+            "must still not be marked installed while no viewer is open"
+        );
+    }
+
+    // Records every path the test below's own `loader` is actually called
+    // with, same thread-local-counter shape as `FONT_LOAD_COUNT` above (a
+    // plain `fn`, not a closure, so it works alongside every other test's
+    // own state running on its own thread, `cargo test`'s default).
+    #[cfg(windows)]
+    thread_local! {
+        static ATTEMPTED_FONT_PATHS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A file `load` fails to read is skipped silently (Q177: "Missing
+    /// files are skipped silently") rather than aborting the whole install:
+    /// every file in `files` is still attempted, in order, including the
+    /// ones *after* the failing one (the loop must not short-circuit) -
+    /// `installed` still ends up `true`, and both the file *before* and the
+    /// file *after* the failing one in the list are still installed.
+    ///
+    /// *Fixed by code review round 1 MINOR:* the previous version of this
+    /// test used a single, always-failing file and asserted only
+    /// `installed == true` at the end, which would have been `true` even
+    /// for an empty file list and so never actually demonstrated any of the
+    /// "skips one, keeps going, still installs the rest" behaviour this
+    /// test's own doc comment claims. This version records every path
+    /// `loader` is actually called with (proving the loop reaches the file
+    /// after the failure, not just the one before it) and then checks real
+    /// glyph coverage for a real file on either side of the synthetic
+    /// failure (the same `fonts_dir()`/`has_glyphs` pattern
+    /// `installing_real_system_fonts_adds_glyph_coverage_for_available_scripts`
+    /// below already uses, skipping whichever side's own font file does not
+    /// exist on this machine rather than failing outright, same as that
+    /// test).
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_from_skips_a_failing_file_but_still_installs_the_rest() {
+        fn loader(path: &std::path::Path) -> io::Result<Vec<u8>> {
+            ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+            if path.file_name().and_then(|n| n.to_str()) == Some("synthetic-missing-font.ttf") {
+                return Err(io::Error::other("synthetic failure"));
+            }
+            std::fs::read(path)
+        }
+
+        ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().clear());
+        let ctx = egui::Context::default();
+        let mut installed = false;
+        let dir = crate::viewer::fonts::fonts_dir();
+        let files = vec![
+            (dir.join("segoeui.ttf"), 0),
+            (dir.join("synthetic-missing-font.ttf"), 0),
+            (dir.join("malgun.ttf"), 0),
+        ];
+
+        install_viewer_fonts_from(&ctx, &mut installed, true, &files, loader);
+
+        assert!(installed, "must still be marked done, so there is no retry");
+        let attempted = ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow().clone());
+        assert_eq!(
+            attempted,
+            files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            "every file in the list must be attempted, in order, including \
+             the ones after the failing one - the loop must not \
+             short-circuit on the first failure"
+        );
+
+        // `egui::Context::add_font`'s own doc comment: "The new font will
+        // become active at the start of the next pass." - matching
+        // `installing_real_system_fonts_adds_glyph_coverage_for_available_scripts`
+        // below, fonts also aren't built until the context has run at
+        // least once.
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        let font_id = egui::FontId::monospace(14.0);
+        let mut checked_any = false;
+        if dir.join("segoeui.ttf").is_file() {
+            checked_any = true;
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, "שלום")),
+                "the file before the failing one in the list must still be installed"
+            );
+        }
+        if dir.join("malgun.ttf").is_file() {
+            checked_any = true;
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, "한국어")),
+                "the file after the failing one in the list must still be installed"
+            );
+        }
+        assert!(
+            checked_any,
+            "neither segoeui.ttf nor malgun.ttf exists under {dir:?} - this \
+             test cannot verify anything on this machine"
+        );
+    }
+
+    /// T134's own "Manual check" addendum and F36.10/Q177's real-world
+    /// payoff: once [`install_viewer_fonts`] has read the real system fonts
+    /// under the real `crate::viewer::fonts::fonts_dir()`, every script
+    /// whose font file actually exists on this machine gets real glyph
+    /// coverage in the Monospace family it was installed into - and, before
+    /// that install ever ran, egui's own bundled fonts (Latin/Greek/
+    /// Cyrillic/emoji only, Q177) do not cover CJK at all.
+    #[cfg(windows)]
+    #[test]
+    fn installing_real_system_fonts_adds_glyph_coverage_for_available_scripts() {
+        let ctx = egui::Context::default();
+        // Fonts aren't built until the context has run at least once
+        // (`Context::fonts_mut`'s own doc comment). `textures_delta` must be
+        // cleared on every `run_ui` output in this test, same as every
+        // other test in this module - `FullOutput`'s own `Drop` panics if a
+        // non-empty one is ever silently dropped.
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        let font_id = egui::FontId::monospace(14.0);
+        let before_japanese = ctx.fonts_mut(|f| f.has_glyphs(&font_id, "日本語"));
+        assert!(
+            !before_japanese,
+            "egui's own bundled fonts must not cover CJK before this task's install runs"
+        );
+
+        let mut installed = false;
+        install_viewer_fonts(&ctx, &mut installed, true);
+        assert!(installed);
+
+        // `egui::Context::add_font`'s own doc comment: "The new font will
+        // become active at the start of the next pass."
+        let mut after_install = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after_install.textures_delta.clear();
+
+        let dir = crate::viewer::fonts::fonts_dir();
+        let samples: &[(&str, &[&str])] = &[
+            ("שלום", &["segoeui.ttf"]),
+            ("مرحبا", &["segoeui.ttf"]),
+            ("日本語", &["msyh.ttc"]),
+            ("한국어", &["malgun.ttf"]),
+            ("हिन्दी", &["Nirmala.ttc", "Nirmala.ttf"]),
+        ];
+        let mut checked_any = false;
+        for (sample, candidate_files) in samples {
+            if candidate_files.iter().any(|name| dir.join(name).is_file()) {
+                checked_any = true;
+                assert!(
+                    ctx.fonts_mut(|f| f.has_glyphs(&font_id, sample)),
+                    "{sample:?} should have glyph coverage once its own font \
+                     file ({candidate_files:?}) is installed"
+                );
+            }
+        }
+        assert!(
+            checked_any,
+            "none of Q177's fallback font files exist under {dir:?} - this \
+             test cannot verify anything on this machine"
         );
     }
 }

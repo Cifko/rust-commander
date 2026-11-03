@@ -24,7 +24,18 @@
 //! read of the bytes a row shows can set or clear [`Viewer::error`] while in
 //! Hex mode. [`ViewerAction::ToggleMode`] now keeps F36.8's place-preserving
 //! rule in both directions, replacing T131's bare flip.
+//!
+//! `fonts.rs` (T134) is unrelated to `Viewer`/`ViewMode` itself - a small,
+//! deliberately egui-free module (F36.10, Q177) that only locates the
+//! Windows system font files `ui/viewer_view.rs::install_viewer_fonts`
+//! installs, the first time a viewer window opens, as lowest-priority
+//! fallbacks of egui's Monospace family so CJK/Hebrew/Arabic/Devanagari text
+//! gets real glyphs instead of boxes. Kept separate, and free of any
+//! `egui`/OS-specific API, so its own discovery logic (`fallback_font_
+//! files`) can be unit-tested with a plain temp directory - see that
+//! function's own doc comment for the exact file list and order.
 
+pub mod fonts;
 pub mod hex;
 pub mod source;
 pub mod text;

@@ -184,6 +184,13 @@ pub struct CommanderApp {
     /// needing a real window.
     #[cfg(windows)]
     uncloak_window: fn(&mut eframe::Frame) -> bool,
+    /// F36.10/T134 (Q177): whether `ui/viewer_view.rs::install_viewer_fonts`
+    /// has already read and installed the viewer's Unicode-fallback system
+    /// fonts this run - `false` in `new`, so every run attempts it at most
+    /// once, the first frame `state.viewers` is non-empty (never at
+    /// startup: these files are large, and most sessions may never open a
+    /// viewer at all).
+    viewer_fonts_installed: bool,
 }
 
 /// T117 MAJOR (review): [`CommanderApp`]'s default `uncloak_window` - just
@@ -265,6 +272,7 @@ impl CommanderApp {
             cloak_state: CloakState::NotCloaked,
             #[cfg(windows)]
             uncloak_window: real_uncloak_window,
+            viewer_fonts_installed: false,
         }
     }
 
@@ -1167,6 +1175,21 @@ impl CommanderApp {
         if self.state.queue_window {
             queue_view::show_window(&ctx, &mut self.state, &mut self.theme_sync, now);
         }
+
+        // F36.10/T134 (Q177): the first frame any viewer window is open,
+        // install a few system fonts as lowest-priority Monospace fallbacks
+        // so CJK/Hebrew/Arabic/Devanagari text in the viewer gets real
+        // glyphs instead of boxes - see `ui/viewer_view.rs::
+        // install_viewer_fonts`'s own doc comment for why this is lazy
+        // (never at startup) and Windows-only. Called every frame,
+        // regardless of mode, like `show_windows` right after it; the
+        // `viewer_fonts_installed` flag is what actually limits the real
+        // work to at most one frame per run.
+        viewer_view::install_viewer_fonts(
+            &ctx,
+            &mut self.viewer_fonts_installed,
+            !self.state.viewers.is_empty(),
+        );
 
         // F36/T131: every open viewer window (F3's built-in viewer), each
         // its own independent OS window - see `ui/viewer_view.rs::
