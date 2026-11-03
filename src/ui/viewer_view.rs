@@ -1,9 +1,14 @@
-//! Renders every open viewer window (F36, T131-T132): the built-in file
+//! Renders every open viewer window (F36, T131-T133): the built-in file
 //! viewer, a separate OS window per [`crate::viewer::Viewer`]
 //! (`AppState::viewers`), opened by F3 when the `Viewer` setting is empty
 //! (F36.1, `AppState::open_internal_viewer` in `app.rs`). Text mode's
 //! content area (F36.6) is rendered by [`show_text_content`] (T132); Hex
-//! mode's (T133) is still empty.
+//! mode's (F36.7, T133) by [`show_hex_content`], which reuses this same
+//! module's scroll bar ([`show_text_scrollbar`]) and wheel handling
+//! ([`apply_viewer_wheel`]) unchanged - both already move `Viewer::top` in
+//! plain byte offsets, so "the same scroll bar and wheel handling as T132,
+//! with rows in place of lines" (T133's own task text) needs no new code at
+//! all, just the same functions called from both content paths.
 //!
 //! [`show_windows`] follows `ui/queue_view.rs::show_window`'s exact shape
 //! (DESIGN.md section 5.4 "Windows") once per currently open viewer id: an
@@ -53,7 +58,7 @@ use crate::app::AppState;
 use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
 use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
-use crate::viewer::{text, ViewMode, Viewer, ViewerAction};
+use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 
 /// DESIGN.md section 5.4 "Windows": shows one viewport per currently open
 /// viewer (F36.4), following `ui/queue_view.rs::show_window`'s pattern (see
@@ -227,23 +232,51 @@ fn viewer_key_actions(ctx: &egui::Context) -> Vec<ViewerAction> {
 /// `ctx.current_pass_index() == 0` for the same reason [`viewer_key_actions`]
 /// is (this module's own doc comment): a repeat pass must not scroll the
 /// same wheel delta twice.
+///
+/// *Changed by T133 fix round 2 (ux-reviewer MAJOR):* in Hex mode, an event
+/// whose modifiers include Shift - the standard way to reach
+/// [`show_hex_content`]'s own `ScrollArea::horizontal()` in a narrow window -
+/// is skipped entirely rather than also moving `top`, so reaching for the
+/// ASCII column no longer also scrambles which row is on screen.
 fn apply_viewer_wheel(ctx: &egui::Context, ui: &egui::Ui, viewer: &mut Viewer) {
     if ctx.current_pass_index() != 0 {
         return;
     }
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-    let events: Vec<(egui::MouseWheelUnit, egui::Vec2)> = ctx.input_mut(|input| {
+    let events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::Modifiers)> = ctx.input_mut(|input| {
         let mut collected = Vec::new();
         input.events.retain(|event| {
-            if let egui::Event::MouseWheel { unit, delta, .. } = event {
-                collected.push((*unit, *delta));
+            if let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            {
+                collected.push((*unit, *delta, *modifiers));
                 return false;
             }
             true
         });
         collected
     });
-    for (unit, delta) in events {
+    for (unit, delta, modifiers) in events {
+        if viewer.mode == ViewMode::Hex && modifiers.shift {
+            // T133 fix round 2 (ux-reviewer MAJOR): Shift+wheel is the
+            // standard way to reach Hex mode's own `ScrollArea::horizontal()`
+            // (this function's own doc comment) - egui scrolls that from its
+            // own pre-processed `smooth_scroll_delta`, computed from this
+            // very event before this function's own `input_mut` call above
+            // ever runs, not from the `Event::MouseWheel` consumed just
+            // above (so that sideways scroll is unaffected either way).
+            // Also advancing `top` here on top of it, though, scrambled
+            // which row was on screen every time - the standard way to
+            // reach the ASCII column in a narrow window otherwise also
+            // moved `top` by 3 rows alongside it. Ignoring it here, instead
+            // of also consuming it for a vertical move, costs the sideways
+            // scroll nothing and leaves `top` untouched.
+            continue;
+        }
         let (up, down, steps) = match unit {
             egui::MouseWheelUnit::Line => (
                 ViewerAction::LineUp,
@@ -313,13 +346,36 @@ fn status_percent(viewer: &Viewer) -> u64 {
 }
 
 /// The viewer window's content area, below the status bar: Text mode's own
-/// rendering (T132, [`show_text_content`]); Hex mode's (T133) is still
-/// empty.
+/// rendering (T132, [`show_text_content`]) or Hex mode's (F36.7, T133,
+/// [`show_hex_content`]).
 fn show_body(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
     match viewer.mode {
         ViewMode::Text => show_text_content(ui, viewer, palette),
-        ViewMode::Hex => {}
+        ViewMode::Hex => show_hex_content(ui, viewer, palette),
     }
+}
+
+/// Splits the content area's full available rect into the part the mode's
+/// own content draws into and the strip on the right [`show_text_scrollbar`]
+/// draws the vertical scroll bar into (`ui.spacing().scroll.bar_width`
+/// wide) - shared by [`show_text_content`] and [`show_hex_content`] (T133
+/// extracted this out of the former, unchanged, so both modes' own custom
+/// scroll bar sits in exactly the same place).
+fn split_content_and_scrollbar(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
+    let full_rect = ui.available_rect_before_wrap();
+    let bar_width = ui.spacing().scroll.bar_width.max(1.0);
+    let content_rect = egui::Rect::from_min_max(
+        full_rect.min,
+        egui::pos2(
+            (full_rect.max.x - bar_width).max(full_rect.min.x),
+            full_rect.max.y,
+        ),
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(content_rect.right(), full_rect.min.y),
+        full_rect.max,
+    );
+    (content_rect, bar_rect)
 }
 
 /// One pass of [`show_text_content`]'s own layout loop, laying out display
@@ -469,19 +525,7 @@ fn layout_text_page(
 /// (code review MINOR) - this function's own logic is otherwise unchanged
 /// by that, just the one call site.
 fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
-    let full_rect = ui.available_rect_before_wrap();
-    let bar_width = ui.spacing().scroll.bar_width.max(1.0);
-    let content_rect = egui::Rect::from_min_max(
-        full_rect.min,
-        egui::pos2(
-            (full_rect.max.x - bar_width).max(full_rect.min.x),
-            full_rect.max.y,
-        ),
-    );
-    let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(content_rect.right(), full_rect.min.y),
-        full_rect.max,
-    );
+    let (content_rect, bar_rect) = split_content_and_scrollbar(ui);
 
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
     let text_color = ui.visuals().text_color();
@@ -586,7 +630,7 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         // that same `top` is free to clear it on its own (the sibling
         // `a_stale_error_is_cleared_by_a_later_frames_own_successful_read`
         // test below), so this is not something to protect.
-        viewer.error = Some(format!("Cannot read \"{}\": {e}", viewer.path.display()));
+        viewer.error = Some(viewer.read_error_message(&e));
         viewer.action_error_pending = false;
     } else if !viewer.action_error_pending {
         // No movement error is pending from earlier this frame, so this
@@ -635,6 +679,145 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         for (pos, galley) in page.lines {
             content_painter.galley(pos, galley, text_color);
         }
+    }
+
+    show_text_scrollbar(ui, viewer, bar_rect, palette);
+}
+
+/// Hex mode's content (F36.7, T133): from `viewer.top` (already a multiple
+/// of [`hex::BYTES_PER_ROW`]), formats and paints one [`hex::format_row`]
+/// per row that fits the window's height, inside an
+/// `egui::ScrollArea::horizontal()` so a narrow window can still scroll
+/// sideways to see every column (F36.7: "Rows never wrap. In a narrow
+/// window the rows scroll sideways.") - the custom vertical scroll bar to
+/// the right of the content ([`show_text_scrollbar`]) is unchanged, T132's
+/// own, reused exactly as-is (this module's own doc comment has why that
+/// needs no new code).
+///
+/// Unlike [`show_text_content`], there is no backward-correction loop here:
+/// every hex row is exactly one line tall (never wrapped), so how many rows
+/// fit is `floor(content_rect.height() / row_height)`, known directly
+/// without any trial layout, and [`hex::clamp_top`] (pure arithmetic, no
+/// read needed, unlike [`text::clamp_top_into`]) corrects `top` for a
+/// window resize or a concurrent shrink (F36.9) *before* a single row is
+/// ever read, rather than after an overshoot is discovered by laying
+/// content out.
+///
+/// The read-failure convention is exactly [`show_text_content`]'s own (see
+/// its doc comment, and `Viewer::action_error_pending`'s, for the full
+/// rule): a render-origin failure here always wins; a render-origin success
+/// only clears `viewer.error` when no movement applied earlier this same
+/// frame is still waiting to be protected (`!viewer.action_error_pending`).
+fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
+    let (content_rect, bar_rect) = split_content_and_scrollbar(ui);
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+    let page_rows = ((content_rect.height() / row_height).floor() as u64).max(1);
+
+    let len = viewer.source.len();
+    let top = hex::clamp_top(viewer.top, len, page_rows);
+    viewer.top = top;
+
+    let total_rows = hex::row_count(len);
+    let rows_remaining = total_rows.saturating_sub(top / hex::BYTES_PER_ROW);
+    let rows_to_show = rows_remaining.min(page_rows);
+
+    let width = hex::offset_width(len);
+    let mut rows_text: Vec<String> = Vec::with_capacity(rows_to_show as usize);
+    let mut read_error: Option<io::Error> = None;
+    for i in 0..rows_to_show {
+        let offset = top + i * hex::BYTES_PER_ROW;
+        // T133 fix round 2 (code review MINOR): re-read the length on every
+        // iteration, not the value captured once before this loop started -
+        // `FileSource::read` can lower it partway through (a short read
+        // revealing a concurrent shrink, F36.9), and a value fetched up
+        // front could stay stale for the rest of this very loop, letting a
+        // later iteration format a "ghost" row (blank hex/ASCII cells) from
+        // an offset already past the file's real, now-shorter end. Mirrors
+        // `layout_text_page`'s own per-iteration re-read in `text.rs`, for
+        // the same reason.
+        let current_len = viewer.source.len();
+        if offset >= current_len {
+            break;
+        }
+        let row_len = current_len.saturating_sub(offset).min(hex::BYTES_PER_ROW) as usize;
+        match viewer.source.read(offset, row_len) {
+            Ok(bytes) => rows_text.push(hex::format_row(offset, &bytes, width)),
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        }
+    }
+
+    if let Some(e) = read_error {
+        viewer.error = Some(viewer.read_error_message(&e));
+        viewer.action_error_pending = false;
+    } else if !viewer.action_error_pending {
+        viewer.error = None;
+    }
+
+    // Computed from the length *after* the loop above finished, not the
+    // `len` captured before it started (same reason as the per-iteration
+    // re-read just above): a shrink discovered mid-loop must be reflected
+    // in `page_end`/`eof_visible` too, not just in which rows got formatted.
+    let len_after = viewer.source.len();
+    let page_end = (top + rows_text.len() as u64 * hex::BYTES_PER_ROW).min(len_after);
+    let eof_visible = len_after == 0 || page_end >= len_after;
+    let previous_layout = viewer.layout;
+    viewer.note_layout(rows_text.len(), page_end, eof_visible);
+    if viewer.layout != previous_layout {
+        // T132's own "a changed page layout requests a repaint on its own"
+        // rule (`show_text_content`'s doc comment), reused as-is.
+        ui.ctx().request_repaint();
+    }
+
+    if let Some(message) = viewer.error.clone() {
+        ui.painter().with_clip_rect(content_rect).text(
+            content_rect.left_top(),
+            egui::Align2::LEFT_TOP,
+            message,
+            font_id,
+            palette.error_text,
+        );
+    } else {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // T133 fix round 2 (code review + ux-reviewer BLOCKER):
+                    // each row below is its own `ui.add(..)` call, so
+                    // without this egui would insert its own default
+                    // `item_spacing.y` (3.0 logical px) between every pair
+                    // of rows - a gap `page_rows` above (`floor(content_
+                    // rect.height() / row_height)`) never accounts for, so
+                    // it counts more rows as "fitting" than the real, wider
+                    // row pitch actually leaves room for (at 900x640, 39
+                    // counted but only 33 actually fit): `End` then stopped
+                    // with rows still below the visible area, the status
+                    // bar's own `%` wrongly read 100%, and `PageDown`
+                    // skipped whole rows of real data on every page. Zeroing
+                    // it here makes the real row pitch match `row_height`
+                    // exactly, the same effective line pitch Text mode's own
+                    // direct painter layout (`layout_text_page`) already
+                    // has without ever needing this fix, since it lays out
+                    // lines itself rather than through separate widgets.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in &rows_text {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(row)
+                                    .font(font_id.clone())
+                                    .color(text_color),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
+                        );
+                    }
+                });
+        });
     }
 
     show_text_scrollbar(ui, viewer, bar_rect, palette);
@@ -2046,6 +2229,437 @@ mod tests {
         assert!(
             repaint_requested.load(std::sync::atomic::Ordering::SeqCst),
             "a changed page layout must request a repaint on its own"
+        );
+    }
+
+    /// F36.5/F36.7/T133 (the task's own required headless UI test): an F2
+    /// key event switches a viewer to Hex mode, the content area then shows
+    /// the first row's own exact text starting `00000000  `, and the status
+    /// bar shows `Hex` and the mode-specific hint `F2 Text`.
+    #[test]
+    fn f2_switches_to_hex_mode_and_shows_the_first_row() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let texts = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+        assert!(texts.iter().any(|t| t == "Hex"), "got {texts:?}");
+        assert!(texts.iter().any(|t| t == "F2 Text"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("00000000  ")),
+            "got {texts:?}"
+        );
+    }
+
+    /// F36.5/T133: Down/Up key events move the Hex content by whole rows,
+    /// and formatting the row shown after moving down once matches
+    /// `hex::format_row` applied directly to the same bytes.
+    #[test]
+    fn hex_down_moves_by_one_row_and_shows_its_bytes() {
+        // Big enough (256 rows) that it can't possibly all fit in one
+        // 640px-tall window - otherwise `max_top` would be 0 and `LineDown`
+        // would correctly have nowhere to go (F36.5: "Scrolling down stops
+        // once the end of the file is fully visible").
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].top, 0);
+
+        let mut down = windowed_input();
+        down.events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let texts = render(&ctx, &mut state, &mut theme_sync, down);
+
+        assert_eq!(state.viewers[0].top, 16);
+        let expected_row = hex::format_row(16, &bytes[16..32], hex::offset_width(4096));
+        assert!(
+            texts.contains(&expected_row),
+            "got {texts:?}, expected row {expected_row:?}"
+        );
+    }
+
+    /// T133/F36.9 (`hex::clamp_top`'s own doc comment): a `top` left stale
+    /// past the file's real `max_top` - as if the file had shrunk - is
+    /// clamped back into bounds by the very next render, with no backward
+    /// read-driven walk needed (unlike Text mode's `clamp_top_into`).
+    #[test]
+    fn hex_render_clamps_a_stale_top_back_into_bounds() {
+        let bytes = vec![0u8; 100]; // 7 rows.
+        let mut viewer = viewer_over(1, &bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.top = 96; // Past the real end, as if the file had just shrunk.
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let page_rows = state.viewers[0].layout.page_lines as u64;
+        let expected_max_top = hex::max_top(100, page_rows);
+        assert_eq!(state.viewers[0].top, expected_max_top);
+    }
+
+    /// T133 fix round 2 (code review MAJOR): a failed Hex-to-Text
+    /// `toggle_mode` (F2) sets both `viewer.error` and `viewer.
+    /// action_error_pending`; before the fix, nothing in Hex mode ever
+    /// cleared the pending flag again (`Viewer::apply_hex_movement`'s own
+    /// doc comment has the full story), so `show_hex_content` - which only
+    /// clears `viewer.error` itself once the flag is `false` - kept
+    /// replacing perfectly readable hex content with that one stale error
+    /// message on every later render, forever, even once every one of its
+    /// own reads was succeeding again. Now a later Hex movement
+    /// (`ArrowDown`/`LineDown`, pure arithmetic, so it always succeeds)
+    /// clears the pending flag, and this test's own final render - with the
+    /// underlying reader swapped back to a working one, standing in for
+    /// whatever made the read fail going away (F36.9) - proves the error
+    /// is finally gone, not just that the flag was cleared.
+    #[test]
+    fn a_hex_movement_after_a_failed_f2_lets_the_next_render_clear_the_error() {
+        let bytes: Vec<u8> = (0u8..64).collect();
+        let mut viewer = Viewer::from_source(
+            1,
+            PathBuf::from(r"D:\x\broken.txt"),
+            crate::viewer::FileSource::new(Box::new(FailingReader), bytes.len() as u64),
+        );
+        viewer.apply(ViewerAction::ToggleMode); // Text to Hex: pure arithmetic, cannot fail.
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        viewer.note_layout(2, 0, false);
+
+        viewer.apply(ViewerAction::ToggleMode); // Hex to Text: a real, failing read.
+        assert_eq!(
+            viewer.mode,
+            ViewMode::Hex,
+            "the failed conversion must not switch modes"
+        );
+        assert!(viewer.error.is_some(), "F2 must set an error");
+        assert!(viewer.action_error_pending, "F2 must set the pending flag");
+
+        // Stands in for whatever made the read fail (F36.9) going away
+        // before the next movement - `source` is a plain `pub` field for
+        // exactly this kind of test substitution.
+        viewer.source = crate::viewer::FileSource::new(
+            Box::new(Cursor::new(bytes.clone())),
+            bytes.len() as u64,
+        );
+
+        viewer.apply(ViewerAction::LineDown); // Pure arithmetic: always succeeds.
+        assert!(
+            !viewer.action_error_pending,
+            "a Hex movement always succeeds, so it must clear the pending flag"
+        );
+        assert!(
+            viewer.error.is_some(),
+            "clearing the flag is this movement's own job, not `error` itself - the \
+             next render's own read decides that"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        assert!(
+            state.viewers[0].error.is_none(),
+            "the next render's own successful read must finally clear the stale error"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Cannot read")),
+            "got {texts:?}"
+        );
+    }
+
+    /// T133 fix round 2 (ux-reviewer MAJOR): a Shift+wheel event in Hex mode
+    /// must leave `viewer.top` unchanged - it is reserved for `egui`'s own
+    /// `ScrollArea::horizontal()` handling of Shift+wheel (`show_hex_
+    /// content`'s own doc comment), which reads its pre-processed `smooth_
+    /// scroll_delta` rather than this very `Event::MouseWheel`, so skipping
+    /// it here for `top` costs that sideways scroll nothing.
+    #[test]
+    fn shift_wheel_in_hex_mode_leaves_top_unchanged() {
+        // Big enough that `LineDown` would otherwise have somewhere real to
+        // move `top` to, so a no-op here can only be the Shift guard, not
+        // just "nowhere to go".
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+        assert_eq!(state.viewers[0].top, 0);
+
+        let mut shift_wheel = windowed_input();
+        shift_wheel.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, shift_wheel);
+
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "a Shift+wheel event must not move `top` in Hex mode"
+        );
+    }
+
+    /// T133 fix round 2 (code review + ux-reviewer BLOCKER): `End`/`Bottom`
+    /// on a file with many more rows than fit in one window must reach the
+    /// file's own true last row, and that row's own painted text must not
+    /// be clipped off the bottom of the content area - the regression this
+    /// locks in is each hex row being laid out one `egui::Label` widget at a
+    /// time (`show_hex_content`), which - without `item_spacing.y` zeroed -
+    /// used to leave egui's own default 3.0-logical-px gap between every
+    /// pair of rows, so the real row pitch was wider than `row_height` and
+    /// `page_rows` (`floor(content_rect.height() / row_height)`) overcounted
+    /// how many rows actually fit by about 20%, leaving rows still below the
+    /// visible area even once `End` reported 100%.
+    #[test]
+    fn end_on_a_multi_page_file_reaches_the_true_last_row_fully_on_screen() {
+        // 64 KiB: far more rows (4096) than any 640px-tall window can show.
+        let len = 64 * 1024u64;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+
+        // A freshly opened viewport's very first Hex-mode pass can measure a
+        // slightly different `row_height` than later passes (egui's own
+        // font metrics settling once its glyph atlas is actually built) -
+        // a couple of plain, event-free frames lets `layout.page_lines`
+        // (noted fresh each render) settle to the value a later `Bottom`
+        // will actually be rendered against, the same way a real,
+        // continuously-repainting window would before a human ever presses
+        // `End`.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut end_input = windowed_input();
+        end_input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(end_input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let last_row_offset = (hex::row_count(len) - 1) * hex::BYTES_PER_ROW;
+        let width = hex::offset_width(len);
+        let last_row_bytes = &bytes[last_row_offset as usize..last_row_offset as usize + 16];
+        let expected_last_row = hex::format_row(last_row_offset, last_row_bytes, width);
+
+        let mut found = None;
+        fn walk(
+            shape: &egui::Shape,
+            clip_rect: egui::Rect,
+            target: &str,
+            out: &mut Option<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    if text_shape.galley.job.text == target {
+                        let rect = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                        *out = Some((rect, clip_rect));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, clip_rect, target, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            walk(
+                &clipped.shape,
+                clipped.clip_rect,
+                &expected_last_row,
+                &mut found,
+            );
+        }
+
+        let (rect, clip_rect) = found.unwrap_or_else(|| {
+            panic!(
+                "the file's true last row ({expected_last_row:?}) was never painted at all - \
+                 `End` must have stopped short of the real end"
+            )
+        });
+        assert!(
+            rect.bottom() <= clip_rect.bottom() + 0.5,
+            "the last row's own rect (bottom {}) must not be clipped off the bottom of its \
+             content area (bottom {})",
+            rect.bottom(),
+            clip_rect.bottom()
+        );
+    }
+
+    /// Tester-added (final code review round: flagged as a real, writable
+    /// gap - `show_hex_content`'s own per-row loop re-reads `viewer.source.
+    /// len()` on every iteration, T133 fix round 2 code review MINOR,
+    /// instead of once before the loop starts, specifically so a shrink
+    /// discovered mid-loop (the file's real end reached partway through
+    /// formatting one page's worth of rows, F36.9) stops the loop right
+    /// there rather than letting it keep going past the real end with a now-
+    /// stale length - which would format a "ghost" row (an offset past the
+    /// real end, with blank hex/ASCII cells, since the actual read at that
+    /// offset returns no bytes) for every remaining row on the page.
+    ///
+    /// The fixture: a `FileSource` whose underlying reader really only has
+    /// `PAGE_SIZE + 40` bytes but was opened claiming `4 * PAGE_SIZE`, so the
+    /// shrink is only discovered once a read actually reaches into the
+    /// second page - not before. Two warm-up renders settle the viewport
+    /// (focus, `row_height`/`page_lines`) with `top` still 0, entirely
+    /// inside the still-fully-present first page, so *neither* of them ever
+    /// touches the second page or discovers the shrink. That matters: if the
+    /// very first render against this `Viewer` were instead the one that
+    /// moves `top` next to the second page's boundary, any shrink it
+    /// discovered would already be reflected in `viewer.source.len()` by the
+    /// time `hex::clamp_top` runs at the very top of that *same* call - on
+    /// what would then count as "the very first frame" - silently
+    /// correcting `top` down before the per-row loop that actually matters
+    /// here ever got a chance to run into the race at all, masking the bug
+    /// even on buggy code. Only the *third* render moves `top` to 4 rows
+    /// before the second page's own boundary, so its own per-row loop is
+    /// both the first read ever to cross into page 1 and the first
+    /// opportunity for the shrink discovered there to leak into a later
+    /// iteration of that very same loop.
+    #[test]
+    fn hex_content_mid_render_shrink_produces_no_ghost_rows_past_the_real_end() {
+        let page = crate::viewer::PAGE_SIZE as u64;
+        let actual_len = page + 40;
+        let actual: Vec<u8> = (0..actual_len).map(|i| (i % 256) as u8).collect();
+        let claimed_len = 4 * page;
+        let mut viewer = Viewer::from_source(
+            1,
+            PathBuf::from(r"D:\x\shrunk.bin"),
+            crate::viewer::FileSource::new(Box::new(Cursor::new(actual.clone())), claimed_len),
+        );
+        viewer.apply(ViewerAction::ToggleMode);
+        assert_eq!(viewer.mode, ViewMode::Hex);
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Two warm-ups with `top` still 0 - entirely inside the first,
+        // still-fully-present page, so neither discovers the shrink (see
+        // this test's own doc comment for why that must not happen yet).
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert_eq!(
+            state.viewers[0].source.len(),
+            claimed_len,
+            "the warm-ups must not have discovered the shrink yet"
+        );
+
+        // Now move `top` to 4 rows before the second page's own boundary -
+        // the first time any read reaches into it.
+        state.viewers[0].top = page - hex::BYTES_PER_ROW * 4;
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        assert_eq!(
+            state.viewers[0].source.len(),
+            actual_len,
+            "this render must have discovered the real, shorter end"
+        );
+
+        let width = hex::offset_width(actual_len);
+        let last_real_row_offset = page + 32; // [page+32, page+40): the real last 8 bytes.
+        let expected_last_row = hex::format_row(
+            last_real_row_offset,
+            &actual[last_real_row_offset as usize..actual_len as usize],
+            width,
+        );
+        assert!(
+            texts.contains(&expected_last_row),
+            "the real last (short) row must be shown, got {texts:?}"
+        );
+
+        let ghost_prefix = format!("{:0width$X}  ", page + 48, width = width);
+        assert!(
+            !texts.iter().any(|t| t.starts_with(&ghost_prefix)),
+            "no ghost row past the real end must be shown, got {texts:?}"
+        );
+
+        assert!(state.viewers[0].layout.eof_visible);
+        assert_eq!(state.viewers[0].layout.page_end, actual_len);
+    }
+
+    /// Tester-added (holistic pass over F36.9: the Text-mode counterpart
+    /// just above, `a_read_error_is_shown_in_error_colour_and_sets_viewer_
+    /// error`, never exercises Hex mode, and nothing else in this module
+    /// renders a failing read's own error message through a full UI pass
+    /// while in Hex mode specifically - every other Hex-mode error test
+    /// checks the `Viewer` model's own fields directly, not what actually
+    /// gets painted): a failing read in Hex mode paints `Cannot read
+    /// "<path>": <reason>` in `palette.error_text`, in place of the hex
+    /// rows, exactly like Text mode's own error path (F36.9's wording makes
+    /// no distinction between the two modes).
+    #[test]
+    fn a_hex_mode_read_error_is_shown_in_error_colour_in_place_of_rows() {
+        let mut state = state_with_no_viewers();
+        let source = crate::viewer::FileSource::new(Box::new(FailingReader), 100);
+        let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\broken_hex.bin"), source);
+        viewer.apply(ViewerAction::ToggleMode); // Text to Hex: pure arithmetic, cannot fail.
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let colored = collect_colored_texts(&out.shapes);
+
+        let (message, color) = colored
+            .iter()
+            .find(|(t, _)| t.starts_with("Cannot read"))
+            .unwrap_or_else(|| panic!("no error message painted, got {colored:?}"));
+        assert!(message.contains(r"D:\x\broken_hex.bin"), "got {message:?}");
+
+        let palette = Palette::from(&state.current_theme());
+        assert_eq!(*color, palette.error_text);
+        assert!(state.viewers[0].error.is_some());
+        assert!(
+            !colored.iter().any(|(t, _)| t.starts_with("00000000")),
+            "no hex row text must be painted while the error message is shown instead, \
+             got {colored:?}"
         );
     }
 }

@@ -14,9 +14,18 @@
 //! [`Viewer::apply`] and [`Viewer::scroll_to_fraction`] move `top` with
 //! (`top` itself, [`PageLayout`], `error` and `wheel_remainder` are all new
 //! here too) - `ui/viewer_view.rs` renders from them and feeds
-//! [`Viewer::note_layout`] back. Hex mode (`hex.rs`, T133) still has no
-//! content of its own yet; its movement actions remain no-ops until then.
+//! [`Viewer::note_layout`] back.
+//!
+//! `hex.rs` (T133) adds Hex mode on the same model: its own movement
+//! ([`Viewer::apply_hex_movement`]) is pure arithmetic over `top`/`len`/
+//! [`PageLayout::page_lines`] (read as a row count in this mode - never a
+//! read, unlike Text mode's), so it can never itself fail; only
+//! [`Viewer::toggle_mode`]'s Hex-to-Text conversion and the renderer's own
+//! read of the bytes a row shows can set or clear [`Viewer::error`] while in
+//! Hex mode. [`ViewerAction::ToggleMode`] now keeps F36.8's place-preserving
+//! rule in both directions, replacing T131's bare flip.
 
+pub mod hex;
 pub mod source;
 pub mod text;
 
@@ -39,8 +48,8 @@ pub enum ViewMode {
 /// caller (`ui/viewer_view.rs`), not by [`Viewer::apply`] - closing a viewer
 /// means dropping its `Viewer` (and so its `FileSource`'s file handle), which
 /// `AppState::close_viewer` does, not something `apply` can do to `&mut
-/// self`. The movement actions are no-ops until T132/T133 give `Viewer` the
-/// `top`/`layout` state they move.
+/// self`. The six movement actions move `top` in both modes (T132's
+/// `apply_text_movement`, T133's `apply_hex_movement`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAction {
     ToggleMode,
@@ -98,10 +107,11 @@ pub struct Viewer {
     /// one-shot `ViewportCommand::Focus` - the same one-shot-flag shape
     /// `AppState::settings_focus_request`/`queue_focus_request` already use.
     pub focus_pending: bool,
-    /// The top of the view: always a display-line start in Text mode (T132),
-    /// an invariant `apply`/`scroll_to_fraction` keep (not the renderer),
-    /// since `line_at`/`prev_line_start`/`line_start_containing` all assume
-    /// it.
+    /// The top of the view: always a display-line start in Text mode (T132,
+    /// an invariant `line_at`/`prev_line_start`/`line_start_containing` all
+    /// assume), always a multiple of `hex::BYTES_PER_ROW` in Hex mode (T133).
+    /// `apply`/`scroll_to_fraction`/`toggle_mode` keep these invariants, not
+    /// the renderer.
     pub top: u64,
     /// What the renderer last measured about the page starting at `top`
     /// (T132's own doc comment on [`PageLayout`]).
@@ -178,6 +188,34 @@ impl TextMovement {
     }
 }
 
+/// [`ViewerAction`] without `ToggleMode`/`Close`, Hex mode's own counterpart
+/// to [`TextMovement`] (T133) - same shape, same reason (a type the compiler
+/// can check is exhaustive, rather than a runtime catch-all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HexMovement {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+impl HexMovement {
+    /// `None` for `ToggleMode`/`Close` - mirrors [`TextMovement::from_action`].
+    fn from_action(action: ViewerAction) -> Option<Self> {
+        match action {
+            ViewerAction::LineUp => Some(Self::LineUp),
+            ViewerAction::LineDown => Some(Self::LineDown),
+            ViewerAction::PageUp => Some(Self::PageUp),
+            ViewerAction::PageDown => Some(Self::PageDown),
+            ViewerAction::Top => Some(Self::Top),
+            ViewerAction::Bottom => Some(Self::Bottom),
+            ViewerAction::ToggleMode | ViewerAction::Close => None,
+        }
+    }
+}
+
 impl Viewer {
     /// Opens `path` through [`FileSource::open`] and starts in [`ViewMode::
     /// Text`], scrolled to the start (F36.1), with `focus_pending: true`. The
@@ -208,29 +246,23 @@ impl Viewer {
         }
     }
 
-    /// Applies one [`ViewerAction`]. `ToggleMode` flips `mode` (F36: "F2
-    /// switches it to Hex mode ... and back" - T133 still owns F36.8's "keeps
-    /// the place" rule on top of this bare flip); `Close` is handled by the
-    /// caller (see this type's own doc comment), not here. The six movement
-    /// actions move `top` in Text mode (T132, `apply_text_movement`'s own doc
-    /// comment); in Hex mode they remain a no-op until T133 gives `Viewer`
-    /// its own Hex movement rules.
+    /// Applies one [`ViewerAction`]. `ToggleMode` is [`Viewer::toggle_mode`]
+    /// (F36.8's "keeps the place" rule, T133, replacing T131's bare flip);
+    /// `Close` is handled by the caller (see this type's own doc comment),
+    /// not here. The six movement actions move `top` in whichever mode is
+    /// current: Text's own rules are `apply_text_movement`'s (T132); Hex's
+    /// are `apply_hex_movement`'s (T133).
     pub fn apply(&mut self, action: ViewerAction) {
         match action {
-            ViewerAction::ToggleMode => {
-                self.mode = match self.mode {
-                    ViewMode::Text => ViewMode::Hex,
-                    ViewMode::Hex => ViewMode::Text,
-                };
-            }
+            ViewerAction::ToggleMode => self.toggle_mode(),
             ViewerAction::Close => {}
             ViewerAction::LineUp
             | ViewerAction::LineDown
             | ViewerAction::PageUp
             | ViewerAction::PageDown
             | ViewerAction::Top
-            | ViewerAction::Bottom => {
-                if self.mode == ViewMode::Text {
+            | ViewerAction::Bottom => match self.mode {
+                ViewMode::Text => {
                     // `TextMovement::from_action` can only return `None` for
                     // `ToggleMode`/`Close`, both already handled by the two
                     // arms above - never reachable here, but expressed as a
@@ -242,7 +274,50 @@ impl Viewer {
                         self.apply_text_movement(movement);
                     }
                 }
+                ViewMode::Hex => {
+                    // Mirrors the `TextMovement` arm just above, for the
+                    // same reason (T133).
+                    if let Some(movement) = HexMovement::from_action(action) {
+                        self.apply_hex_movement(movement);
+                    }
+                }
+            },
+        }
+    }
+
+    /// `ToggleMode`'s F36.8 "keeps the place" rule (T133, replacing T131's
+    /// bare flip): Text to Hex rounds `top` down to the start of the row
+    /// that holds it (`top -= top % hex::BYTES_PER_ROW`) - pure arithmetic
+    /// over a value already known, so this direction can never fail. Hex to
+    /// Text asks `text::line_start_containing` for the display line that
+    /// holds the top row's first byte - a real read, so it follows this
+    /// module's usual read-failure convention (mirroring `finish_move`):
+    /// `Ok` changes `mode` and `top` together and clears any earlier error;
+    /// `Err` changes neither, and records the failure exactly like a failed
+    /// movement's own (F36.9, `action_error_pending = true` so this frame's
+    /// own trivial render of the still-current `top`/mode cannot clobber
+    /// it - `Viewer::action_error_pending`'s own doc comment has the full
+    /// rule).
+    fn toggle_mode(&mut self) {
+        match self.mode {
+            ViewMode::Text => {
+                self.top -= self.top % hex::BYTES_PER_ROW;
+                self.mode = ViewMode::Hex;
+                self.error = None;
+                self.action_error_pending = false;
             }
+            ViewMode::Hex => match text::line_start_containing(&mut self.source, self.top) {
+                Ok(top) => {
+                    self.top = top;
+                    self.mode = ViewMode::Text;
+                    self.error = None;
+                    self.action_error_pending = false;
+                }
+                Err(e) => {
+                    self.error = Some(self.read_error_message(&e));
+                    self.action_error_pending = true;
+                }
+            },
         }
     }
 
@@ -332,11 +407,11 @@ impl Viewer {
     }
 
     /// Records a move's outcome (shared by `apply_text_movement` and
-    /// [`Viewer::scroll_to_fraction`], T132's own task text): `Ok` moves
-    /// `top` there and clears `error`; `Err` sets `error` to F36.9's message
-    /// and leaves `top` where it was. Also maintains `action_error_pending`
-    /// (T132 fix round 3, code review MAJOR: its own doc comment has why)
-    /// in step with `error` itself.
+    /// [`Viewer::scroll_to_fraction`]'s own Text-mode branch, T132's own task
+    /// text): `Ok` moves `top` there and clears `error`; `Err` sets `error`
+    /// to F36.9's message and leaves `top` where it was. Also maintains
+    /// `action_error_pending` (T132 fix round 3, code review MAJOR: its own
+    /// doc comment has why) in step with `error` itself.
     fn finish_move(&mut self, result: io::Result<u64>) {
         match result {
             Ok(top) => {
@@ -345,34 +420,109 @@ impl Viewer {
                 self.action_error_pending = false;
             }
             Err(e) => {
-                self.error = Some(format!("Cannot read \"{}\": {e}", self.path.display()));
+                self.error = Some(self.read_error_message(&e));
                 self.action_error_pending = true;
             }
         }
     }
 
-    /// Jumps to the fraction `f` of the file (T132: dragging the scroll
-    /// bar's thumb, F36.5) - `Bottom`'s own target when `f >= 1.0`,
-    /// otherwise the display line containing byte `floor(f * len)` (computed
-    /// in `f64` so this stays exact for a multi-GB file, Q171), clamped into
-    /// `0..len` first. A no-op in Hex mode for now: T133 gives `scroll_to_
-    /// fraction` its own Hex-mode formula.
-    pub fn scroll_to_fraction(&mut self, f: f64) {
-        if self.mode != ViewMode::Text {
-            return;
-        }
-        let result = if f >= 1.0 {
-            self.bottom_target()
-        } else {
-            let len = self.source.len();
-            if len == 0 {
-                Ok(0)
-            } else {
-                let offset = (f.max(0.0) * len as f64).floor() as u64;
-                text::line_start_containing(&mut self.source, offset.min(len - 1))
-            }
+    /// F36.9's error message, shared by every read failure this module
+    /// records (`finish_move`'s `Err` branch and `toggle_mode`'s Hex-to-Text
+    /// conversion) - also used as-is by `ui/viewer_view.rs`'s own
+    /// render-origin errors in both modes, so the wording can never drift
+    /// between the two call sites.
+    pub(crate) fn read_error_message(&self, e: &io::Error) -> String {
+        format!("Cannot read \"{}\": {e}", self.path.display())
+    }
+
+    /// Hex mode's own six movement actions (F36.5, T133's own "Model"):
+    /// `top` is always a multiple of `hex::BYTES_PER_ROW`; `rows =
+    /// hex::row_count(len)`; `max_top = hex::max_top(len, layout.
+    /// page_lines)` (the same [`PageLayout::page_lines`] field Text mode
+    /// uses, read here as a row count instead of a line count - F36.7's own
+    /// "the same scroll bar and wheel handling as T132, with rows in place
+    /// of lines"). `LineUp`/`LineDown` move by one row, `PageUp`/`PageDown`
+    /// by `layout.page_lines` rows, `Top` to 0 and `Bottom` to `max_top`,
+    /// every one of them clamped into `0..=max_top`.
+    ///
+    /// Unlike [`Viewer::apply_text_movement`], this can never fail: every
+    /// input (`len`, `layout.page_lines`) is already known without reading
+    /// anything, since a hex row's own position is pure arithmetic (`hex.rs`'s
+    /// own module doc comment). `error` itself is left exactly as it was -
+    /// clearing it here, on a move that never actually attempted the read
+    /// that set it, would be reporting a success this never verified; only
+    /// `toggle_mode`'s Hex-to-Text conversion and the renderer's own read of
+    /// a row's bytes (`ui/viewer_view.rs::show_hex_content`) can do that.
+    ///
+    /// *Changed by T133 fix round 2 (code review MAJOR):* `action_error_
+    /// pending` itself, unlike `error`, *is* cleared here - this move always
+    /// succeeds (it is pure arithmetic), and `action_error_pending`'s own
+    /// doc comment's rule is that a movement-origin error "stays until the
+    /// next movement that actually succeeds". Before this fix, the only
+    /// thing that ever set the flag in Hex mode was a failed Hex-to-Text
+    /// `toggle_mode` (F2); since no Hex movement ever cleared it, one failed
+    /// F2 left it `true` forever after, which made `show_hex_content` keep
+    /// replacing the hex content with that stale error message on every
+    /// later render even once every one of its own reads was succeeding
+    /// again (`show_hex_content` only clears `viewer.error` itself when the
+    /// flag is `false`). `error` is deliberately left untouched by this same
+    /// change: this frame's own render, right after, either clears it on a
+    /// successful read of the new `top` or replaces it with a fresh failure
+    /// based on what it actually reads - never this function's own say.
+    fn apply_hex_movement(&mut self, action: HexMovement) {
+        let len = self.source.len();
+        let page_rows = self.layout.page_lines as u64;
+        let max_top = hex::max_top(len, page_rows);
+        let raw = match action {
+            HexMovement::LineUp => self.top.saturating_sub(hex::BYTES_PER_ROW),
+            HexMovement::LineDown => self.top.saturating_add(hex::BYTES_PER_ROW),
+            HexMovement::PageUp => self.top.saturating_sub(page_rows * hex::BYTES_PER_ROW),
+            HexMovement::PageDown => self.top.saturating_add(page_rows * hex::BYTES_PER_ROW),
+            HexMovement::Top => 0,
+            HexMovement::Bottom => max_top,
         };
-        self.finish_move(result);
+        self.top = raw.min(max_top);
+        self.action_error_pending = false;
+    }
+
+    /// Jumps to the fraction `f` of the file (T132: dragging the scroll
+    /// bar's thumb, F36.5). In Text mode, `Bottom`'s own target when
+    /// `f >= 1.0`, otherwise the display line containing byte `floor(f *
+    /// len)` (computed in `f64` so this stays exact for a multi-GB file,
+    /// Q171), clamped into `0..len` first. In Hex mode (T133, F36.7's own
+    /// "Model"): `min(floor(f * rows), max_top / hex::BYTES_PER_ROW) *
+    /// hex::BYTES_PER_ROW` - pure arithmetic, same as every other Hex-mode
+    /// movement, so this branch never touches `error` either
+    /// (`apply_hex_movement`'s own doc comment has why). *Changed by T133
+    /// fix round 2 (code review MAJOR):* it does clear `action_error_
+    /// pending`, for the same reason, and by the same fix round, that
+    /// function now does too.
+    pub fn scroll_to_fraction(&mut self, f: f64) {
+        match self.mode {
+            ViewMode::Text => {
+                let result = if f >= 1.0 {
+                    self.bottom_target()
+                } else {
+                    let len = self.source.len();
+                    if len == 0 {
+                        Ok(0)
+                    } else {
+                        let offset = (f.max(0.0) * len as f64).floor() as u64;
+                        text::line_start_containing(&mut self.source, offset.min(len - 1))
+                    }
+                };
+                self.finish_move(result);
+            }
+            ViewMode::Hex => {
+                let len = self.source.len();
+                let rows = hex::row_count(len);
+                let page_rows = self.layout.page_lines as u64;
+                let max_top_rows = hex::max_top(len, page_rows) / hex::BYTES_PER_ROW;
+                let row = ((f.max(0.0) * rows as f64).floor() as u64).min(max_top_rows);
+                self.top = row * hex::BYTES_PER_ROW;
+                self.action_error_pending = false;
+            }
+        }
     }
 
     /// Records what the renderer just measured about the page it drew from
@@ -421,8 +571,7 @@ mod tests {
     }
 
     /// `Close` is handled by the caller (`AppState::close_viewer`), not by
-    /// `apply` - still a no-op here. In Hex mode (T133 not implemented yet)
-    /// every movement action also remains a no-op for now.
+    /// `apply` - still a no-op here.
     #[test]
     fn close_and_hex_mode_movement_actions_are_no_ops_for_now() {
         let mut viewer = viewer_over(b"hello");
@@ -430,6 +579,12 @@ mod tests {
         assert_eq!(viewer.mode, ViewMode::Text);
         assert_eq!(viewer.top, 0);
 
+        // "hello" is 5 bytes - one Hex row, already fully visible with the
+        // default `PageLayout` (`page_lines: 1`), so `max_top` is 0 and
+        // every one of these genuinely has nowhere to move `top` to - not
+        // because Hex-mode movement is still a no-op (T133 gives it real
+        // rules), but because this particular file is too short for any of
+        // them to have anywhere else to go.
         viewer.apply(ViewerAction::ToggleMode);
         assert_eq!(viewer.mode, ViewMode::Hex);
         for action in [
@@ -443,9 +598,80 @@ mod tests {
             viewer.apply(action);
             assert_eq!(
                 viewer.top, 0,
-                "{action:?} must not move `top` in Hex mode yet"
+                "{action:?} has nowhere to move `top` to in a one-row file"
             );
         }
+    }
+
+    /// T133/F36.5: Hex mode's own movement actions, on a file long enough
+    /// to actually move around in - two rows (32 bytes), with
+    /// `page_lines: 1` (one row fits), so `max_top` is 16.
+    #[test]
+    fn hex_mode_movement_actions_move_top_by_whole_rows() {
+        let bytes = (0u8..32).collect::<Vec<u8>>();
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        viewer.note_layout(1, 0, false);
+
+        viewer.apply(ViewerAction::LineDown);
+        assert_eq!(viewer.top, 16);
+        viewer.apply(ViewerAction::LineDown);
+        assert_eq!(viewer.top, 16, "clamped to max_top, which is 16 here");
+
+        viewer.apply(ViewerAction::LineUp);
+        assert_eq!(viewer.top, 0);
+        viewer.apply(ViewerAction::LineUp);
+        assert_eq!(viewer.top, 0, "clamped to 0, never underflows");
+
+        viewer.apply(ViewerAction::Bottom);
+        assert_eq!(viewer.top, 16);
+        viewer.apply(ViewerAction::Top);
+        assert_eq!(viewer.top, 0);
+
+        viewer.apply(ViewerAction::PageDown);
+        assert_eq!(viewer.top, 16, "page_lines == 1, so PageDown moves one row");
+        viewer.apply(ViewerAction::PageUp);
+        assert_eq!(viewer.top, 0);
+    }
+
+    /// T133 fix round 2 (code review MAJOR): replaces a test that used to
+    /// lock in the opposite, buggy behaviour - that a Hex-mode movement
+    /// never touches a pending error at all. That left `action_error_
+    /// pending` stuck `true` forever after one failed Hex-to-Text
+    /// `toggle_mode` (F2), the only thing that ever set it in Hex mode,
+    /// since nothing ever cleared it again - contradicting `action_error_
+    /// pending`'s own doc comment's rule that a movement-origin error
+    /// "stays until the next movement that actually succeeds", and making
+    /// `ui/viewer_view.rs::show_hex_content` (which only clears `viewer.
+    /// error` itself when the flag is `false`) keep replacing perfectly
+    /// readable hex content with that one stale error message forever.
+    /// A Hex-mode movement is pure arithmetic and so always succeeds - by
+    /// that very same rule it must clear the flag, exactly like any other
+    /// movement that actually succeeds does. `error` itself is left
+    /// untouched here (this function's own doc comment has why): that is
+    /// this same frame's later render's own job, not this one's.
+    #[test]
+    fn hex_mode_movement_after_a_pending_error_clears_the_pending_flag() {
+        let bytes = (0u8..32).collect::<Vec<u8>>();
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.note_layout(1, 0, false);
+        viewer.error = Some("Cannot read \"x\": stale".to_string());
+        viewer.action_error_pending = true;
+
+        viewer.apply(ViewerAction::LineDown);
+
+        assert_eq!(viewer.top, 16, "the move itself must still happen");
+        assert!(
+            !viewer.action_error_pending,
+            "a Hex movement always succeeds, so it must clear the pending flag"
+        );
+        assert_eq!(
+            viewer.error.as_deref(),
+            Some("Cannot read \"x\": stale"),
+            "`error` itself is this frame's later render's own job to clear, not this move's"
+        );
     }
 
     #[test]
@@ -654,5 +880,75 @@ mod tests {
         viewer.apply(ViewerAction::Top);
         assert_eq!(viewer.top, 0);
         assert!(viewer.error.is_none());
+    }
+
+    /// T133/F36.5: `scroll_to_fraction` in Hex mode, per its own formula
+    /// (`min(floor(f * rows), max_top / 16) * 16`) - a 100-byte file (7
+    /// rows), `page_lines: 2` (`max_top == 80`, 5 rows * 16).
+    #[test]
+    fn hex_scroll_to_fraction_follows_its_own_formula() {
+        let bytes = vec![0u8; 100];
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.note_layout(2, 0, false);
+
+        viewer.scroll_to_fraction(0.0);
+        assert_eq!(viewer.top, 0);
+
+        // floor(0.5 * 7) == 3 rows -> byte 48.
+        viewer.scroll_to_fraction(0.5);
+        assert_eq!(viewer.top, 48);
+
+        // f >= 1.0 clamps to max_top (80), same as `Bottom`.
+        viewer.scroll_to_fraction(1.0);
+        assert_eq!(viewer.top, 80);
+        viewer.scroll_to_fraction(2.0);
+        assert_eq!(viewer.top, 80);
+    }
+
+    /// T133/F36.9: `toggle_mode`'s Hex-to-Text conversion is a real read
+    /// (`text::line_start_containing`) and so follows this module's usual
+    /// read-failure convention: a failing read leaves `mode`/`top`
+    /// unchanged and sets a pending error, exactly like a failed movement.
+    #[test]
+    fn toggle_mode_hex_to_text_on_a_failing_read_leaves_mode_and_top_unchanged() {
+        let source = FileSource::new(Box::new(FailingReader), 100);
+        let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\broken.txt"), source);
+        viewer.apply(ViewerAction::ToggleMode); // Text to Hex: pure arithmetic, cannot fail.
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        assert!(viewer.error.is_none());
+
+        viewer.apply(ViewerAction::ToggleMode); // Hex to Text: a real, failing read.
+
+        assert_eq!(
+            viewer.mode,
+            ViewMode::Hex,
+            "a failed conversion must not switch modes"
+        );
+        assert_eq!(viewer.top, 0);
+        let message = viewer.error.as_deref().expect("error must be set");
+        assert!(
+            message.starts_with(r#"Cannot read "D:\x\broken.txt": "#),
+            "got {message:?}"
+        );
+        assert!(viewer.action_error_pending);
+    }
+
+    /// T133/F36.8: Text to Hex always succeeds (pure arithmetic) and clears
+    /// any earlier error - even one left over from Hex mode's own failed
+    /// `toggle_mode` attempt, since rounding `top` down to a row start
+    /// never itself needs to read anything.
+    #[test]
+    fn toggle_mode_text_to_hex_clears_an_earlier_error() {
+        let source = FileSource::new(Box::new(FailingReader), 100);
+        let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\broken.txt"), source);
+        viewer.error = Some("Cannot read \"x\": stale".to_string());
+        viewer.action_error_pending = true;
+
+        viewer.apply(ViewerAction::ToggleMode);
+
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        assert!(viewer.error.is_none());
+        assert!(!viewer.action_error_pending);
     }
 }

@@ -1168,3 +1168,51 @@ prefers today's plain wrap, correct Q170's wording instead of the rendering.
   display line (in `palette.muted_text`, not selectable as content), and update Q170's "looks the
   same as a soft wrap" wording to match. Test: 3,000 `a`s give display lines 1 and 2 ending in the
   marker and line 3 without it.
+
+### 41. In a narrow window, Hex mode's sideways scrolling can't be found and can't be done from the keyboard (Low-Medium, non-blocking; found live during T133's review)
+
+**What's wrong:** at the minimum window width (480 logical px), Hex rows are cut off before the
+ASCII column, with only a faint edge fade as a sign anything is hidden. egui's own floating
+horizontal scroll bar only appears on hover, covers the bottom row when it does, and paints its
+thumb near-black - next to the viewer's own muted vertical thumb (fixed in T132), it looks like a
+different, unstyled control. F36.5 says Left/Right "do nothing" in the viewer, so a keyboard-only
+user has no way to reach the ASCII column at all in a narrow window.
+
+**Why it matters:** the ASCII column is part of what Hex mode is for; a user who can't see it
+(and can't make it appear deliberately) is missing real information, not just a cosmetic gap.
+
+**Proposed fix:**
+- Always show the horizontal scroll bar when rows are wider than the content area, styled like
+  the viewer's own vertical bar (same palette thumb colour, same width), and reserve its height
+  when computing how many rows fit so it never covers a row.
+- Extend F36.5 for Hex mode: Left/Right scroll sideways by one character width; Home/End keep
+  their current meaning.
+
+- [ ] T142 (F36): In Hex mode, make sideways scrolling visible and reachable from the keyboard:
+  (a) always show a styled horizontal scroll bar (matching the vertical bar's palette colours and
+  width) when rows are wider than the content area, with its height reserved out of the row-count
+  calculation so it never overlaps a row; (b) map Left/Right to scroll sideways by one character
+  width in Hex mode (Home/End unchanged). Test: at 480x320 logical, enough Right presses show the
+  ASCII column of the top row, and `top` does not change.
+
+### 42. Text mode may leave blank space at the bottom of the window on some binary files, unrelated to the end-of-file case T132 already fixed (Low, unconfirmed; noticed in passing during T133's review)
+
+**What's wrong:** while re-checking T133's Hex-mode fixes on a binary test file, the ux-reviewer
+noticed Text mode (unchanged by that diff) leaving about 4 wrapped rows (~100px) blank at the
+bottom of the window even though more of the file follows, showing only 6 logical lines (each
+wrapping to 5 display rows) on a screen that could fit more. This was an aside, not reproduced or
+measured against a controlled repro, and may already be explained by normal per-line variance in
+wrap height rather than a bug - T132's own backward-correction loop (which fixed the related
+"blank space at the true end of file" bug) only fills the page when `eof_visible` is true, so a
+page that's merely short of a full screen *without* reaching EOF (e.g. because the next line
+would only partially fit) is expected to leave some trailing space by design.
+
+**Why it matters:** worth a deliberate look to confirm whether this is expected behavior (a
+partially-fitting next line correctly left for the following page) or a real gap in the
+backward-correction loop's conditions - unconfirmed either way.
+
+- [ ] T143 (F36): Investigate whether Text mode can leave avoidable blank space at the bottom of
+  the window on a binary/long-line file that is NOT at the true end of file. Reproduce with a
+  binary file whose lines wrap into several display rows each, at a window size where the next
+  line would almost-but-not-quite fit; confirm whether the space is unavoidable (correctly
+  deferring a line that doesn't fully fit) or a real gap, and fix only if it's the latter.

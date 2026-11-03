@@ -10941,7 +10941,7 @@ largest single `read` buffer it was asked to fill.
   drag jump) and logged three further non-blocking cosmetic findings as Finding 40/T141 (a
   hard-split visual marker) plus small notes folded into the existing T136/T134 backlog
   entries.)*
-- [ ] T133 (F36): Hex mode, and keeping the place when switching. New `src/viewer/hex.rs`:
+- [x] T133 (F36): Hex mode, and keeping the place when switching. New `src/viewer/hex.rs`:
   - `pub const BYTES_PER_ROW: u64 = 16;`
   - `offset_width(len) -> usize`: 8, or the hex digit count of `len - 1` when larger.
   - `format_row(offset, bytes: &[u8], width) -> String`, in exactly F36.7's layout, with
@@ -10974,7 +10974,32 @@ largest single `read` buffer it was asked to fill.
       was larger than `PAGE_SIZE`;
     - headless UI: after F2 the first row starts `00000000  `, and the status bar shows `Hex`
       and `F2 Text`.
-  Deps: T132.
+  Deps: T132. *(Done - took one fix round, catching real bugs again: (1) BLOCKER, both
+  reviewers independently - hex rows were painted with egui's default 3px `item_spacing.y`
+  between them, but the page-row-count math assumed zero spacing, overcounting rows per page by
+  about 20%; End/PageDown therefore left the file's true tail permanently unreachable and the
+  status bar showed a wrong, too-high `%` - fixed with `item_spacing.y = 0.0` inside the
+  `ScrollArea`; (2) MAJOR - Shift+wheel (the standard way to reach the ASCII column in a narrow
+  window) scrolled sideways via egui's own handling AND advanced `top` by 3 rows via the viewer's
+  own wheel handler reading the raw event regardless of modifiers - fixed by skipping any
+  Shift-modified wheel event in Hex mode, confirmed against egui's actual source that sideways
+  scrolling itself reads a separately-computed `smooth_scroll_delta`, not the raw event, so
+  nothing was lost; (3) MAJOR - a failed Hex-mode mode-switch (F2) could leave its error message
+  on screen forever, because Hex movement is pure arithmetic and by design never touched
+  `action_error_pending`, but the established convention (from T132's own review) is that a
+  movement's error persists only until a movement actually *succeeds* - since every Hex movement
+  trivially succeeds, it should have cleared the flag and didn't; fixed to match; (4) a file
+  shrink discovered mid-render (partway through a frame's row-formatting loop) could paint a few
+  "ghost" rows past the real new end, from using the length captured before the loop instead of
+  re-reading it per iteration - fixed to match T132's own `layout_text_page` precedent. Tester's
+  mutation pass added the one test the final reviewer found missing for (4) (confirmed to fail
+  against the pre-fix code) plus a render-level check that a Hex-mode read error actually paints
+  in `palette.error_text`, matching Text mode's own existing coverage. UX review separately
+  confirmed both live fixes and logged one further non-blocking finding as Finding 41/T142
+  (narrow-window Hex sideways-scrolling has no visible/keyboard-reachable way to get to the ASCII
+  column) plus an unconfirmed, out-of-scope aside about Text mode possibly under-filling the
+  window on some binary files - not reproduced against this diff, logged separately for a later
+  look.)*
 - [ ] T134 (F36): Unicode glyph coverage through system font fallbacks (F36.10, Q177).
   - Egui-free `src/viewer/fonts.rs`:
     - `fonts_dir() -> PathBuf`: `WINDIR` from the environment, else `C:\Windows`, plus `Fonts`.
