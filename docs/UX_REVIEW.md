@@ -1071,3 +1071,75 @@ not bundle them. Load them lazily or only once, because the CJK files are large.
   at startup, so file names in non-Latin scripts render. Test: a headless check that the font
   set includes the fallback when the file exists and starts cleanly when it does not. Live check:
   `中文.txt`, `日本語.txt`, `한국어.txt`, `עברית.txt` and `हिन्दी.txt` render with no boxes.
+
+### 37. The viewer's title shows the full path first, so the file name is cut off in the title bar, taskbar and Alt+Tab (Medium, design-level; noticed live during T131's review)
+
+**What's wrong:** F36.4/Q178 set a viewer window's title to `<full path> - Viewer`. Live, at the
+default 900 px width, Windows cut the title off as
+`C:\Users\cifko\AppData\Local\Temp\claude\D--Code-Claude-new-project\d1c208bb-…\scratchpad\t131\r...`:
+the file name (`a_report.txt`) and the word `Viewer` never appear. Taskbar previews and Alt+Tab
+show even fewer characters (roughly the first 20-30), so for any path deeper than about
+`D:\Work\Clients\` the file name is never visible there. Settings and Queue have short one-word
+titles, so they never run into this.
+
+**Why it matters:** F36.4 lets any number of viewers be open at once, and the title is the only
+way to tell them apart in the taskbar or Alt+Tab. As it stands, two viewers on different files in
+the same deep folder look identical everywhere outside the windows themselves. Windows programs
+put the document name first (Notepad shows `a_report.txt - Notepad`), so the end of a long title
+is the part that can safely be cut.
+
+**Proposed fix:** title `<file name> - <folder path> - Viewer`, e.g.
+`a_report.txt - C:\…\final versions - Viewer`. The file name always shows, and the full location
+is still there when there is room. Q178 already lists "a different title format" as an
+alternative.
+
+- [ ] T135 (F36): Change a viewer window's title from `<full path> - Viewer` to
+  `<file name> - <parent folder path> - Viewer` (for a file at a drive or share root, the parent
+  is that root, e.g. `a.txt - D:\ - Viewer`), so the file name is never the part Windows cuts off.
+  Update F36.4 and Q178. Test: a headless check of the title string for `D:\x\y\a.txt`
+  (`a.txt - D:\x\y - Viewer`) and for a drive-root file. Live check: a viewer on a file 5+ folders
+  deep shows its file name in the title bar and in the taskbar preview.
+
+### 38. The viewer's key hint does not follow the app's own hint format (Low, design-level; noticed live during T131's review)
+
+**What's wrong:** F36.11 sets the hint to `F2 Hex` / `Esc Close`: no colon, no separator, actions
+capitalised. Every other key hint in the app uses `Key: action · Key: action` with lower-case
+actions (`BOOKMARK_HINT` in `panel_view.rs`, `HISTORY_HINT` in `command_line.rs`, e.g.
+`Esc: close`). Measured live: the gap between status-bar items is 13-14 px, while the space
+inside `F2 Text` is about 6-7 px. So `F2 Text  Esc Close` reads as one four-word run, and
+`100%  F2 Hex` is only told apart by colour.
+
+**Why it matters:** this is a brand-new window, and its only on-screen help is this hint. Using
+the format users already know from the bookmark and history popups makes it readable at a glance
+and keeps the app consistent.
+
+**Proposed fix:** hint text `F2: Hex · Esc: close` (or `F2: Text · Esc: close` in Hex mode), still
+in `palette.muted_text`. Optionally right-align it so it reads as a separate group from the file
+information.
+
+- [ ] T136 (F36): Change the viewer status bar's hint to the app's hint format:
+  `F2: Hex · Esc: close` in Text mode, `F2: Text · Esc: close` in Hex mode, in
+  `palette.muted_text`, right-aligned in the status bar. Update F36.11's wording and
+  `viewer_view.rs`'s hint-text test.
+
+### 39. The viewer's status bar is inset inside the window margin and its text sits about 4 px high (Low, non-blocking; found live during T131's review)
+
+**What's wrong:** `viewer_view.rs` puts the status bar inside the window's `CentralPanel`, so it
+stops 8 logical px short of the left, right and bottom window edges instead of running to them.
+Measured live at 150% scaling: the divider line stopped 12 px short of the window's inner edge on
+each side (vs. the main window's own menu-bar divider, which runs the full width), and the status
+text's vertical centre sat about 3.7 logical px above the middle of its 45 px strip.
+
+**Why it matters:** cosmetic, but it is the only chrome in a brand-new window type, and it looks
+bolted on next to the main window's own full-width strips.
+
+**Proposed fix:** on Immediate/Deferred viewer windows, build the status bar directly on the
+window's root (before the `CentralPanel` that holds the content), the same order `ui/mod.rs`
+already uses for `ops_strip`/`command_line`. Keep today's nesting only for the `EmbeddedWindow`
+test fallback.
+
+- [ ] T137 (F36): Show the viewer's status bar on the window's own root, before its
+  `CentralPanel` (Immediate/Deferred windows only; `EmbeddedWindow` keeps today's nesting), so its
+  divider runs the full width and its text is centred in the strip. Can be folded into T132's own
+  rendering work. Live check at 150%: the divider spans the whole inner width, and the capital
+  letters' midpoint is within 1 px of the strip's centre.

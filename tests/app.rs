@@ -42,6 +42,7 @@ use commander::settings::{
 };
 use commander::theme::{CustomTheme, OsTheme, ThemeColors, ThemeSel, WARM_PAPER};
 use commander::ui::CommanderApp;
+use commander::viewer::ViewMode;
 
 /// Builds an `AppState` whose left and right panels are two distinct,
 /// non-empty temp directories, so cursor movement has more than one row to
@@ -9684,22 +9685,25 @@ fn left_row(state: &AppState, name: &str) -> usize {
         .expect("the name is listed")
 }
 
-/// F22.2/F22.8: cursor on `a.txt`, F3 opens it with its association.
+/// F36.1 (T131): cursor on `a.txt`, with the default (empty) `Viewer`
+/// setting, F3 opens the built-in viewer on it instead of its association -
+/// one more `Viewer` for the right path, starting in `Text` mode, no
+/// launcher request and no dialog.
 #[test]
-fn view_on_a_file_opens_it_with_its_association() {
+fn view_on_a_file_opens_the_built_in_viewer() {
     let (root, mut state, requests) = view_state(Ok(()));
     state.left.focus_name("a.txt");
 
     state.dispatch(Command::View);
 
-    assert_eq!(
-        *requests.borrow(),
-        vec![LaunchRequest::Associated {
-            file: root.path().join("a.txt"),
-            cwd: root.path().to_path_buf(),
-        }]
+    assert!(
+        requests.borrow().is_empty(),
+        "the built-in viewer never asks the launcher to run anything"
     );
     assert_eq!(state.dialog, None);
+    assert_eq!(state.viewers.len(), 1);
+    assert_eq!(state.viewers[0].path, root.path().join("a.txt"));
+    assert_eq!(state.viewers[0].mode, ViewMode::Text);
 }
 
 /// F22.4/F22.8: F4 with the `editor` setting `notepad.exe` starts it with the
@@ -9741,7 +9745,7 @@ fn edit_with_the_default_setting_uses_the_association() {
 }
 
 /// F22.1/Q77: marks are ignored - `b.txt` marked and the cursor on `a.txt`
-/// opens `a.txt` only.
+/// opens `a.txt` only, in the built-in viewer (F36.1, T131).
 #[test]
 fn view_ignores_marks_and_uses_the_cursor_file() {
     let (root, mut state, requests) = view_state(Ok(()));
@@ -9751,13 +9755,9 @@ fn view_ignores_marks_and_uses_the_cursor_file() {
 
     state.dispatch(Command::View);
 
-    assert_eq!(
-        *requests.borrow(),
-        vec![LaunchRequest::Associated {
-            file: root.path().join("a.txt"),
-            cwd: root.path().to_path_buf(),
-        }]
-    );
+    assert!(requests.borrow().is_empty());
+    assert_eq!(state.viewers.len(), 1);
+    assert_eq!(state.viewers[0].path, root.path().join("a.txt"));
 }
 
 /// F22.1: a directory, `[..]` or an empty panel does nothing, and shows no
@@ -9780,6 +9780,7 @@ fn view_and_edit_on_a_directory_parent_or_empty_panel_do_nothing() {
 
     assert!(requests.borrow().is_empty(), "nothing is started");
     assert_eq!(state.dialog, None, "no error is shown");
+    assert!(state.viewers.is_empty(), "no viewer opens");
 
     let empty = tempfile::tempdir().expect("tempdir");
     let (_root2, mut empty_state, empty_requests) = view_state(Ok(()));
@@ -9797,6 +9798,7 @@ fn view_and_edit_on_a_directory_parent_or_empty_panel_do_nothing() {
 
     assert!(empty_requests.borrow().is_empty());
     assert_eq!(empty_state.dialog, None);
+    assert!(empty_state.viewers.is_empty(), "no viewer opens");
 }
 
 /// F22.6: a cursor file deleted outside the app gives the "does not exist"
@@ -9819,24 +9821,24 @@ fn view_on_a_deleted_file_shows_does_not_exist() {
             ),
         })
     );
+    assert!(state.viewers.is_empty());
 }
 
-/// F22.3: with the default settings, a program file gives the F3 error and
-/// starts nothing.
+/// F36.1 (T131): with the default (empty) `Viewer` setting, F3 on
+/// `setup.exe` opens it in the built-in viewer and shows no error - the
+/// F22.3 program-file check never applies to the built-in viewer, since it
+/// never runs anything.
 #[test]
-fn view_on_a_program_file_with_default_settings_shows_the_f3_error() {
-    let (_root, mut state, requests) = view_state(Ok(()));
+fn view_on_a_program_file_with_default_settings_opens_the_built_in_viewer() {
+    let (root, mut state, requests) = view_state(Ok(()));
     state.left.focus_name("setup.exe");
 
     state.dispatch(Command::View);
 
     assert!(requests.borrow().is_empty(), "nothing is started");
-    assert_eq!(
-        state.dialog,
-        Some(Dialog::Error {
-            message: "\"setup.exe\" is a program and F3 does not run programs. To view it, set a viewer program in Settings > Programs.".to_string(),
-        })
-    );
+    assert_eq!(state.dialog, None, "no F22.3 error for the built-in viewer");
+    assert_eq!(state.viewers.len(), 1);
+    assert_eq!(state.viewers[0].path, root.path().join("setup.exe"));
 }
 
 /// F22.3: the F4 wording, with the default `editor` setting.
@@ -9897,12 +9899,212 @@ fn view_with_a_quoted_viewer_strips_one_pair_of_quotes() {
     );
 }
 
-/// F22.6: a refused start shows the launcher's message in an Error dialog,
-/// and the panel does not change.
+/// F36.2 (T131): with `Viewer` = `notepad.exe`, F3 starts it exactly as
+/// F22.4/F22.8 do, and no built-in viewer window opens.
 #[test]
-fn view_launcher_error_shows_its_message() {
+fn view_with_notepad_viewer_setting_launches_it_and_opens_no_viewer() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.settings.programs.viewer = "notepad.exe".to_string();
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::View);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: PathBuf::from("notepad.exe"),
+            args: LaunchArgs::File(root.path().join("a.txt")),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+    assert!(state.viewers.is_empty());
+}
+
+/// F36.1: `launch::program_text` treats a `Viewer` setting of only
+/// whitespace, or of just `""`, as empty the same way a truly empty setting
+/// is - both open the built-in viewer, same as the default.
+#[test]
+fn whitespace_or_empty_quotes_viewer_setting_opens_the_built_in_viewer() {
+    for setting in ["  ", "\"\""] {
+        let (root, mut state, requests) = view_state(Ok(()));
+        state.settings.programs.viewer = setting.to_string();
+        state.left.focus_name("a.txt");
+
+        state.dispatch(Command::View);
+
+        assert!(
+            requests.borrow().is_empty(),
+            "setting {setting:?} must not launch anything"
+        );
+        assert_eq!(state.viewers.len(), 1, "setting {setting:?}");
+        assert_eq!(state.viewers[0].path, root.path().join("a.txt"));
+    }
+}
+
+/// F36.4: "Any number of viewers can be open at once, several on the same
+/// file included" - F3 twice opens two independent viewers, each with its
+/// own never-reused id.
+#[test]
+fn view_twice_gives_two_viewers_with_different_ids() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::View);
+    state.dispatch(Command::View);
+
+    assert_eq!(state.viewers.len(), 2);
+    assert_ne!(state.viewers[0].id, state.viewers[1].id);
+}
+
+/// `AppState::close_viewer` removes exactly the viewer with that id, leaving
+/// every other open viewer untouched (F36.4).
+#[test]
+fn close_viewer_removes_exactly_one() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::View);
+    state.dispatch(Command::View);
+    assert_eq!(state.viewers.len(), 2);
+    let first_id = state.viewers[0].id;
+    let second_id = state.viewers[1].id;
+
+    state.close_viewer(first_id);
+
+    assert_eq!(state.viewers.len(), 1);
+    assert_eq!(state.viewers[0].id, second_id);
+}
+
+/// `AppState::close_viewer` removes the `Viewer` whose `id` matches,
+/// wherever it sits in `viewers`, not whichever one happens to be at some
+/// fixed position - closing the *middle* one of three leaves the first and
+/// third (in that order), which an id-agnostic, position/index-based removal
+/// (e.g. always removing index 0, or removing by treating `id` as an index)
+/// would get wrong (F36.4: "closes only that window ... the other viewers
+/// ... [are not changed]").
+#[test]
+fn close_viewer_removes_the_matching_id_not_a_fixed_position() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::View);
+    state.dispatch(Command::View);
+    state.dispatch(Command::View);
+    assert_eq!(state.viewers.len(), 3, "sanity: three viewers are open");
+    let first_id = state.viewers[0].id;
+    let middle_id = state.viewers[1].id;
+    let third_id = state.viewers[2].id;
+
+    state.close_viewer(middle_id);
+
+    assert_eq!(state.viewers.len(), 2);
+    assert_eq!(
+        state.viewers.iter().map(|v| v.id).collect::<Vec<_>>(),
+        vec![first_id, third_id],
+        "the first and third viewers must survive, in their original order"
+    );
+}
+
+/// F36.4 "Closing the main window (after F17, which does not count viewers)
+/// closes every viewer": an open viewer must not make
+/// `AppState::has_work_in_progress` true, so it never earns F17.2's
+/// always-ask dialog and never blocks `on_close_requested` from closing at
+/// once when there is no other work in progress and `confirm_exit` is off -
+/// the open viewer itself is left exactly as it was (closing it is the
+/// caller's job, done by simply not redrawing it on a later frame, not by
+/// this call).
+#[test]
+fn open_viewer_does_not_block_or_count_as_work_in_progress_on_close() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::View);
+    assert_eq!(state.viewers.len(), 1, "sanity: one viewer is open");
+    state.settings.general.confirm_exit = false;
+
+    assert!(
+        !state.has_work_in_progress(),
+        "an open viewer must not count as work in progress"
+    );
+    assert_eq!(
+        state.on_close_requested(),
+        CloseDecision::Close,
+        "an open viewer must not block closing the main window"
+    );
+    assert_eq!(
+        state.dialog, None,
+        "no F17.2/F17.3 dialog should appear because of the open viewer"
+    );
+    assert_eq!(
+        state.viewers.len(),
+        1,
+        "on_close_requested itself does not touch the viewers list"
+    );
+}
+
+/// F36.3 (T131): a file that exists but can't be opened for reading (held
+/// open elsewhere with no shared read access) gives `Cannot open "<path>":
+/// <reason>`, and opens no viewer.
+#[cfg(windows)]
+#[test]
+fn view_on_a_file_locked_against_reading_shows_the_cannot_open_error() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    let path = root.path().join("a.txt");
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock the file with no shared access");
+
+    state.dispatch(Command::View);
+
+    assert!(requests.borrow().is_empty());
+    assert!(state.viewers.is_empty());
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with(&format!("Cannot open \"{}\": ", path.display())),
+                "got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F22.6: a refused start shows the launcher's message in an Error dialog,
+/// and the panel does not change. Driven through F4/`Edit` rather than F3
+/// (as before T131): with the default (empty) `Editor`/`Viewer` settings,
+/// F4 still goes through the launcher's file association exactly as before
+/// (F36 only changes F3's own default), while F3 now opens the built-in
+/// viewer instead and never reaches the launcher at all.
+#[test]
+fn edit_launcher_error_shows_its_message() {
     let (_root, mut state, requests) =
         view_state(Err("Cannot start \"x.exe\": missing".to_string()));
+    state.left.focus_name("a.txt");
+    let path_before = state.left.path.clone();
+    let cursor_before = state.left.cursor;
+
+    state.dispatch(Command::Edit);
+
+    assert_eq!(requests.borrow().len(), 1, "the launch was attempted once");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "Cannot start \"x.exe\": missing".to_string(),
+        })
+    );
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.left.cursor, cursor_before);
+}
+
+/// F22.6/F36.2 (T131): with `Viewer` set to an external program, F3 still
+/// reaches the launcher (instead of the built-in viewer), and a refused
+/// start shows the launcher's message in an Error dialog, opens no viewer,
+/// and leaves the panel unchanged.
+#[test]
+fn view_with_a_viewer_program_launcher_error_shows_its_message() {
+    let (_root, mut state, requests) =
+        view_state(Err("Cannot start \"x.exe\": missing".to_string()));
+    state.settings.programs.viewer = "notepad.exe".to_string();
     state.left.focus_name("a.txt");
     let path_before = state.left.path.clone();
     let cursor_before = state.left.cursor;
@@ -9916,11 +10118,14 @@ fn view_launcher_error_shows_its_message() {
             message: "Cannot start \"x.exe\": missing".to_string(),
         })
     );
+    assert!(state.viewers.is_empty());
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.left.cursor, cursor_before);
 }
 
-/// F22.1: F3 closes an open quick search first, and then opens the file.
+/// F22.1: F3 closes an open quick search first, and then opens the file - in
+/// the built-in viewer, with the default (empty) `Viewer` setting (F36.1,
+/// T131).
 #[test]
 fn view_closes_an_open_quick_search_and_opens_the_file() {
     let (root, mut state, requests) = view_state(Ok(()));
@@ -9933,13 +10138,9 @@ fn view_closes_an_open_quick_search_and_opens_the_file() {
     state.dispatch(Command::View);
 
     assert!(state.search.is_none(), "the search must close");
-    assert_eq!(
-        *requests.borrow(),
-        vec![LaunchRequest::Associated {
-            file: root.path().join("a.txt"),
-            cwd: root.path().to_path_buf(),
-        }]
-    );
+    assert!(requests.borrow().is_empty());
+    assert_eq!(state.viewers.len(), 1);
+    assert_eq!(state.viewers[0].path, root.path().join("a.txt"));
 }
 
 /// F22.1: F3 ends a Shift sweep. While a sweep runs, its `s` stays fixed. Here
@@ -9981,6 +10182,10 @@ fn view_and_edit_are_ignored_while_a_dialog_is_open() {
 
     assert!(requests.borrow().is_empty());
     assert_eq!(state.dialog, Some(dialog));
+    assert!(
+        state.viewers.is_empty(),
+        "F36.1: F3 while a dialog is open must not open the built-in viewer either"
+    );
 }
 
 /// F22.1: Enter and double-click on a file still do nothing.
@@ -12037,6 +12242,10 @@ fn commands_that_do_nothing_in_a_share_list() {
             0,
             "{cmd:?} must not mark anything"
         );
+        assert!(
+            net.state.viewers.is_empty(),
+            "{cmd:?} must not open a viewer"
+        );
     }
 }
 
@@ -13447,12 +13656,13 @@ fn a_read_only_file_in_a_share_is_still_permanently_deleted() {
     );
 }
 
-/// F23.13's F3 example: F3 on `a.txt` in the share gets the recording
-/// launcher the file's real local path (the mount's tempdir, standing in
-/// for the UNC root in this pass's test seam) - never a UNC path and never
-/// the share's displayed path.
+/// F23.13's F3 example, updated for F36.1 (T131): F3 on `a.txt` in the share
+/// opens the built-in viewer on the file's real local path (the mount's
+/// tempdir, standing in for the UNC root in this pass's test seam) - never a
+/// UNC path and never the share's displayed path - and the launcher never
+/// sees anything.
 #[test]
-fn f3_on_a_file_in_a_share_launches_with_the_real_mount_local_path() {
+fn f3_on_a_file_in_a_share_opens_the_built_in_viewer_on_the_real_mount_local_path() {
     let mut net = net_rig(None, false);
     mount_share(&mut net);
     let root = share_root(&net);
@@ -13471,19 +13681,12 @@ fn f3_on_a_file_in_a_share_launches_with_the_real_mount_local_path() {
     net.state.left.cursor = idx;
     net.state.dispatch(Command::View);
 
-    let requests = requests.borrow();
-    assert_eq!(
-        requests.len(),
-        1,
-        "the launcher must see exactly one request"
+    assert!(
+        requests.borrow().is_empty(),
+        "the launcher must never be asked to run anything"
     );
-    match &requests[0] {
-        LaunchRequest::Associated { file, cwd } => {
-            assert_eq!(file, &root.join("a.txt"));
-            assert_eq!(cwd, &root);
-        }
-        other => panic!("expected LaunchRequest::Associated, got {other:?}"),
-    }
+    assert_eq!(net.state.viewers.len(), 1);
+    assert_eq!(net.state.viewers[0].path, root.join("a.txt"));
 }
 
 // ---- T72 (F23.10): `disconnect_all` -----------------------------------------

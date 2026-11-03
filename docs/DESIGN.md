@@ -10735,7 +10735,7 @@ largest single `read` buffer it was asked to fill.
   fixed to seek the real end (`SeekFrom::End(0)`) and converge in one step. Tester added one more
   case (far-past-end 0-byte page) and mutation-tested it against the old buggy formula to confirm
   it actually catches the regression.)*
-- [ ] T131 (F36): F3 opens a viewer window, with its plumbing and the window itself. The content
+- [x] T131 (F36): F3 opens a viewer window, with its plumbing and the window itself. The content
   area stays empty until T132/T133.
   - **Model** (`src/viewer/mod.rs`):
     - `pub enum ViewMode { Text, Hex }`.
@@ -10817,7 +10817,21 @@ largest single `read` buffer it was asked to fill.
     Alt+F4 each close only their own viewer. F3 and Tab inside a viewer do nothing. A viewer
     still responds while the main window is minimized. Closing the main window closes all of
     them.
-  Deps: T130.
+  Deps: T130. *(Done - manual check confirmed live (focus on open/close, Esc/X/Alt+F4 each close
+  only their own window, no keyboard trap, multiple windows, dark theme follows live). Code review
+  caught and fixed: (1) moving the F22.6 launcher-error test from F3 to F4 had silently dropped
+  F3's own external-viewer-launch-failure coverage - added it back as its own test, kept the F4
+  one too; (2) the first key-handling pass stopped after the first mapped key per frame, silently
+  dropping any other mapped key in the same batch - changed to collect and apply every mapped
+  action in order, stopping only at `Close`; (3) a test that existed only to keep an unused import
+  "meaningful" - deleted; (4) the F22.3 program-file message's `View` arm was dead code once F3
+  no longer reaches it - removed, restricted to `Edit`; (5) three existing do-nothing tests didn't
+  assert no viewer opened - added. Tester's mutation pass additionally caught that
+  `close_viewer_removes_exactly_one`'s only existing test happened to close index 0, which
+  wouldn't have caught an id-vs-position bug - added a three-viewers/close-the-middle-one test
+  that does. UX review approved, with three non-blocking follow-ups logged as Findings 37-39 /
+  T135-T137 in UX_REVIEW.md (title format, hint format, status-bar inset) - T137 explicitly
+  deferred to fold into T132.)*
 - [ ] T132 (F36): Text mode. New `src/viewer/text.rs`:
   - `pub const MAX_LINE_BYTES: usize = 1024; pub const TAB_WIDTH: usize = 8;`
   - `pub struct DisplayLine { pub start: u64, pub content_end: u64, pub next: u64 }`

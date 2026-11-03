@@ -792,7 +792,10 @@ fn show_theme_section(
 /// `Arguments:`, disabled while `Program:` is empty; and the `{command}`
 /// line, which also points at the hidden command line per T103/Finding 17
 /// and at Ctrl+Up/Ctrl+Down per T105/Finding 19), then a `Viewer (F3)` and an
-/// `Editor (F4)` group, each with one `Program:` field and the F22.7 hint.
+/// `Editor (F4)` group, each with one `Program:` field. `Editor (F4)` keeps
+/// the F22.7 file-type hint; `Viewer (F3)`'s hint is F36.12's `Built-in
+/// viewer` (T131) instead, since F3 now opens the built-in viewer rather
+/// than a file association when this field is left empty.
 /// Settings are bound live to `draft.settings.programs`, the same way the
 /// other tabs bind (F6.3); nothing is checked here or on OK (F21.8/F22.7).
 ///
@@ -840,7 +843,7 @@ fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: 
         ui,
         &mut draft.settings.programs.viewer,
         "settings_programs_viewer",
-        "Default application for the file type",
+        "Built-in viewer",
         palette,
     );
 
@@ -2987,7 +2990,14 @@ mod layout_tests {
             ),
             "the terminal Program: field should show its grey hint while empty"
         );
-        let viewer_editor_hints = output
+        // F36.12 (T131): the Viewer field's hint is now `Built-in viewer`,
+        // not the file-type hint it shared with Editor before - only the
+        // Editor field still shows that one.
+        assert!(
+            painted(&output.shapes, "Built-in viewer"),
+            "the Viewer Program: field should show the F36.12 built-in-viewer hint"
+        );
+        let editor_hints = output
             .shapes
             .iter()
             .filter(|clipped| {
@@ -2996,8 +3006,8 @@ mod layout_tests {
             })
             .count();
         assert_eq!(
-            viewer_editor_hints, 2,
-            "the Viewer and Editor Program: fields should each show the file-type hint"
+            editor_hints, 1,
+            "only the Editor Program: field should show the file-type hint now"
         );
     }
 

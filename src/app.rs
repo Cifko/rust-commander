@@ -38,6 +38,7 @@ use crate::settings::{
     self, same_folder, Settings, SettingsError, SettingsLocation, WindowSettings,
 };
 use crate::theme::{OsTheme, ThemeColors, ThemeSel};
+use crate::viewer::Viewer;
 
 /// Which panel is active. The active panel receives navigation/marking
 /// commands and draws the cursor (F1.9).
@@ -607,6 +608,20 @@ pub struct AppState {
     /// clears this back to `false`, mirroring `settings_focus_request`
     /// (F10.3). `AppState::new`/`new_with_repaint` leave this `false`.
     pub queue_focus_request: bool,
+    /// F36 (T131): every currently open viewer window, each a separate OS
+    /// window (`ui/viewer_view.rs::show_windows`, mirroring `settings_window`/
+    /// `queue_window` above), in no particular order - unlike Settings/Queue,
+    /// any number of these can be open at once, several on the same file
+    /// included (F36.4). `open_internal_viewer` is the only place that pushes
+    /// one; [`AppState::close_viewer`] is the only place that removes one.
+    /// `AppState::new`/`new_with_repaint` leave this empty.
+    pub viewers: Vec<Viewer>,
+    /// The id the next viewer window gets (`open_internal_viewer`), never
+    /// reused - the same "ever-increasing, never-reused id" shape
+    /// `net_next_id` already has, so a closed viewer's id can never be
+    /// confused with a later one's. `AppState::new`/`new_with_repaint` start
+    /// this at 1.
+    next_viewer_id: u64,
     /// F17: `true` once the app's exit has actually been approved - by
     /// `Dialog::ConfirmExit`'s Yes (`confirm_dialog`) or by
     /// `on_close_requested` finding nothing to ask about at all (F17.4).
@@ -1058,6 +1073,8 @@ impl AppState {
             history_menu: None,
             queue_window: false,
             queue_focus_request: false,
+            viewers: Vec::new(),
+            next_viewer_id: 1,
             exit_approved: false,
             command_line: String::new(),
             command_line_focus_request: false,
@@ -1688,10 +1705,15 @@ impl AppState {
     /// F22: opens the active panel's cursor file in the viewer (F3) or the
     /// editor (F4), per 5.8 "Dispatch". Marks are ignored (Q77). A directory,
     /// `[..]` or an empty panel does nothing and shows no error (F22.1). A file
-    /// that no longer exists gives the F22.6 error. With the default setting, a
-    /// program file (F22.3) gives its error instead of being run. Otherwise the
-    /// launcher gets the request, and a refused start shows its message. The
-    /// panels are not refreshed afterwards (F22.5).
+    /// that no longer exists gives the F22.6 error. For F3 with the `Viewer`
+    /// setting empty (F36.1), this opens the built-in viewer
+    /// (`open_internal_viewer`) instead of going anywhere near F22.3's
+    /// program-file check, since the built-in viewer never runs anything
+    /// (F36.1: "The F22.3 program-file check does not apply to the built-in
+    /// viewer"). Otherwise - F4 always, and F3 with a `Viewer` program set -
+    /// a program file (F22.3) gives its error instead of being run; otherwise
+    /// the launcher gets the request, and a refused start shows its message.
+    /// The panels are not refreshed afterwards (F22.5).
     fn open_cursor_file(&mut self, key: OpenKey) {
         let panel = self.active_panel();
         let Some(entry) = panel.entries.get(panel.cursor) else {
@@ -1712,19 +1734,30 @@ impl AppState {
             OpenKey::View => self.settings.programs.viewer.clone(),
             OpenKey::Edit => self.settings.programs.editor.clone(),
         };
+
+        // F36.1/T131: F3 with no `Viewer` program set opens the built-in
+        // viewer instead of ever reaching the F22.3 program-file check below
+        // - that check, and everything after it (the launcher request), is
+        // for running an external program, which the built-in viewer never
+        // does.
+        if key == OpenKey::View && launch::program_text(&setting).is_none() {
+            self.open_internal_viewer(path);
+            return;
+        }
+
+        // F22.3: only `OpenKey::Edit` can still reach here with
+        // `program_text(&setting).is_none()` - F3 with no `Viewer` program
+        // set already returned above, into the built-in viewer, and F3 with
+        // one set makes this `is_none()` false. So this check (and its
+        // F22.3 wording) is F4-only since F36 (T131).
         let pathext = std::env::var("PATHEXT").ok();
-        if launch::program_text(&setting).is_none()
+        if key == OpenKey::Edit
+            && launch::program_text(&setting).is_none()
             && launch::is_program_file(&name, pathext.as_deref())
         {
-            let message = match key {
-                OpenKey::View => format!(
-                    "\"{name}\" is a program and F3 does not run programs. To view it, set a viewer program in Settings > Programs."
-                ),
-                OpenKey::Edit => format!(
-                    "\"{name}\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
-                ),
-            };
-            self.show_error(message);
+            self.show_error(format!(
+                "\"{name}\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
+            ));
             return;
         }
 
@@ -3685,6 +3718,34 @@ impl AppState {
     /// otherwise controls any job (F16.8).
     pub fn close_queue_window(&mut self) {
         self.queue_window = false;
+    }
+
+    /// F36.4 (T131): closes exactly one viewer window - `ui/viewer_view.rs::
+    /// show_windows` calls this, outside its own per-viewer closure, for Esc,
+    /// the native close button or Alt+F4 on that window. Removes only the
+    /// `Viewer` with this `id`; every other open viewer (including another
+    /// one on the same file, F36.4) is untouched. Dropping the `Viewer` drops
+    /// its `FileSource`, which drops its open file handle - there is nothing
+    /// else to clean up (F36.4: "Nothing else changes: not the main window,
+    /// the other viewers, the panels, dialogs or jobs").
+    pub fn close_viewer(&mut self, id: u64) {
+        self.viewers.retain(|viewer| viewer.id != id);
+    }
+
+    /// F36.1/F36.3 (T131): opens one more independent viewer window on
+    /// `path`, called by `open_cursor_file` right before the F22.3
+    /// program-file check, when the `Viewer` setting is empty. On success,
+    /// pushes the new `Viewer` (F36.4: always one more, even for a file
+    /// already open in another viewer) with the next never-reused id; on
+    /// `Err`, shows F36.3's `Cannot open "<path>": <reason>` and opens no
+    /// viewer.
+    fn open_internal_viewer(&mut self, path: PathBuf) {
+        let id = self.next_viewer_id;
+        self.next_viewer_id += 1;
+        match Viewer::open(id, path.clone()) {
+            Ok(viewer) => self.viewers.push(viewer),
+            Err(e) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
+        }
     }
 
     /// F17.1: whether an **operation is in progress** - a job is running

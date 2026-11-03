@@ -12,6 +12,7 @@ pub mod palette;
 pub mod panel_view;
 pub mod queue_view;
 pub mod settings_view;
+pub mod viewer_view;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1166,6 +1167,15 @@ impl CommanderApp {
         if self.state.queue_window {
             queue_view::show_window(&ctx, &mut self.state, &mut self.theme_sync, now);
         }
+
+        // F36/T131: every open viewer window (F3's built-in viewer), each
+        // its own independent OS window - see `ui/viewer_view.rs::
+        // show_windows`'s own doc comment for how it follows exactly the
+        // same shape as Settings/Queue above. Unlike those two, there can be
+        // any number of these at once (F36.4), so this always runs (there is
+        // no single flag to gate it on); not showing a given id's viewport
+        // on a frame is what closes that one native window.
+        viewer_view::show_windows(&ctx, &mut self.state, &mut self.theme_sync);
 
         // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of
         // the pass, after everything above (including the dialog and the

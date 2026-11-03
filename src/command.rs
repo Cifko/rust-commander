@@ -83,10 +83,11 @@ pub enum Command {
     /// F20.3: a plain letter `A`-`Z` chooses the drive with that letter, if
     /// the open menu lists it (case-insensitive). Ignored otherwise.
     DriveMenuLetter(char),
-    /// F22.1/F22.2: F3 opens the cursor's file in the viewer (the `Viewer`
-    /// setting, or its Windows file association when that is empty).
-    /// `ui/keys.rs::map_key` maps plain F3 to this from T64 onward. Marks are
-    /// ignored (Q77).
+    /// F22.1/F22.2, F36.1 (T131): F3 opens the cursor's file - in the
+    /// built-in viewer (F3, a new OS window, read-only, Text/Hex) when the
+    /// `Viewer` setting is empty, or in that `Viewer` program otherwise
+    /// (F22.4/F22.8). `ui/keys.rs::map_key` maps plain F3 to this from T64
+    /// onward. Marks are ignored (Q77).
     View,
     /// F22.1/F22.2: F4 opens the cursor's file in the editor (the `Editor`
     /// setting, or its Windows file association when that is empty). Maps

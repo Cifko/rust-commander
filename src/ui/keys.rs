@@ -11,6 +11,7 @@ use egui::{Key, Modifiers};
 use crate::app::Side;
 use crate::command::Command;
 use crate::fs::SortColumn;
+use crate::viewer::ViewerAction;
 
 /// Maps one key press to a [`Command`], or `None` if the key has no meaning
 /// in the app for the given `mods`. Per DESIGN.md section 5.1's updated
@@ -308,6 +309,43 @@ pub fn map_history_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
         };
     }
     None
+}
+
+/// Maps one key press to a [`ViewerAction`] inside a viewer window (F36.5,
+/// T131), read from that window's own input (DESIGN.md 5.4 "Windows"), not
+/// `ui/mod.rs::handle_keyboard`'s - a viewer takes every key for itself
+/// (F36.4: "Keys pressed in a viewer never reach the main window"), so unlike
+/// `map_key`'s companions above, there is no further fall-through for
+/// anything this returns `None` for. Plain F2 toggles Text/Hex; plain Esc
+/// closes the window (F36.4); plain Up/Down move one line/row; plain
+/// PageUp/PageDown move one window-full; Home and Ctrl+Home both go to the
+/// start, End and Ctrl+End both go to the last window-full (F36.5: "Home or
+/// Ctrl+Home", "End or Ctrl+End") - the only two keys mapped under both
+/// `Modifiers::NONE` and exact Ctrl. Every other key, including F3/F4 (so F3
+/// never opens a second viewer from inside one, F36.4) and Tab/Enter, gives
+/// `None` ("Any other key does nothing", F36.5).
+pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
+    if mods.matches_exact(Modifiers::CTRL) {
+        return match key {
+            Key::Home => Some(ViewerAction::Top),
+            Key::End => Some(ViewerAction::Bottom),
+            _ => None,
+        };
+    }
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::F2 => Some(ViewerAction::ToggleMode),
+        Key::Escape => Some(ViewerAction::Close),
+        Key::ArrowUp => Some(ViewerAction::LineUp),
+        Key::ArrowDown => Some(ViewerAction::LineDown),
+        Key::PageUp => Some(ViewerAction::PageUp),
+        Key::PageDown => Some(ViewerAction::PageDown),
+        Key::Home => Some(ViewerAction::Top),
+        Key::End => Some(ViewerAction::Bottom),
+        _ => None,
+    }
 }
 
 /// Maps one key press to a [`Command`] while a quick search (F8) is open, per
@@ -1182,6 +1220,52 @@ mod tests {
         assert_eq!(map_history_menu_key(Key::D, Modifiers::CTRL), None);
         assert_eq!(map_history_menu_key(Key::Enter, Modifiers::CTRL), None);
         assert_eq!(map_history_menu_key(Key::Escape, Modifiers::CTRL), None);
+    }
+
+    /// F36.5/T131: the full `map_viewer_key` table - plain F2/Esc/arrows/
+    /// PageUp/PageDown, and Home/End both plain and Ctrl-only.
+    #[test]
+    fn map_viewer_key_table() {
+        let none = Modifiers::NONE;
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(
+            map_viewer_key(Key::F2, none),
+            Some(ViewerAction::ToggleMode)
+        );
+        assert_eq!(map_viewer_key(Key::Escape, none), Some(ViewerAction::Close));
+        assert_eq!(
+            map_viewer_key(Key::ArrowUp, none),
+            Some(ViewerAction::LineUp)
+        );
+        assert_eq!(
+            map_viewer_key(Key::ArrowDown, none),
+            Some(ViewerAction::LineDown)
+        );
+        assert_eq!(
+            map_viewer_key(Key::PageUp, none),
+            Some(ViewerAction::PageUp)
+        );
+        assert_eq!(
+            map_viewer_key(Key::PageDown, none),
+            Some(ViewerAction::PageDown)
+        );
+        assert_eq!(map_viewer_key(Key::Home, none), Some(ViewerAction::Top));
+        assert_eq!(map_viewer_key(Key::End, none), Some(ViewerAction::Bottom));
+        assert_eq!(map_viewer_key(Key::Home, ctrl), Some(ViewerAction::Top));
+        assert_eq!(map_viewer_key(Key::End, ctrl), Some(ViewerAction::Bottom));
+    }
+
+    /// F36.5/T131: "Any other key does nothing" - F3/F4 (so a viewer can
+    /// never open another viewer or an editor from inside itself), Tab,
+    /// Enter, Alt+F2 and Shift+F2 all give `None`.
+    #[test]
+    fn map_viewer_key_gives_none_for_everything_else() {
+        assert_eq!(map_viewer_key(Key::F3, Modifiers::NONE), None);
+        assert_eq!(map_viewer_key(Key::F4, Modifiers::NONE), None);
+        assert_eq!(map_viewer_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_viewer_key(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(map_viewer_key(Key::F2, Modifiers::ALT), None);
+        assert_eq!(map_viewer_key(Key::F2, Modifiers::SHIFT), None);
     }
 
     /// F30.3/5.17: the other three popups' own key functions are unaffected
