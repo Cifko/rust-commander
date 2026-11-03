@@ -1120,7 +1120,10 @@ information.
 - [ ] T136 (F36): Change the viewer status bar's hint to the app's hint format:
   `F2: Hex · Esc: close` in Text mode, `F2: Text · Esc: close` in Hex mode, in
   `palette.muted_text`, right-aligned in the status bar. Update F36.11's wording and
-  `viewer_view.rs`'s hint-text test.
+  `viewer_view.rs`'s hint-text test. Also noticed live during T132's review: right-aligning (or
+  giving `%` a fixed-width slot, e.g. `{:>3}%`) additionally fixes the hint visibly shifting
+  sideways as the `%` field's width changes while scrolling (measured: `F2 Hex` moved from x=235
+  at `1%` to x=257 at `100%`) - cover this in the same change.
 
 ### 39. The viewer's status bar is inset inside the window margin and its text sits about 4 px high (Low, non-blocking; found live during T131's review)
 
@@ -1138,8 +1141,30 @@ window's root (before the `CentralPanel` that holds the content), the same order
 already uses for `ops_strip`/`command_line`. Keep today's nesting only for the `EmbeddedWindow`
 test fallback.
 
-- [ ] T137 (F36): Show the viewer's status bar on the window's own root, before its
+- [x] T137 (F36): Show the viewer's status bar on the window's own root, before its
   `CentralPanel` (Immediate/Deferred windows only; `EmbeddedWindow` keeps today's nesting), so its
   divider runs the full width and its text is centred in the strip. Can be folded into T132's own
   rendering work. Live check at 150%: the divider spans the whole inner width, and the capital
-  letters' midpoint is within 1 px of the strip's centre.
+  letters' midpoint is within 1 px of the strip's centre. *(Done, folded into T132 - confirmed
+  live: divider spans the full width, text centred within 0.5 physical px of the strip's
+  centre.)*
+
+### 40. A 1024-byte hard split in Text mode looks exactly like a real line break (Low, non-blocking; found live during T132's review)
+
+**What's wrong:** Q170 says "a hard split looks the same as a soft wrap", but live, a long run with
+no LF (e.g. 3,000 digits) renders as several ordinary-looking display lines, each ending with a
+short, half-filled row, with no visual sign that the file itself has no line break there. A reader
+of a minified JSON/JS file or a log blob would read these as real line breaks.
+
+**Why it matters:** this can mislead a reader about the file's actual structure (e.g. miscounting
+"lines" or assuming a wrapped value is two separate ones).
+
+**Proposed fix:** draw a small muted marker (e.g. `↩` in `palette.muted_text`, not part of the
+copyable text) at the end of a display line that ended by a hard split rather than a real LF
+(`content_end == next`, `next < len`, and the byte at `next - 1` isn't LF) - or, if the designer
+prefers today's plain wrap, correct Q170's wording instead of the rendering.
+
+- [ ] T141 (F36): Mark 1024-byte hard splits in Text mode with a muted `↩` at the end of the split
+  display line (in `palette.muted_text`, not selectable as content), and update Q170's "looks the
+  same as a soft wrap" wording to match. Test: 3,000 `a`s give display lines 1 and 2 ending in the
+  marker and line 3 without it.

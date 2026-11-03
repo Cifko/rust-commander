@@ -1,9 +1,9 @@
-//! Renders every open viewer window (F36, T131): the built-in file viewer,
-//! a separate OS window per [`crate::viewer::Viewer`] (`AppState::viewers`),
-//! opened by F3 when the `Viewer` setting is empty (F36.1,
-//! `AppState::open_internal_viewer` in `app.rs`). The content area painted
-//! here stays empty (besides F36.11's status bar) until `viewer/text.rs`/
-//! `viewer/hex.rs` (T132/T133) give it something to show.
+//! Renders every open viewer window (F36, T131-T132): the built-in file
+//! viewer, a separate OS window per [`crate::viewer::Viewer`]
+//! (`AppState::viewers`), opened by F3 when the `Viewer` setting is empty
+//! (F36.1, `AppState::open_internal_viewer` in `app.rs`). Text mode's
+//! content area (F36.6) is rendered by [`show_text_content`] (T132); Hex
+//! mode's (T133) is still empty.
 //!
 //! [`show_windows`] follows `ui/queue_view.rs::show_window`'s exact shape
 //! (DESIGN.md section 5.4 "Windows") once per currently open viewer id: an
@@ -14,8 +14,12 @@
 //! its content (F10.5/F13, 5.4 "Theme sync"); the native close button read
 //! only on `Immediate`/`Deferred` (`settings_view::show_window`'s own doc
 //! comment has why that, and `CentralPanel`, must not run on the
-//! `EmbeddedWindow` fallback); and its content wrapped in
-//! `egui::CentralPanel`, except on that fallback.
+//! `EmbeddedWindow` fallback). T137 (UX review Finding 39) moved the status
+//! bar (F36.11) out from inside that `CentralPanel` to the viewport's own
+//! root `Ui`, built *before* it - [`show_one`]'s own doc comment has the
+//! exact shape, the same "shown first reserves space first" order
+//! `ui/mod.rs`'s `ops_strip`/`command_line` already use for the main
+//! window's own full-width strips.
 //!
 //! Unlike Settings/Queue, there is no single flag gating whether this runs
 //! at all (F36.4: "Any number of viewers can be open at once, several on
@@ -36,14 +40,20 @@
 //! `ToggleMode` is not idempotent (it flips `mode`), so re-applying it on a
 //! theme-change repeat pass would silently flip the mode straight back,
 //! masking the very theme change that triggered the repeat pass.
+//! [`apply_viewer_wheel`] reads the same viewport's `Event::MouseWheel`
+//! events under the same guard, for the same reason (F36.5's wheel scrolling
+//! is not idempotent either).
+
+use std::io;
+use std::sync::Arc;
 
 use eframe::egui;
 
 use crate::app::AppState;
 use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
-use crate::ui::palette::{Palette, ThemeSync};
-use crate::viewer::{ViewMode, ViewerAction};
+use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
+use crate::viewer::{text, ViewMode, Viewer, ViewerAction};
 
 /// DESIGN.md section 5.4 "Windows": shows one viewport per currently open
 /// viewer (F36.4), following `ui/queue_view.rs::show_window`'s pattern (see
@@ -68,6 +78,18 @@ pub fn show_windows(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut 
 /// `Immediate`/`Deferred` - F36.4). [`show_windows`] applies that by calling
 /// `AppState::close_viewer` itself, *outside* this function's own
 /// `show_viewport_immediate` callback.
+///
+/// T137 (UX review Finding 39): on `Immediate`/`Deferred` the status bar
+/// ([`show_status_bar`]) is built straight on this callback's own `ui` - the
+/// viewport's root, running its full inner width - *before* the
+/// `egui::CentralPanel` that holds the content ([`show_body`]), the same
+/// "shown first reserves space first" order `ui/mod.rs` already uses for the
+/// main window's own `ops_strip`/`command_line` above its panels. The
+/// `EmbeddedWindow` fallback keeps its original nesting (both built straight
+/// into the embedding `egui::Window`'s own `Ui`, with no separate
+/// `CentralPanel` - see `settings_view::show_window`'s doc comment for why
+/// one must not be added there) since it has no real window edges of its own
+/// for a full-width strip to reach anyway.
 fn show_one(
     ctx: &egui::Context,
     state: &mut AppState,
@@ -117,6 +139,10 @@ fn show_one(
             viewer.apply(action);
         }
 
+        // F36.5's mouse wheel (T132) - see `apply_viewer_wheel`'s own doc
+        // comment for the per-unit rule and the pass-0 guard.
+        apply_viewer_wheel(&child_ctx, ui, viewer);
+
         // See `settings_view::show_window`'s doc comment for exactly why
         // this is only read on `Immediate`/`Deferred`, never on the
         // `EmbeddedWindow` fallback (where it would misread the *root*
@@ -128,14 +154,12 @@ fn show_one(
 
         let should_close = key_requests_close || close_clicked;
 
-        let mode = viewer.mode;
-        let len = viewer.source.len();
-
-        let draw_content = |ui: &mut egui::Ui| show_content(ui, id, mode, len, &palette);
         if class == egui::ViewportClass::EmbeddedWindow {
-            draw_content(ui);
+            show_status_bar(ui, id, viewer, &palette);
+            show_body(ui, viewer, &palette);
         } else {
-            egui::CentralPanel::default().show(ui, draw_content);
+            show_status_bar(ui, id, viewer, &palette);
+            egui::CentralPanel::default().show(ui, |ui| show_body(ui, viewer, &palette));
         }
 
         // Only while the window is still open - see `settings_view::
@@ -187,29 +211,85 @@ fn viewer_key_actions(ctx: &egui::Context) -> Vec<ViewerAction> {
     })
 }
 
-/// The viewer window's whole content: for now, just F36.11's status bar
-/// along the bottom, over an otherwise empty central area - the Text/Hex
-/// rendering itself is T132/T133's job. `id` keys the bottom panel's own
-/// `egui::Id` so two viewer windows open at once never share one (both
-/// windows' content lives under the same `egui::Context`/`Memory`, under the
-/// embedded-viewport fallback - DESIGN.md section 3).
+/// Reads this viewport's own `Event::MouseWheel` events (F36.5) and applies
+/// each straight to `viewer` (never a `Close`, so unlike
+/// [`viewer_key_actions`] there is nothing for the caller to intercept -
+/// T132's own task text): `Line` is 3 lines per unit (`LineUp`/`LineDown`
+/// repeated); `Page` is `page_lines` per unit, applied as that many whole
+/// `PageUp`/`PageDown` actions rather than multiplied-out single-line steps
+/// (`PageUp`/`PageDown` already move by `layout.page_lines` each); `Point`
+/// is `delta.y / row_height`, with the leftover fraction kept in and read
+/// back from `viewer.wheel_remainder` so a stream of small deltas (a
+/// touchpad, a high-resolution mouse) still eventually scrolls. A positive
+/// `delta.y` scrolls up (`LineUp`/`PageUp`) - matching `egui`'s own
+/// convention, where a negative Y delta reveals content further down
+/// (`ui/queue_view.rs::scroll_down_events`'s own doc comment). Guarded to
+/// `ctx.current_pass_index() == 0` for the same reason [`viewer_key_actions`]
+/// is (this module's own doc comment): a repeat pass must not scroll the
+/// same wheel delta twice.
+fn apply_viewer_wheel(ctx: &egui::Context, ui: &egui::Ui, viewer: &mut Viewer) {
+    if ctx.current_pass_index() != 0 {
+        return;
+    }
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let events: Vec<(egui::MouseWheelUnit, egui::Vec2)> = ctx.input_mut(|input| {
+        let mut collected = Vec::new();
+        input.events.retain(|event| {
+            if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                collected.push((*unit, *delta));
+                return false;
+            }
+            true
+        });
+        collected
+    });
+    for (unit, delta) in events {
+        let (up, down, steps) = match unit {
+            egui::MouseWheelUnit::Line => (
+                ViewerAction::LineUp,
+                ViewerAction::LineDown,
+                (delta.y * 3.0).round() as i64,
+            ),
+            egui::MouseWheelUnit::Page => (
+                ViewerAction::PageUp,
+                ViewerAction::PageDown,
+                delta.y.round() as i64,
+            ),
+            egui::MouseWheelUnit::Point => {
+                let total = delta.y / row_height.max(1.0) + viewer.wheel_remainder;
+                let whole = total.trunc();
+                viewer.wheel_remainder = total - whole;
+                (ViewerAction::LineUp, ViewerAction::LineDown, whole as i64)
+            }
+        };
+        let action = if steps > 0 { up } else { down };
+        for _ in 0..steps.unsigned_abs() {
+            viewer.apply(action);
+        }
+    }
+}
+
+/// T137 (UX review Finding 39): F36.11's status bar, now built on the
+/// viewport's own root `Ui` (see [`show_one`]'s own doc comment for exactly
+/// where, and why) rather than nested inside the content's `CentralPanel`.
+/// `id` keys the bottom panel's own `egui::Id` so two viewer windows open at
+/// once never share one (both windows' content lives under the same
+/// `egui::Context`/`Memory`, under the embedded-viewport fallback - DESIGN.md
+/// section 3).
 // `egui::Panel::bottom` is this egui version's bottom-docked panel (the
 // renamed `TopBottomPanel::bottom` of earlier egui versions).
-fn show_content(ui: &mut egui::Ui, id: u64, mode: ViewMode, len: u64, palette: &Palette) {
+fn show_status_bar(ui: &mut egui::Ui, id: u64, viewer: &Viewer, palette: &Palette) {
     egui::Panel::bottom(egui::Id::new(("viewer_status_bar", id))).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(match mode {
+            ui.label(match viewer.mode {
                 ViewMode::Text => "Text",
                 ViewMode::Hex => "Hex",
             });
-            ui.label(format!("{} bytes", format_size(len)));
-            // F36.11: "100 when the end of the file is visible or the file
-            // is empty" - fixed at 100% until T132/T133 give this window any
-            // scroll position of its own to compute it from.
-            ui.label("100%");
+            ui.label(format!("{} bytes", format_size(viewer.source.len())));
+            ui.label(format!("{}%", status_percent(viewer)));
             ui.colored_label(
                 palette.muted_text,
-                match mode {
+                match viewer.mode {
                     ViewMode::Text => "F2 Hex",
                     ViewMode::Hex => "F2 Text",
                 },
@@ -219,11 +299,459 @@ fn show_content(ui: &mut egui::Ui, id: u64, mode: ViewMode, len: u64, palette: &
     });
 }
 
+/// F36.11's `<p>%`: "how far through the file the end of the visible part
+/// is: rounded down, and 100 when the end of the file is visible or the
+/// file is empty." `page_end * 100 / len` is an integer division, which
+/// already rounds down.
+fn status_percent(viewer: &Viewer) -> u64 {
+    let len = viewer.source.len();
+    if len == 0 || viewer.layout.eof_visible {
+        100
+    } else {
+        (viewer.layout.page_end.saturating_mul(100) / len).min(100)
+    }
+}
+
+/// The viewer window's content area, below the status bar: Text mode's own
+/// rendering (T132, [`show_text_content`]); Hex mode's (T133) is still
+/// empty.
+fn show_body(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
+    match viewer.mode {
+        ViewMode::Text => show_text_content(ui, viewer, palette),
+        ViewMode::Hex => {}
+    }
+}
+
+/// One pass of [`show_text_content`]'s own layout loop, laying out display
+/// lines from `top` down to the bottom of `content_rect` - everything
+/// [`Viewer::note_layout`] eventually gets, plus `bottom_y`: the y
+/// coordinate right after the last line drawn, which is strictly less than
+/// `content_rect.bottom()` exactly when there is unused vertical space below
+/// the page (the signal [`show_text_content`]'s own backward-correction
+/// loop, fix round 2's item A, reads to decide whether `top` needs walking
+/// back). Factored out of [`show_text_content`] so that loop can run this
+/// more than once in the same frame without duplicating it.
+struct TextPage {
+    lines: Vec<(egui::Pos2, Arc<egui::Galley>)>,
+    page_end: u64,
+    eof_visible: bool,
+    bottom_y: f32,
+}
+
+fn layout_text_page(
+    viewer: &mut Viewer,
+    top: u64,
+    content_rect: egui::Rect,
+    font_id: &egui::FontId,
+    text_color: egui::Color32,
+    painter: &egui::Painter,
+) -> (TextPage, Option<io::Error>) {
+    let mut lines: Vec<(egui::Pos2, Arc<egui::Galley>)> = Vec::new();
+    let mut y = content_rect.top();
+    let mut cursor = top;
+    let mut page_end = top;
+    let mut read_error: Option<io::Error> = None;
+
+    loop {
+        // Re-read the length every iteration, not just once before the
+        // loop: a concurrent shrink (F36.9) is only ever discovered by
+        // `FileSource` partway through a read, so a value fetched up front
+        // could stay stale for the rest of this very pass.
+        let len = viewer.source.len();
+        if len == 0 || cursor >= len {
+            break;
+        }
+        let display_line = match text::line_at(&mut viewer.source, cursor) {
+            Ok(line) => line,
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        };
+        if display_line.next <= cursor {
+            // No forward progress - only reachable if the file shrank to
+            // right at `cursor` between the length check above and this
+            // read. Stop rather than loop forever re-reading nothing.
+            break;
+        }
+        let byte_len = (display_line.content_end - display_line.start) as usize;
+        let bytes = match viewer.source.read(display_line.start, byte_len) {
+            Ok(b) => b,
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        };
+        let text = text::decode_line(&bytes, display_line.start == 0);
+        let galley = painter.layout(text, font_id.clone(), text_color, content_rect.width());
+        let line_height = galley.size().y;
+        let fits = y + line_height <= content_rect.bottom();
+        if !lines.is_empty() && !fits {
+            break;
+        }
+        lines.push((egui::pos2(content_rect.left(), y), galley));
+        y += line_height;
+        page_end = display_line.next;
+        cursor = display_line.next;
+        if !fits {
+            // F36.6: "A first line taller than the area is still drawn,
+            // clipped, and counts as 1" - nothing else can follow it.
+            break;
+        }
+    }
+
+    let len = viewer.source.len();
+    let eof_visible = len == 0 || page_end >= len;
+    (
+        TextPage {
+            lines,
+            page_end,
+            eof_visible,
+            bottom_y: y,
+        },
+        read_error,
+    )
+}
+
+/// Text mode's content (F36.6, T132): from `viewer.top`, lays out and paints
+/// one display line after another (`text::line_at`/`text::decode_line`,
+/// never reading more of the file than the lines that end up shown) until
+/// the next one would not fully fit, feeds what it measured back through
+/// `Viewer::note_layout`, and draws a custom scroll bar
+/// ([`show_text_scrollbar`]) in the strip `ui.spacing().scroll.bar_width`
+/// wide it reserves on the right - not `egui::ScrollArea`, which measures
+/// content in `f32` points and so cannot represent a multi-GB file's
+/// position precisely (Q171).
+///
+/// *Changed by T132 fix round 2 (item A, code review + UX review MAJOR):* if
+/// the page just laid out from `top` reaches EOF but still leaves unused
+/// vertical space (`TextPage::bottom_y` short of `content_rect.bottom()`),
+/// `top` is past where a full page would start - reached there through any
+/// of several triggers (a wheel/key burst that outran the *previous*
+/// frame's `eof_visible`, a scroll-bar drag released near the end, or a
+/// window that shrank then grew back). This walks `top` back one display
+/// line at a time (`text::prev_line_start`) and re-lays out, repeating until
+/// the window is full or `top` reaches 0, *before* `note_layout` and the
+/// status bar/scroll bar below ever see the result - so every one of those
+/// always reflects the corrected, full page, and `viewer.top` itself is
+/// corrected for every later frame too.
+///
+/// *Changed by T132 fix round 3:*
+/// - A read error's clearing rule (code review MAJOR, a regression in the
+///   above item A fix): see where `read_error`/`viewer.action_error_pending`
+///   are read, right after the layout loop below, for the exact rule and why
+///   it replaces round 2's own `pending_error_before_render`.
+/// - A fast path for `top` landing at or past the file's current end (code
+///   review MINOR, performance): see the comment right after the initial
+///   `layout_text_page` call below for why, and the bound it gives the
+///   backward-correction loop above.
+/// - `ctx.request_repaint()` whenever `note_layout` changes `viewer.layout`
+///   (code review + UX review MINOR): see the comment right after that call
+///   below.
+///
+/// *Changed by T132 fix round 4 (code review MAJOR):* round 3's error rule
+/// above reset `viewer.action_error_pending` unconditionally right after
+/// this render, every single pass - which protected a movement's own error
+/// for exactly one render pass and then let it go regardless of whether the
+/// movement that set it ever actually succeeded, because egui itself
+/// schedules one or two more repaint passes right after any input frame
+/// (each one running this same code again) whether or not that movement
+/// succeeded. Now `action_error_pending` is left alone whenever there is no
+/// render-origin error of this render's own to report: a movement-origin
+/// error (set by `Viewer::finish_move` from a failed `PageDown`/drag/click
+/// etc.) stays on screen until the next movement that actually *succeeds* -
+/// `finish_move(Ok(..))` already clears both `error` and
+/// `action_error_pending` together - while a render-origin error (this
+/// render's own read of the unchanged `top` failing) is still cleared by any
+/// later render whose own read of that same `top` succeeds, same as before.
+/// Round 4 also extracts round 3's own `top >= len` fast path (just above
+/// item A's backward-correction loop) out into [`text::clamp_top_into`]
+/// (code review MINOR) - this function's own logic is otherwise unchanged
+/// by that, just the one call site.
+fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
+    let full_rect = ui.available_rect_before_wrap();
+    let bar_width = ui.spacing().scroll.bar_width.max(1.0);
+    let content_rect = egui::Rect::from_min_max(
+        full_rect.min,
+        egui::pos2(
+            (full_rect.max.x - bar_width).max(full_rect.min.x),
+            full_rect.max.y,
+        ),
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(content_rect.right(), full_rect.min.y),
+        full_rect.max,
+    );
+
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+    let painter = ui.painter().clone();
+
+    let mut top = viewer.top;
+    let (mut page, mut read_error) =
+        layout_text_page(viewer, top, content_rect, &font_id, text_color, &painter);
+
+    // T132 fix round 3 (performance, code review MINOR): if `top` is
+    // already at or past the file's current end - discovered, if it just
+    // shrank, by the very read attempt just above (`FileSource` only ever
+    // notices a shrink partway through a read, never up front) - jump
+    // straight to the line containing its last byte, instead of leaving the
+    // backward-correction loop below to crawl there one display line
+    // (~`MAX_LINE_BYTES` bytes) at a time. Without this, a file that shrank
+    // by gigabytes while `top` was deep into its old, now-gone end (F36.9's
+    // concurrent-shrink case) could make that loop take millions of
+    // iterations in a single frame, visibly freezing the UI; this jump
+    // instead costs a small, bounded handful of reads (`line_start_
+    // containing`'s own search window), leaving the loop below only its
+    // normal job of then filling out the rest of the window from there.
+    //
+    // *Changed by T132 fix round 4 (code review MINOR):* the `top >= len`
+    // check and the jump itself are now [`text::clamp_top_into`], a small,
+    // directly-testable free function - this used to be inlined here, where
+    // round 2's own loop-bound test could only exercise it tangled together
+    // with `FileSource`'s own, unrelated shrink-convergence behaviour (which
+    // already converges `len` to the real end in one step on its own,
+    // F36.9) and so could not actually tell the two apart. See `text.rs`'s
+    // own unit test on `clamp_top_into` for the focused version.
+    if read_error.is_none() {
+        match text::clamp_top_into(&mut viewer.source, top) {
+            Ok(t) if t != top => {
+                top = t;
+                let (new_page, err) =
+                    layout_text_page(viewer, top, content_rect, &font_id, text_color, &painter);
+                page = new_page;
+                read_error = err;
+            }
+            Ok(_) => {}
+            Err(e) => read_error = Some(e),
+        }
+    }
+
+    while read_error.is_none()
+        && page.eof_visible
+        && top > 0
+        && page.bottom_y < content_rect.bottom() - 0.5
+    {
+        let new_top = match text::prev_line_start(&mut viewer.source, top) {
+            Ok(t) => t,
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        };
+        if new_top == top {
+            // No backward progress possible - shouldn't happen once
+            // `top > 0`, but never loop forever over it if it somehow does.
+            break;
+        }
+        let (new_page, err) = layout_text_page(
+            viewer,
+            new_top,
+            content_rect,
+            &font_id,
+            text_color,
+            &painter,
+        );
+        if let Some(e) = err {
+            read_error = Some(e);
+            break;
+        }
+        if !new_page.eof_visible {
+            // Stepping one more line back made the window no longer tall
+            // enough to show both this far back *and* all the way to the
+            // end (the window can only show so many lines, contiguously,
+            // starting from the top) - an overshoot in the other direction.
+            // Keep the previous candidate, which still reached EOF, instead
+            // of accepting this one.
+            break;
+        }
+        top = new_top;
+        page = new_page;
+    }
+    viewer.top = top;
+
+    // T132 fix round 4 (code review MAJOR): this render's own read result
+    // decides `error` only when there is no still-pending *movement*
+    // error to protect - `Viewer::action_error_pending`'s own doc comment
+    // has the exact rule, and why round 3's "reset it unconditionally
+    // right after this render" version never actually protected anything
+    // (egui itself schedules one or two more repaint frames right after any
+    // input frame, each running this same code, so a movement error got
+    // "protected" for one render pass and then cleared on the very next one
+    // regardless of whether the movement that set it ever actually
+    // succeeded).
+    if let Some(e) = read_error {
+        // A render-origin error: this render's own read of the current,
+        // unchanged `top` failed. A *later* render's own successful read of
+        // that same `top` is free to clear it on its own (the sibling
+        // `a_stale_error_is_cleared_by_a_later_frames_own_successful_read`
+        // test below), so this is not something to protect.
+        viewer.error = Some(format!("Cannot read \"{}\": {e}", viewer.path.display()));
+        viewer.action_error_pending = false;
+    } else if !viewer.action_error_pending {
+        // No movement error is pending from earlier this frame, so this
+        // render's own successful read is free to clear whatever `error`
+        // was showing, however old.
+        viewer.error = None;
+    }
+    // Otherwise: `action_error_pending` is still `true`, meaning a movement
+    // applied earlier this very frame (`Viewer::finish_move`, from a
+    // key/wheel/drag event handled above this call) failed, and this
+    // render's own read of the still-unchanged `top` just succeeded
+    // trivially - that success must not clobber the movement's own,
+    // distinct failure. Leave both `error` and `action_error_pending`
+    // exactly as `finish_move` set them: the next movement that actually
+    // succeeds clears both together, and `Top`/Home needs no read at all,
+    // so it remains an escape even while every other movement keeps
+    // failing.
+
+    let previous_layout = viewer.layout;
+    let page_lines = page.lines.len().max(1);
+    viewer.note_layout(page_lines, page.page_end, page.eof_visible);
+    if viewer.layout != previous_layout {
+        // T132 fix round 3 (code review + UX review MINOR): the content
+        // just laid out above and the status bar's `%` below are both
+        // measured from this very `note_layout` call, so a page layout that
+        // just changed - from a window resize, or a scroll-bar drag/click's
+        // own `top` change applied earlier this same frame - needs a fresh
+        // pass to actually show its own now-current numbers, rather than
+        // whatever egui happens to schedule next on its own with nothing
+        // else asking (which, e.g. right after a resize with the pointer
+        // then held still, can be a human-perceptible fraction of a second
+        // away - UX review's own live repro).
+        ui.ctx().request_repaint();
+    }
+
+    if let Some(message) = viewer.error.clone() {
+        ui.painter().with_clip_rect(content_rect).text(
+            content_rect.left_top(),
+            egui::Align2::LEFT_TOP,
+            message,
+            font_id,
+            palette.error_text,
+        );
+    } else {
+        let content_painter = ui.painter().with_clip_rect(content_rect);
+        for (pos, galley) in page.lines {
+            content_painter.galley(pos, galley, text_color);
+        }
+    }
+
+    show_text_scrollbar(ui, viewer, bar_rect, palette);
+}
+
+/// F36.5's scroll bar, custom-painted rather than `egui::ScrollArea` (Q171,
+/// [`show_text_content`]'s own doc comment): the thumb's top is at `top /
+/// len` and its height is `max(16px, (page_end - top) / len * track)`.
+/// Dragging it calls `Viewer::scroll_to_fraction`; a click on the track
+/// above or below the thumb is `PageUp`/`PageDown`.
+///
+/// *Changed by T132 fix round 2:*
+/// - Item C (code review + UX review MAJOR): the track and thumb now use
+///   `palette.background`/`palette.muted_text` rather than
+///   `ui.visuals().extreme_bg_color`/`widgets.inactive.bg_fill`, which both
+///   resolved to the same `widget_background` palette colour (`palette.rs`'s
+///   own mapping) and so made a resting thumb nearly invisible against its
+///   track - the same fix `panel_view.rs`'s own table scrollbar already has
+///   (UX review Finding 5). When the whole file already fits on screen
+///   (`top == 0` and the last page reached EOF), neither is painted at all,
+///   matching how egui's own `ScrollArea` hides its bar when nothing
+///   scrolls - the strip stays reserved regardless (`show_text_content`
+///   always subtracts `bar_width` from the content rect), so the text never
+///   re-wraps because of this.
+/// - Item B (code review + UX review MAJOR): dragging now tracks *where on
+///   the thumb* the drag grabbed it (`grab_offset_id`, stored on
+///   `drag_started()`), rather than snapping the thumb's top straight to
+///   the pointer - which used to jump the view by however far below the
+///   thumb's own top the user happened to grab it.
+fn show_text_scrollbar(
+    ui: &mut egui::Ui,
+    viewer: &mut Viewer,
+    bar_rect: egui::Rect,
+    palette: &Palette,
+) {
+    let len = viewer.source.len();
+    let id = ui.id().with(("viewer_scrollbar", viewer.id));
+    let response = ui.interact(bar_rect, id, egui::Sense::click_and_drag());
+
+    let track_top = bar_rect.top();
+    let track_height = bar_rect.height().max(1.0);
+    let (top_frac, shown_frac) = if len == 0 {
+        (0.0, 1.0)
+    } else {
+        (
+            viewer.top as f64 / len as f64,
+            viewer.layout.page_end.saturating_sub(viewer.top) as f64 / len as f64,
+        )
+    };
+    let min_thumb = 16.0_f32;
+    let thumb_height = ((shown_frac as f32) * track_height)
+        .max(min_thumb)
+        .min(track_height);
+    let thumb_top =
+        (track_top + (top_frac as f32) * track_height).min(bar_rect.bottom() - thumb_height);
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(bar_rect.left(), thumb_top),
+        egui::vec2(bar_rect.width(), thumb_height),
+    );
+
+    let nothing_to_scroll = viewer.top == 0 && viewer.layout.eof_visible;
+    if !nothing_to_scroll {
+        ui.painter().rect_filled(bar_rect, 0.0, palette.background);
+        let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
+        let thumb_color =
+            if response.dragged() || response.is_pointer_button_down_on() || response.hovered() {
+                active_thumb
+            } else {
+                palette.muted_text
+            };
+        ui.painter()
+            .rect_filled(thumb_rect, CONTROL_RADIUS as f32, thumb_color);
+    }
+
+    let grab_offset_id = id.with("grab_offset");
+    if response.drag_started() {
+        // The *original* press position, not `interact_pointer_pos()`'s
+        // current one - by the frame a drag is first confirmed, the
+        // pointer has typically already moved a few points away from where
+        // it was actually pressed (egui's own click-vs-drag distance
+        // threshold needs some movement before it can tell the two apart),
+        // which for a thumb this thin could already have slipped the
+        // pointer's *current* position outside it even though the press
+        // itself landed squarely inside.
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.press_origin()) {
+            let grab = if thumb_rect.contains(pos) {
+                pos.y - thumb_rect.top()
+            } else {
+                thumb_height / 2.0
+            };
+            ui.data_mut(|data| data.insert_temp(grab_offset_id, grab));
+        }
+    }
+
+    if response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let grab = ui
+                .data(|data| data.get_temp::<f32>(grab_offset_id))
+                .unwrap_or(thumb_height / 2.0);
+            let f = ((pos.y - grab - track_top) / track_height).clamp(0.0, 1.0);
+            viewer.scroll_to_fraction(f as f64);
+        }
+    } else if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if pos.y < thumb_rect.top() {
+                viewer.apply(ViewerAction::PageUp);
+            } else if pos.y > thumb_rect.bottom() {
+                viewer.apply(ViewerAction::PageDown);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::panel::PanelState;
-    use crate::viewer::Viewer;
     use std::io::Cursor;
     use std::path::PathBuf;
 
@@ -250,6 +778,42 @@ mod tests {
         }
     }
 
+    /// Renders past the `EmbeddedWindow` fallback's first-ever-open sizing
+    /// pass and `egui::Area`'s own fade-in animation (0.36.2's `containers/
+    /// area.rs` - `dialogs.rs`'s `render_dialog_three_times_past_the_fade_in`
+    /// doc comment has the exact mechanism and why it matters for a colour
+    /// check: the fade scales every channel, not just alpha, while it's
+    /// running, so a *painted rect's* colour can't be compared exactly
+    /// before it completes). Needed by the item B/C tests below, which
+    /// locate/compare the scroll bar's own painted colours exactly; every
+    /// other test in this module only reads *text*, which this fade leaves
+    /// alone.
+    fn render_past_fade_in(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut ThemeSync,
+    ) -> egui::FullOutput {
+        let mut input = windowed_input();
+        input.time = Some(0.0);
+        let mut warm_up = ctx.run_ui(input.clone(), |_ui| {
+            show_windows(ctx, state, theme_sync);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut first_visible = ctx.run_ui(input, |_ui| {
+            show_windows(ctx, state, theme_sync);
+        });
+        first_visible.textures_delta.clear();
+
+        let mut later_input = windowed_input();
+        later_input.time = Some(1.0);
+        let mut output = ctx.run_ui(later_input, |_ui| {
+            show_windows(ctx, state, theme_sync);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
     fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
@@ -261,9 +825,24 @@ mod tests {
     }
 
     fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
-        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        collect_colored_texts(shapes)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// Same as [`collect_texts`], but keeping each painted text's own first
+    /// section colour alongside it - used by the error-colour test below.
+    fn collect_colored_texts(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(String, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Color32)>) {
             match shape {
-                egui::Shape::Text(text_shape) => out.push(text_shape.galley.job.text.clone()),
+                egui::Shape::Text(text_shape) => {
+                    if let Some(section) = text_shape.galley.job.sections.first() {
+                        out.push((text_shape.galley.job.text.clone(), section.format.color));
+                    }
+                }
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
                 _ => {}
             }
@@ -276,6 +855,87 @@ mod tests {
                 out
             })
             .collect()
+    }
+
+    /// Every `Shape::Rect`'s own rect and fill colour, walking into
+    /// `Shape::Vec` nesting (mirrors `collect_texts` above) - used by the
+    /// T132 fix round 2 scroll-bar colour/visibility tests (items B/C)
+    /// below.
+    fn collect_rect_fills(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// The scroll bar's own track/thumb rects (`show_text_scrollbar`) are
+    /// the only `Shape::Rect`s this narrow (at most 10 points wide,
+    /// comfortably above `ui.spacing().scroll.bar_width`'s default of 6)
+    /// that a viewer window ever paints - everything else in it is text.
+    /// Used to locate them in a test without hardcoding the viewport's own
+    /// internal layout math (T132 fix round 2, items B/C).
+    fn narrow_rect_fills(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Rect, egui::Color32)> {
+        collect_rect_fills(shapes)
+            .into_iter()
+            .filter(|(rect, _)| rect.width() <= 10.0)
+            .collect()
+    }
+
+    /// A 1000-line file, `line 0\n`, `line 1\n`, ... (fixture for T132's own
+    /// rendering/movement tests below - line 0 is exactly 7 bytes, so line 1
+    /// starts at byte 7).
+    fn thousand_lines_bytes() -> Vec<u8> {
+        let mut text = String::new();
+        for n in 0..1000u32 {
+            text.push_str(&format!("line {n}\n"));
+        }
+        text.into_bytes()
+    }
+
+    /// A 50-line file, each line `line NN\n` (8 bytes) - a fixture for item
+    /// A's scroll-to-fraction-near-the-end correction test below, small
+    /// enough that scrolling to near its very end leaves well short of a
+    /// full window.
+    fn fifty_lines_bytes() -> Vec<u8> {
+        let mut text = String::new();
+        for n in 0..50u32 {
+            text.push_str(&format!("line {n:02}\n"));
+        }
+        let bytes = text.into_bytes();
+        assert_eq!(bytes.len(), 400, "every line must be exactly 8 bytes");
+        bytes
+    }
+
+    /// A reader that always fails, so the error path (F36.9's message,
+    /// `palette.error_text`) can be exercised without a real unreadable
+    /// file.
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("synthetic failure"))
+        }
+    }
+
+    impl std::io::Seek for FailingReader {
+        fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::Error::other("synthetic failure"))
+        }
     }
 
     fn render(
@@ -426,5 +1086,966 @@ mod tests {
         let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
         assert!(texts.iter().any(|t| t == "F2 Hex"), "got {texts:?}");
         assert!(texts.iter().any(|t| t == "Esc Close"), "got {texts:?}");
+    }
+
+    /// T132/F36.6: the content area shows the first display line from
+    /// `top`, and a Down key event moves `top` to the next line's start.
+    #[test]
+    fn text_content_shows_the_first_line_and_down_moves_to_the_next() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(texts.iter().any(|t| t == "line 0"), "got {texts:?}");
+        assert_eq!(state.viewers[0].top, 0);
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let texts = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, 7,
+            "line 1 starts right after line 0's own 7 bytes (\"line 0\\n\")"
+        );
+        assert!(texts.iter().any(|t| t == "line 1"), "got {texts:?}");
+    }
+
+    /// F36.5/T132: a `Line`-unit mouse wheel notch moves 3 lines, in the
+    /// direction `egui`'s own convention gives a negative `delta.y`
+    /// (`ui/queue_view.rs::scroll_down_events`'s own doc comment).
+    #[test]
+    fn mouse_wheel_line_unit_scrolls_three_lines_per_notch() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let texts = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(state.viewers[0].top, 21, "3 lines of 7 bytes each");
+        assert!(texts.iter().any(|t| t == "line 3"), "got {texts:?}");
+    }
+
+    /// F36.5/T132 (tester-added - a real coverage gap: every other wheel
+    /// test in this module only ever used `MouseWheelUnit::Line`):
+    /// `apply_viewer_wheel`'s own doc comment says a `Page`-unit notch is
+    /// applied as `page_lines` per unit *through whole `PageUp`/`PageDown`
+    /// actions*, not as that many single-line steps, "since `PageUp`/
+    /// `PageDown` already move by `layout.page_lines` each" - one notch
+    /// (`delta.y == -1.0`, scrolling down by `egui`'s own convention) must
+    /// land on exactly the same `top` a single direct `PageDown` would.
+    #[test]
+    fn mouse_wheel_page_unit_moves_one_page_per_notch() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let page_end_after_one_page = state.viewers[0].layout.page_end;
+        assert!(
+            page_end_after_one_page > 0,
+            "sanity: a 1000-line file must not fit in one page"
+        );
+
+        let mut input = windowed_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, page_end_after_one_page,
+            "one Page-unit notch must move exactly like a single PageDown, not {} \
+             single-line steps worth",
+            state.viewers[0].layout.page_lines
+        );
+    }
+
+    /// F36.5/T132 (tester-added, same coverage gap as the `Page`-unit test
+    /// above): a `Point`-unit wheel delta smaller than one text row must not
+    /// move `top` at all, but must still accumulate in `Viewer::
+    /// wheel_remainder` ("the remainder kept in `wheel_remainder`... so a
+    /// stream of small deltas... still eventually scrolls") - a second,
+    /// equally small event in the same direction then crosses the whole-line
+    /// threshold the first one alone did not, moving `top` by exactly one
+    /// line, with the two fractions' own remainder left over.
+    #[test]
+    fn mouse_wheel_point_unit_accumulates_fractional_remainder_until_a_whole_line() {
+        // The Monospace row height, measured the same way `apply_viewer_wheel`
+        // itself does (`ui.text_style_height`) - a real `Ui` is needed for
+        // font metrics, so this opens a separate, throwaway headless pass
+        // just to read it (mirrors `panel_view.rs::ui_text_style_height`).
+        // Only default style/font metrics are read here, which do not
+        // depend on `ThemeSync`/the particular `AppState` under test below.
+        let row_height = {
+            let measuring_ctx = egui::Context::default();
+            let mut height = 0.0;
+            let mut out = measuring_ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.text_style_height(&egui::TextStyle::Monospace);
+            });
+            out.textures_delta.clear();
+            height
+        };
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert_eq!(state.viewers[0].top, 0);
+
+        // 0.6 of a row, scrolling down (negative `delta.y`) - under one
+        // whole line on its own.
+        let point_delta = -0.6 * row_height;
+
+        let mut first_input = windowed_input();
+        first_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, point_delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, first_input);
+
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "0.6 of a row alone must not be enough to scroll a whole line"
+        );
+        assert!(
+            (state.viewers[0].wheel_remainder - (-0.6)).abs() < 1e-4,
+            "the fractional 0.6-of-a-row delta must be carried over, got {}",
+            state.viewers[0].wheel_remainder
+        );
+
+        // A second, identical small event: 0.6 + 0.6 == 1.2 rows, crossing
+        // the whole-line threshold this time.
+        let mut second_input = windowed_input();
+        second_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, point_delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, second_input);
+
+        assert_eq!(
+            state.viewers[0].top, 7,
+            "the second small delta must push the accumulated total past one whole \
+             line, moving `top` to line 1's own start"
+        );
+        assert!(
+            (state.viewers[0].wheel_remainder - (-0.2)).abs() < 1e-4,
+            "1.2 rows trunc to 1 whole line, leaving -0.2 over, got {}",
+            state.viewers[0].wheel_remainder
+        );
+    }
+
+    /// F36.11: the status bar's `%` is computed from how far the page
+    /// reaches, not fixed - a 1000-line file can't all be visible in one
+    /// 640px-tall window, but an empty file is 100% immediately (F36.11:
+    /// "100 when ... the file is empty").
+    ///
+    /// *Changed by T132 fix round 2 (item G, code review MINOR):* this used
+    /// to assert only `percent != "100%"` after a *single* frame, which is
+    /// also true of a broken/hardcoded implementation (frame 1 reads
+    /// `PageLayout::default()`'s own pre-layout `page_end: 0`, which is
+    /// `!= 100%` for entirely the wrong reason). Now renders a second frame
+    /// first, then asserts the *exact* value `status_percent` should give,
+    /// computed independently here from the viewer's own real `layout`.
+    #[test]
+    fn status_bar_percent_is_computed_not_fixed() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let len = thousand_lines_bytes().len() as u64;
+        let layout = state.viewers[0].layout;
+        assert!(
+            !layout.eof_visible,
+            "a 1000-line file can't all be visible in one 640px-tall window"
+        );
+        let expected_percent = (layout.page_end.saturating_mul(100) / len).min(100);
+        assert!(
+            expected_percent > 0,
+            "must be more than 0% through a non-empty, non-fully-visible file"
+        );
+        let percent = texts
+            .iter()
+            .find(|t| t.ends_with('%'))
+            .unwrap_or_else(|| panic!("no percent label, got {texts:?}"));
+        assert_eq!(*percent, format!("{expected_percent}%"));
+
+        // A fresh `ctx`/`ThemeSync`, matching every other test in this
+        // module: a `Context` carries per-viewport state (e.g. whether this
+        // is each viewport's own first-ever pass) that a second, unrelated
+        // `AppState` sharing the first one's `ctx` would otherwise disturb.
+        let mut empty_state = state_with_no_viewers();
+        empty_state.viewers.push(viewer_over(2, b""));
+        let empty_ctx = egui::Context::default();
+        let mut empty_theme_sync = ThemeSync::new();
+        let empty_texts = render(
+            &empty_ctx,
+            &mut empty_state,
+            &mut empty_theme_sync,
+            windowed_input(),
+        );
+        assert!(
+            empty_texts.iter().any(|t| t == "100%"),
+            "got {empty_texts:?}"
+        );
+    }
+
+    /// A direct, non-rendering unit test of `status_percent` itself (item G,
+    /// code review MINOR: the full-render test above now also checks the
+    /// exact value, but a standalone test of the function's own formula,
+    /// independent of any render pass, catches a regression in the formula
+    /// itself more directly).
+    #[test]
+    fn status_percent_matches_page_end_over_len() {
+        let mut viewer = viewer_over(1, &thousand_lines_bytes());
+        let len = thousand_lines_bytes().len() as u64;
+
+        viewer.note_layout(10, 700, false);
+        assert_eq!(status_percent(&viewer), 700 * 100 / len);
+
+        viewer.note_layout(10, 700, true);
+        assert_eq!(status_percent(&viewer), 100, "eof_visible forces 100");
+
+        let empty_viewer = viewer_over(2, b"");
+        assert_eq!(status_percent(&empty_viewer), 100, "an empty file is 100%");
+    }
+
+    /// F36.9: a read error is drawn in `palette.error_text` in place of the
+    /// content, with F22.6-style wording, and `Viewer::error` ends up set.
+    #[test]
+    fn a_read_error_is_shown_in_error_colour_and_sets_viewer_error() {
+        let mut state = state_with_no_viewers();
+        let source = crate::viewer::FileSource::new(Box::new(FailingReader), 100);
+        state.viewers.push(Viewer::from_source(
+            1,
+            PathBuf::from(r"D:\x\broken.txt"),
+            source,
+        ));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let colored = collect_colored_texts(&out.shapes);
+
+        let (message, color) = colored
+            .iter()
+            .find(|(t, _)| t.starts_with("Cannot read"))
+            .unwrap_or_else(|| panic!("no error message painted, got {colored:?}"));
+        assert!(message.contains(r"D:\x\broken.txt"), "got {message:?}");
+
+        let palette = Palette::from(&state.current_theme());
+        assert_eq!(*color, palette.error_text);
+        assert!(state.viewers[0].error.is_some());
+    }
+
+    /// Item A's first trigger (code review MAJOR): a single frame's burst of
+    /// `LineDown`s - exactly what one big `Line`-unit mouse wheel notch is -
+    /// must never walk `top` past the file's last line into a fully blank
+    /// page, even though `layout.eof_visible` only gets set by render,
+    /// *after* the whole burst has already been applied.
+    #[test]
+    fn a_large_wheel_burst_stops_at_the_last_line_not_past_it() {
+        let bytes = thousand_lines_bytes();
+        let len = bytes.len() as u64;
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            // Far more lines than the file has - well beyond enough to have
+            // overshot to `len` without the `line_at(top).next >= len`
+            // guard (`Viewer::apply_text_movement`'s `LineDown` arm).
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let texts = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.viewers[0].top < len,
+            "must not overshoot to a blank page at `len`, got top={}",
+            state.viewers[0].top
+        );
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "the burst must still reach the end"
+        );
+        assert!(texts.iter().any(|t| t == "line 999"), "got {texts:?}");
+    }
+
+    /// Item A's second trigger (UX review MAJOR): scrolling to near the end
+    /// (the model-level equivalent of dragging the scroll bar thumb there,
+    /// `Viewer::scroll_to_fraction`) can leave `top` well short of a full
+    /// window. One render frame afterward must correct it to the same `top`
+    /// a direct `Bottom`/End would give, not leave most of the window
+    /// blank.
+    #[test]
+    fn scroll_to_fraction_near_the_end_is_corrected_to_a_full_page_on_render() {
+        let bytes = fifty_lines_bytes();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Frame 1 establishes the window and its real `page_lines`.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let page_lines = state.viewers[0].layout.page_lines;
+
+        state.viewers[0].scroll_to_fraction(0.9);
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "the end must still be visible after the correction"
+        );
+
+        // What a direct `Bottom`/End would have given from the very same
+        // `page_lines`, off a fresh `Viewer` over the same bytes.
+        let mut expected = viewer_over(99, &bytes);
+        expected.note_layout(page_lines, 0, false);
+        expected.apply(ViewerAction::Bottom);
+
+        assert_eq!(
+            state.viewers[0].top, expected.top,
+            "a near-end scroll must land on the same full page `Bottom`/End would, not a blank one"
+        );
+    }
+
+    /// Item B (code review + UX review MAJOR, literal ask): pressing the
+    /// scroll bar thumb's own centre and releasing without moving the
+    /// pointer (a click, not a drag) must leave `top` unchanged.
+    #[test]
+    fn clicking_the_thumb_without_dragging_leaves_top_unchanged() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+        let palette = Palette::from(&state.current_theme());
+        let thumb_rect = narrow_rect_fills(&out.shapes)
+            .into_iter()
+            .find(|(_, fill)| *fill == palette.muted_text)
+            .map(|(rect, _)| rect)
+            .expect("the resting thumb must be painted");
+        let top_before = state.viewers[0].top;
+
+        let click_pos = thumb_rect.center();
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, top_before,
+            "a click (press+release with no movement) on the thumb must not move it"
+        );
+    }
+
+    /// Item B's own core regression (code review + UX review MAJOR):
+    /// grabbing the thumb somewhere other than its own top - its centre,
+    /// here - and starting to drag must not jump the view. Before this fix,
+    /// `f = (pos.y - track_top) / track_height` snapped the thumb's *top* to
+    /// the pointer - so grabbing it at its centre and moving the pointer
+    /// down by only `d` points would have jumped `top` by `d` points *plus*
+    /// about half the thumb's own height, rather than by `d` alone. This
+    /// checks the resulting `top` matches moving by `d` alone (what the fix
+    /// gives) and differs from what the old, offset-blind formula would
+    /// have given.
+    #[test]
+    fn dragging_from_the_thumbs_centre_moves_by_the_pointers_own_movement_only() {
+        let bytes = thousand_lines_bytes();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+        let palette = Palette::from(&state.current_theme());
+        let narrow = narrow_rect_fills(&out.shapes);
+        let thumb_rect = narrow
+            .iter()
+            .find(|(_, fill)| *fill == palette.muted_text)
+            .map(|(rect, _)| *rect)
+            .expect("the resting thumb must be painted");
+        let track_rect = narrow
+            .iter()
+            .find(|(_, fill)| *fill == palette.background)
+            .map(|(rect, _)| *rect)
+            .expect("the track must be painted");
+        assert_eq!(state.viewers[0].top, 0, "starts at the very top");
+
+        let press_pos = thumb_rect.center();
+        let move_by = 10.0_f32;
+        let mut press_input = windowed_input();
+        press_input.events.push(egui::Event::PointerButton {
+            pos: press_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, press_input);
+
+        // Move just past egui's own click-vs-drag distance threshold, held,
+        // in the same gesture - the very frame dragging is first
+        // recognized (`Response::drag_started()`).
+        let mut move_input = windowed_input();
+        move_input.events.push(egui::Event::PointerMoved(
+            press_pos + egui::vec2(0.0, move_by),
+        ));
+        let _ = render(&ctx, &mut state, &mut theme_sync, move_input);
+
+        let track_height = track_rect.height();
+        let fixed_f = move_by / track_height;
+        let buggy_f = (thumb_rect.height() / 2.0 + move_by) / track_height;
+
+        let mut fixed_expected = viewer_over(97, &bytes);
+        fixed_expected.scroll_to_fraction(fixed_f as f64);
+        let mut buggy_expected = viewer_over(98, &bytes);
+        buggy_expected.scroll_to_fraction(buggy_f as f64);
+
+        assert_eq!(
+            state.viewers[0].top, fixed_expected.top,
+            "must move by exactly the pointer's own movement past the press position"
+        );
+        assert_ne!(
+            state.viewers[0].top, buggy_expected.top,
+            "must not also jump forward by the grab-point offset, as the old formula did"
+        );
+    }
+
+    /// Item C (code review + UX review MAJOR): the resting thumb and the
+    /// track it sits on must be painted in visibly different colours - both
+    /// used to resolve to the same `widget_background` palette colour.
+    #[test]
+    fn scrollbar_thumb_and_track_use_different_resting_colours() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+
+        let palette = Palette::from(&state.current_theme());
+        let narrow = narrow_rect_fills(&out.shapes);
+        assert!(
+            narrow.iter().any(|(_, fill)| *fill == palette.background),
+            "the track must be painted in `palette.background`, got {narrow:?}"
+        );
+        assert!(
+            narrow.iter().any(|(_, fill)| *fill == palette.muted_text),
+            "the resting thumb must be painted in `palette.muted_text`, got {narrow:?}"
+        );
+        assert_ne!(
+            palette.background, palette.muted_text,
+            "the two colours must actually differ (sanity)"
+        );
+    }
+
+    /// Item C (UX review MAJOR): when the whole file already fits on screen
+    /// (`top == 0` and the last page reached EOF), neither the track nor
+    /// the thumb is painted - matching how egui's own `ScrollArea` hides its
+    /// bar when nothing scrolls.
+    #[test]
+    fn a_fully_visible_file_paints_no_scrollbar_track_or_thumb() {
+        let mut state = state_with_no_viewers();
+        state
+            .viewers
+            .push(viewer_over(1, b"a short file that fits on one screen"));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        assert!(state.viewers[0].layout.eof_visible);
+        assert_eq!(state.viewers[0].top, 0);
+
+        let narrow = narrow_rect_fills(&out.shapes);
+        assert!(
+            narrow.is_empty(),
+            "a fully-visible file must paint neither the track nor the thumb, got {narrow:?}"
+        );
+    }
+
+    /// A reader that fails every seek to a position before `PAGE_SIZE` (so
+    /// `FileSource`'s very first page, index 0, can never be loaded) but
+    /// behaves normally everywhere else - used by the item D test below to
+    /// make a movement's own read fail while a render's read of the
+    /// already-cached, unrelated, still-current `top` keeps succeeding.
+    struct FlakyReader {
+        inner: Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl std::io::Seek for FlakyReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            if let std::io::SeekFrom::Start(offset) = pos {
+                if offset < crate::viewer::PAGE_SIZE as u64 {
+                    return Err(std::io::Error::other("synthetic page-0 failure"));
+                }
+            }
+            std::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    /// Item D (code review MINOR): a read error set by a movement applied
+    /// earlier in the same frame must not be silently cleared by that same
+    /// frame's own render, just because the render's read (of the
+    /// still-unchanged, already-cached `top`) happens to succeed - or the
+    /// user would never actually see the message.
+    #[test]
+    fn a_movement_error_this_frame_is_not_cleared_by_the_same_frames_render() {
+        use crate::viewer::PAGE_SIZE;
+
+        // All `a`s: an LF-less file, so every display line is a hard split
+        // exactly `MAX_LINE_BYTES` (1024) bytes long - `PAGE_SIZE` (65536)
+        // is a multiple of that, so `PAGE_SIZE` itself is a valid display-
+        // line start `Viewer::top` can sit at.
+        let len = 3 * PAGE_SIZE as u64;
+        let bytes = vec![b'a'; len as usize];
+        let source = crate::viewer::FileSource::new(
+            Box::new(FlakyReader {
+                inner: Cursor::new(bytes),
+            }),
+            len,
+        );
+        let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\flaky.bin"), source);
+        viewer.top = PAGE_SIZE as u64; // The second page's own start.
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Frame 1: establishes the window, reading (and caching) only the
+        // second page - the first page (index 0) is never touched yet, so
+        // `FlakyReader` never gets a chance to fail here.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(state.viewers[0].error.is_none());
+
+        // Frame 2: an Up key event applies `LineUp` first (`show_one`'s own
+        // key-handling order, before the render below it) - which, from
+        // `top == PAGE_SIZE`, must read backward into the first, not-yet-
+        // cached page, failing. The render that follows in the very same
+        // frame then succeeds reading forward from the still-unchanged
+        // `top` (page 1, already cached) - and must not clear the error
+        // that `LineUp`'s own failure just set.
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::ArrowUp, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, PAGE_SIZE as u64,
+            "the failed `LineUp` must leave `top` unchanged"
+        );
+        let message = state.viewers[0].error.as_deref().expect(
+            "the movement's own read error must still be visible after this frame's render",
+        );
+        assert!(message.contains(r"D:\x\flaky.bin"), "got {message:?}");
+    }
+
+    /// T132 fix round 4 (code review MAJOR - the regression this round
+    /// fixes): round 3's own "protect it for one render pass, then
+    /// unconditionally reset the flag" version did not actually protect
+    /// anything, because egui itself schedules one or two more repaint
+    /// frames automatically right after any input frame - each one running
+    /// `show_text_content` again - regardless of whether the movement that
+    /// failed ever actually succeeded. This renders *several* further,
+    /// input-less frames (standing in for egui's own automatic follow-up
+    /// repaints) after a movement error and checks the error is still set
+    /// after every one of them - not just the one render pass right after
+    /// the movement, which round 3's own version would also have passed.
+    /// Only a movement that actually *succeeds* (`ArrowDown`/`LineDown`
+    /// here, reading forward from the still-cached page) clears it.
+    #[test]
+    fn a_movement_error_survives_several_input_less_frames_until_a_movement_succeeds() {
+        use crate::viewer::PAGE_SIZE;
+
+        // Same `FlakyReader` shape as the sibling test just above: the
+        // first page (index 0) always fails to read; everything from
+        // `PAGE_SIZE` on reads normally.
+        let len = 3 * PAGE_SIZE as u64;
+        let bytes = vec![b'a'; len as usize];
+        let source = crate::viewer::FileSource::new(
+            Box::new(FlakyReader {
+                inner: Cursor::new(bytes),
+            }),
+            len,
+        );
+        let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\flaky3.bin"), source);
+        viewer.top = PAGE_SIZE as u64; // The second page's own start.
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Frame 1: establishes the window, caching only the second page
+        // (`top`'s own page) - the first page is never touched yet.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(state.viewers[0].error.is_none());
+
+        // Frame 2: `LineUp` reads backward into the first, not-yet-cached
+        // page, failing - exactly as the sibling test above.
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::ArrowUp, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        assert_eq!(state.viewers[0].top, PAGE_SIZE as u64);
+        assert!(
+            state.viewers[0].error.is_some(),
+            "the failed `LineUp` must set an error"
+        );
+
+        // Frames 3-5: no input at all - standing in for egui's own
+        // automatic follow-up repaints after the input frame above. Each
+        // one's own render re-reads the still-cached, still-current `top`
+        // and succeeds trivially, but that must never be mistaken for the
+        // failed movement having succeeded: the error must still be set
+        // after every single one of these.
+        for n in 0..3 {
+            let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert!(
+                state.viewers[0].error.is_some(),
+                "an input-less render pass ({n}) must not clear a movement's own error"
+            );
+            assert_eq!(
+                state.viewers[0].top, PAGE_SIZE as u64,
+                "top must stay put while the error is still showing"
+            );
+        }
+
+        // Now a movement that actually succeeds: `LineDown` reads forward
+        // from `top`, still inside the already-cached second page, so it
+        // never touches the always-failing first page at all.
+        let mut down_input = windowed_input();
+        down_input
+            .events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, down_input);
+
+        assert!(
+            state.viewers[0].top > PAGE_SIZE as u64,
+            "the successful `LineDown` must move `top` forward"
+        );
+        assert!(
+            state.viewers[0].error.is_none(),
+            "a movement that actually succeeds must clear the earlier movement's error"
+        );
+    }
+
+    /// A reader that fails every call while `healthy` reads `false`, and
+    /// behaves exactly like the `Cursor` it wraps once it reads `true` -
+    /// used by the T132 fix round 3 test just below (code review MAJOR) to
+    /// make every read a render attempts fail (regardless of how many
+    /// internal passes a single `render()` call might take to settle a
+    /// brand-new viewport - `render_past_fade_in`'s own doc comment has why
+    /// that can be more than one), then later make every read succeed the
+    /// same unconditional way, rather than trying to predict and count
+    /// exactly how many read attempts one `render()` call needs.
+    struct ToggleableReader {
+        inner: Cursor<Vec<u8>>,
+        healthy: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl std::io::Read for ToggleableReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.healthy.get() {
+                return Err(std::io::Error::other("synthetic transient failure"));
+            }
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl std::io::Seek for ToggleableReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    /// T132 fix round 3 (code review MAJOR - the regression this round
+    /// fixes): a render's own read failing shows the error, same as before;
+    /// but a *later* frame with no user input of any kind, whose own render
+    /// read then retries the exact same `top` and succeeds, must clear that
+    /// error on its own (F36.9: "the next frame tries the read again"; this
+    /// type's own task text: "A later successful read clears it") - not
+    /// leave it stuck on screen forever the way round 2's own fix
+    /// (`pending_error_before_render`) regressed to.
+    #[test]
+    fn a_stale_error_is_cleared_by_a_later_frames_own_successful_read() {
+        let bytes = thousand_lines_bytes();
+        let len = bytes.len() as u64;
+        let healthy = std::rc::Rc::new(std::cell::Cell::new(false));
+        let source = crate::viewer::FileSource::new(
+            Box::new(ToggleableReader {
+                inner: Cursor::new(bytes),
+                healthy: healthy.clone(),
+            }),
+            len,
+        );
+        let mut state = state_with_no_viewers();
+        state.viewers.push(Viewer::from_source(
+            1,
+            PathBuf::from(r"D:\x\flaky2.txt"),
+            source,
+        ));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Frame 1: no action at all, just opening the window, with every
+        // read failing - the render's own read fails, showing the error.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            state.viewers[0].error.is_some(),
+            "frame 1's own read failure must show an error"
+        );
+
+        // Frame 2: still no user input of any kind, but now every read
+        // succeeds - the render's own read retries the exact same `top`
+        // and this time succeeds, which must clear the error on its own.
+        healthy.set(true);
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            state.viewers[0].error.is_none(),
+            "a later frame's own successful read, with no new action, must clear a stale error"
+        );
+    }
+
+    /// A reader with only a handful of real bytes, boxed into a
+    /// `FileSource` that claims a far larger length (the same shape
+    /// `source.rs`'s own `shrink_detection_sets_len_and_clips_read` test
+    /// uses) - used by the item 4 test below (performance, code review
+    /// MINOR) to exercise `Viewer::top` left deep into a file's old, much
+    /// larger end once a concurrent shrink is discovered (F36.9), without
+    /// actually allocating gigabytes of test data. Counts every `seek`/
+    /// `read` call made on it, so the test can assert the correction this
+    /// triggers costs a small, bounded number of underlying calls - not one
+    /// proportional to how far `top` originally was past the file's real
+    /// end.
+    struct CountingTinyReader {
+        inner: Cursor<Vec<u8>>,
+        calls: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl std::io::Read for CountingTinyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls.set(self.calls.get() + 1);
+            std::io::Read::read(&mut self.inner, buf)
+        }
+    }
+
+    impl std::io::Seek for CountingTinyReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.calls.set(self.calls.get() + 1);
+            std::io::Seek::seek(&mut self.inner, pos)
+        }
+    }
+
+    /// T132 fix round 3 (performance, code review MINOR): a file that
+    /// shrank by gigabytes while `top` was deep into its old, now-gone end
+    /// must be corrected in a small, bounded number of underlying reader
+    /// calls, not one proportional to how far `top` originally overshot the
+    /// real end - the shape F36.9's "a synthetic 8 GiB file" scenario is
+    /// stated at, exercised here cheaply with only a few real bytes behind
+    /// a claimed length.
+    ///
+    /// *Changed by T132 fix round 4 (code review MINOR - this round's own
+    /// gap in the test, not the fix itself):* the claimed length is now near
+    /// `u64::MAX` (`1 << 60`), not a modest "8 GiB claimed, ~21 real bytes".
+    /// `FileSource` already converges `len` to the real end in one
+    /// `ensure_page` call on its own regardless of the claim (T130,
+    /// `source.rs`'s own `far_past_real_end_zero_byte_page_converges_len_in_
+    /// one_step` test), and any read past the (now-converged) `len` returns
+    /// early without touching the underlying reader at all - so this test's
+    /// own low call count used to pass just as well with the viewer-level
+    /// `top >= len` fast path (`text::clamp_top_into`, called from
+    /// `show_text_content`) deleted entirely, proving nothing about it. A
+    /// claim this extreme instead makes a regression back to the old
+    /// one-display-line-at-a-time backward-correction loop (`text::
+    /// prev_line_start`, walked from `top` itself) take proportionally,
+    /// absurdly long - practically hanging rather than quietly passing in
+    /// under a second - so this version would actually fail (or time out)
+    /// if that fast path regressed away. See the standalone `text::
+    /// clamp_top_into` unit test (`text.rs`) for a version that isolates
+    /// the fast path from `FileSource`'s own convergence entirely.
+    ///
+    /// *Changed by the tester (test-robustness fix, no production code
+    /// touched): if `clamp_top_into`'s own call site in `show_text_content`
+    /// ever regresses away (e.g. its `if read_error.is_none() { ... }` block
+    /// deleted), the only remaining path back to `0..len` is the backward-
+    /// correction loop just below it - walked one display line
+    /// (~`MAX_LINE_BYTES` bytes) at a time from `top` itself, `claimed_len -
+    /// 1024` here. With `claimed_len` near `u64::MAX` that loop would need on
+    /// the order of `2^60 / 1024` iterations to converge: for all practical
+    /// purposes it never returns, so calling `render` straight on this
+    /// (main) test thread would hang the whole `cargo test` run rather than
+    /// fail cleanly - exactly the gap the final code review round flagged.
+    /// `render` now runs on a spawned thread instead, with the result
+    /// (everything the assertions below need, all plain `Send` values -
+    /// `calls`'s `Rc<Cell<..>>` itself never needs to leave that thread)
+    /// collected through a channel this thread waits on with a bounded
+    /// `recv_timeout`: a genuine hang now fails this test cleanly after 10s
+    /// instead of blocking the suite forever (the spawned thread, if it
+    /// really is stuck, is simply abandoned - a detached thread never keeps
+    /// the test binary's own process from exiting once every other test has
+    /// finished).
+    #[test]
+    fn a_file_shrunk_far_past_tops_old_position_corrects_in_a_bounded_number_of_calls() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel::<(u32, bool, u64)>();
+        std::thread::spawn(move || {
+            let real_bytes = b"line a\nline b\nline c\n".to_vec();
+            let claimed_len = 1u64 << 60;
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let reader = CountingTinyReader {
+                inner: Cursor::new(real_bytes),
+                calls: calls.clone(),
+            };
+            let source = crate::viewer::FileSource::new(Box::new(reader), claimed_len);
+            let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\shrunk.txt"), source);
+            viewer.top = claimed_len - 1024; // Deep into the old, now-gone end.
+
+            let mut state = state_with_no_viewers();
+            state.viewers.push(viewer);
+            let ctx = egui::Context::default();
+            let mut theme_sync = ThemeSync::new();
+
+            let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            // If the receiver already gave up (timed out), there is nothing
+            // left to send to - ignore that `Err`, there is no one left to
+            // report it to, and this thread is about to end anyway.
+            let _ = tx.send((
+                calls.get(),
+                state.viewers[0].error.is_none(),
+                state.viewers[0].top,
+            ));
+        });
+
+        let (call_count, error_is_none, top) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "render() did not complete within 10s - the backward-correction loop likely \
+                 regressed into an unbounded walk (text::clamp_top_into's own call site in \
+                 show_text_content is probably missing or short-circuited)"
+                )
+            });
+
+        assert!(
+            call_count < 200,
+            "the correction must cost a small, bounded number of reader calls, not one \
+             proportional to how far `top` was past the file's real end - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert!(
+            top < 64,
+            "must land near the tiny real file's own start, got {top}"
+        );
+    }
+
+    /// T132 fix round 3 (code review + UX review MINOR): a page layout that
+    /// changes between two frames - here, a window resize changing how many
+    /// display lines fit - must request a repaint on its own, rather than
+    /// leave the status bar's `%` and the content shown stale until
+    /// whatever egui happens to schedule next on its own (UX review's own
+    /// live repro: a resize leaving a stale `100%` on screen for 1.5s until
+    /// the mouse moved). Follows `ui/mod.rs`'s own
+    /// `eframe_app_logic_retries_the_uncloak_next_frame_when_it_fails` test
+    /// pattern: `egui::Context::set_request_repaint_callback` is egui's own
+    /// hook for observing a `request_repaint` call in a headless test with
+    /// no real event loop.
+    #[test]
+    fn a_changed_page_layout_requests_a_repaint() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Settle well past the viewport's first-open sizing pass and its
+        // own fade-in animation (see `render_past_fade_in`'s own doc
+        // comment) - and a couple of frames further still, so any repaint
+        // egui's own "outstanding" bookkeeping still owes from that
+        // settling never leaks into what this test measures below.
+        let _ = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let repaint_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let captured = Arc::clone(&repaint_requested);
+        ctx.set_request_repaint_callback(move |_info: egui::RequestRepaintInfo| {
+            captured.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        // A resize: a shorter window fits fewer lines, changing `page_end`/
+        // `page_lines` (and so `PageLayout`) from the settled frames above.
+        let mut resized = windowed_input();
+        resized.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 300.0),
+        ));
+        let _ = render(&ctx, &mut state, &mut theme_sync, resized);
+
+        assert!(
+            repaint_requested.load(std::sync::atomic::Ordering::SeqCst),
+            "a changed page layout must request a repaint on its own"
+        );
     }
 }

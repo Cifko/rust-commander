@@ -4511,11 +4511,16 @@ assumption, not a confirmed answer):
   bar; CR as a third line end.
 - **Q171 - Scrolling model.** *Assumption:* the view's position is a byte offset, not a line
   number. Nothing ever scans the whole file: going down reads forward from the top, and going up
-  searches back up to 1025 bytes for the previous LF. The scroll bar is therefore proportional to
-  bytes, not lines, there are no line numbers, and End steps back from the end of the file by the
-  previous frame's page height. That page height is approximate when long lines wrap; Down still
-  reaches the true end. egui's `ScrollArea` is not used vertically: it measures content in `f32`
-  points, which loses precision past about 16 million rows and would need every line's height.
+  searches back up to 3 + `MAX_LINE_BYTES` bytes (1027, widened from an original 1025 during
+  T132's review to also reach past a 1024-byte CRLF line's own preceding LF) for the previous LF,
+  falling back to a direct `line_at(0)` check when that window reaches byte 0. The scroll bar is
+  therefore proportional to bytes, not lines, there are no line numbers, and End steps back from
+  the end of the file by the current frame's own measured page height (T132's review found the
+  *previous* frame's height left the view short of a full page after a drag/resize near the end;
+  fixed by re-measuring and walking back within the same frame until the page is full or `top`
+  reaches 0). That page height is approximate when long lines wrap; Down still reaches the true
+  end. egui's `ScrollArea` is not used vertically: it measures content in `f32` points, which
+  loses precision past about 16 million rows and would need every line's height.
   *Alternatives:* build a line index (a full newline scan) on a background thread for line
   numbers and a line-proportional scroll bar.
 - **Q172 - Hex layout.** *Assumption:* 16 bytes per row, uppercase, a double space after the 8th
@@ -10832,7 +10837,7 @@ largest single `read` buffer it was asked to fill.
   that does. UX review approved, with three non-blocking follow-ups logged as Findings 37-39 /
   T135-T137 in UX_REVIEW.md (title format, hint format, status-bar inset) - T137 explicitly
   deferred to fold into T132.)*
-- [ ] T132 (F36): Text mode. New `src/viewer/text.rs`:
+- [x] T132 (F36): Text mode. New `src/viewer/text.rs`:
   - `pub const MAX_LINE_BYTES: usize = 1024; pub const TAB_WIDTH: usize = 8;`
   - `pub struct DisplayLine { pub start: u64, pub content_end: u64, pub next: u64 }`
   - `line_at(src, start) -> io::Result<DisplayLine>`: reads up to `MAX_LINE_BYTES + 1` bytes and
@@ -10905,7 +10910,37 @@ largest single `read` buffer it was asked to fill.
       `PAGE_SIZE`;
     - headless UI: a 1000-line file shows `line 0` at the top; a Down event makes `top` the
       start of line 1.
-  Deps: T131.
+  Deps: T131. *(Done, with T137's status-bar fix folded in - took 3 review rounds, all real bugs:
+  (1) a key/wheel burst or a drag/resize near the end could scroll past EOF, leaving a blank
+  page, because each render only checked the *previous* frame's `eof_visible` - fixed with a
+  same-frame backward-correction loop in the renderer (walk `top` back and re-measure until the
+  page is full or `top` reaches 0, discarding a step that would itself lose EOF) plus a `LineDown`
+  guard that refuses to advance past the line already reaching EOF; (2) the scroll bar thumb was
+  invisible at rest (track and thumb both resolved to the same palette color) - fixed to match
+  the panel scrollbars' own convention (`palette.background`/`muted_text`/blended hover), and
+  hidden entirely when nothing scrolls; (3) dragging the thumb snapped its *top* to the pointer
+  instead of following the original grab point - fixed by storing the grab offset from
+  `pointer.press_origin()` on `drag_started()`; (4) a transient read-error message was cleared
+  within one frame regardless of whether the failed action ever succeeded, because egui itself
+  schedules 1-2 automatic follow-up repaints after any input frame - fixed by only letting a
+  *render's own* fresh read decide a render-origin error, while a *movement's* own error
+  (`Viewer::action_error_pending`) now persists until a movement actually succeeds (Top/Home
+  always provides an escape even mid-failure); (5) `line_at`'s 1024-byte hard-split missed an LF
+  sitting exactly at byte 1024 (spurious blank lines on 1023-byte CRLF/1024-byte LF lines) - fixed
+  by searching the full 1025-byte read, with a further CR-at-the-boundary probe for one more
+  byte; fixing this in turn put `prev_line_start`/`line_start_containing` out of step with the
+  wider forward rule (landing 1-2 bytes inside a line instead of at its start) - fixed by widening
+  the backward window to 3 + `MAX_LINE_BYTES` with a `line_at(0)` fallback check at byte 0 (Q171
+  updated accordingly); (6) a drastic concurrent file shrink could make the backward-correction
+  loop from (1) take millions of one-step iterations in a single frame - fixed with a direct
+  `text::clamp_top_into` jump when `top` is already past the shrunk `len`. The tester's own
+  mutation pass additionally found the shrink-loop test could only ever catch a regression by
+  hanging forever rather than failing cleanly - rewritten to use a bounded timeout - and added
+  missing coverage for the wheel's Page/Point units and PageUp's own stepping loop. UX review
+  separately confirmed all three MAJOR live-visual fixes (scroll bar visibility, scroll-past-end,
+  drag jump) and logged three further non-blocking cosmetic findings as Finding 40/T141 (a
+  hard-split visual marker) plus small notes folded into the existing T136/T134 backlog
+  entries.)*
 - [ ] T133 (F36): Hex mode, and keeping the place when switching. New `src/viewer/hex.rs`:
   - `pub const BYTES_PER_ROW: u64 = 16;`
   - `offset_width(len) -> usize`: 8, or the hex digit count of `len - 1` when larger.
@@ -10962,7 +10997,12 @@ largest single `read` buffer it was asked to fill.
       at least `日本語`.
   - **Manual check**: a UTF-8 file mixing CJK, Hebrew, Arabic, emoji and `e\u{301}`. Check real
     glyphs, Arabic joining, the accent placed on its `e`, and RTL words in left-to-right word
-    order (the documented limitation).
+    order (the documented limitation). Also noticed live during T132's review: before this task's
+    fonts are installed, an invalid-UTF-8 byte's U+FFFD replacement character draws with egui's
+    own missing-glyph box, indistinguishable from a genuinely unsupported character (e.g. `✓`) in
+    the same file - add a line with an invalid byte and a line with `✓` to this manual check, and
+    confirm Segoe UI/Segoe UI Symbol (already in this task's font list) give U+FFFD a real glyph
+    so the two cases become visually distinct.
   Deps: T131 (can be done any time after it, in parallel with T132/T133).
 
 ## 7. Open questions (resolved)
