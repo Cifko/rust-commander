@@ -1293,6 +1293,30 @@ an upstream bug report.
   bug is upstream. Test: a scripted external resize to several sizes, including very small ones,
   no longer panics. Confirmed independently during T118's review (both with and without T118's
   changes) - this is pre-existing, not caused by T118.
+  **Status: attempted and reverted (not done) - read before retrying.** One attempt's root-cause
+  theory (winit 0.30.13's `WM_SIZE` handler widens a transitional negative 16-bit height to `u32`
+  with no sign check - `-57` as `u16` is exactly `65479`, the live panic's own number) is a
+  plausible numeric match but was never empirically confirmed: three separate agent attempts
+  (the original two live UX-review reproductions, plus two later attempts - one by the
+  programmer, one by the reviewer, both using the UX reviewers' own `SetWindowPos`
+  technique/flags/sizes in this same sandbox) could NOT reproduce the crash at all. The attempted
+  fix (a `winit::EventLoopBuilderExtWindows::with_msg_hook` callback meant to intercept and
+  suppress the bad message) was additionally found to be non-functional on its own terms: that
+  hook only sees messages taken from the queue via `PeekMessageW`, but `WM_SIZE` is *sent*
+  directly to the window procedure (via `DefWindowProc(WM_WINDOWPOSCHANGED)`), never queued - so
+  the hook can never see it, confirmed by instrumenting it live and watching it see 0 `WM_SIZE`
+  messages across dozens of real resizes. Reverted rather than ship a fix that does nothing.
+  **One more thing worth investigating before any further attempt:** the original live crash
+  reports recorded the *same* width (1278) across every differently-requested `SetWindowPos`
+  size, which is suspicious and unexplained - worth checking whether the original reproduction
+  script was actually resizing the intended window (correct HWND, correct process) before
+  trusting the crash's cause at all. If a real reproduction is ever achieved, the right fix
+  mechanism (per this round's finding) is window-procedure subclassing (`SetWindowSubclass` or
+  `SetWindowLongPtrW(GWLP_WNDPROC)` once the window handle is available, e.g. in `main.rs`'s
+  existing creation closure) - rewriting a negative 16-bit `WM_SIZE` word to 0 before passing the
+  message on with `DefSubclassProc`, not swallowing the message outright (eframe already treats
+  a zero dimension as a no-op via its `NonZeroU32` check, and rewriting-rather-than-swallowing
+  avoids leaving winit's own internal size/maximized-flag bookkeeping stale).
 
 ### 45. Zooming past the window's grown minimum size can occasionally skip one grow step until the next input (Low, non-blocking, intermittent; found live during T118's final review)
 
