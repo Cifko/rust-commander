@@ -10697,7 +10697,7 @@ byte from its position and never allocates the file: `b'\n'` when `pos % 64 == 6
 `b'a' + (pos % 26) as u8`, so 64-byte lines. It counts the bytes it hands out and records the
 largest single `read` buffer it was asked to fill.
 
-- [ ] T130 (F36): Chunked, cached file reader. New egui-free module `src/viewer/mod.rs`
+- [x] T130 (F36): Chunked, cached file reader. New egui-free module `src/viewer/mod.rs`
   (`pub mod viewer;` in `lib.rs`; its module doc points at F36) with `src/viewer/source.rs`:
   - `pub trait ReadSeek: Read + Seek {}`, with a blanket impl.
   - `pub const PAGE_SIZE: usize = 64 * 1024;` and `pub const MAX_CACHED_PAGES: usize = 16;`.
