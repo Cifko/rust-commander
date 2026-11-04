@@ -139,22 +139,26 @@ fn eframe_egui_egui_extras_share_one_version() {
 
 /// T116 review (code reviewer, optional suggestion): closes the remaining
 /// small gap no unit test in `window_geometry.rs` can reach - that
-/// `startup_size_raw`'s result actually reaches
+/// `startup_size`'s result actually reaches
 /// `native_options.viewport.inner_size`, and does so *before* `run_native`
 /// is called, not merely somewhere in the file. `window_geometry.rs`'s own
-/// tests can only check `startup_size_raw`'s return value in isolation; this
+/// tests can only check `startup_size`'s return value in isolation; this
 /// textual check is the only thing that would catch that upfront assignment
 /// being silently removed from `main.rs` (which would leave eframe's own
 /// "clamp to the largest connected monitor" pass nothing to clamp, per
-/// `startup_size_raw`'s doc comment).
+/// `startup_size`'s doc comment). T121 (UX review Finding 30) switched
+/// the assigned expression from `startup_size_raw` directly to
+/// `startup_size` (which falls back to `FIRST_RUN_DEFAULT_SIZE` on a first
+/// run instead of leaving this unset) - the ordering guarantee this test
+/// checks still applies to it either way.
 #[test]
-fn main_rs_assigns_startup_size_raw_before_run_native() {
+fn main_rs_assigns_startup_size_before_run_native() {
     let main_rs = read_main_rs();
     let assign_pos = main_rs
-        .find("native_options.viewport.inner_size = Some(size)")
+        .find("native_options.viewport.inner_size = Some(window_geometry::startup_size(&saved))")
         .unwrap_or_else(|| {
             panic!(
-                "src/main.rs should assign startup_size_raw's result to \
+                "src/main.rs should assign startup_size's result to \
                  native_options.viewport.inner_size, got:\n{main_rs}"
             )
         });
@@ -165,6 +169,73 @@ fn main_rs_assigns_startup_size_raw_before_run_native() {
         assign_pos < run_native_pos,
         "src/main.rs should assign native_options.viewport.inner_size before calling \
          eframe::run_native, got:\n{main_rs}"
+    );
+}
+
+/// T121 (UX review Finding 30) mutation-testing gap (tester): `startup_
+/// position`/`first_run_position` and `fallback_size_clamp`/
+/// `first_run_size_clamp` are mutually exclusive by construction (each pair
+/// requires the opposite "does `saved` have a usable placement" condition),
+/// but `main.rs`'s own `.or_else(...)` wiring that chains the first-run
+/// fallback onto the saved-placement one lives entirely inside the
+/// `window_builder` closure - nothing in `window_geometry.rs`'s own unit
+/// tests, which only call each function directly, can see whether `main.rs`
+/// actually chains them together. Confirmed live: deleting the `.or_else(||
+/// window_geometry::first_run_size_clamp(..))` tail (so a true first run got
+/// no size cap at all, the exact regression Finding 30 was filed about) left
+/// `cargo test` fully green with no code change here. This textual check
+/// closes that gap the same way `main_rs_assigns_startup_size_before_run_
+/// native` above already closes the inner_size-assignment one: it cannot
+/// prove the *runtime* effect (no event loop in this crate's own tests), but
+/// it does prove the wiring is still there, so an edit that silently drops
+/// either `or_else` fallback fails this test.
+#[test]
+fn main_rs_chains_first_run_fallbacks_onto_the_saved_placement_ones() {
+    let main_rs = read_main_rs();
+
+    let pos_start = main_rs
+        .find("window_geometry::startup_position(")
+        .unwrap_or_else(|| {
+            panic!("src/main.rs should call window_geometry::startup_position, got:\n{main_rs}")
+        });
+    let pos_end = main_rs[pos_start..]
+        .find("Some(p) => b.with_position(p),")
+        .unwrap_or_else(|| {
+            panic!("could not find the end of the startup_position match block in:\n{main_rs}")
+        });
+    let pos_block = &main_rs[pos_start..pos_start + pos_end];
+    assert!(
+        pos_block.contains(".or_else("),
+        "src/main.rs should chain first_run_position onto startup_position via \
+         .or_else(..), got:\n{pos_block}"
+    );
+    assert!(
+        pos_block.contains("window_geometry::first_run_position("),
+        "src/main.rs should fall back to first_run_position when startup_position \
+         returns None (T121, a true first run), got:\n{pos_block}"
+    );
+
+    let cap_start = main_rs
+        .find("window_geometry::fallback_size_clamp(")
+        .unwrap_or_else(|| {
+            panic!("src/main.rs should call window_geometry::fallback_size_clamp, got:\n{main_rs}")
+        });
+    let cap_end = main_rs[cap_start..]
+        .find("narrow_inner_size(")
+        .unwrap_or_else(|| {
+            panic!("could not find the end of the fallback_size_clamp cap block in:\n{main_rs}")
+        });
+    let cap_block = &main_rs[cap_start..cap_start + cap_end];
+    assert!(
+        cap_block.contains(".or_else("),
+        "src/main.rs should chain first_run_size_clamp onto fallback_size_clamp via \
+         .or_else(..), got:\n{cap_block}"
+    );
+    assert!(
+        cap_block.contains("window_geometry::first_run_size_clamp("),
+        "src/main.rs should fall back to first_run_size_clamp when fallback_size_clamp \
+         returns None (T121, a true first run) - without it, FIRST_RUN_DEFAULT_SIZE would \
+         reach narrow_inner_size with no cap at all, got:\n{cap_block}"
     );
 }
 

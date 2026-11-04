@@ -117,9 +117,16 @@ fn main() -> anyhow::Result<()> {
         // Computing the raw saved size needs no Win32 monitor call, so,
         // unlike the hook below, this is safe to do before the event loop
         // exists.
-        if let Some(size) = window_geometry::startup_size_raw(&saved) {
-            native_options.viewport.inner_size = Some(size);
-        }
+        //
+        // T121 (UX review Finding 30): `startup_size` (not `startup_size_raw`
+        // directly) so a first run - no usable saved placement at all, F33.3
+        // - requests `window_geometry::FIRST_RUN_DEFAULT_SIZE` instead of
+        // leaving this unset. Left unset, winit's own default (800x600
+        // *physical* pixels) applies instead, which at 125%/150% scaling is
+        // too small for `ui/panel_view.rs` to show a file's name or the Date
+        // column at all - every row's name collapses to `…` from the very
+        // first frame a new user sees.
+        native_options.viewport.inner_size = Some(window_geometry::startup_size(&saved));
         // F33.5: requesting `maximized` up front here (rather than only via
         // `startup_fix` later) is what makes the window open maximized at
         // all when the creation and saved monitors agree.
@@ -139,12 +146,31 @@ fn main() -> anyhow::Result<()> {
         // there; in the ordinary on-screen case `fallback_size_clamp`
         // returns `None` and that narrowing is a true no-op, leaving
         // eframe's own upfront clamp (above) as the only one that ran.
+        //
+        // T121 (code reviewer, CHANGES_REQUESTED, MAJOR): a true first run
+        // (`saved.normal()` is `None`) hits neither `startup_position` nor
+        // `fallback_size_clamp` (both require a usable saved placement), so
+        // without `first_run_position`/`first_run_size_clamp` chained in
+        // here, `FIRST_RUN_DEFAULT_SIZE` was left to eframe's own upfront
+        // clamp - which only caps to the largest connected monitor's *full*
+        // size, taskbar included - and to winit's own default placement,
+        // with nothing narrowing either to the work area. `startup_position`/
+        // `first_run_position` are mutually exclusive (one requires a usable
+        // saved placement, the other requires none), and so are
+        // `fallback_size_clamp`/`first_run_size_clamp` - `or_else` picks
+        // whichever of each pair actually applies.
         native_options.window_builder = Some(Box::new(move |b| {
             let b = match window_geometry::startup_position(
                 &saved,
                 &window_geometry::rect_on_any_monitor,
                 &window_geometry::primary_monitor_work_area,
-            ) {
+            )
+            .or_else(|| {
+                window_geometry::first_run_position(
+                    &saved,
+                    &window_geometry::primary_monitor_work_area,
+                )
+            }) {
                 Some(p) => b.with_position(p),
                 None => b,
             };
@@ -152,7 +178,13 @@ fn main() -> anyhow::Result<()> {
                 &saved,
                 &window_geometry::rect_on_any_monitor,
                 &window_geometry::primary_monitor_work_area,
-            );
+            )
+            .or_else(|| {
+                window_geometry::first_run_size_clamp(
+                    &saved,
+                    &window_geometry::primary_monitor_work_area,
+                )
+            });
             match window_geometry::narrow_inner_size(b.inner_size, cap) {
                 Some(size) => b.with_inner_size(size),
                 None => b,

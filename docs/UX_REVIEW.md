@@ -937,10 +937,21 @@ Do not leave it to winit's physical-pixel default. T118's `min_inner_size` would
 names-only-`…` state, but only at the minimum width. A default size gives a first screen with room
 for names and dates.
 
-- [ ] T121 (F33): On first run (no usable saved placement, F33.3), set the main window's
+- [x] T121 (F33): On first run (no usable saved placement, F33.3), set the main window's
   `viewport.inner_size` to a fixed logical default (e.g. 1000x650 points) instead of leaving it to
   winit's 800x600-physical default, so at 125%/150% scaling the first screen shows file names and
-  the Date column rather than a list of `…`.
+  the Date column rather than a list of `…`. *(Done - took one fix round. `FIRST_RUN_DEFAULT_SIZE`
+  (1000x650 logical) replaces the unset `inner_size` that let winit's small physical default apply.
+  Review caught a real MAJOR: eframe only clamps the requested size to the monitor's FULL extent,
+  not its work area, so the new, larger default could itself open with its bottom edge behind the
+  taskbar on common smaller/lower-DPI displays (exactly the class of machine Finding 30 was about)
+  - fixed by adding `first_run_size_clamp`/`first_run_position`, which narrow and place a true
+  first-run window inside the primary monitor's work area, reusing the same formula/helpers the
+  existing off-screen-saved-placement fallback (T116) already used - the two paths are mutually
+  exclusive by construction. Tester's mutation pass found and closed two real suite gaps: nothing
+  exercised `main.rs`'s actual `.or_else()` wiring itself (a textual scaffold test now does), and
+  nothing cross-checked the 1000x650 constant against the real, dynamically-measured minimum-size
+  floor from T118 (confirmed ~374x328px of real headroom).)*
 
 ### 31. After a manual scroll, a movement key that does not move the highlight (Down on the newest history entry, Up on the first bookmark or drive) does not bring the highlight back into view (Low, non-blocking follow-up to T106/Finding 20)
 

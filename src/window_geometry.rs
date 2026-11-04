@@ -10,7 +10,13 @@
 //! FFI that applies it) - `main.rs` and `ui/mod.rs` call both to keep
 //! `startup_fix`'s off-screen-and-maximized re-maximize cycle invisible
 //! without the foreground-focus regression a `ViewportCommand::Visible`
-//! hide/show bracket caused.
+//! hide/show bracket caused. T121 (UX review Finding 30, code reviewer
+//! CHANGES_REQUESTED on the first pass) adds [`FIRST_RUN_DEFAULT_SIZE`]/
+//! [`startup_size`] (the first-run default size itself) and
+//! [`first_run_size_clamp`]/[`first_run_position`] (narrowing that default,
+//! and placing it, to the primary monitor's work area on a true first run -
+//! the same job [`fallback_size_clamp`]/[`startup_position`] already do for
+//! the "saved placement, but its monitor is gone" case).
 //!
 //! This module uses `egui` types (`GeometryTracker::observe` takes an
 //! `egui::ViewportInfo`, and the startup functions take/return
@@ -167,9 +173,11 @@ pub struct MonitorWorkArea {
 /// requested content size, in points - set directly on
 /// `NativeOptions.viewport.inner_size` in `main.rs`, **before** `run_native`
 /// is called (points equal logical pixels at startup, when `zoom_factor` is
-/// still 1.0). `None` with no usable normal placement (F33.3), which leaves
-/// the request untouched so winit's own default size applies, as before
-/// F33.
+/// still 1.0). `None` with no usable normal placement (F33.3) - the caller
+/// never leaves `NativeOptions.viewport.inner_size` unset in that case,
+/// though: `main.rs` assigns [`startup_size`]'s result (which falls back to
+/// [`FIRST_RUN_DEFAULT_SIZE`] there) to it, not this function's own return
+/// value.
 ///
 /// T116 MAJOR 1 (code reviewer, re-review of T116): this must stay a plain,
 /// *unclamped* mapping and must stay set upfront on `NativeOptions` itself,
@@ -205,10 +213,37 @@ pub fn startup_size_raw(saved: &WindowSettings) -> Option<egui::Vec2> {
     Some(egui::vec2(p.width as f32, p.height as f32))
 }
 
+/// F33.3/T121 (UX review Finding 30): the fixed logical default requested
+/// when there is no usable saved placement at all (first run, or an invalid
+/// `[window]` table). Left unused, `NativeOptions.viewport.inner_size` stays
+/// unset in that case and winit's own default applies instead: 800x600
+/// *physical* pixels, about 533x400 logical pixels at 150% scaling - too
+/// small for `ui/panel_view.rs` to show a file's name (every row's name
+/// collapses to `…`) or the Date column at all, which is what Finding 30's
+/// own live repro (a fresh settings folder on a 150%-scaled machine) found.
+/// 1000x650 comfortably clears both: well above `ui::min_inner_size_floor`'s
+/// own measured width floor (Finding 27/29's "below about 630 logical px"
+/// overflow regime) with headroom to spare for a first screen that actually
+/// shows names and dates, and tall enough for a handful of rows plus the
+/// status bar.
+pub const FIRST_RUN_DEFAULT_SIZE: egui::Vec2 = egui::vec2(1000.0, 650.0);
+
+/// F33.3/T121: the size to request on `NativeOptions.viewport.inner_size`
+/// in `main.rs` - the same place and timing as [`startup_size_raw`] (so
+/// eframe's own upfront largest-connected-monitor clamp still runs on it
+/// either way, see that function's own doc comment for why that ordering
+/// matters). [`startup_size_raw`]'s saved size when there is a usable saved
+/// placement (F33.3), [`FIRST_RUN_DEFAULT_SIZE`] otherwise - unlike
+/// `startup_size_raw`, this never returns `None`, so the request is never
+/// left to winit's own smaller default.
+pub fn startup_size(saved: &WindowSettings) -> egui::Vec2 {
+    startup_size_raw(saved).unwrap_or(FIRST_RUN_DEFAULT_SIZE)
+}
+
 /// F33.7/T116 (5.18 "Window geometry"): the window-size **cap**, in points,
 /// to apply from inside `main.rs`'s `window_builder` hook by *narrowing*
 /// whatever `ViewportBuilder::inner_size` eframe's own upfront pass already
-/// put there (on [`startup_size_raw`]'s request): `b.inner_size =
+/// put there (on [`startup_size`]'s request): `b.inner_size =
 /// b.inner_size.map(|s| s.min(cap))`. `None` whenever that narrowing must be
 /// a **true no-op** rather than merely a cap that happens not to bind
 /// (T116 MAJOR 1, code reviewer):
@@ -261,16 +296,76 @@ pub fn fallback_size_clamp(
         return None;
     }
     let wa = fallback_work_area()?;
+    Some(work_area_size_cap(&wa))
+}
+
+/// The formula [`fallback_size_clamp`]'s off-screen fallback and
+/// [`first_run_size_clamp`]'s first-run case both narrow a requested size
+/// down to (T121 review, code reviewer: factored out so the two call sites
+/// share one formula instead of a copy each): `wa`'s own width in logical
+/// pixels at `wa.dpi` (`(rect.right - rect.left) * 96 / dpi`), minus
+/// `2 * SIDE_BORDER_LOGICAL`, for `x`, and that same work-area height *minus
+/// 32 logical pixels* for `y` (the window's frame - the same constant
+/// `title_bar_rect` already uses for F33.7's own strip, and, unlike that
+/// physical-pixel formula, a plain `32` here since a title bar's *logical*
+/// height does not change with the monitor's scale). T116 review (code
+/// reviewer, MINOR 1): winit's requested position is the window's *outer*
+/// corner, not its content's, so a width cap at the work area's full size
+/// with nothing subtracted - placed at the work area's own left edge, per
+/// [`startup_position`]'s/[`first_run_position`]'s own fallback - still let
+/// the content's right edge (and the window's own invisible resize border
+/// past it) land `SIDE_BORDER_LOGICAL` logical pixels past the work area
+/// whenever the requested width was at least the work-area width;
+/// subtracting `2 * SIDE_BORDER_LOGICAL` (one allowance per side) from the
+/// width cap keeps the whole window, border included, inside the work area.
+/// Both floors are 100 logical pixels, [`crate::settings::WindowSettings::
+/// normal`]'s own minimum, so a degenerate (near-zero) work area never
+/// produces a degenerate cap.
+fn work_area_size_cap(wa: &MonitorWorkArea) -> egui::Vec2 {
     let scale = wa.dpi as f32 / 96.0;
     let work_width = (wa.rect.right - wa.rect.left) as f32 / scale;
     let work_height = (wa.rect.bottom - wa.rect.top) as f32 / scale;
     const MIN_LOGICAL: f32 = 100.0; // WindowSettings::normal()'s own floor
     const TITLE_BAR_LOGICAL: f32 = 32.0; // title_bar_rect's "32" term
     const SIDE_BORDER_LOGICAL: f32 = 8.0; // T116 MINOR 1: winit's invisible resize border, per side
-    Some(egui::vec2(
+    egui::vec2(
         (work_width - 2.0 * SIDE_BORDER_LOGICAL).max(MIN_LOGICAL),
         (work_height - TITLE_BAR_LOGICAL).max(MIN_LOGICAL),
-    ))
+    )
+}
+
+/// F33.3/T121 (UX review Finding 30, code reviewer CHANGES_REQUESTED on
+/// T121's first review, MAJOR): the window-size **cap**, in points, for a
+/// true first run - `saved.normal()` is `None` (no usable saved placement at
+/// all), the only case [`startup_size`] requests [`FIRST_RUN_DEFAULT_SIZE`]
+/// rather than a saved size. On a first run nothing else narrows that
+/// request to the *work area* (as opposed to the monitor's full,
+/// taskbar-included size, which is all eframe's own upfront clamp applies,
+/// per [`startup_size_raw`]'s own doc comment) - [`fallback_size_clamp`]
+/// above only activates when `saved.normal()` is `Some`, which is never true
+/// here - so without this, `FIRST_RUN_DEFAULT_SIZE` (1000x650 logical) could
+/// still open with its bottom edge (including the status bar) at or behind
+/// the taskbar on any work area under about 700 logical px tall (e.g.
+/// 1280x688 after a taskbar on a 1920x1080 display at 150% scaling, Finding
+/// 30's own original repro setup).
+///
+/// `None` when `saved.normal()` is `Some` (not a first run - nothing to
+/// narrow here; [`fallback_size_clamp`] is what may narrow that case
+/// instead) or when `fallback_work_area()` returns `None` (no monitor info
+/// to clamp against, the same "fail open" shape as every other F33 monitor
+/// check). Otherwise, [`work_area_size_cap`] applied to
+/// `fallback_work_area()`'s result - the exact same formula
+/// [`fallback_size_clamp`] uses for its own (differently triggered)
+/// off-screen-clamping case.
+pub fn first_run_size_clamp(
+    saved: &WindowSettings,
+    fallback_work_area: &dyn Fn() -> Option<MonitorWorkArea>,
+) -> Option<egui::Vec2> {
+    if saved.normal().is_some() {
+        return None;
+    }
+    let wa = fallback_work_area()?;
+    Some(work_area_size_cap(&wa))
 }
 
 /// F33.7/T116 (5.18 "Window geometry"): `main.rs`'s `window_builder` hook's
@@ -278,11 +373,13 @@ pub fn fallback_size_clamp(
 /// call the real narrowing logic instead of a copy of it. `current` is
 /// whatever `ViewportBuilder::inner_size` already holds when the hook runs
 /// (eframe's own upfront largest-connected-monitor clamp has already run on
-/// it by then); `cap` is [`fallback_size_clamp`]'s result.
-/// - `cap` is `None` (the ordinary on-screen case, or no usable placement at
-///   all - see [`fallback_size_clamp`]'s own doc comment): `current`,
-///   completely unchanged - a true no-op, so eframe's own upfront clamp
-///   stays the only one that ran.
+/// it by then); `cap` is `main.rs`'s `fallback_size_clamp(..).or_else(||
+/// first_run_size_clamp(..))` result - the first covers an off-screen saved
+/// placement, the second a true first run (T121).
+/// - `cap` is `None` (the ordinary on-screen case, or no monitor work-area
+///   info at all - see [`fallback_size_clamp`]'s and [`first_run_size_clamp`]'s
+///   own doc comments): `current`, completely unchanged - a true no-op, so
+///   eframe's own upfront clamp stays the only one that ran.
 /// - `cap` is `Some`: `current` narrowed to it (`current.map(|s|
 ///   s.min(cap))`), falling back to `cap` itself when `current` is `None`
 ///   (`unwrap_or(cap)`) - matching `main.rs`'s exact pre-extraction
@@ -338,11 +435,47 @@ pub fn startup_position(
         ));
     }
     let wa = fallback_work_area()?;
+    Some(work_area_top_left(&wa))
+}
+
+/// The conversion [`startup_position`]'s off-screen fallback and
+/// [`first_run_position`] both use: `wa`'s own top-left corner, in logical
+/// pixels at `wa.dpi` (T121 review, code reviewer: factored out so the two
+/// call sites share one formula instead of a copy each).
+fn work_area_top_left(wa: &MonitorWorkArea) -> egui::Pos2 {
     let scale = wa.dpi as f32 / 96.0;
-    Some(egui::pos2(
-        wa.rect.left as f32 / scale,
-        wa.rect.top as f32 / scale,
-    ))
+    egui::pos2(wa.rect.left as f32 / scale, wa.rect.top as f32 / scale)
+}
+
+/// F33.3/T121 (UX review Finding 30, code reviewer CHANGES_REQUESTED on
+/// T121's first review, MAJOR's own positioning nice-to-have): the
+/// requested position, in points, for a true first run - `saved.normal()`
+/// is `None`, the same condition [`first_run_size_clamp`] narrows the
+/// requested size on. Left to winit's own default placement (`CW_
+/// USEDEFAULT`) before this, a first run's window landed at whatever
+/// arbitrary offset Windows picks from the creation monitor's top-left
+/// (Finding 25's own live repro measured physical (342, 342) for that
+/// default) rather than anywhere tied to the work area
+/// [`first_run_size_clamp`] now fits the window's size to - so even a
+/// correctly-capped first-run window could still open with part of itself
+/// past the work area on a small enough monitor. `None` when `saved.
+/// normal()` is `Some` (not a first run - [`startup_position`] is what
+/// positions that case instead) or when `fallback_work_area()` returns
+/// `None` (no monitor info, same "fail open" shape as every other F33
+/// monitor check); otherwise [`work_area_top_left`] of
+/// `fallback_work_area()`'s result - the same "work area's own top-left"
+/// fallback [`startup_position`] already uses for F33.7's "monitor is gone"
+/// case, so the whole (now work-area-sized) window stays inside the work
+/// area, its bottom edge included.
+pub fn first_run_position(
+    saved: &WindowSettings,
+    fallback_work_area: &dyn Fn() -> Option<MonitorWorkArea>,
+) -> Option<egui::Pos2> {
+    if saved.normal().is_some() {
+        return None;
+    }
+    let wa = fallback_work_area()?;
+    Some(work_area_top_left(&wa))
 }
 
 /// F33.6 (5.18 "Window geometry"): the `ViewportCommand`s, if any, that
@@ -1141,6 +1274,71 @@ mod tests {
         assert_eq!(startup_size_raw(&saved), Some(egui::vec2(9000.0, 9000.0)));
     }
 
+    // ---- startup_size (T121) ----------------------------------------------
+
+    /// With a usable saved placement, `startup_size` defers entirely to
+    /// `startup_size_raw` - the saved size, not the first-run default.
+    #[test]
+    fn startup_size_uses_the_saved_size_when_a_placement_is_usable() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert_eq!(startup_size(&saved), egui::vec2(1200.0, 800.0));
+    }
+
+    /// F33.3/T121, Finding 30: no usable saved placement at all (a fresh
+    /// settings folder, every `[window]` key still `None`) falls back to
+    /// `FIRST_RUN_DEFAULT_SIZE`, not `None`/winit's own smaller default.
+    #[test]
+    fn startup_size_falls_back_to_the_first_run_default_without_a_placement() {
+        assert_eq!(
+            startup_size(&WindowSettings::default()),
+            FIRST_RUN_DEFAULT_SIZE
+        );
+    }
+
+    /// Same fallback for a *present but out-of-range* value (F33.3) - not
+    /// just the "every field missing" shape above, matching
+    /// `startup_size_raw_none_for_a_present_but_out_of_range_value`.
+    #[test]
+    fn startup_size_falls_back_to_the_first_run_default_for_an_out_of_range_value() {
+        let saved = window_settings(placement(3000, 200, 50, 800, 96), false);
+        assert_eq!(startup_size(&saved), FIRST_RUN_DEFAULT_SIZE);
+    }
+
+    /// T121/Finding 30 holistic gap (tester): the acceptance criterion is
+    /// "the first screen shows file names and the Date column", not merely
+    /// "`FIRST_RUN_DEFAULT_SIZE` is 1000x650" - nothing elsewhere ties the
+    /// constant to the *real*, dynamically-measured width that actually
+    /// decides whether `ui/panel_view.rs::show`'s table overflows
+    /// (`ui::measured_min_window_width`, what `ui::min_inner_size_floor`
+    /// pads into the window's own `min_inner_size` floor). `ui/mod.rs`'s own
+    /// `is_in_a_plausible_range_at_the_default_style` test only bounds that
+    /// measured width to `300.0..=900.0` - it does not check it against
+    /// `FIRST_RUN_DEFAULT_SIZE` at all, so a future change to either value
+    /// could silently erode the headroom Finding 30's own fix doc comment
+    /// claims ("well above ... with headroom to spare") without failing
+    /// anything. This closes that gap: `FIRST_RUN_DEFAULT_SIZE` must stay
+    /// strictly wider and taller than this app's own real, current
+    /// `min_inner_size_floor` (which is itself already derived from the same
+    /// overflow-avoidance measurement `show` renders with), at the default
+    /// style/zoom.
+    #[test]
+    fn first_run_default_size_clears_the_real_overflow_floor_with_headroom() {
+        let ctx = egui::Context::default();
+        let floor = crate::ui::min_inner_size_floor(&ctx);
+        assert!(
+            FIRST_RUN_DEFAULT_SIZE.x > floor.x,
+            "FIRST_RUN_DEFAULT_SIZE ({FIRST_RUN_DEFAULT_SIZE:?}) should be wider than the \
+             real measured min_inner_size_floor ({floor:?}), or the first run's default \
+             would not actually show file names/the Date column any better than the \
+             window's own hard floor already does"
+        );
+        assert!(
+            FIRST_RUN_DEFAULT_SIZE.y > floor.y,
+            "FIRST_RUN_DEFAULT_SIZE ({FIRST_RUN_DEFAULT_SIZE:?}) should be taller than the \
+             real measured min_inner_size_floor ({floor:?})"
+        );
+    }
+
     // ---- fallback_size_clamp ----------------------------------------------
 
     /// A small helper work area: `0,0` to `1920,1040` physical pixels (a
@@ -1299,6 +1497,79 @@ mod tests {
             let narrowed = narrow_inner_size(Some(s), cap);
             assert_eq!(narrowed, Some(s), "s = {s:?} must survive unchanged");
         }
+    }
+
+    // ---- first_run_size_clamp (T121 review, MAJOR) ------------------------
+
+    /// Not a first run (`saved.normal()` is `Some`) - `None` regardless of
+    /// what `fallback_work_area` would say, matching `fallback_size_clamp`'s
+    /// own "nothing to narrow" case for the opposite condition.
+    #[test]
+    fn first_run_size_clamp_none_when_saved_has_a_usable_placement() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert_eq!(
+            first_run_size_clamp(&saved, &|| Some(work_area_1920x1040_at_96dpi())),
+            None
+        );
+    }
+
+    /// A first run (no `[window]` table at all) with no monitor info either
+    /// - "fail open", the same shape as every other F33 monitor check.
+    #[test]
+    fn first_run_size_clamp_none_when_fallback_work_area_is_none() {
+        assert_eq!(
+            first_run_size_clamp(&WindowSettings::default(), &|| None),
+            None
+        );
+    }
+
+    /// T121 MAJOR repro (Finding 30's own setup, generalised): a 1280x688
+    /// logical work area (roughly a 1920x1080 display at 150% scaling, after
+    /// its taskbar) - the cap is `1280 - 16 = 1264` wide and `688 - 32 = 656`
+    /// tall, so narrowing `FIRST_RUN_DEFAULT_SIZE` (1000x650) against it
+    /// keeps it at 1000x650 unchanged, but now provably *within* the work
+    /// area (650 < 656) rather than merely within the monitor's full,
+    /// taskbar-included size, as it was before this fix.
+    #[test]
+    fn first_run_size_clamp_fits_the_default_within_a_1280x688_work_area() {
+        let wa = MonitorWorkArea {
+            rect: PxRect {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 688,
+            },
+            dpi: 96,
+        };
+        let got = first_run_size_clamp(&WindowSettings::default(), &|| Some(wa));
+        assert_eq!(got, Some(egui::vec2(1264.0, 656.0)));
+        let narrowed = narrow_inner_size(Some(FIRST_RUN_DEFAULT_SIZE), got).expect("Some");
+        assert_eq!(narrowed, FIRST_RUN_DEFAULT_SIZE);
+        assert!(
+            narrowed.y < 688.0 - 32.0 + 0.01,
+            "the narrowed height must clear the work area's own frame allowance"
+        );
+    }
+
+    /// A shorter work area (1280x720 @ 100%, minus a 40 px taskbar = 680
+    /// logical) actually narrows the default's height: cap is `680 - 32 =
+    /// 648`, under the default's own 650, so the window opens 2 logical
+    /// pixels shorter than `FIRST_RUN_DEFAULT_SIZE` rather than spilling
+    /// past the work area.
+    #[test]
+    fn first_run_size_clamp_narrows_the_default_height_on_a_short_work_area() {
+        let wa = MonitorWorkArea {
+            rect: PxRect {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 680,
+            },
+            dpi: 96,
+        };
+        let cap = first_run_size_clamp(&WindowSettings::default(), &|| Some(wa)).expect("Some");
+        let narrowed = narrow_inner_size(Some(FIRST_RUN_DEFAULT_SIZE), Some(cap)).expect("Some");
+        assert_eq!(narrowed, egui::vec2(1000.0, 648.0));
     }
 
     // ---- narrow_inner_size ------------------------------------------------
@@ -1483,6 +1754,65 @@ mod tests {
         );
         assert_eq!(got, None);
         assert!(!called.get());
+    }
+
+    // ---- first_run_position (T121 review, MAJOR's positioning nice-to-have)
+
+    /// Not a first run - `None`, and `fallback_work_area` is never consulted.
+    #[test]
+    fn first_run_position_none_when_saved_has_a_usable_placement() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        let got = first_run_position(&saved, &|| {
+            panic!("fallback_work_area must not be consulted with a usable saved placement")
+        });
+        assert_eq!(got, None);
+    }
+
+    /// A first run with no monitor info either - "fail open".
+    #[test]
+    fn first_run_position_none_when_fallback_work_area_is_none() {
+        assert_eq!(
+            first_run_position(&WindowSettings::default(), &|| None),
+            None
+        );
+    }
+
+    /// A first run with a known work area: the requested position is that
+    /// work area's own top-left, converted at its own dpi - the same
+    /// fallback `startup_position` uses for F33.7's "monitor is gone" case.
+    #[test]
+    fn first_run_position_uses_the_work_areas_top_left() {
+        let wa = MonitorWorkArea {
+            rect: PxRect {
+                left: 100,
+                top: 50,
+                right: 1380,
+                bottom: 738,
+            },
+            dpi: 96,
+        };
+        assert_eq!(
+            first_run_position(&WindowSettings::default(), &|| Some(wa)),
+            Some(egui::pos2(100.0, 50.0))
+        );
+    }
+
+    /// Converted at the work area's own dpi (144, 150%): `rect.left = 300`
+    /// physical is `200.0` logical (`300 * 96 / 144`).
+    #[test]
+    fn first_run_position_uses_the_work_areas_own_dpi() {
+        let wa = MonitorWorkArea {
+            rect: PxRect {
+                left: 300,
+                top: 150,
+                right: 4140,
+                bottom: 3270,
+            },
+            dpi: 144,
+        };
+        let got = first_run_position(&WindowSettings::default(), &|| Some(wa)).expect("Some");
+        assert!((got.x - 200.0).abs() < 0.01, "x: {got:?}");
+        assert!((got.y - 100.0).abs() < 0.01, "y: {got:?}");
     }
 
     // ---- startup_fix ------------------------------------------------------
