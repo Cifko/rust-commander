@@ -882,11 +882,22 @@ make the minimum width about 47 logical px larger than it needs to be. The floor
 decides overflow is the hard floor `name_floor_width` falls back to, which is plain
 `NAME_MIN_WIDTH` whether icons are on or off. T120 is reworded to match.
 
-- [ ] T120 (F1): When T118 lands, derive the main window's `min_inner_size` from the same hard
+- [x] T120 (F1): When T118 lands, derive the main window's `min_inner_size` from the same hard
   Name floor that decides when `panel_view::show`'s table overflows (`NAME_MIN_WIDTH`, which is
   where `name_floor_width` bottoms out with icons on or off, not the icons-on `name_min_width`
   soft floor), plus Ext/Size/`min_date_w`/gaps/scrollbar, from one shared helper, so the minimum
-  width and the overflow point can never disagree.
+  width and the overflow point can never disagree. *(Done - T118 already used the correct hard
+  floor; this task's remaining real work was genuinely sharing the measurement code (not just
+  values that happened to agree) between `show` and `measured_min_table_width`. Took 2 rounds:
+  the first pass only unified the "3 gaps" arithmetic; review caught that the real duplication
+  was bigger - the Ext/Size/min-Date measurements and the scrollbar-width read were still
+  separately written out in both places, risking silent drift if `show`'s font/sample/scroll
+  style ever changed. Fixed with shared `panel_column_metrics`/`scrollbar_reserved_width` helpers.
+  Mutation-tested: breaking any of the three shared helpers fails tests on BOTH sides (the real
+  rendering path and the computed minimum), confirming genuine code sharing, not coincidence.
+  Left as a non-blocking, optional note: two test-only duplicate `min_date_w` measurement
+  helpers (`ui_min_date_w` in panel_view.rs and mod.rs) could also be unified, but would need
+  `panel_column_metrics` made `pub(crate)` first - low-stakes since it's test code only.)*
 
 ### 30. On first launch at 150% scaling, the main window opens so small that every file name is shown as `…` and the Date column is missing (Low-Medium, non-blocking; found live during T105's review)
 

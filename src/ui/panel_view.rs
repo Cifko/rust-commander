@@ -302,19 +302,12 @@ pub fn show(
     // being covered by it (F1.7 / DESIGN.md "Table layout"). Scoped to this
     // panel's `Ui` only, via `Ui::style_mut` (see the T7 report for why this
     // differs from the design's `ctx.style_mut(..)` sketch).
-    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-
-    let font_id = TextStyle::Body.resolve(ui.style());
-    let ext_w = column_width(measure_text(ui, EXT_SAMPLE, font_id.clone()));
-    let size_w = column_width(measure_text(ui, SIZE_SAMPLE, font_id.clone()));
-    let full_date_w = column_width(measure_text(ui, DATE_SAMPLE, font_id.clone()));
-    // T58/F1.6 (UX review finding 11): the smallest the Date column may
-    // shrink to at a narrow panel width - just enough for one `ELLIPSIS`
-    // character plus the same cell padding every fixed column gets
-    // (`column_width`), so it never disappears outright, mirroring the Name
-    // column's own [`name_min_width`] floor. Computed from the same font as
-    // the other samples above, before that `font_id` is consumed.
-    let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
+    let ColumnMetrics {
+        ext_w,
+        size_w,
+        full_date_w,
+        min_date_w,
+    } = panel_column_metrics(ui);
 
     let row_height = ui.text_style_height(&TextStyle::Body) + ROW_PADDING;
     // `egui_extras::TableBuilder` spaces successive rows `row_height +
@@ -434,9 +427,12 @@ pub fn show(
                 // width when one is shown (`needs_scroll`, just computed
                 // above) mirrors exactly what `TableBuilder::vscroll` does
                 // internally, so Date doesn't shrink past what the
-                // scrollbar will actually leave it.
+                // scrollbar will actually leave it. [`scrollbar_reserved_width`]
+                // (T120, UX review finding 29, round 2) is the same read
+                // [`measured_min_table_width`] uses for its own scrollbar
+                // term, so the two can't drift apart.
                 let scrollbar_w = if needs_scroll {
-                    ui.spacing().scroll.allocated_width()
+                    scrollbar_reserved_width(ui)
                 } else {
                     0.0
                 };
@@ -450,7 +446,10 @@ pub fn show(
                 // shrink budget consistent with that, so the 4 columns plus
                 // their 3 gaps add up to no more than the panel's width
                 // once Name is at its own [`name_min_width`] floor.
-                let column_gaps = 3.0 * ui.spacing().item_spacing.x;
+                // [`column_gaps_width`] (T120, UX review finding 29) is the
+                // same helper [`min_table_width`] uses for its own gaps
+                // term, so the two can't drift apart.
+                let column_gaps = column_gaps_width(ui.spacing().item_spacing.x);
                 // T89/F25 (UX review finding 16): with icons on, the Name
                 // column's floor must also fit the icon slot
                 // (`ICON_SIZE.min(row_height)`, same cap `show`'s Name cell
@@ -2084,6 +2083,22 @@ pub fn column_width(text_width: f32) -> f32 {
     (text_width + COLUMN_PADDING).max(0.0)
 }
 
+/// T120 (UX review finding 29): the total width taken up by the gaps between
+/// the table's 4 columns (Name/Ext/Size/Date), 3 gaps of `item_spacing_x`
+/// each - `egui_extras::Sizing::to_lengths` treats these as part of what the
+/// columns' own widths must leave room for, the same as every other column's
+/// width. `show`'s own `column_gaps` (the real thing that decides whether
+/// this frame's Date column, and so the whole table, overflows the panel -
+/// see that call site's own comment) and [`min_table_width`] (the *predicted*
+/// overflow threshold [`measured_min_table_width`] budgets the main window's
+/// `min_inner_size` for) both call this, instead of each writing `3.0 *
+/// item_spacing_x` out by hand, so the two can never drift apart by one of
+/// them being updated (say, if a column were ever added or removed) without
+/// the other.
+fn column_gaps_width(item_spacing_x: f32) -> f32 {
+    3.0 * item_spacing_x
+}
+
 /// T89/F25 (UX review finding 16): the Name column's *soft* floor for this
 /// frame - [`NAME_MIN_WIDTH`] unchanged when `shows_icons` is `false`, or
 /// `NAME_MIN_WIDTH + icon_slot_w` when it's `true`. F25 (T85) added a square
@@ -2116,6 +2131,59 @@ pub fn name_min_width(shows_icons: bool, icon_slot_w: f32) -> f32 {
     } else {
         NAME_MIN_WIDTH
     }
+}
+
+/// The fixed/floor column widths `show` and [`measured_min_table_width`]
+/// both need every frame, measured the same way by [`panel_column_metrics`]
+/// below - kept as one struct (rather than 4 loose return values) so the
+/// two call sites can't accidentally pass the wrong measurement into the
+/// wrong parameter of whatever they feed it to.
+struct ColumnMetrics {
+    ext_w: f32,
+    size_w: f32,
+    full_date_w: f32,
+    min_date_w: f32,
+}
+
+/// T120 (UX review finding 29, round 2): applies the same `ScrollStyle::
+/// solid()` override (see its call site in `show` for why solid, not
+/// floating, scroll bars matter here) and measures the same
+/// `TextStyle::Body`-font `EXT_SAMPLE`/`SIZE_SAMPLE`/`DATE_SAMPLE`/
+/// [`ELLIPSIS`] samples `show` and [`measured_min_table_width`] both need -
+/// the one place that does this, so a future change to the font, the
+/// samples, or the scroll style can't update one call site's copy without
+/// the other silently falling out of sync (exactly the drift the first T120
+/// pass's [`column_gaps_width`] already closed for the column-gap term; this
+/// closes it for the column widths themselves).
+fn panel_column_metrics(ui: &mut Ui) -> ColumnMetrics {
+    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+    let font_id = TextStyle::Body.resolve(ui.style());
+    let ext_w = column_width(measure_text(ui, EXT_SAMPLE, font_id.clone()));
+    let size_w = column_width(measure_text(ui, SIZE_SAMPLE, font_id.clone()));
+    let full_date_w = column_width(measure_text(ui, DATE_SAMPLE, font_id.clone()));
+    // T58/F1.6 (UX review finding 11): the smallest the Date column may
+    // shrink to at a narrow panel width - just enough for one `ELLIPSIS`
+    // character plus the same cell padding every fixed column gets
+    // (`column_width`), so it never disappears outright, mirroring the Name
+    // column's own [`name_min_width`] floor. Computed from the same font as
+    // the other samples above, before that `font_id` is consumed.
+    let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
+    ColumnMetrics {
+        ext_w,
+        size_w,
+        full_date_w,
+        min_date_w,
+    }
+}
+
+/// The vertical scroll bar's own reserved layout width under the
+/// `ScrollStyle::solid()` override [`panel_column_metrics`] applies - one
+/// read shared by `show` (which only charges it against the available width
+/// when a scrollbar is actually needed this frame) and
+/// [`measured_min_table_width`] (which always budgets for it; see
+/// [`min_table_width`]'s own doc comment for why).
+fn scrollbar_reserved_width(ui: &Ui) -> f32 {
+    ui.spacing().scroll.allocated_width()
 }
 
 /// T58/F1.6 (UX review finding 11): the Date column's width for this frame.
@@ -2165,9 +2233,9 @@ pub fn shrink_date_width(
 /// review finding 29/T120's note: `name_min_width` is not what decides
 /// whether the table overflows) - plus the fixed Ext/Size widths, the
 /// narrowest Date may shrink to (`min_date_w`), the 3 gaps between the
-/// table's 4 columns (`3.0 * item_spacing_x`, mirroring
-/// `shrink_date_width`'s own `column_gaps`), and the scrollbar's own
-/// reserved width (`scrollbar_w`) - always budgeted for here, even for a
+/// table's 4 columns ([`column_gaps_width`], the same helper `show`'s own
+/// `column_gaps` calls, so this can't drift from it), and the scrollbar's
+/// own reserved width (`scrollbar_w`) - always budgeted for here, even for a
 /// panel that doesn't currently need one, since a scrollbar appearing is
 /// the narrower, more overflow-prone case (`show`'s own `available_for_
 /// columns` already subtracts it the same way before `shrink_date_width`
@@ -2182,7 +2250,7 @@ pub fn min_table_width(
     item_spacing_x: f32,
     scrollbar_w: f32,
 ) -> f32 {
-    NAME_MIN_WIDTH + ext_w + size_w + min_date_w + 3.0 * item_spacing_x + scrollbar_w
+    NAME_MIN_WIDTH + ext_w + size_w + min_date_w + column_gaps_width(item_spacing_x) + scrollbar_w
 }
 
 /// [`min_table_width`]'s inputs, measured from `ctx` the same way `show`
@@ -2197,13 +2265,14 @@ pub fn min_table_width(
 pub fn measured_min_table_width(ctx: &egui::Context) -> f32 {
     let mut width = 0.0;
     let mut output = ctx.run_ui(Default::default(), |ui| {
-        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-        let font_id = TextStyle::Body.resolve(ui.style());
-        let ext_w = column_width(measure_text(ui, EXT_SAMPLE, font_id.clone()));
-        let size_w = column_width(measure_text(ui, SIZE_SAMPLE, font_id.clone()));
-        let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
+        let ColumnMetrics {
+            ext_w,
+            size_w,
+            min_date_w,
+            ..
+        } = panel_column_metrics(ui);
         let item_spacing_x = ui.spacing().item_spacing.x;
-        let scrollbar_w = ui.spacing().scroll.allocated_width();
+        let scrollbar_w = scrollbar_reserved_width(ui);
         width = min_table_width(ext_w, size_w, min_date_w, item_spacing_x, scrollbar_w);
     });
     output.textures_delta.clear();
