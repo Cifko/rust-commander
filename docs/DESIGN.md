@@ -3542,10 +3542,16 @@ Acceptance criteria:
     slot never flashes blank purely because of a display-scale change (ux-review Finding 15's
     "minor" point); once the fresh answer does arrive, it replaces the old one outright, so at most
     one size is ever cached per key at a time (no unbounded growth).
-  - The Windows provider does not perfectly match the requested pixel size (Q121): it picks
-    whichever of Windows' two fixed icon sizes (its small one, or its large one) is numerically
-    closer, via `GetSystemMetrics`. A disabled cache tracks no scale and does nothing here, since
-    it never caches anything to begin with.
+  - The Windows provider now matches the requested pixel size exactly for every scale pairing up
+    to the extra-large bucket's own nominal 48px (T119/F25, Finding 28; see Q121):
+    `choose_icon_bucket` picks the smallest of Windows' three fixed buckets (its small or large
+    icon, via `GetSystemMetrics`, or the extra-large system image list, via `SHGetImageList`/
+    `ImageList_GetIcon`) that is at least the wanted size, and `box_filter_resize` area-averages
+    whatever bitmap that bucket actually gave back down to exactly that size before it ever
+    reaches `egui`. Only the leftover case above 48px (e.g. a 100%-system process with a monitor
+    scaled past 250%) still falls back to a mild upscale of the largest usable bucket, rather
+    than an exact match. A disabled cache tracks no scale and does nothing here, since it never
+    caches anything to begin with.
 - F25.5 **Failure.** When Windows gives no icon for a key, or one that cannot be converted, the
   slot stays empty for that key for the rest of the run. The key is not asked again (except after
   a display-scale change, F25.11). No error is shown, and nothing is logged.
@@ -6905,14 +6911,32 @@ pub fn shell_query(key: &IconKey) -> (String, u32);
 /// alpha channel), alpha comes from `mask`, the AND mask as 32-bit BGRA rows of the same size: a
 /// black mask pixel gives 255 (opaque), any other gives 0. With no usable mask, alpha is 255.
 pub fn bgra_to_rgba(bgra: &[u8], mask: Option<&[u8]>) -> Vec<u8>;
-/// F25.11/T88 (Q121): `true` when Windows' small icon (`small_px`, `GetSystemMetrics(SM_CXSMICON)`)
-/// is strictly closer to `px` than the large one (`large_px`, `SM_CXICON`); a tie (including
-/// equal metrics), or a non-positive metric on one side only, resolves as documented in the
-/// function itself (a tie now picks large, not small - code-review MINOR finding, second round).
-pub fn choose_small_icon(px: u32, small_px: i32, large_px: i32) -> bool;
+/// T119/F25 (Finding 28): which of Windows' three fixed icon buckets `shell_flags` asks for -
+/// `choose_icon_bucket`'s own result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconBucket { Small, Large, ExtraLarge }
+/// T119/F25 (Finding 28; replaces T88's two-bucket `choose_small_icon`): the *smallest* of the
+/// three fixed buckets (`small_px`/`large_px`, `GetSystemMetrics(SM_CXSMICON)`/`(SM_CXICON)`;
+/// `extra_large_px`, nominally 48 - `SHIL_EXTRALARGE_PX`) that is at least `px`. When none
+/// reaches `px` (the leftover case above 48px), the largest usable bucket is picked instead (a
+/// mild upscale rather than none of them being tried). A non-positive metric (`GetSystemMetrics`
+/// failing is documented to return 0) is treated as unusable; all three unusable falls back to
+/// `Small`, the same defensive default `choose_small_icon` used.
+pub fn choose_icon_bucket(px: u32, small_px: i32, large_px: i32, extra_large_px: i32) -> IconBucket;
+/// Area-averages (box-filters) `src` (`src_w` x `src_h` RGBA8, straight alpha) down - or, for the
+/// rare leftover case above the extra-large bucket, up - to exactly `dst_w` x `dst_h`, on the icon
+/// thread, before the image ever reaches `egui` (T119/F25, Finding 28). Alpha is a plain weighted
+/// average. Colour is averaged in *premultiplied*-alpha space (round 2 of this same fix, Finding
+/// 28 follow-up, both reviewers): each source pixel's own colour is scaled by that pixel's own
+/// alpha fraction before being weighted and summed, and divided back out by the destination
+/// pixel's own blended alpha fraction at the end (0 when that blended alpha is itself 0) - this is
+/// what stops a fully-transparent source pixel (R=G=B=0 on every real Windows icon bitmap) from
+/// pulling black into a partly-transparent edge pixel's colour, the dark-halo bug straight-alpha
+/// averaging had. `src_w == dst_w && src_h == dst_h` is a plain copy, with no averaging at all.
+pub fn box_filter_resize(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8>;
 #[cfg(windows)]
 #[derive(Default)]
-pub struct SystemIconProvider { /* com_initialized: bool */ }
+pub struct SystemIconProvider { /* com_init_attempted: bool, com_initialized: bool */ }
 
 // ui/icons.rs
 pub const ICON_SIZE: f32 = 16.0;
@@ -7051,25 +7075,37 @@ Rules:
     A bundled set is another `IconProvider` that maps each `IconKey` to an embedded image (for
     example `Parent` to an up arrow). `IconKey` is the vocabulary every source maps. The cache
     and the panels do not change.
-- **Windows provider (T85, F25.11/T88).** `SystemIconProvider::icon(key, px)` runs on the icon
-  thread:
+- **Windows provider (T85, F25.11/T88, T119/F25 Finding 28).** `SystemIconProvider::icon(key, px)`
+  runs on the icon thread:
   1. On the first call only: `CoInitializeEx(null, COINIT_APARTMENTTHREADED (0x2) |
      COINIT_DISABLE_OLE1DDE (0x4))`. `S_OK` (0) or `S_FALSE` (1): remember to call
      `CoUninitialize` in `Drop`, which runs on the same thread when the cache's loop ends.
      `RPC_E_CHANGED_MODE` (`0x8001_0106`): go on without it.
   2. `(name, attrs) = shell_query(key)`, as a NUL-terminated wide string.
-  2.5. **F25.11/T88:** `small_px = GetSystemMetrics(SM_CXSMICON (49))`,
-     `large_px = GetSystemMetrics(SM_CXICON (11))`, `use_small = choose_small_icon(px, small_px,
-     large_px)` - Windows' own actual small/large icon pixel sizes (fixed for this process's
-     life, same caveat as Q121), not hardcoded 16/32, so whichever is numerically closer to `px`
-     is picked.
-  3. `SHGetFileInfoW(name, attrs, &mut info, size_of::<SHFILEINFOW>() as u32, shell_flags(key,
-     use_small))`, where `shell_flags` now ORs in `SHGFI_SMALLICON (0x1)` only when `use_small` -
-     a zero result or a null `hIcon` gives `None`.
+  2.5. **T119/F25 (Finding 28), replaces T88's two-bucket `choose_small_icon`:**
+     `small_px = GetSystemMetrics(SM_CXSMICON (49))`, `large_px = GetSystemMetrics(SM_CXICON
+     (11))`, `bucket = choose_icon_bucket(px, small_px, large_px, SHIL_EXTRALARGE_PX (48))` -
+     the *smallest* of Windows' three fixed buckets that is at least `px` (falling back to the
+     largest usable bucket when none reaches it, above 48px, or to `Small` when every metric is
+     non-positive).
+  3. `bucket` is `Small` or `Large`: `SHGetFileInfoW(name, attrs, &mut info,
+     size_of::<SHFILEINFOW>() as u32, shell_flags(key, bucket))` - a zero result or a null
+     `hIcon` gives `None`. `bucket` is `ExtraLarge`: `SHGetFileInfoW(.., shell_flags(key,
+     ExtraLarge))`, which ORs in `SHGFI_SYSICONINDEX (0x4000)` instead of `SHGFI_ICON` and fills
+     in only `info.iIcon` (the system image-list index), not `hIcon`; then
+     `SHGetImageList(SHIL_EXTRALARGE (0x2), &IID_IImageList, &mut image_list)` gets the shell's
+     own shared extra-large image list, and `ImageList_GetIcon(image_list, info.iIcon,
+     ILD_TRANSPARENT (0x1))` copies out a real `hIcon` the caller owns. A failure anywhere in
+     that `ExtraLarge` path (including a null `image_list`/`hIcon`) falls back to step 3's own
+     `Large` fetch instead of losing the icon outright - invisible to the user beyond the icon
+     coming out softer than it could, since nothing logs or otherwise surfaces that fallback.
   4. `GetIconInfo(hIcon, &mut ii)`. On failure, or when `ii.hbmColor` is null (a monochrome
      icon), the result is `None`.
   5. `GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm)`. `w = bm.bmWidth` and
-     `h = bm.bmHeight.abs()`. Outside 1..=256 gives `None`.
+     `h = bm.bmHeight.abs()`. Outside 1..=256 gives `None`. This is the bucket's own *real*
+     bitmap size, measured rather than trusted to any nominal constant (including the
+     extra-large bucket's own nominal 48px, which Microsoft's own docs call customizable by the
+     user).
   6. `hdc = GetDC(null)`. The `BITMAPINFO` is the header
      `{ biSize: 40, biWidth: w, biHeight: -h (top-down), biPlanes: 1, biBitCount: 32,
      biCompression: BI_RGB (0) }` followed by a 256-entry `u32` colour table that is never read.
@@ -7077,7 +7113,11 @@ Rules:
      `GetDIBits(hdc, ii.hbmColor, 0, h, color.as_mut_ptr(), &mut bmi, DIB_RGB_COLORS (0))` into
      `w * h * 4` bytes must return `h`, or the result is `None`. The same call reads
      `ii.hbmMask` into a second buffer; if that fails, the mask is `None`.
-  7. `IconImage { width: w, height: h, rgba: bgra_to_rgba(&color, mask) }`.
+  7. **T119/F25 (Finding 28):** `IconImage { width: px, height: px, rgba: box_filter_resize(
+     &bgra_to_rgba(&color, mask), w, h, px, px) }` - the fetched bitmap's own `w`/`h` (step 5) is
+     box-filtered down (or, rarely, up) to exactly `px` x `px`, so the final `IconImage` always
+     matches the requested pixel size exactly, whichever bucket actually answered, and `egui`
+     never stretches or shrinks it itself.
   8. On every path, everything obtained is freed: `ReleaseDC(null, hdc)`,
      `DeleteObject(hbmColor)`, `DeleteObject(hbmMask)` and `DestroyIcon(hIcon)`. A small guard
      struct does it in `Drop`.
@@ -7088,16 +7128,29 @@ Rules:
       *mut c_void }`;
     - `BITMAP { bmType: i32, bmWidth: i32, bmHeight: i32, bmWidthBytes: i32, bmPlanes: u16,
       bmBitsPixel: u16, bmBits: *mut c_void }`;
-    - `BITMAPINFOHEADER`, the 11 standard fields (40 bytes).
-  - Functions: `shell32`: `SHGetFileInfoW`. `user32`: `GetIconInfo`, `DestroyIcon`, `GetDC`,
-    `ReleaseDC`, `GetSystemMetrics`. `gdi32`: `GetObjectW`, `GetDIBits`, `DeleteObject`. `ole32`:
-    `CoInitializeEx`, `CoUninitialize`. Each `unsafe` block has a `// SAFETY:` comment.
-  - The icon is whichever of Windows' small or large icon `choose_small_icon` (step 2.5) picked.
-    It is drawn at `ICON_SIZE` points scaled to the current display scale, so it is sharp when
-    that matches the icon's own actual size and scaled linearly otherwise (Q121) - two-tier, not
-    an exact match for every possible `px`.
+    - `BITMAPINFOHEADER`, the 11 standard fields (40 bytes);
+    - **T119/F25 (Finding 28):** `GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }`,
+      used only to pass `IID_IImageList` to `SHGetImageList`.
+  - Functions: `shell32`: `SHGetFileInfoW`, **`SHGetImageList` (T119/F25, Finding 28)**.
+    `user32`: `GetIconInfo`, `DestroyIcon`, `GetDC`, `ReleaseDC`, `GetSystemMetrics`. `gdi32`:
+    `GetObjectW`, `GetDIBits`, `DeleteObject`. `ole32`: `CoInitializeEx`, `CoUninitialize`.
+    **`comctl32`: `ImageList_GetIcon` (T119/F25, Finding 28)** - a plain exported function, not
+    a COM method, so `SHGetImageList`'s returned `IImageList*` is used directly as an
+    `HIMAGELIST`, with no vtable call anywhere in this path; the normal COM reference that
+    out-parameter formally hands back is deliberately never released (one leaked refcount per
+    lookup, on the shell's own process-lifetime image list - a vtable call judged not worth
+    making just to avoid that, not something Microsoft's own docs say is unnecessary). Each
+    `unsafe` block has a `// SAFETY:` comment.
+  - The icon is always exactly `px` x `px` (step 7), regardless of which bucket answered:
+    `choose_icon_bucket` (step 2.5) picks the smallest of Windows' three fixed buckets - small or
+    large icon, or the extra-large system image list - that is at least `px`, and
+    `box_filter_resize` resizes whatever bitmap that bucket actually gave back to exactly that
+    size. This is sharp for every scale pairing up to the extra-large bucket's own nominal 48px,
+    not just the roughly-1.75x-apart pairings T88's own two-bucket nearest choice fixed by itself
+    (see Q121).
 - **Test seam.** No test constructs `SystemIconProvider` or calls its FFI (F25.7). The pure
-  helpers (including `choose_small_icon`) are tested on every OS. UI tests use a fake provider
+  helpers (including `choose_icon_bucket` and `box_filter_resize`, T119/F25) are tested on every
+  OS. UI tests use a fake provider
   that is `Send`, returns scripted images regardless of `px`, records its calls (by key only) in
   an `Arc<Mutex<Vec<IconKey>>>`, and can block on a channel. They run frames until
   `!icons.waiting()`, with a deadline, and never sleep a fixed time. `native_pixels_per_point()`
@@ -12189,7 +12242,7 @@ Q115 is a fact found while analysing `reference/` and the code (like Q69 and Q80
   until the icons arrive.
   *Alternative:* look up on the UI thread: simpler and no empty slots, but the first lookup can
   take tens of milliseconds while shell extensions load.
-- **Q121 - Icon size and DPI.** *Assumption (revised by T88's review):* the Windows provider is
+- **Q121 - Icon size and DPI.** *Assumption (revised by T88's review, then T119's):* the Windows provider is
   size-aware: `IconCache` computes a target pixel size (`ICON_SIZE` points rounded to the nearest
   pixel at `ctx.native_pixels_per_point()`) and asks for it explicitly. It is not a compound `(key,
   px)` map key, though: there is one `textures` entry per `IconKey`, each tagged with the `px` it
@@ -12199,31 +12252,39 @@ Q115 is a fact found while analysing `reference/` and the code (like Q69 and Q80
   back to it, rather than every `(key, px)` pair it has ever seen being asked for only once ever).
   On a display-scale change (the window moved to a different-DPI monitor, or the OS scale changed),
   a key whose cached answer no longer matches the wanted size is asked for again at the new size
-  (F25.11) - the old texture goes on being shown in the meantime, so there is no blank gap. The
-  Windows provider itself picks whichever of Windows' two fixed icon sizes
-  (`GetSystemMetrics(SM_CXSMICON)`/`SM_CXICON`) is numerically closer to the wanted pixel size
-  (`choose_small_icon`) - a real, visible improvement over always fetching the small icon
-  regardless of scale, but only for scale pairings roughly 1.75x apart or more (e.g. a 100%+200%
-  pairing, where the switch crosses the small/large threshold); it does *not* change anything for
-  the common 100%/125%/150% pairings, which all land on the same bucket before and after - see
-  Finding 28/T119 in `docs/UX_REVIEW.md` for the fix that does cover those. Even within the
-  pairings it does help, this is still only two tiers, not an exact per-pixel match, and still
-  unable to track a per-monitor DPI change *by itself*: both `GetSystemMetrics` calls, like
-  `SHGetFileInfoW`'s own icon size, are fixed for the life of this per-monitor-DPI-aware process,
-  tied to the system DPI at sign-in rather than the monitor the window is currently on. What makes
-  this still a real improvement is that the pixel size `IconCache` *asks for* does track the live
-  per-monitor scale (via `native_pixels_per_point()`), so crossing the small/large threshold still
-  picks a different, better-fitting bitmap - it is Windows' *own two buckets* that do not move, not
-  the size requested of them.
-  *Alternative (not taken, deliberately):* ask the system image list for an exact pixel size per
-  DPI bucket (`SHGetFileInfoW(SHGFI_SYSICONINDEX)` + `SHGetImageList`/`IImageList::GetIcon`, or
-  `IExtractIconW`/`SHDefExtractIconW`), which would offer more size tiers (`SHIL_EXTRALARGE`,
-  `SHIL_JUMBO`) but needs a hand-rolled COM vtable call with no `windows`/`winapi` crate dependency
-  in this project to fall back on (Q119) - risky to get the vtable's method order exactly right
-  with no way in this environment to verify it against a real multi-monitor, mixed-DPI setup.
-  `GetSystemMetrics` achieves a meaningfully similar result (two real, currently-correct size
-  tiers to choose between) from an already-linked, already-used `user32` call with no new surface
-  to get wrong.
+  (F25.11) - the old texture goes on being shown in the meantime, so there is no blank gap.
+  T88 *by itself* picked whichever of Windows' two fixed icon sizes
+  (`GetSystemMetrics(SM_CXSMICON)`/`SM_CXICON`) is numerically closer to the wanted pixel size - a
+  real, visible improvement over always fetching the small icon regardless of scale, but only for
+  scale pairings roughly 1.75x apart or more (e.g. a 100%+200% pairing, where the switch crosses
+  the small/large threshold); on its own it did *not* change anything for the common
+  100%/125%/150% pairings, which all landed on the same bucket before and after (Finding 28). T119
+  replaced that nearest-bucket choice outright: `choose_icon_bucket` (`src/icons/windows.rs`) now
+  picks the *smallest* of Windows' three fixed buckets - small/large `GetSystemMetrics`, or the
+  extra-large system image list (`SHIL_EXTRALARGE`, nominally 48px, reached through
+  `SHGetFileInfoW(SHGFI_SYSICONINDEX)` then `SHGetImageList`/`ImageList_GetIcon`, with the returned
+  `IImageList*` used directly as an `HIMAGELIST` per Microsoft's own documented cast - no COM
+  vtable call, satisfying Q119's own constraint) - that is still at least the wanted pixel size,
+  and `box_filter_resize` then area-averages whatever bitmap that bucket actually gives back down
+  to exactly that size, on the icon thread, before it ever reaches `egui`. So the final image now
+  matches the wanted pixel size exactly for every scale pairing up to the extra-large bucket's own
+  nominal 48px (which covers every row of Finding 28's own table, including the common
+  100%/125%/150% pairings T88 alone left unchanged) - `egui` draws it 1:1 instead of stretching or
+  shrinking it. Only the leftover case above 48px (e.g. a 100%-system process with a monitor
+  scaled past 250%) still has no bucket that reaches it; `choose_icon_bucket` falls back to the
+  largest usable bucket there, and `box_filter_resize` enlarges it (a mild upscale, rather than
+  none of them being tried) - still not exact, but a smaller gap than T88 left anywhere. None of
+  the three buckets' own `GetSystemMetrics`/`SHGetImageList` sizes track a per-monitor DPI change
+  *by themselves* (all three are fixed for the life of this per-monitor-DPI-aware process, tied to
+  the system DPI at sign-in rather than the monitor the window is currently on); what makes the
+  whole scheme track the live per-monitor scale is that the pixel size `IconCache` *asks for* does
+  (via `native_pixels_per_point()`), and `box_filter_resize` always resizes to that, regardless of
+  which fixed bucket answered.
+  *Alternative (not taken by T119, deliberately):* `SHIL_JUMBO` (256px) as a fourth bucket, or
+  `IExtractIconW`/`SHDefExtractIconW`, would close even the above-48px leftover case, but neither
+  was judged worth the added surface for a corner case this narrow (a system-DPI-100% process
+  with a monitor scaled past 250%) once `SHIL_EXTRALARGE` already covers every pairing in Finding
+  28's own table.
 - **Q122 - File associations that change while the app runs.** *Assumption:* icons are cached for
   the whole run, so a new association shows its icon after a restart.
   *Alternative:* clear the cache when the main window regains focus (F18.5's drive-list

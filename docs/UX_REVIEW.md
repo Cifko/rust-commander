@@ -843,13 +843,29 @@ A cheaper stopgap, if neither is taken: make a tie in `choose_small_icon` (`src/
 draws a 32px icon at 0.75x instead of a 16px one at 1.5x. That is a milder downscale rather than
 an upscale, but it is still not 1:1.
 
-- [ ] T119 (F25): Make the Windows icon provider return an image of exactly the requested `px`
+- [x] T119 (F25): Make the Windows icon provider return an image of exactly the requested `px`
   size: fetch the smallest Windows icon size that is at least `px` (Windows' small or large icon,
   or `SHGetImageList`'s extra-large one through the documented `HIMAGELIST` cast plus
   `ImageList_GetIcon`, with no COM vtable call). Then area-average downsample it on the icon
   thread to `px` x `px`, so a display-scale change between any two common scales (100/125/150/175/
   200%) draws icons 1:1 instead of stretched. Correct Q121's "real, visible improvement" wording
-  to say which scale pairings T88 alone does and does not change.
+  to say which scale pairings T88 alone does and does not change. *(Done - took one fix round.
+  `IconBucket`'s `choose_icon_bucket` picks the smallest of Small/Large/ExtraLarge that reaches
+  `px` (not nearest, as the old T88 logic did), with `fetch_extra_large_icon` (a new, non-COM
+  `SHGetImageList`/`ImageList_GetIcon` path) covering the one bucket Windows has no
+  `GetSystemMetrics` index for. Review caught a real, measured regression: the box filter
+  averaged color independently of alpha (straight, not premultiplied), which darkened every
+  partly-transparent icon edge - confirmed live by two reviewers independently (15-64 brightness
+  levels off, visible as a dirty grey-brown fringe at zoom) - fixed by averaging in premultiplied
+  space and un-premultiplying the result; the fix dropped the live measured error to 0-1 levels
+  (pure rounding). Also fixed several comments overclaiming undocumented Microsoft guarantees,
+  and updated docs/DESIGN.md section 5.12/F25.11/Q121 to describe the actual implementation.
+  Tester's mutation pass closed a real untested edge case (the Large/ExtraLarge tie at the 150%
+  system-scale row of Finding 28's own table). One further, pre-existing doc-staleness spot
+  (section 5.13/F26, drive icons) was found out of scope and logged separately as Finding
+  46/T147. Live visual correctness across true multi-monitor mixed-DPI hardware was not fully
+  verifiable in this environment - confidence rests on hand-verified math plus a direct-call
+  probe exercising the real FFI paths at the sizes mixed-DPI pairings would request.)*
 
 ### 29. T118's proposed minimum window width (Finding 27) must budget for the icons-on Name floor that T89 adds (Low, non-blocking follow-up to T89/T118)
 
@@ -1353,3 +1369,25 @@ run and retry the check with the now-settled size.
   follow-up frame always retries the grow check rather than waiting for the next user input.
   Test: a `pixels_per_point` change followed by a frame with no further input still results in
   the window growing to the new floor (a repaint was requested and a second `logic` pass ran).
+
+### 46. docs/DESIGN.md section 5.13 (F26, drive icons) still describes the removed `choose_small_icon`/boolean `shell_flags` signature (Low, non-blocking, documentation only; found during T119's fix round)
+
+**What's wrong:** T119 replaced `choose_small_icon`'s two-bucket-nearest design with `IconBucket`/
+`choose_icon_bucket`'s three-bucket-smallest-at-least-px design (and updated section 5.12/F25.11
+to match), but section 5.13's own description of drive icons (F26) still references the old,
+now-removed `choose_small_icon` function and `shell_flags(key, use_small)`'s old boolean
+signature in at least two places.
+
+**Why it matters:** DESIGN.md is the source of truth for *how*; a later agent working from 5.13
+without reading the actual current code could reintroduce the old API or miss that drive icons
+now go through the same three-bucket/box-filter path as file icons.
+
+**Proposed fix:** update section 5.13's references to `choose_small_icon`/the boolean
+`shell_flags` signature to describe the actual current `IconBucket`/`choose_icon_bucket`/
+`shell_flags(key, bucket)` API, matching the level of detail T119's own fix brought to section
+5.12.
+
+- [ ] T147 (F25/F26): Update docs/DESIGN.md section 5.13 (drive icons) to describe the current
+  `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead of the removed
+  `choose_small_icon`/boolean-`use_small` signature T119 replaced in section 5.12. Documentation
+  only, no code change expected.

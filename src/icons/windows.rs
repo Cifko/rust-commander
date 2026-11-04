@@ -1,29 +1,38 @@
 //! Windows icon lookups (F25): the pure parts, built on every OS, plus the
 //! real `#[cfg(windows)]` provider (T85).
 //!
-//! [`shell_query`], [`bgra_to_rgba`] and [`choose_small_icon`] only compute
-//! values - no OS API is called - so they are built and unit-tested on every
-//! platform, the same split `net::windows` uses for
-//! `classify_windows_error`. [`SystemIconProvider`] is the only part that
-//! actually calls into the OS
+//! [`shell_query`], [`bgra_to_rgba`], [`choose_icon_bucket`] and
+//! [`box_filter_resize`] only compute values - no OS API is called - so they
+//! are built and unit-tested on every platform, the same split `net::windows`
+//! uses for `classify_windows_error`. [`SystemIconProvider`] is the only part
+//! that actually calls into the OS
 //! (`SHGetFileInfoW`/`GetIconInfo`/`GetObjectW`/`GetDIBits`/
-//! `GetSystemMetrics`, plus COM init/teardown), so it alone is
-//! `#[cfg(windows)]`, the same split `net::windows`'s `SystemNetBackend`
-//! uses. No `windows-sys` crate is used (Q119): the handful of
-//! `shell32`/`user32`/`gdi32`/`ole32` entry points this needs are declared
-//! locally, the same local-`extern`-block pattern `net::windows`'s `win`
-//! module uses for `mpr`.
+//! `GetSystemMetrics`/`SHGetImageList`/`ImageList_GetIcon`, plus COM
+//! init/teardown), so it alone is `#[cfg(windows)]`, the same split
+//! `net::windows`'s `SystemNetBackend` uses. No `windows-sys` crate is used
+//! (Q119): the handful of `shell32`/`user32`/`gdi32`/`ole32`/`comctl32` entry
+//! points this needs are declared locally, the same local-`extern`-block
+//! pattern `net::windows`'s `win` module uses for `mpr`.
 //!
 //! F25.11/T88 (ux-review Finding 15): `SHGetFileInfoW`'s small icon is
 //! sized from the *system* DPI, fixed for the life of this
 //! per-monitor-DPI-aware process, not the DPI of whatever monitor the window
 //! is currently on - so it alone cannot make a re-fetched icon look any
-//! different after a display-scale change. [`choose_small_icon`] is the
-//! fix that actually is size-aware: picking Windows' large icon instead of
-//! its small one, once the pixel size `ui::icons::IconCache` wants is closer
-//! to the large one's own actual size, is a real (if two-tier, not exact)
-//! improvement over "always the same bitmap, linearly stretched" - see
-//! [`SM_CXICON`]'s own doc comment, and Q121.
+//! different after a display-scale change. T88's own fix (picking Windows'
+//! large icon instead of its small one, once the wanted pixel size is closer
+//! to the large one's own actual size) was only ever a two-tier, nearest-
+//! bucket improvement - see [`SM_CXICON`]'s own doc comment, and Q121.
+//!
+//! F25.11/T119 (ux-review Finding 28): [`choose_icon_bucket`] replaces that
+//! nearest-bucket choice with the smallest of Windows' three fixed buckets
+//! (small/large `GetSystemMetrics`, or the extra-large system image list,
+//! [`SHIL_EXTRALARGE_PX`]) that is at least the wanted pixel size, and
+//! [`box_filter_resize`] then area-averages whatever bitmap actually came
+//! back down (or, rarely, up - the leftover case above the extra-large
+//! bucket) to exactly that size, on the icon thread, before it is ever handed
+//! to `egui`. So the final `IconImage` always matches the wanted pixel size
+//! exactly, and `egui` never stretches or shrinks it itself
+//! (`TextureOptions::LINEAR` in `ui::icons` still applies, but to a 1:1 draw).
 
 use super::{IconImage, IconKey, IconProvider};
 
@@ -42,24 +51,40 @@ pub const SHGFI_SMALLICON: u32 = 0x1;
 /// (F25.3): included for every key except a drive root, whose real root is
 /// looked at instead (F26.2).
 pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
+/// `SHGetFileInfoW`'s "fill in `iIcon` with the system image-list index,
+/// not `hIcon` with an icon handle" flag (T119/F25, Finding 28): the first
+/// of the two calls [`IconBucket::ExtraLarge`] needs, the second being
+/// `SHGetImageList`/`ImageList_GetIcon` (`win::fetch_extra_large_icon`).
+pub const SHGFI_SYSICONINDEX: u32 = 0x4000;
 
 /// `GetSystemMetrics`' index for the large-icon side length in pixels
 /// (F25.11/T88, Q121): both this and [`SM_CXSMICON`] move with the system DPI
 /// that was in effect when this (per-monitor-DPI-aware) process started, not
 /// with the monitor the window is currently on - `SHGetFileInfoW` itself has
 /// that exact same limitation, which is why a display-scale change alone
-/// cannot make either bucket track the window across monitors. What *does*
-/// change live, as the window moves, is `ICON_SIZE * pixels_per_point` (the
-/// pixel size `ui::icons::IconCache` actually wants); picking whichever of
-/// the two fixed buckets below is numerically closer to that - plain
-/// [`SHGFI_ICON`] for the large one, [`SHGFI_SMALLICON`] for the small one -
-/// is the simplest improvement on "always small, always the same bitmap"
-/// available from already-linked `user32`/`shell32` calls, short of a COM
-/// image-list interface (Q121's own listed alternative).
+/// cannot make any of the three buckets below track the window across
+/// monitors. What *does* change live, as the window moves, is
+/// `ICON_SIZE * pixels_per_point` (the pixel size `ui::icons::IconCache`
+/// actually wants); [`choose_icon_bucket`] picks the smallest of the fixed
+/// buckets that reaches it, and [`box_filter_resize`] (T119/F25, Finding 28)
+/// then resizes whatever bitmap that bucket actually gave back to exactly
+/// that pixel size, so the display-scale tracking that matters - the final
+/// image's own size - no longer depends on any of these fixed buckets moving
+/// at all.
 pub const SM_CXICON: i32 = 11;
 /// `GetSystemMetrics`' index for the small-icon side length in pixels - see
 /// [`SM_CXICON`]'s own doc comment.
 pub const SM_CXSMICON: i32 = 49;
+/// `SHGetImageList(SHIL_EXTRALARGE, ..)`'s own icon side length in pixels
+/// (T119/F25, Finding 28): unlike [`SM_CXICON`]/[`SM_CXSMICON`], Windows has
+/// no `GetSystemMetrics` index for this bucket to query at runtime -
+/// Microsoft documents `SHIL_EXTRALARGE` as normally 48x48 pixels, though
+/// the size can be customized by the user - so this is a plain constant,
+/// used only by [`choose_icon_bucket`] to decide which bucket to reach for,
+/// not trusted as the bitmap's real size. The bitmap `win::lookup_icon`
+/// actually gets back is measured for real (`GetObjectW`) before anything
+/// is resized, the same as the small/large buckets.
+pub const SHIL_EXTRALARGE_PX: i32 = 48;
 
 /// Characters a real Windows file name can never contain (plus NUL),
 /// checked by [`shell_query`] before it builds a `File(ext)` name: an
@@ -100,50 +125,87 @@ pub fn is_drive_root(text: &str) -> bool {
     bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
 }
 
-/// The `SHGetFileInfoW` flags for `key` (5.13, F26.2, F25.11/T88): a drive
-/// root needs only `SHGFI_ICON` (plus `SHGFI_SMALLICON` when `use_small`),
-/// so the shell resolves the real root and asks the drive for its icon;
-/// every other key keeps today's `SHGFI_USEFILEATTRIBUTES` too, so the
-/// made-up name is never resolved against anything real (F25.3).
-/// `use_small` is [`choose_small_icon`]'s own result - the caller's choice of
-/// which of Windows' two fixed icon sizes is closer to the pixel size this
-/// lookup actually wants.
-pub fn shell_flags(key: &IconKey, use_small: bool) -> u32 {
-    let size = if use_small { SHGFI_SMALLICON } else { 0 };
+/// Which of Windows' three fixed icon buckets to fetch (T119/F25, Finding
+/// 28): [`choose_icon_bucket`]'s own result, and [`shell_flags`]'s second
+/// argument. `Small`/`Large` are `GetSystemMetrics(SM_CXSMICON)`/`(SM_CXICON)`
+/// (T88); `ExtraLarge` is the 48px system image list, fetched through
+/// `win::fetch_extra_large_icon` (`SHGetFileInfoW(SHGFI_SYSICONINDEX)` then
+/// `SHGetImageList`/`ImageList_GetIcon`, no COM vtable call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconBucket {
+    Small,
+    Large,
+    ExtraLarge,
+}
+
+/// The `SHGetFileInfoW` flags for `key` at `bucket` (5.13, F26.2, F25.11/T88,
+/// T119/F25): a drive root needs only the bucket's own icon flag (plus
+/// `SHGFI_SMALLICON` for [`IconBucket::Small`]), so the shell resolves the
+/// real root and asks the drive for its icon; every other key keeps today's
+/// `SHGFI_USEFILEATTRIBUTES` too, so the made-up name is never resolved
+/// against anything real (F25.3). [`IconBucket::ExtraLarge`] asks for
+/// `SHGFI_SYSICONINDEX` instead of `SHGFI_ICON`/`SHGFI_SMALLICON`: that
+/// bucket's own icon handle comes back through a separate
+/// `SHGetImageList`/`ImageList_GetIcon` call, not through `SHGetFileInfoW`
+/// itself (`win::fetch_extra_large_icon`).
+pub fn shell_flags(key: &IconKey, bucket: IconBucket) -> u32 {
+    let size = match bucket {
+        IconBucket::Small => SHGFI_ICON | SHGFI_SMALLICON,
+        IconBucket::Large => SHGFI_ICON,
+        IconBucket::ExtraLarge => SHGFI_SYSICONINDEX,
+    };
     match key {
-        IconKey::Drive(_) => SHGFI_ICON | size,
-        IconKey::Folder | IconKey::Parent | IconKey::File(_) => {
-            SHGFI_ICON | size | SHGFI_USEFILEATTRIBUTES
-        }
+        IconKey::Drive(_) => size,
+        IconKey::Folder | IconKey::Parent | IconKey::File(_) => size | SHGFI_USEFILEATTRIBUTES,
     }
 }
 
-/// `true` picks Windows' small icon (`SHGFI_SMALLICON`), `false` its large
-/// one (plain `SHGFI_ICON`) - whichever of the two actual, fixed pixel sizes
-/// Windows currently hands out (`small_px`/`large_px`, each
-/// `GetSystemMetrics(SM_CXSMICON)`/`(SM_CXICON)` - see [`SM_CXICON`]'s own
-/// doc comment on why neither tracks a per-monitor DPI change by itself) is
-/// strictly closer to the requested `px`. A tie (including `small_px ==
-/// large_px`) picks the *large* icon: a tie only arises when the system is
-/// at 100% scale (the usual `small_px`/`large_px` of 16/32) and the target
-/// monitor is at 150% (`px` = 24, equidistant from both - ux-review Finding
-/// 15's own repro case); picking large there means a milder 0.75x downscale
-/// of the 32px icon rather than a 1.5x upscale of the 16px one.
+/// The smallest of Windows' three fixed icon buckets (`small_px`/`large_px`,
+/// each `GetSystemMetrics(SM_CXSMICON)`/`(SM_CXICON)`, see [`SM_CXICON`]'s
+/// own doc comment on why none of the three tracks a per-monitor DPI change
+/// by itself; `extra_large_px`, [`SHIL_EXTRALARGE_PX`]) that is at least the
+/// requested `px` (T119/F25, Finding 28) - so [`box_filter_resize`] only ever
+/// has to shrink the bitmap that bucket gives back, never stretch it, for
+/// every scale pairing up to the extra-large bucket's own nominal 48px.
 /// `GetSystemMetrics` failing is documented to return 0; a non-positive
-/// metric is treated as "infinitely far" so the other one wins, and both
-/// non-positive falls back to small.
-pub fn choose_small_icon(px: u32, small_px: i32, large_px: i32) -> bool {
+/// metric is treated as unusable, the same as `T88`'s own two-bucket rule
+/// did. When no bucket reaches `px` (the
+/// leftover case above 48px, Finding 28's own option 1 note), the largest
+/// usable bucket is picked instead - a mild upscale rather than none of them
+/// being tried. All three unusable falls back to `Small`, the same
+/// defensive default `T88` used.
+pub fn choose_icon_bucket(
+    px: u32,
+    small_px: i32,
+    large_px: i32,
+    extra_large_px: i32,
+) -> IconBucket {
     let px = i64::from(px);
-    match (small_px > 0, large_px > 0) {
-        (true, false) => true,
-        (false, true) => false,
-        (false, false) => true,
-        (true, true) => {
-            let small_dist = (i64::from(small_px) - px).abs();
-            let large_dist = (i64::from(large_px) - px).abs();
-            small_dist < large_dist
+    let buckets = [
+        (IconBucket::Small, small_px),
+        (IconBucket::Large, large_px),
+        (IconBucket::ExtraLarge, extra_large_px),
+    ];
+
+    let mut smallest_at_least: Option<(IconBucket, i64)> = None;
+    let mut largest_usable: Option<(IconBucket, i64)> = None;
+    for (bucket, size) in buckets {
+        if size <= 0 {
+            continue;
+        }
+        let size = i64::from(size);
+        if size >= px && smallest_at_least.is_none_or(|(_, current)| size < current) {
+            smallest_at_least = Some((bucket, size));
+        }
+        if largest_usable.is_none_or(|(_, current)| size > current) {
+            largest_usable = Some((bucket, size));
         }
     }
+
+    smallest_at_least
+        .or(largest_usable)
+        .map(|(bucket, _)| bucket)
+        .unwrap_or(IconBucket::Small)
 }
 
 /// Converts a BGRA pixel buffer, as `GetDIBits` returns it (T85), to RGBA
@@ -185,6 +247,144 @@ pub fn bgra_to_rgba(bgra: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
         rgba.extend_from_slice(&[r, g, b, alpha]);
     }
     rgba
+}
+
+/// Area-averages (box-filters) `src`, an `src_w` x `src_h` RGBA8 image (`r,
+/// g, b, a` bytes per pixel, straight alpha - [`bgra_to_rgba`]'s own output
+/// format), down to exactly `dst_w` x `dst_h` pixels (T119/F25, Finding 28).
+/// This is what lets `win::lookup_icon` hand `egui` a bitmap that already is
+/// the pixel size it asked for, so `egui` draws it 1:1 instead of stretching
+/// or shrinking it itself.
+///
+/// Each destination pixel's alpha is the plain weighted average of every
+/// source pixel's own alpha that overlaps it (weighting as below). Each
+/// destination pixel's *colour*, though, is averaged in premultiplied-alpha
+/// space, not straight alpha (ux-review Finding 28 follow-up, code review and
+/// ux-review, both independently, round 2): every source pixel's own colour
+/// is first scaled by that pixel's own alpha fraction before being weighted
+/// and summed, and the blended result is divided back down by the
+/// destination's own blended alpha fraction at the end. Windows' icon
+/// bitmaps carry R=G=B=0 at every fully-transparent pixel, so averaging
+/// straight (as this function did before that round) pulls black into every
+/// partly-transparent edge pixel's colour - e.g. one opaque white pixel
+/// averaged with one fully transparent one gave 50 %-grey, not 50 %-
+/// transparent white - a visible dark halo on every non-opaque icon edge,
+/// confirmed live by the ux-reviewer across 14 real icon types. Averaging in
+/// premultiplied space instead makes that same pairing come out as 50 %-
+/// transparent *white*, since the fully transparent pixel contributes no
+/// colour at all, only (zero) alpha. A destination pixel whose own blended
+/// alpha comes out to exactly zero (every source pixel under it fully
+/// transparent) gets colour 0 instead of dividing by zero, which is
+/// harmless, since that pixel is fully invisible either way.
+///
+/// Weighting itself is unchanged: with `sx = src_w / dst_w` and `sy = src_h
+/// / dst_h`, destination pixel `(dx, dy)`'s region is `x` in `dx * sx` up to
+/// `(dx + 1) * sx`, `y` in `dy * sy` up to `(dy + 1) * sy`, and every source
+/// pixel's own contribution (alpha, and premultiplied colour) is weighted by
+/// exactly how much of that region it covers. When `dst_w`/`dst_h` are
+/// smaller than `src_w`/`src_h` (the common case here - the bucket
+/// `choose_icon_bucket` picks is at least `px`) this shrinks the image; when
+/// they are not (the rare leftover case above [`SHIL_EXTRALARGE_PX`]) the
+/// same formula still gives a sensible, if blockier, enlargement, rather
+/// than needing a second code path.
+///
+/// `dst_w`/`dst_h`/`src_w`/`src_h` of 0 returns a buffer of `dst_w * dst_h *
+/// 4` zero bytes rather than dividing by zero. `src` shorter than `src_w *
+/// src_h * 4` bytes is read as zero past its own end rather than panicking
+/// (defensive: every real caller already validated `src`'s own size through
+/// `IconImage::is_valid` before this runs). `src_w == dst_w && src_h ==
+/// dst_h` is a plain copy, with no floating-point averaging (and so no
+/// premultiplying either) at all.
+pub fn box_filter_resize(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let dst_len = dst_w as usize * dst_h as usize * 4;
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return vec![0u8; dst_len];
+    }
+    if src_w == dst_w && src_h == dst_h {
+        let mut out = vec![0u8; dst_len];
+        let n = out.len().min(src.len());
+        out[..n].copy_from_slice(&src[..n]);
+        return out;
+    }
+
+    let sx = f64::from(src_w) / f64::from(dst_w);
+    let sy = f64::from(src_h) / f64::from(dst_h);
+    let channel_at = |x: u32, y: u32, c: usize| -> f64 {
+        let idx = (y as usize * src_w as usize + x as usize) * 4 + c;
+        f64::from(src.get(idx).copied().unwrap_or(0))
+    };
+
+    let mut out = vec![0u8; dst_len];
+    for dy in 0..dst_h {
+        let y0 = f64::from(dy) * sy;
+        let y1 = y0 + sy;
+        // `y_end > y_start` always holds: `ceil(y1) >= y1 = y0 + sy > y0 >=
+        // floor(y0)`, and both sides are integers, so `ceil(y1) >
+        // floor(y0)`. The same reasoning applies to `x_end`/`x_start` below.
+        let y_start = y0.floor() as u32;
+        let y_end = (y1.ceil() as u32).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = f64::from(dx) * sx;
+            let x1 = x0 + sx;
+            let x_start = x0.floor() as u32;
+            let x_end = (x1.ceil() as u32).min(src_w);
+
+            // `sum_premult[0..3]` accumulate each source pixel's own R/G/B,
+            // scaled by that same pixel's own alpha fraction (`a / 255.0`),
+            // before being weighted - i.e. colour in premultiplied-alpha
+            // space - while `sum_a` accumulates plain (non-premultiplied)
+            // alpha, exactly as every channel did before this round's fix.
+            let mut sum_premult = [0f64; 3];
+            let mut sum_a = 0f64;
+            let mut weight_total = 0f64;
+            for y in y_start..y_end {
+                let overlap_y = (f64::from(y + 1).min(y1)) - (f64::from(y).max(y0));
+                if overlap_y <= 0.0 {
+                    continue;
+                }
+                for x in x_start..x_end {
+                    let overlap_x = (f64::from(x + 1).min(x1)) - (f64::from(x).max(x0));
+                    if overlap_x <= 0.0 {
+                        continue;
+                    }
+                    let weight = overlap_x * overlap_y;
+                    weight_total += weight;
+                    let a = channel_at(x, y, 3);
+                    sum_a += a * weight;
+                    let alpha_fraction = a / 255.0;
+                    for (c, channel_sum) in sum_premult.iter_mut().enumerate() {
+                        *channel_sum += channel_at(x, y, c) * alpha_fraction * weight;
+                    }
+                }
+            }
+            if weight_total > 0.0 {
+                let out_idx = (dy as usize * dst_w as usize + dx as usize) * 4;
+                // Alpha itself is a plain weighted average, same as before.
+                let out_alpha = sum_a / weight_total;
+                out[out_idx + 3] = out_alpha.round().clamp(0.0, 255.0) as u8;
+                // Colour is divided back out of premultiplied space by the
+                // destination's own blended alpha *fraction* - using the
+                // unrounded `out_alpha` here, not the already-rounded output
+                // byte, is what makes an exact case like one opaque source
+                // pixel plus one fully transparent one come back out exactly
+                // at the opaque pixel's own colour, undarkened. A zero
+                // `out_alpha` (every overlapping source pixel fully
+                // transparent) leaves colour at 0 - there is no premultiplied
+                // colour information left to divide back out, and the result
+                // is fully invisible either way.
+                if out_alpha > 0.0 {
+                    let out_alpha_fraction = out_alpha / 255.0;
+                    for (c, channel_sum) in sum_premult.iter().enumerate() {
+                        let premultiplied_avg = channel_sum / weight_total;
+                        out[out_idx + c] = (premultiplied_avg / out_alpha_fraction)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The real provider: Windows' own per-type icons (5.12 "Windows provider",
@@ -236,10 +436,12 @@ impl Drop for SystemIconProvider {
 }
 
 /// The Win32 FFI itself (5.12 "Windows provider", Q119): `shell32`'s
-/// `SHGetFileInfoW`, `user32`'s `GetIconInfo`/`DestroyIcon`/`GetDC`/
-/// `ReleaseDC`, `gdi32`'s `GetObjectW`/`GetDIBits`/`DeleteObject`, and
-/// `ole32`'s `CoInitializeEx`/`CoUninitialize` - each in its own small
-/// `extern "system"` block, kept private to this module; [`init_com`],
+/// `SHGetFileInfoW`/`SHGetImageList`, `user32`'s
+/// `GetIconInfo`/`DestroyIcon`/`GetDC`/`ReleaseDC`/`GetSystemMetrics`,
+/// `gdi32`'s `GetObjectW`/`GetDIBits`/`DeleteObject`, `comctl32`'s
+/// `ImageList_GetIcon` (T119/F25, Finding 28), and `ole32`'s
+/// `CoInitializeEx`/`CoUninitialize` - each in its own small `extern
+/// "system"` block, kept private to this module; [`init_com`],
 /// [`uninitialize_com`] and [`lookup_icon`] are the only way the rest of the
 /// crate reaches any of it.
 #[cfg(windows)]
@@ -249,8 +451,8 @@ mod win {
     use std::sync::Mutex;
 
     use super::{
-        bgra_to_rgba, choose_small_icon, is_drive_root, shell_flags, shell_query, IconImage,
-        IconKey, SM_CXICON, SM_CXSMICON,
+        bgra_to_rgba, box_filter_resize, choose_icon_bucket, is_drive_root, shell_flags,
+        shell_query, IconBucket, IconImage, IconKey, SHIL_EXTRALARGE_PX, SM_CXICON, SM_CXSMICON,
     };
 
     /// Serializes the whole OS icon-extraction sequence below
@@ -273,6 +475,14 @@ mod win {
 
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
+
+    /// `SHGetImageList`'s index for the extra-large (nominally
+    /// [`SHIL_EXTRALARGE_PX`]) system image list (T119/F25, Finding 28).
+    const SHIL_EXTRALARGE: i32 = 0x2;
+    /// `ImageList_GetIcon`'s "draw with the image list's own mask" flag -
+    /// the plain default every other icon in this module is already drawn
+    /// with.
+    const ILD_TRANSPARENT: u32 = 0x1;
 
     /// Win32's `SHFILEINFOW` (5.12's exact field list).
     #[repr(C)]
@@ -337,6 +547,26 @@ mod win {
         colors: [u32; 256],
     }
 
+    /// Win32's `GUID` (5.12's exact field list), used only to pass
+    /// `IID_IImageList` to `SHGetImageList` (T119/F25, Finding 28).
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// `IID_IImageList` (`{46EB5926-582E-4017-9FDF-E8998DAA0950}`),
+    /// Microsoft's own documented interface id for `SHGetImageList`'s `riid`
+    /// argument (T119/F25, Finding 28).
+    const IID_IMAGE_LIST: Guid = Guid {
+        data1: 0x46EB_5926,
+        data2: 0x582E,
+        data3: 0x4017,
+        data4: [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50],
+    };
+
     #[link(name = "shell32")]
     extern "system" {
         #[allow(non_snake_case)]
@@ -347,6 +577,19 @@ mod win {
             cbFileInfo: u32,
             uFlags: u32,
         ) -> usize;
+        /// Returns the shell's own shared system image list for `iImageList`
+        /// (T119/F25, Finding 28): a plain exported function, not a COM
+        /// method - no vtable call. Microsoft documents the returned
+        /// `IImageList*` as directly usable as an `HIMAGELIST` with the
+        /// `ImageList_*` C functions. The normal COM out-parameter rules
+        /// still apply to the reference itself, though - nothing documents
+        /// this call as exempt from them - so it does formally hand back a
+        /// new reference this code would owe a `Release` for. Skipping that
+        /// `Release` (see [`ImageList_GetIcon`]'s own doc comment) is a
+        /// deliberate tradeoff made here, not something Microsoft's own docs
+        /// say is unnecessary.
+        #[allow(non_snake_case)]
+        fn SHGetImageList(iImageList: i32, riid: *const Guid, ppv: *mut *mut c_void) -> i32;
     }
 
     #[link(name = "user32")]
@@ -387,6 +630,21 @@ mod win {
         fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
         #[allow(non_snake_case)]
         fn CoUninitialize();
+    }
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        /// Returns a new icon copy, which the caller owns and must
+        /// `DestroyIcon` (T119/F25, Finding 28) - a plain `comctl32` C
+        /// export taking `himl` as an opaque handle, not a COM method.
+        /// `himl` itself is the `IImageList*` [`SHGetImageList`] just
+        /// returned, whose own COM reference this code deliberately never
+        /// releases (see that function's own doc comment): a vtable call
+        /// just to `Release` it is judged not worth making for a reference
+        /// that, leaked, only ever costs one refcount per lookup on the
+        /// shell's own list, which already lives for the whole process.
+        #[allow(non_snake_case)]
+        fn ImageList_GetIcon(himl: *mut c_void, i: i32, flags: u32) -> *mut c_void;
     }
 
     /// `text`, NUL-terminated and widened, for a Win32 wide-string argument.
@@ -474,8 +732,11 @@ mod win {
             }
             if !self.hicon.is_null() {
                 // SAFETY: `self.hicon` is the icon handle `SHGetFileInfoW`
-                // returned in `lookup_icon` and not yet destroyed; destroyed
-                // only here, once.
+                // (`fetch_sized_icon`) or `ImageList_GetIcon`
+                // (`fetch_extra_large_icon`, T119/F25) returned in
+                // `lookup_icon` and not yet destroyed; destroyed only here,
+                // once. Both are documented as the caller's own handle to
+                // destroy.
                 unsafe {
                     DestroyIcon(self.hicon);
                 }
@@ -483,57 +744,17 @@ mod win {
         }
     }
 
-    /// One icon lookup (5.12 steps 2-8, plus F26.2's new step 0 and
-    /// F25.11/T88's new step 1.5): a `Drive` key whose root fails
-    /// `is_drive_root` is refused immediately, before any OS call.
-    /// Otherwise `shell_query(key)` becomes a wide, NUL-terminated name,
-    /// looked up with `shell_flags(key, use_small)` - `use_small` from
-    /// `choose_small_icon(px, ..)`, so the fetched icon is whichever of
-    /// Windows' two fixed sizes is closer to `px` - through
-    /// `SHGetFileInfoW`, `GetIconInfo`, `GetObjectW` and `GetDIBits`, built
-    /// into an `IconImage` with `bgra_to_rgba`. `None` on any failure along
-    /// the way (step 3: a zero result or a null `hIcon`; step 4:
-    /// `GetIconInfo` failing, or a null `hbmColor`, i.e. a monochrome icon;
-    /// step 5: a bitmap outside `1..=256` on either side; step 6:
-    /// `GetDIBits` not returning exactly `height` for the colour bitmap - a
-    /// failing mask read is not a hard failure, just a `None` mask, F25.5).
-    /// Every handle this acquires is freed by `guard` regardless of which
-    /// path is taken (step 8).
-    pub(super) fn lookup_icon(key: &IconKey, px: u32) -> Option<IconImage> {
-        // 5.13 "Windows provider" (F26.2, T93): a drive key can never
-        // legitimately name a folder, a file or a UNC path, so a `Drive`
-        // whose root fails `is_drive_root` is refused before any OS call -
-        // cheap insurance against a malformed key, not a path `drive_icon_key`
-        // itself can produce.
-        if let IconKey::Drive(root) = key {
-            if !is_drive_root(root) {
-                return None;
-            }
-        }
-
-        let (name, attrs) = shell_query(key);
-        let name_w = to_wide(&name);
-
-        // Held until `lookup_icon` returns (see `LOOKUP_LOCK`'s own doc
-        // comment): a poisoned lock (some other lookup panicked while
-        // holding it) is recovered from rather than propagated - nothing
-        // this critical section does keeps state across calls, so a panic
-        // mid-call leaves nothing here to be sorry about.
-        let _lock = LOOKUP_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        // F25.11/T88: which of Windows' two fixed icon sizes to ask for,
-        // picked by how close each one's *actual* current pixel size (not a
-        // hardcoded 16/32) is to `px` - see `SM_CXICON`'s own doc comment on
-        // why this still cannot track a per-monitor DPI change by itself.
-        //
-        // SAFETY: `GetSystemMetrics` has no precondition beyond a valid
-        // index constant; both constants used here are from the Win32 SDK.
-        let small_px = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        let large_px = unsafe { GetSystemMetrics(SM_CXICON) };
-        let use_small = choose_small_icon(px, small_px, large_px);
-
+    /// `SHGetFileInfoW` for [`IconBucket::Small`]/[`IconBucket::Large`]
+    /// (5.12 step 3, F25.11/T88): the plain `SHGFI_ICON`(`| SHGFI_SMALLICON`)
+    /// fetch that `lookup_icon` always made before T119/F25. Factored out so
+    /// [`fetch_extra_large_icon`]'s own fallback (its doc comment) can reuse
+    /// it. `None` on a zero result or a null `hIcon`.
+    fn fetch_sized_icon(
+        name_w: &[u16],
+        attrs: u32,
+        key: &IconKey,
+        bucket: IconBucket,
+    ) -> Option<*mut c_void> {
         let mut info = ShFileInfoW {
             hIcon: std::ptr::null_mut(),
             iIcon: 0,
@@ -558,14 +779,142 @@ mod win {
                 attrs,
                 &mut info,
                 std::mem::size_of::<ShFileInfoW>() as u32,
-                shell_flags(key, use_small),
+                shell_flags(key, bucket),
             )
         };
+        if result == 0 || info.hIcon.is_null() {
+            None
+        } else {
+            Some(info.hIcon)
+        }
+    }
+
+    /// [`IconBucket::ExtraLarge`]'s own two-call fetch (T119/F25, Finding
+    /// 28): `SHGetFileInfoW(SHGFI_SYSICONINDEX)` fills in only `info.iIcon`
+    /// (the system image-list index), not `hIcon`; `SHGetImageList` then
+    /// gets the shell's own shared extra-large image list (a plain exported
+    /// function, cast directly to the `HIMAGELIST` it is documented to be
+    /// compatible with; its own COM reference is deliberately never
+    /// released, a tradeoff explained on `SHGetImageList`'s own doc comment,
+    /// not a documented guarantee that none was owed); `ImageList_GetIcon`,
+    /// a plain `comctl32` C export taking that handle, copies the one icon
+    /// out of it. No COM vtable call anywhere in this path (Q119/Q121's own
+    /// decision against one). `None` on any failure along the way; the
+    /// caller (`lookup_icon`) falls back to [`fetch_sized_icon`] at
+    /// [`IconBucket::Large`] rather than losing the icon outright - a
+    /// fallback that is invisible to the user beyond the icon coming out
+    /// softer than it would have at the extra-large bucket's own size,
+    /// since nothing here logs or otherwise surfaces that it happened.
+    fn fetch_extra_large_icon(name_w: &[u16], attrs: u32, key: &IconKey) -> Option<*mut c_void> {
+        let mut info = ShFileInfoW {
+            hIcon: std::ptr::null_mut(),
+            iIcon: 0,
+            dwAttributes: 0,
+            szDisplayName: [0u16; 260],
+            szTypeName: [0u16; 80],
+        };
+        // SAFETY: as `fetch_sized_icon`'s own SAFETY comment - `name_w` kept
+        // alive for the call, `info` valid/zeroed/properly sized.
+        // `SHGFI_SYSICONINDEX` fills in `iIcon` only, never `hIcon`.
+        let result = unsafe {
+            SHGetFileInfoW(
+                name_w.as_ptr(),
+                attrs,
+                &mut info,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                shell_flags(key, IconBucket::ExtraLarge),
+            )
+        };
+        if result == 0 {
+            return None;
+        }
+
+        let mut image_list: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `IID_IMAGE_LIST` is a valid `GUID` for `IImageList`;
+        // `image_list` is a valid, initialized out-pointer `SHGetImageList`
+        // writes through.
+        let hr = unsafe { SHGetImageList(SHIL_EXTRALARGE, &IID_IMAGE_LIST, &mut image_list) };
+        if hr != S_OK || image_list.is_null() {
+            return None;
+        }
+
+        // SAFETY: `image_list` was just obtained above from `SHGetImageList`
+        // and is used here only as the opaque `HIMAGELIST` handle
+        // `ImageList_GetIcon` expects, per that function's own documented
+        // cast; `info.iIcon` is the matching index from the
+        // `SHGFI_SYSICONINDEX` call above.
+        let hicon = unsafe { ImageList_GetIcon(image_list, info.iIcon, ILD_TRANSPARENT) };
+        if hicon.is_null() {
+            None
+        } else {
+            Some(hicon)
+        }
+    }
+
+    /// One icon lookup (5.12 steps 2-8, plus F26.2's new step 0 and
+    /// F25.11/T88's new step 1.5, now T119/F25's step 1.5): a `Drive` key
+    /// whose root fails `is_drive_root` is refused immediately, before any
+    /// OS call. Otherwise `shell_query(key)` becomes a wide, NUL-terminated
+    /// name; [`choose_icon_bucket`] picks which of Windows' three fixed icon
+    /// buckets to fetch it at ([`fetch_sized_icon`] for `Small`/`Large`,
+    /// [`fetch_extra_large_icon`] for `ExtraLarge`, falling back to
+    /// `fetch_sized_icon(.., Large)` if that fails) - through `GetIconInfo`,
+    /// `GetObjectW` and `GetDIBits`, built into RGBA with `bgra_to_rgba`,
+    /// then [`box_filter_resize`]d to exactly `px` x `px` so the final
+    /// `IconImage` always matches what was asked for, regardless of which
+    /// bucket actually answered. `None` on any failure along the way (the
+    /// fetch itself; step 4: `GetIconInfo` failing, or a null `hbmColor`,
+    /// i.e. a monochrome icon; step 5: a bitmap outside `1..=256` on either
+    /// side; step 6: `GetDIBits` not returning exactly `height` for the
+    /// colour bitmap - a failing mask read is not a hard failure, just a
+    /// `None` mask, F25.5). Every handle this acquires is freed by `guard`
+    /// regardless of which path is taken (step 8).
+    pub(super) fn lookup_icon(key: &IconKey, px: u32) -> Option<IconImage> {
+        // 5.13 "Windows provider" (F26.2, T93): a drive key can never
+        // legitimately name a folder, a file or a UNC path, so a `Drive`
+        // whose root fails `is_drive_root` is refused before any OS call -
+        // cheap insurance against a malformed key, not a path `drive_icon_key`
+        // itself can produce.
+        if let IconKey::Drive(root) = key {
+            if !is_drive_root(root) {
+                return None;
+            }
+        }
+
+        let (name, attrs) = shell_query(key);
+        let name_w = to_wide(&name);
+
+        // Held until `lookup_icon` returns (see `LOOKUP_LOCK`'s own doc
+        // comment): a poisoned lock (some other lookup panicked while
+        // holding it) is recovered from rather than propagated - nothing
+        // this critical section does keeps state across calls, so a panic
+        // mid-call leaves nothing here to be sorry about.
+        let _lock = LOOKUP_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // F25.11/T119: which of Windows' three fixed icon buckets to ask
+        // for - the smallest that is at least `px` - see `SM_CXICON`'s own
+        // doc comment on why none of the three tracks a per-monitor DPI
+        // change by itself; `box_filter_resize` below is what actually makes
+        // the final image match `px` regardless.
+        //
+        // SAFETY: `GetSystemMetrics` has no precondition beyond a valid
+        // index constant; both constants used here are from the Win32 SDK.
+        let small_px = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        let large_px = unsafe { GetSystemMetrics(SM_CXICON) };
+        let bucket = choose_icon_bucket(px, small_px, large_px, SHIL_EXTRALARGE_PX);
+
+        let hicon = match bucket {
+            IconBucket::ExtraLarge => fetch_extra_large_icon(&name_w, attrs, key)
+                .or_else(|| fetch_sized_icon(&name_w, attrs, key, IconBucket::Large)),
+            _ => fetch_sized_icon(&name_w, attrs, key, bucket),
+        };
         let mut guard = HandleGuard {
-            hicon: info.hIcon,
+            hicon: hicon.unwrap_or(std::ptr::null_mut()),
             ..Default::default()
         };
-        if result == 0 || guard.hicon.is_null() {
+        if guard.hicon.is_null() {
             return None;
         }
 
@@ -695,10 +1044,16 @@ mod win {
             }
         };
 
+        // T119/F25 (Finding 28): area-average the bitmap actually fetched
+        // (`width`/`height`, whatever `choose_icon_bucket`'s own bucket
+        // really measured as, via `GetObjectW` above) down to exactly `px`
+        // x `px`, so the final `IconImage` always matches what was asked
+        // for and `egui` never stretches or shrinks it itself.
+        let rgba = bgra_to_rgba(&color_buf, mask.as_deref());
         Some(IconImage {
-            width,
-            height,
-            rgba: bgra_to_rgba(&color_buf, mask.as_deref()),
+            width: px,
+            height: px,
+            rgba: box_filter_resize(&rgba, width, height, px, px),
         })
     }
 }
@@ -800,29 +1155,62 @@ mod tests {
         assert!(!is_drive_root("\u{c4}:\\"));
     }
 
-    // T90's original examples, now parameterized on `use_small` (F25.11/T88):
-    // 0x101/0x111 when it is set (Windows' small icon), 0x100/0x110 - i.e.
-    // with `SHGFI_SMALLICON`'s own bit cleared - when it is not (the large
-    // one).
+    // T90's original examples, now parameterized on `IconBucket`
+    // (F25.11/T88, T119/F25): 0x101/0x111 for `Small` (`SHGFI_SMALLICON`'s
+    // bit set), 0x100/0x110 for `Large`, and 0x4000/0x4010 for `ExtraLarge`
+    // (`SHGFI_SYSICONINDEX` instead of `SHGFI_ICON`).
     #[test]
     fn shell_flags_examples() {
         assert_eq!(
-            shell_flags(&IconKey::Drive("D:\\".to_string()), true),
+            shell_flags(&IconKey::Drive("D:\\".to_string()), IconBucket::Small),
             0x101
         );
-        assert_eq!(shell_flags(&IconKey::Folder, true), 0x111);
-        assert_eq!(shell_flags(&IconKey::Parent, true), 0x111);
-        assert_eq!(shell_flags(&IconKey::File(String::new()), true), 0x111);
-        assert_eq!(shell_flags(&IconKey::File("txt".to_string()), true), 0x111);
+        assert_eq!(shell_flags(&IconKey::Folder, IconBucket::Small), 0x111);
+        assert_eq!(shell_flags(&IconKey::Parent, IconBucket::Small), 0x111);
+        assert_eq!(
+            shell_flags(&IconKey::File(String::new()), IconBucket::Small),
+            0x111
+        );
+        assert_eq!(
+            shell_flags(&IconKey::File("txt".to_string()), IconBucket::Small),
+            0x111
+        );
 
         assert_eq!(
-            shell_flags(&IconKey::Drive("D:\\".to_string()), false),
+            shell_flags(&IconKey::Drive("D:\\".to_string()), IconBucket::Large),
             0x100
         );
-        assert_eq!(shell_flags(&IconKey::Folder, false), 0x110);
-        assert_eq!(shell_flags(&IconKey::Parent, false), 0x110);
-        assert_eq!(shell_flags(&IconKey::File(String::new()), false), 0x110);
-        assert_eq!(shell_flags(&IconKey::File("txt".to_string()), false), 0x110);
+        assert_eq!(shell_flags(&IconKey::Folder, IconBucket::Large), 0x110);
+        assert_eq!(shell_flags(&IconKey::Parent, IconBucket::Large), 0x110);
+        assert_eq!(
+            shell_flags(&IconKey::File(String::new()), IconBucket::Large),
+            0x110
+        );
+        assert_eq!(
+            shell_flags(&IconKey::File("txt".to_string()), IconBucket::Large),
+            0x110
+        );
+
+        assert_eq!(
+            shell_flags(&IconKey::Drive("D:\\".to_string()), IconBucket::ExtraLarge),
+            0x4000
+        );
+        assert_eq!(
+            shell_flags(&IconKey::Folder, IconBucket::ExtraLarge),
+            0x4010
+        );
+        assert_eq!(
+            shell_flags(&IconKey::Parent, IconBucket::ExtraLarge),
+            0x4010
+        );
+        assert_eq!(
+            shell_flags(&IconKey::File(String::new()), IconBucket::ExtraLarge),
+            0x4010
+        );
+        assert_eq!(
+            shell_flags(&IconKey::File("txt".to_string()), IconBucket::ExtraLarge),
+            0x4010
+        );
     }
 
     // Beyond is_drive_root's own listed cases: an empty string, and a
@@ -855,8 +1243,8 @@ mod tests {
         ];
         for key in keys {
             let (name, attrs) = shell_query(&key);
-            for use_small in [true, false] {
-                let flags = shell_flags(&key, use_small);
+            for bucket in [IconBucket::Small, IconBucket::Large, IconBucket::ExtraLarge] {
+                let flags = shell_flags(&key, bucket);
                 let uses_attrs = flags & SHGFI_USEFILEATTRIBUTES != 0;
                 match &key {
                     IconKey::Drive(root) => {
@@ -883,54 +1271,106 @@ mod tests {
                         assert!(name == "folder" || name == "file" || name.starts_with("file."));
                     }
                 }
-                // Every key always asks for an icon, and exactly the
-                // requested size (F25.11/T88: no longer hardcoded small).
-                assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
-                assert_eq!(
-                    flags & SHGFI_SMALLICON != 0,
-                    use_small,
-                    "SHGFI_SMALLICON's bit must match `use_small` exactly"
-                );
+                // Each bucket asks for exactly its own icon flag
+                // (F25.11/T88, T119/F25): `Small`/`Large` ask `SHGFI_ICON`
+                // (plus `SHGFI_SMALLICON` for `Small`), never
+                // `SHGFI_SYSICONINDEX`; `ExtraLarge` asks only
+                // `SHGFI_SYSICONINDEX`, never `SHGFI_ICON`.
+                match bucket {
+                    IconBucket::Small => {
+                        assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
+                        assert_eq!(flags & SHGFI_SMALLICON, SHGFI_SMALLICON);
+                        assert_eq!(flags & SHGFI_SYSICONINDEX, 0);
+                    }
+                    IconBucket::Large => {
+                        assert_eq!(flags & SHGFI_ICON, SHGFI_ICON);
+                        assert_eq!(flags & SHGFI_SMALLICON, 0);
+                        assert_eq!(flags & SHGFI_SYSICONINDEX, 0);
+                    }
+                    IconBucket::ExtraLarge => {
+                        assert_eq!(flags & SHGFI_ICON, 0);
+                        assert_eq!(flags & SHGFI_SMALLICON, 0);
+                        assert_eq!(flags & SHGFI_SYSICONINDEX, SHGFI_SYSICONINDEX);
+                    }
+                }
             }
         }
     }
 
-    // F25.11/T88: the strictly closer metric wins; a tie, or equal metrics,
-    // picks large (code-review MINOR finding, second round: see
-    // `choose_small_icon`'s own doc comment for why large, not small).
+    // T119/F25 (Finding 28): the smallest usable bucket that is at least
+    // `px` wins outright - exact matches on either side.
     #[test]
-    fn choose_small_icon_exact_matches() {
-        assert!(choose_small_icon(16, 16, 32));
-        assert!(!choose_small_icon(32, 16, 32));
+    fn choose_icon_bucket_exact_matches() {
+        assert_eq!(choose_icon_bucket(16, 16, 32, 48), IconBucket::Small);
+        assert_eq!(choose_icon_bucket(32, 16, 32, 48), IconBucket::Large);
+        assert_eq!(choose_icon_bucket(48, 16, 32, 48), IconBucket::ExtraLarge);
     }
 
     #[test]
-    fn choose_small_icon_picks_whichever_side_is_closer() {
-        // 20 is 4 away from 16, 12 away from 32: small wins.
-        assert!(choose_small_icon(20, 16, 32));
-        // 28 is 12 away from 16, 4 away from 32: large wins.
-        assert!(!choose_small_icon(28, 16, 32));
+    fn choose_icon_bucket_picks_the_smallest_bucket_that_still_reaches_px() {
+        // 20 is above small (16) but reachable by large (32): large wins,
+        // even though large is "farther" in absolute terms than the old
+        // nearest-bucket rule would have cared about (T88's own
+        // `choose_small_icon`, replaced by this function).
+        assert_eq!(choose_icon_bucket(20, 16, 32, 48), IconBucket::Large);
+        // 24 is Finding 15/28's own 100%-system/150%-monitor repro case: old
+        // code treated this as a tie between 16 and 32; the new rule simply
+        // picks the smallest bucket that reaches it (32, large) - no tie at
+        // all under "smallest at least px".
+        assert_eq!(choose_icon_bucket(24, 16, 32, 48), IconBucket::Large);
+        // 33 is above both small and large, but reachable by extra-large
+        // (48) - the common 100%/125%/150% pairings Finding 28 says T88
+        // alone never fixes.
+        assert_eq!(choose_icon_bucket(33, 16, 32, 48), IconBucket::ExtraLarge);
     }
 
     #[test]
-    fn choose_small_icon_ties_pick_large() {
-        // 24 is equidistant from 16 and 32 - the system-100%/monitor-150%
-        // repro case (Finding 15) - and now picks large.
-        assert!(!choose_small_icon(24, 16, 32));
-        // Equal metrics (a theoretical/defensive case): still a tie.
-        assert!(!choose_small_icon(16, 20, 20));
+    fn choose_icon_bucket_falls_back_to_the_largest_usable_bucket_above_extra_large() {
+        // 50 is above every bucket's own nominal size (Finding 28's own
+        // "acceptable leftover" case): the largest usable bucket (48,
+        // extra-large) is picked rather than none at all.
+        assert_eq!(choose_icon_bucket(50, 16, 32, 48), IconBucket::ExtraLarge);
+    }
+
+    // Finding 28's own 150%-system rows (small=24, large=48): at that
+    // system scale the large bucket's own measured size ties exactly with
+    // the extra-large bucket's nominal 48px (`SHIL_EXTRALARGE_PX`). Neither
+    // of these pairings is covered by the smaller 16/32/48 fixtures used
+    // above, and the tie-break direction matters: `smallest_at_least` only
+    // replaces its current pick on a strictly smaller size, so the first
+    // bucket to reach that tied size (`Large`, earlier in `choose_icon_bucket`'s
+    // own `buckets` array than `ExtraLarge`) wins, not `ExtraLarge`. Either
+    // answer gives the user a correctly-sized icon once `box_filter_resize`
+    // runs (both buckets measure 48px here), but the two buckets are reached
+    // through different OS calls (`fetch_sized_icon` vs the two-call
+    // `fetch_extra_large_icon`), so which one actually gets tried is not
+    // just a cosmetic difference.
+    #[test]
+    fn choose_icon_bucket_ties_between_large_and_extra_large_prefer_large() {
+        assert_eq!(choose_icon_bucket(32, 24, 48, 48), IconBucket::Large);
+        assert_eq!(choose_icon_bucket(40, 24, 48, 48), IconBucket::Large);
+        // Below small: small (24) still wins outright, no tie involved.
+        assert_eq!(choose_icon_bucket(16, 24, 48, 48), IconBucket::Small);
     }
 
     #[test]
-    fn choose_small_icon_falls_back_when_a_metric_is_non_positive() {
+    fn choose_icon_bucket_skips_non_positive_metrics() {
         // `GetSystemMetrics` failing is documented to return 0; treated as
-        // "infinitely far", so the other, valid metric wins outright,
-        // regardless of how far `px` is from it.
-        assert!(!choose_small_icon(200, 0, 32), "only large is usable");
-        assert!(choose_small_icon(5, 16, 0), "only small is usable");
-        // Neither usable: falls back to small.
-        assert!(choose_small_icon(16, 0, 0));
-        assert!(choose_small_icon(16, -1, -1));
+        // unusable, so only the other, valid buckets are considered.
+        assert_eq!(
+            choose_icon_bucket(20, 0, 32, 48),
+            IconBucket::Large,
+            "only large and extra-large are usable; large already reaches 20"
+        );
+        assert_eq!(
+            choose_icon_bucket(5, 16, 0, 0),
+            IconBucket::Small,
+            "only small is usable"
+        );
+        // None usable: falls back to `Small`, the same defensive default
+        // T88's own `choose_small_icon` used.
+        assert_eq!(choose_icon_bucket(16, 0, 0, 0), IconBucket::Small);
+        assert_eq!(choose_icon_bucket(16, -1, -1, -1), IconBucket::Small);
     }
 
     #[test]
@@ -1023,5 +1463,161 @@ mod tests {
         // must not panic either way.
         let empty: [u8; 0] = [];
         assert_eq!(bgra_to_rgba(&empty, None), Vec::<u8>::new());
+    }
+
+    // T119/F25 (Finding 28): identical dimensions is a plain copy, with no
+    // averaging at all - exercised with values that would not survive
+    // rounding if the general path ran instead.
+    #[test]
+    fn box_filter_resize_identity_is_a_plain_copy() {
+        #[rustfmt::skip]
+        let src = [
+            1u8, 2, 3, 4,
+            5, 6, 7, 8,
+            9, 10, 11, 12,
+            13, 14, 15, 16,
+        ];
+        assert_eq!(box_filter_resize(&src, 2, 2, 2, 2), src);
+    }
+
+    // A 2x2 source, each pixel a different R value *and* a different alpha,
+    // downsampled to a single pixel: every source pixel contributes an equal
+    // (1x1) area/weight, but because alpha varies per pixel here, R is a
+    // premultiplied-alpha average, not a plain mean of the four R values -
+    // the less-opaque pixels (lower alpha) contribute proportionally less of
+    // their own colour, not an equal quarter each (round 2 of T119/F25's own
+    // fix, Finding 28 follow-up: before that round this used straight
+    // per-channel averaging, giving R = 25, the plain mean of 10/20/30/40 -
+    // the dark-halo bug both reviewers found).
+    #[test]
+    fn box_filter_resize_2x2_to_1x1_averages_colour_in_premultiplied_space() {
+        #[rustfmt::skip]
+        let src = [
+            10u8, 0, 0, 0,
+            20, 0, 0, 100,
+            30, 0, 0, 200,
+            40, 0, 0, 255,
+        ];
+        // A: (0+100+200+255)/4 = 138.75 -> 139 (unchanged: alpha is still a
+        // plain average). R, premultiplied: sum of (r * a/255) over the four
+        // pixels = 0 + 20*100/255 + 30*200/255 + 40*255/255 = 71.372549...;
+        // divided by 4 source pixels = 17.843137...; divided back out by the
+        // *unrounded* blended alpha fraction (138.75/255 = 0.5441176...)
+        // gives 32.7928... -> 33.
+        assert_eq!(box_filter_resize(&src, 2, 2, 1, 1), vec![33, 0, 0, 139]);
+    }
+
+    // The exact regression both the code reviewer and the ux-reviewer (live,
+    // measured) called for (Finding 28 follow-up, round 2): an opaque white
+    // pixel next to a fully transparent (black, per Windows' own icon
+    // bitmaps) one must blend to half-transparent *white*, not half-
+    // transparent *grey* - averaging straight alpha pulls the transparent
+    // pixel's own R=G=B=0 into the result; averaging in premultiplied space
+    // does not, since a fully transparent pixel contributes no colour at
+    // all, only (zero) alpha.
+    #[test]
+    fn box_filter_resize_opaque_white_next_to_transparent_black_has_no_grey_halo() {
+        #[rustfmt::skip]
+        let src = [
+            255u8, 255, 255, 255, // opaque white
+            0, 0, 0, 0,           // fully transparent black
+        ];
+        // Alpha: (255+0)/2 = 127.5 -> 128 (unchanged by this fix). Colour:
+        // premultiplied sum = 255*(255/255) + 0*(0/255) = 255; averaged over
+        // 2 pixels = 127.5; divided back out by the *unrounded* blended
+        // alpha fraction (127.5/255 = 0.5) gives exactly 255 - the opaque
+        // pixel's own colour, undarkened - not the old buggy (128,128,128,128).
+        assert_eq!(
+            box_filter_resize(&src, 2, 1, 1, 1),
+            vec![255, 255, 255, 128]
+        );
+    }
+
+    // The code reviewer's own suggested second case: an opaque colour other
+    // than white must likewise come through undarkened and with its other
+    // channels still exactly 0, not partially averaged towards grey/black.
+    #[test]
+    fn box_filter_resize_opaque_red_next_to_transparent_black_has_no_grey_halo() {
+        #[rustfmt::skip]
+        let src = [
+            255u8, 0, 0, 255, // opaque red
+            0, 0, 0, 0,       // fully transparent black
+        ];
+        assert_eq!(box_filter_resize(&src, 2, 1, 1, 1), vec![255, 0, 0, 128]);
+    }
+
+    // A 3x1 source downsampled to 2x1 (scale 1.5x): the two destination
+    // pixels each average a 1.5-source-pixel-wide window, so one source
+    // pixel is split between them by the box filter's own fractional
+    // overlap weighting rather than belonging wholly to one or the other.
+    // Chosen so both results are exact, with no rounding.
+    #[test]
+    fn box_filter_resize_downsamples_with_fractional_pixel_overlap() {
+        #[rustfmt::skip]
+        let src = [
+            0u8, 0, 0, 255,
+            60, 0, 0, 255,
+            120, 0, 0, 255,
+        ];
+        // Dest pixel 0 covers source [0, 1.5): all of pixel 0 (R=0, weight
+        // 1) plus half of pixel 1 (R=60, weight 0.5) -> (0*1 + 60*0.5)/1.5 =
+        // 20. Dest pixel 1 covers [1.5, 3): half of pixel 1 (weight 0.5)
+        // plus all of pixel 2 (R=120, weight 1) -> (60*0.5 + 120*1)/1.5 =
+        // 100.
+        assert_eq!(
+            box_filter_resize(&src, 3, 1, 2, 1),
+            vec![20, 0, 0, 255, 100, 0, 0, 255]
+        );
+    }
+
+    // Upscaling (the rare leftover case above `SHIL_EXTRALARGE_PX`, Finding
+    // 28's own note) uses the same formula: a single source pixel's value is
+    // simply repeated across every destination pixel it is the sole overlap
+    // for.
+    #[test]
+    fn box_filter_resize_upscales_a_single_pixel_by_repeating_it() {
+        let src = [40u8, 50, 60, 70];
+        assert_eq!(
+            box_filter_resize(&src, 1, 1, 2, 2),
+            vec![40, 50, 60, 70, 40, 50, 60, 70, 40, 50, 60, 70, 40, 50, 60, 70]
+        );
+    }
+
+    // A zero destination dimension returns the (empty) buffer that
+    // dimension implies rather than dividing by zero or panicking; a zero
+    // source dimension (defensive - every real caller already validated
+    // `IconImage::is_valid` first) returns a zero-filled buffer sized to
+    // the destination instead.
+    #[test]
+    fn box_filter_resize_zero_dimensions_do_not_panic() {
+        assert_eq!(
+            box_filter_resize(&[1, 2, 3, 4], 1, 1, 0, 5),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            box_filter_resize(&[1, 2, 3, 4], 1, 1, 5, 0),
+            Vec::<u8>::new()
+        );
+        assert_eq!(box_filter_resize(&[], 0, 0, 2, 2), vec![0u8; 2 * 2 * 4]);
+    }
+
+    // `src` shorter than `src_w * src_h * 4` bytes (defensive - never
+    // happens with a real `IconImage`) is read as zero past its own end
+    // rather than panicking.
+    #[test]
+    fn box_filter_resize_short_src_is_padded_with_zero_rather_than_panicking() {
+        // Only one real pixel's worth of bytes for a nominal 2x1 image.
+        let short_src = [10u8, 20, 30, 255];
+        // Pixel 0 real (10,20,30,255), pixel 1 implicitly (0,0,0,0) - i.e.
+        // fully transparent, the same as every missing/padded pixel. Alpha
+        // still averages the two (255 and 0) to 128, but colour is averaged
+        // in premultiplied space (round 2 of T119/F25's own fix, Finding 28
+        // follow-up), so the padded fully-transparent pixel contributes no
+        // colour at all: the result is pixel 0's own colour, unchanged, not
+        // that colour halved towards black (the old, buggy (5, 10, 15, 128)).
+        assert_eq!(
+            box_filter_resize(&short_src, 2, 1, 1, 1),
+            vec![10, 20, 30, 128]
+        );
     }
 }
