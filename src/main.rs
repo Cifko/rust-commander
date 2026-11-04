@@ -9,7 +9,7 @@ use commander::settings::{
     default_app_dir, load_from, read_location_file, LoadOutcome, LocationOutcome, Settings,
     SettingsLocation,
 };
-use commander::ui::CommanderApp;
+use commander::ui::{min_inner_size_floor, CommanderApp};
 #[cfg(windows)]
 use commander::window_geometry;
 use std::sync::Arc;
@@ -84,6 +84,27 @@ fn main() -> anyhow::Result<()> {
     // `unused_mut` clippy warning, failing this project's `-D warnings`.
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut native_options = eframe::NativeOptions::default();
+    // F1/T118 (UX review finding 27): the main window has no floor below
+    // which it gets narrow enough that `ui/panel_view.rs::show`'s table can
+    // end up wider than its own panel again - the Date-column overflow
+    // Finding 11/T58 narrowed the window of, but never closed (the
+    // scrollbar gets pushed out of the panel or disappears, and the Date
+    // text is hard-clipped with no ellipsis). `min_inner_size_floor`
+    // measures the real floor from a throwaway headless `egui::Context`
+    // (nothing earlier in startup has a live panel `Ui` to measure from)
+    // rather than a hand-picked literal, so this tracks the exact same
+    // per-column floors `show` renders both panels with, padded by a small
+    // safety margin against point-to-pixel rounding (MINOR, ux-reviewer) -
+    // see that function's own doc comment for exactly what it adds up. The
+    // height, unlike the width, is not what Finding 27 is about, so a plain,
+    // conservative floor is used there instead of something derived this
+    // precisely. MAJOR (code reviewer, re-review of T118): this is only the
+    // *initial* value - `egui-winit` converts it to the physical-pixel size
+    // the OS enforces using the zoom factor in effect right now (1.0, this
+    // early in startup), and never redoes that conversion later on its own
+    // when the user changes zoom with Ctrl+Plus/Minus/0 - `CommanderApp::
+    // logic` is what resends it whenever that changes.
+    native_options.viewport.min_inner_size = Some(min_inner_size_floor(&egui::Context::default()));
     #[cfg(windows)]
     {
         // F33.4/T116 MAJOR 1 (code reviewer, re-review of T116): the

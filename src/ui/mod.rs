@@ -139,6 +139,52 @@ pub struct CommanderApp {
     /// directly, rather than only the position of text painted inside it.
     #[cfg(test)]
     ops_strip_panel_rect: Option<egui::Rect>,
+    /// T118 MAJOR (code reviewer, re-review of T118): the main window's
+    /// `min_inner_size` floor, in egui points - [`min_inner_size_floor`],
+    /// measured once here (from a throwaway headless `egui::Context`, the
+    /// same reason that function's own doc comment gives) rather than every
+    /// frame, since it is a pure function of this app's style/font metrics,
+    /// which nothing in this crate changes at runtime (T29's theme sync only
+    /// ever touches colours). `logic` resends this unchanged, below,
+    /// whenever `last_sent_min_size_ppp` goes stale.
+    min_size_floor: egui::Vec2,
+    /// T118 MAJOR (code reviewer, re-review of T118; re-review 2 widened this
+    /// from zoom factor alone to `pixels_per_point`): the `ctx.
+    /// pixels_per_point()` [`min_size_floor`] was last sent for (via
+    /// `ViewportCommand::MinInnerSize`), or `None` before it has ever been
+    /// sent from `logic` at all. `egui-winit` only converts a
+    /// `MinInnerSize`'s points value to the physical-pixel size the OS
+    /// actually enforces using `pixels_per_point` (the zoom factor times the
+    /// monitor's own DPI scale) in effect *at the moment the command is
+    /// sent* - never again later on its own, and that includes a DPI-only
+    /// change with the zoom factor untouched (moving the window to a
+    /// different-DPI monitor, or the user changing Windows display scaling
+    /// live) - so `logic` compares this every pass-0 frame and resends
+    /// whenever `ctx.pixels_per_point()` no longer matches it (including the
+    /// first frame, where resending is a harmless no-op: `main.rs` already
+    /// sent the same value for the zoom-factor-1.0, scale-1.0
+    /// `pixels_per_point` the window was created with).
+    last_sent_min_size_ppp: Option<f32>,
+    /// T118 (3rd round, Finding 27 - code reviewer and ux-reviewer, both
+    /// independently): the `ctx.pixels_per_point()` seen on the *previous*
+    /// call to `logic` (pass 0 only - the same scope the active-grow check
+    /// below runs in), or `None` before `logic` has run at all. Distinct
+    /// from `last_sent_min_size_ppp` just above (which tracks resending
+    /// `MinInnerSize` and is otherwise untouched by this round's fix): this
+    /// field exists solely to let the active-grow check below detect "this
+    /// is the exact frame `pixels_per_point` changed" and skip itself for
+    /// that one frame. `egui-winit`'s own `ViewportInfo.inner_rect` lags
+    /// `ctx.pixels_per_point()` by one frame (see the long comment on the
+    /// grow check itself), so on the change frame `inner_rect`'s reported
+    /// point size was computed with the *old* scale while any `InnerSize`
+    /// command sent this frame would be converted to physical pixels with
+    /// the *new* one - a unit mismatch that, live, shrank a window grown at
+    /// a higher zoom back down to the lower zoom's floor the instant the
+    /// user zoomed back out (confirmed by the ux-reviewer). Skipping the
+    /// grow check entirely on that one frame avoids ever acting on that
+    /// mismatched reading; the very next frame's `inner_rect` has caught up
+    /// and is safe to act on.
+    prev_frame_ppp: Option<f32>,
     /// F33/T110: `Some` once `set_window_tracker` has installed it (`main.rs`,
     /// Windows only, with the `WindowSettings` loaded at startup), `None` in
     /// `new` - the same "safe default" pattern `icons`/`trasher_factory` use,
@@ -191,6 +237,142 @@ pub struct CommanderApp {
     /// startup: these files are large, and most sessions may never open a
     /// viewer at all).
     viewer_fonts_installed: bool,
+}
+
+/// T118/F1 (UX review finding 27): the narrowest the main window's content
+/// area can be and still never let `panel_view::show`'s table overflow
+/// either panel - what `main.rs` sizes `NativeOptions::viewport.
+/// min_inner_size`'s width from before `eframe::run_native` ever creates a
+/// real window (there is no live panel `Ui` that early in startup, hence
+/// the throwaway headless `ctx` passed in here, the same reason
+/// [`panel_view::measured_min_table_width`] takes one).
+///
+/// Two panels, each needing at least that function's own floor, side by
+/// side the way `logic` below actually lays them out: an
+/// [`egui::CentralPanel`] (here always its own default `Frame::
+/// central_panel`, since `logic` never calls `.frame(..)` on the one it
+/// builds the panels inside of) wrapping an `egui::Ui::columns(2, ..)` (the
+/// panel divider is painted in the one `item_spacing.x` gutter `columns`
+/// leaves between them) - so the margin and gutter this adds on top of the
+/// two panels' own floors are read from `ctx`'s style rather than
+/// hand-picked literals that could silently drift from them.
+///
+/// Height is deliberately not derived this precisely - Finding 27/T118 is a
+/// width-overflow bug only - so `main.rs` pairs this with a plain,
+/// conservative fixed height instead.
+pub fn measured_min_window_width(ctx: &egui::Context) -> f32 {
+    let panel_floor = panel_view::measured_min_table_width(ctx);
+    let mut extra = 0.0;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let margin = egui::Frame::central_panel(ui.style()).inner_margin;
+        extra = margin.leftf() + margin.rightf() + ui.spacing().item_spacing.x;
+    });
+    output.textures_delta.clear();
+    2.0 * panel_floor + extra
+}
+
+#[cfg(test)]
+mod measured_min_window_width_tests {
+    use super::*;
+
+    /// T118/F1 (UX review finding 27): the window-level floor is exactly
+    /// twice the per-panel floor [`panel_view::measured_min_table_width`]
+    /// returns, plus the one `item_spacing.x` gutter `egui::Ui::columns`
+    /// leaves between the two panels and the [`egui::CentralPanel`]'s own
+    /// default `Frame::central_panel` margin on both edges of the window -
+    /// not a hand-picked literal that could silently drift from either.
+    #[test]
+    fn adds_exactly_the_central_panel_margin_and_column_gutter() {
+        let ctx = egui::Context::default();
+        let panel_floor = panel_view::measured_min_table_width(&ctx);
+
+        let mut expected_extra = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let margin = egui::Frame::central_panel(ui.style()).inner_margin;
+            expected_extra = margin.leftf() + margin.rightf() + ui.spacing().item_spacing.x;
+        });
+        output.textures_delta.clear();
+
+        let actual = measured_min_window_width(&ctx);
+        let expected = 2.0 * panel_floor + expected_extra;
+        assert!(
+            (actual - expected).abs() <= 0.01,
+            "measured_min_window_width() should be exactly twice the \
+             per-panel floor ({panel_floor}) plus the central panel margin \
+             and column gutter ({expected_extra}) = {expected}, got {actual}"
+        );
+    }
+
+    /// Sanity bound: at this project's default style, the window floor
+    /// should land somewhere in a plausible few-hundred-px range. If a
+    /// future `egui` upgrade changes a default this depends on (the
+    /// central panel margin, the scrollbar width, item spacing) enough to
+    /// blow far past this range, a human should take a second look rather
+    /// than this test silently keeping up with whatever the new number
+    /// happens to be.
+    #[test]
+    fn is_in_a_plausible_range_at_the_default_style() {
+        let ctx = egui::Context::default();
+        let actual = measured_min_window_width(&ctx);
+        assert!(
+            (300.0..=900.0).contains(&actual),
+            "measured_min_window_width() should land in a plausible range \
+             for this app's default style, got {actual}"
+        );
+    }
+}
+
+/// T118 MINOR (ux-reviewer, bundled with the MAJOR zoom-resend fix below): a
+/// small fixed safety margin added on top of [`min_inner_size_floor`]'s
+/// measured/fixed values, so fractional point-to-pixel rounding at some DPI
+/// scales can never leave the window up to one physical pixel short of the
+/// floor it's meant to guarantee.
+const MIN_INNER_SIZE_MARGIN: f32 = 2.0;
+
+/// T118/F1 (UX review finding 27) MAJOR (code reviewer, re-review of T118):
+/// the one value this app ever sends as the main window's `min_inner_size` -
+/// width from [`measured_min_window_width`] (rounded up with `.ceil()`, then
+/// padded by [`MIN_INNER_SIZE_MARGIN`]), height a plain, conservative fixed
+/// floor (Finding 27/T118 is a width-overflow bug only, so this is not
+/// derived as precisely - padded the same way). A single shared formula for
+/// both call sites that need it - `main.rs`, at window creation (before a
+/// live `egui::Context` with a real zoom factor exists, hence the throwaway
+/// headless one passed in there, same reason `measured_min_window_width`
+/// itself takes one) and `CommanderApp::logic`'s own resend (below), fired
+/// whenever the live `ctx`'s `zoom_factor` changes - so the two can never
+/// drift apart.
+pub fn min_inner_size_floor(ctx: &egui::Context) -> egui::Vec2 {
+    let width = measured_min_window_width(ctx).ceil() + MIN_INNER_SIZE_MARGIN;
+    let height = 320.0f32.ceil() + MIN_INNER_SIZE_MARGIN;
+    egui::vec2(width, height)
+}
+
+#[cfg(test)]
+mod min_inner_size_floor_tests {
+    use super::*;
+
+    /// The margin is a simple, additive pad on top of the ceiling of
+    /// [`measured_min_window_width`] for the width, and of the plain fixed
+    /// 320.0 floor for the height - not folded into either in some other
+    /// way (e.g. a multiplicative factor) that a mutation could slip past a
+    /// looser check.
+    #[test]
+    fn pads_the_ceiling_of_each_floor_by_the_margin() {
+        let ctx = egui::Context::default();
+        let measured = measured_min_window_width(&ctx);
+
+        let actual = min_inner_size_floor(&ctx);
+        assert!(
+            (actual.x - (measured.ceil() + MIN_INNER_SIZE_MARGIN)).abs() <= 0.01,
+            "width should be ceil(measured_min_window_width()) + the \
+             margin, got {actual:?} from a measured width of {measured}"
+        );
+        assert!(
+            (actual.y - (320.0 + MIN_INNER_SIZE_MARGIN)).abs() <= 0.01,
+            "height should be the plain fixed 320.0 floor plus the margin, \
+             got {actual:?}"
+        );
+    }
 }
 
 /// T117 MAJOR (review): [`CommanderApp`]'s default `uncloak_window` - just
@@ -267,6 +449,9 @@ impl CommanderApp {
             command_line_panel_rect: None,
             #[cfg(test)]
             ops_strip_panel_rect: None,
+            min_size_floor: min_inner_size_floor(&egui::Context::default()),
+            last_sent_min_size_ppp: None,
+            prev_frame_ppp: None,
             window_tracker: None,
             startup_fix: None,
             cloak_state: CloakState::NotCloaked,
@@ -1315,6 +1500,141 @@ impl eframe::App for CommanderApp {
     /// the very same pass as `ui`/`frame` below (not only instead of it).
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.handle_close_while_minimized(ctx);
+
+        // T118 MAJOR (code reviewer, re-review of T118; re-review 2 widened
+        // the tracked quantity from zoom factor alone to `pixels_per_point`):
+        // `main.rs` sends `self.min_size_floor` (in egui points) exactly
+        // once, as `NativeOptions::viewport.min_inner_size`, before the real
+        // window (and so a real, live `egui::Context` with a real
+        // `pixels_per_point`) even exists. `egui-winit` only converts a
+        // `ViewportCommand::MinInnerSize`'s points value to the
+        // physical-pixel size the OS actually enforces using `pixels_per_
+        // point` (the zoom factor times the monitor's own DPI scale) in
+        // effect *at the moment the command is sent* - it never redoes that
+        // conversion later on its own, neither when the user changes zoom
+        // with Ctrl+Plus/Minus/0 (`Options::zoom_with_keyboard`, on by
+        // default and not disabled anywhere in this crate's `Options`/
+        // `Settings`) nor when only the monitor's DPI scale changes (the
+        // window moves to a different-DPI monitor, or the user changes
+        // Windows display scaling live) with the zoom factor itself
+        // unchanged: at `pixels_per_point` 1.25, a floor sent at 1.0 only
+        // reserves 1/1.25 of its own points once the window is resized back
+        // down, which is exactly the overflow state Finding 27/T118 is meant
+        // to make unreachable. Resending the same points value (unchanged -
+        // it's a pure function of this app's style/font metrics, which
+        // neither zoom nor DPI scale ever touch) whenever `ctx.pixels_per_
+        // point()` no longer matches `last_sent_min_size_ppp` makes
+        // `egui-winit` redo that conversion with the scale actually in
+        // effect now. Guarded to pass 0, the same reason `window_tracker.
+        // observe` below is: a discard-and-repeat pass (e.g. `ThemeSync`'s
+        // own) carries no new scale change of its own worth resending for.
+        if ctx.current_pass_index() == 0 {
+            let ppp = ctx.pixels_per_point();
+            if self.last_sent_min_size_ppp != Some(ppp) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size_floor));
+                self.last_sent_min_size_ppp = Some(ppp);
+            }
+
+            // T118 MAJOR (ux-reviewer, re-review of T118): resending
+            // `MinInnerSize` above only updates the OS-enforced floor for
+            // the *next* interactive resize - it does not grow a window
+            // that is already below the new floor right now (e.g. the
+            // window sits exactly at the zoom-1.0 floor, the user presses
+            // Ctrl+= once: the physical window doesn't move, but its
+            // reported in-points size shrinks below the - unchanged -
+            // floor, and Finding 27's overflow bug - the Date column
+            // clipped, the scrollbar pushed out - reappears until the user
+            // manually drags an edge). Comparing this pass's own reported
+            // inner size (points - the same units as `min_size_floor`)
+            // against the floor and, if either axis is short, actively
+            // growing the window with `ViewportCommand::InnerSize`
+            // (component-wise `max`, so an axis the user already sized
+            // generously is left alone) closes that gap immediately
+            // instead of waiting on a manual resize. Skipped while
+            // maximized, fullscreen or minimized - growing the window then
+            // would either be a no-op the OS ignores or actively fight the
+            // special-cased state - the same `ViewportInfo` fields
+            // `window_geometry::GeometryTracker::observe` above already
+            // reads for the same purpose.
+            //
+            // Deliberately run on *every* pass-0 frame, not only inside the
+            // `last_sent_min_size_ppp` branch just above: confirmed live
+            // (T118 re-review 2's own crash safety check) that `egui-winit`
+            // builds each frame's own `ViewportInfo.inner_rect` using the
+            // `pixels_per_point` in effect as of the *previous* frame, one
+            // frame behind `ctx.pixels_per_point()` itself (which this
+            // crate's own `logic` already sees as updated, since `egui`'s
+            // `begin_pass` applies a pending `set_zoom_factor` before
+            // `logic` runs, but the `ViewportInfo` eframe hands `logic` was
+            // assembled just before that, still with the old value) - so on
+            // the very frame `pixels_per_point` first changes, `inner_rect`
+            // still reports the old (not-yet-shrunk) size, and only catches
+            // up to the shrink one frame later, by which point
+            // `last_sent_min_size_ppp` already matches and that branch
+            // would no longer run. Nesting this inside it would silently
+            // miss every real `pixels_per_point` change for exactly this
+            // reason; running it unconditionally instead makes it a plain,
+            // self-correcting invariant ("never below the floor, outside
+            // the special-cased states") that is checked every pass-0 frame
+            // regardless of which frame the shrink actually becomes
+            // visible on, and costs nothing extra on the (overwhelming
+            // majority of) frames where the window is already at or above
+            // the floor, since `grown != current` is then simply `false`.
+            //
+            // T118 (3rd round, Finding 27 - code reviewer and ux-reviewer,
+            // independently) found two further bugs in the above, both fixed
+            // here:
+            //
+            // 1. `ppp_changed_this_frame`, using `prev_frame_ppp`: on the
+            //    exact frame `pixels_per_point` changes, `inner_rect` (per
+            //    the lag explained just above) was computed with the *old*
+            //    scale, but any `InnerSize` command sent *this* frame would
+            //    be converted to physical pixels using the *new* one - a
+            //    unit mismatch. Live, this shrank a window already grown to
+            //    a higher zoom's floor back down to the *lower* zoom's floor
+            //    the instant the user zoomed back out (Ctrl+0/-): the stale
+            //    `current` read as (just) at/below the - zoom-invariant -
+            //    floor in points, so `grown` landed on exactly the floor,
+            //    and sending `InnerSize(floor)` while `pixels_per_point`
+            //    had already dropped converted that same points value to a
+            //    far smaller physical size than the window actually had.
+            //    Skipping the whole check on that one frame avoids ever
+            //    acting on the mismatched reading; the next frame's
+            //    `inner_rect` has caught up and is safe to act on.
+            // 2. `axis_below_floor_in_px`: comparing `current` and the floor
+            //    in points, exactly, does not account for the rounding
+            //    `egui-winit` does converting points to/from physical
+            //    pixels. At many `pixels_per_point` values, `floor * ppp`
+            //    isn't a whole number of physical pixels, so the size the OS
+            //    actually settles on, read back and divided by `ppp` again,
+            //    comes back a hair below the exact floor forever (confirmed
+            //    live: ~21% of a core burned resending `InnerSize` every
+            //    single frame at zoom 1.6 on a 150% monitor). Comparing
+            //    whole, rounded physical pixels instead - the units the OS
+            //    itself works in - gives the one-pixel tolerance needed to
+            //    let that settled size compare as "at the floor" rather than
+            //    "forever still below it".
+            let ppp_changed_this_frame = self.prev_frame_ppp != Some(ppp);
+            self.prev_frame_ppp = Some(ppp);
+            let info = ctx.input(|i| i.viewport().clone());
+            let special_cased_state = info.maximized == Some(true)
+                || info.fullscreen == Some(true)
+                || info.minimized == Some(true);
+            if !special_cased_state && !ppp_changed_this_frame {
+                if let Some(inner) = info.inner_rect {
+                    let current = inner.size();
+                    let axis_below_floor_in_px = |current: f32, floor: f32| -> bool {
+                        (current * ppp).round() < (floor * ppp).round()
+                    };
+                    let below_floor = axis_below_floor_in_px(current.x, self.min_size_floor.x)
+                        || axis_below_floor_in_px(current.y, self.min_size_floor.y);
+                    if below_floor {
+                        let grown = current.max(self.min_size_floor);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(grown));
+                    }
+                }
+            }
+        }
 
         // T117 (F33, Finding 26): the uncloak half of the DWM-cloak
         // workaround - see `CloakState`'s own doc comment for the full
@@ -22408,14 +22728,33 @@ mod window_geometry_wiring_tests {
         // zero-delay repaint for its very first pass regardless of what
         // app code does (egui's own "let's run a couple of frames at the
         // start" warm-up, `ViewportRepaintInfo::default`'s `outstanding:
-        // 1`) - consume that here with a no-op pass before installing the
+        // 1`) - consume that here with no-op passes before installing the
         // callback below, so the assertions after it only see the delay
         // `request_repaint_after` below actually asks for, not this
         // unrelated startup noise.
+        //
+        // T118 MAJOR (code reviewer, re-review of T118): *two* warm-up
+        // passes, not one - `logic`'s own first-ever-call `MinInnerSize`
+        // send (`last_sent_min_size_ppp` starting at `None`) is itself a
+        // zero-delay repaint request (`ctx.send_viewport_cmd`), sent on the
+        // very first warm-up pass while `repaint_delay` is already zero
+        // from the context's own built-in quirk above - egui's own
+        // `request_repaint_after` unconditionally re-arms `outstanding = 1`
+        // for *any* zero-delay request, even one that (by then) no longer
+        // lowers `repaint_delay` any further, so one leftover `outstanding`
+        // credit otherwise survives into the very next `begin_pass_repaint_
+        // logic` call and fires the callback with a stale zero delay before
+        // the real `request_repaint_after(250ms)` below ever gets a chance
+        // to be the smallest. A second, no-op warm-up pass (nothing left to
+        // resend: `last_sent_min_size_ppp` is already set) consumes that
+        // leftover credit the same way the first consumes the context's own
+        // built-in one.
         let mut warm_up_frame = eframe::Frame::_new_kittest();
-        let _ = ctx.run_logic(&windowed_input(), |ctx| {
-            <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut warm_up_frame);
-        });
+        for _ in 0..2 {
+            let _ = ctx.run_logic(&windowed_input(), |ctx| {
+                <CommanderApp as eframe::App>::logic(&mut app, ctx, &mut warm_up_frame);
+            });
+        }
 
         app.cloak_state = CloakState::ReadyToUncloak;
         app.uncloak_window = fake_uncloak_fails;
@@ -22486,6 +22825,752 @@ mod window_geometry_wiring_tests {
         let commands =
             commands_from_frame(&ctx, &mut app, normal_info(mismatched, mismatched, 1.0));
         assert!(commands.is_empty());
+    }
+
+    // ---- T118 MAJOR (code reviewer, re-review of T118): `logic`'s own
+    // min_inner_size-on-pixels_per_point-change resend ---------------------
+
+    /// One full pass of `app` - the real `<CommanderApp as eframe::App>::
+    /// logic` immediately followed by `app.frame`, the exact two-call-site
+    /// order `EpiIntegration::update` uses every pass (mirroring the T117
+    /// uncloak tests' own "FRAME 1"/"FRAME 2" pattern above, inside the same
+    /// `ctx.run_ui` closure) - returning whichever `ViewportCommand`s it
+    /// sent for the root viewport this pass, minus any `SetTheme`
+    /// (`commands_from_frame`'s own reason, unrelated to F33/this fix). A
+    /// real `run_ui` pass, not the lighter `run_logic`-only seam the T117
+    /// uncloak tests use for `logic` alone: `ctx.set_zoom_factor` only takes
+    /// effect "at the start of the next pass" (its own doc comment), and
+    /// `run_logic` never starts one, so a test that changes zoom (or, via
+    /// `info`, `native_pixels_per_point`) needs a real pass to see it take
+    /// effect in `ctx.pixels_per_point()`. `info`, when `Some`, is fed as
+    /// this pass's own root-viewport `ViewportInfo` (5.18's "Test seam" -
+    /// `raw_input.viewports.insert(egui::ViewportId::ROOT, info)`), the same
+    /// way `frame_with_viewport_info` feeds `CommanderApp::frame` above;
+    /// `None` leaves `windowed_input()`'s own default (no viewport info at
+    /// all, so `native_pixels_per_point` and `inner_rect` both read as
+    /// unknown).
+    fn commands_from_a_real_pass_with_info(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        info: Option<egui::ViewportInfo>,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw_input = windowed_input();
+        if let Some(info) = info {
+            raw_input.viewports.insert(egui::ViewportId::ROOT, info);
+        }
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| {
+                v.commands
+                    .iter()
+                    .filter(|c| !matches!(c, egui::ViewportCommand::SetTheme(_)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `commands_from_a_real_pass_with_info` with no `ViewportInfo` override
+    /// - the plain case every pre-existing test here uses.
+    fn commands_from_a_real_pass(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+    ) -> Vec<egui::ViewportCommand> {
+        commands_from_a_real_pass_with_info(ctx, app, None)
+    }
+
+    /// The very first pass sends `ViewportCommand::MinInnerSize(app.
+    /// min_size_floor)` for the root viewport - `last_sent_min_size_ppp`
+    /// starts at `None`, which never equals `ctx.pixels_per_point()`'s
+    /// starting `1.0`.
+    #[test]
+    fn logic_sends_min_inner_size_on_the_first_call() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let commands = commands_from_a_real_pass(&ctx, &mut app);
+
+        assert!(
+            commands.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "expected logic's first pass to send MinInnerSize({floor:?}), \
+             got {commands:?}"
+        );
+    }
+
+    /// T118 MAJOR's own regression test: once a `pixels_per_point` has
+    /// already been sent for, `logic` must not resend `MinInnerSize` again
+    /// on a later pass at the *same* `pixels_per_point` (a mutation that
+    /// deleted the `last_sent_min_size_ppp` comparison, sending the command
+    /// unconditionally every pass, would still pass the test above but fail
+    /// here) - but it must send it again once `ctx.set_zoom_factor` changes
+    /// what Ctrl+Plus/Minus/0 would (`Options::zoom_with_keyboard`, on by
+    /// default): `egui-winit` only converts `MinInnerSize`'s points value to
+    /// the physical-pixel size the OS enforces using `pixels_per_point` in
+    /// effect when the command is sent, so this resend is what stops a
+    /// window resized back down after zooming in from landing back in
+    /// Finding 27/T118's overflow state.
+    #[test]
+    fn logic_resends_min_inner_size_only_when_pixels_per_point_changes() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let first = commands_from_a_real_pass(&ctx, &mut app);
+        assert!(
+            first.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: the first pass should send it, got {first:?}"
+        );
+
+        let second = commands_from_a_real_pass(&ctx, &mut app);
+        assert!(
+            !second
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_))),
+            "a second pass at the same pixels_per_point must not resend \
+             MinInnerSize, got {second:?}"
+        );
+
+        ctx.set_zoom_factor(1.25);
+        let after_zoom = commands_from_a_real_pass(&ctx, &mut app);
+        assert!(
+            after_zoom.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "changing the zoom factor must resend the same MinInnerSize \
+             value (unchanged - it's in points, not pixels), got \
+             {after_zoom:?}"
+        );
+    }
+
+    /// T118 MAJOR (code reviewer, re-review 2): a DPI-only change - the
+    /// window moves to a different-DPI monitor, or Windows display scaling
+    /// changes live - must resend `MinInnerSize` too, even with the zoom
+    /// factor itself never touched. Tracking `ctx.zoom_factor()` alone (the
+    /// pre-fix behaviour) would miss this entirely, since zoom never
+    /// changes here; `ctx.pixels_per_point()` (`zoom_factor *
+    /// native_pixels_per_point`) picks it up because `native_pixels_per_
+    /// point` is part of the product.
+    #[test]
+    fn logic_resends_min_inner_size_when_native_pixels_per_point_changes() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let first = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            first.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: the first pass should send it, got {first:?}"
+        );
+
+        let same_dpi = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            !same_dpi
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_))),
+            "a second pass at the same native_pixels_per_point (zoom still \
+             untouched) must not resend MinInnerSize, got {same_dpi:?}"
+        );
+
+        let after_dpi_change = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(egui::ViewportInfo {
+                native_pixels_per_point: Some(1.5),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            after_dpi_change.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "a native_pixels_per_point change alone (e.g. a monitor DPI \
+             change), with the zoom factor never touched, must still \
+             resend the same MinInnerSize value, got {after_dpi_change:?}"
+        );
+    }
+
+    // ---- T118 MAJOR (ux-reviewer, re-review of T118): actively growing a
+    // window that is already below the (now-larger) floor -----------------
+
+    /// A `ViewportInfo` reporting a "normal" (not maximized/minimized/
+    /// fullscreen) window of `inner_size` (points), for the
+    /// grow-below-floor tests below.
+    fn info_with_inner_size(inner_size: egui::Vec2) -> egui::ViewportInfo {
+        let inner = egui::Rect::from_min_size(egui::Pos2::ZERO, inner_size);
+        egui::ViewportInfo {
+            inner_rect: Some(inner),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// T118 MAJOR (ux-reviewer): a `pixels_per_point` change (here, zoom)
+    /// that leaves the window's current inner size below the new floor on
+    /// one axis must grow the window with `ViewportCommand::InnerSize`, to
+    /// the component-wise max of the current size and the floor - not just
+    /// resend `MinInnerSize`, which alone only affects the *next*
+    /// interactive resize and leaves Finding 27's overflow bug (the Date
+    /// column clipped, the scrollbar pushed out) visible right now.
+    ///
+    /// The window's own physical pixel size never moves in this scenario -
+    /// only its *reported, in-points* size shrinks once zoomed in (points =
+    /// physical pixels / `pixels_per_point`, and `pixels_per_point` just
+    /// grew), which is exactly what `info_with_inner_size` below is fed
+    /// directly here (this crate's own `logic` never computes that shrink
+    /// itself - winit/the OS does - so the test supplies it, the same way
+    /// `frame_with_viewport_info`'s own tests above feed whatever
+    /// `ViewportInfo` a real frame would have reported).
+    ///
+    /// T118 (3rd round, Finding 27 - code reviewer and ux-reviewer,
+    /// independently) rewrote this test's middle pass: it used to feed the
+    /// already-shrunk size on the very same pass as the zoom change itself,
+    /// which is not what `egui-winit` actually does (its `inner_rect` lags
+    /// `pixels_per_point` by one frame - see the long comment on the grow
+    /// check in `logic` and `logic_grows_a_window_one_pass_after_pixels_
+    /// per_point_changes` below) and is exactly the mismatched reading that
+    /// caused that round's live shrink-back bug when acted on. This now
+    /// feeds the still-old, still-sufficient size on the zoom-change pass
+    /// itself (expecting no `InnerSize` there - the fix's new skip-on-
+    /// change-frame behaviour) and only the shrunk size on the pass after,
+    /// once `pixels_per_point` is unchanged again and the reading is safe
+    /// to act on.
+    #[test]
+    fn logic_grows_a_window_left_below_the_floor_by_a_pixels_per_point_change() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        // Start exactly at the floor, at zoom 1.0 - still just large enough.
+        let _ =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+
+        // Zoom in: the window's physical size doesn't move. On this exact
+        // pass, `inner_rect` still lags one frame behind and reports the
+        // old (still-sufficient) size - the fix must skip the grow check
+        // entirely here, not act on it.
+        ctx.set_zoom_factor(1.1);
+        let after_zoom =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+
+        assert!(
+            after_zoom.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: the zoom change should still resend MinInnerSize, got \
+             {after_zoom:?}"
+        );
+        assert!(
+            !after_zoom
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "the zoom-change pass itself must skip the grow check (its \
+             inner_rect reading is one frame stale), got {after_zoom:?}"
+        );
+
+        // One pass later, `pixels_per_point` is unchanged and `inner_rect`
+        // has caught up to the shrunk, below-floor size - now it's safe to
+        // grow.
+        let shrunk = floor / 1.1;
+        let catch_up_pass =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(shrunk)));
+
+        assert!(
+            catch_up_pass
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "expected logic to grow the window with InnerSize({floor:?}) \
+             once its reported size ({shrunk:?}) is below the floor on both \
+             axes and pixels_per_point is no longer changing, got \
+             {catch_up_pass:?}"
+        );
+    }
+
+    /// T118 MAJOR (ux-reviewer, re-review 2's own crash safety check found
+    /// this live): the grow check must not be nested inside the
+    /// `last_sent_min_size_ppp` branch - confirmed live that the real
+    /// `ViewportInfo.inner_rect` egui-winit reports still shows the *old*
+    /// (not-yet-shrunk) size on the very pass `pixels_per_point` first
+    /// changes (it is built one frame behind `ctx.pixels_per_point()`
+    /// itself), so it only reports the shrink a pass *later* - by which
+    /// point `last_sent_min_size_ppp` already matches and a nested check
+    /// would never run again. This reproduces that exact sequence: pass 1
+    /// changes `pixels_per_point` but (as the live app does) still reports
+    /// the old, still-sufficient size, so no `InnerSize` is expected there;
+    /// pass 2 keeps the same `pixels_per_point` (no `MinInnerSize` resend)
+    /// but now reports the shrunk, below-floor size - `InnerSize` must
+    /// still be sent on *this* pass.
+    #[test]
+    fn logic_grows_a_window_one_pass_after_pixels_per_point_changes() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let _ =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+
+        ctx.set_zoom_factor(1.1);
+        let lagging_pass =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+        assert!(
+            lagging_pass.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: the pixels_per_point change should still resend \
+             MinInnerSize on this pass, got {lagging_pass:?}"
+        );
+        assert!(
+            !lagging_pass
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "the lagging pass's own reported size is still the (sufficient) \
+             old one, so no InnerSize should be sent yet, got \
+             {lagging_pass:?}"
+        );
+
+        let shrunk = floor / 1.1;
+        let catch_up_pass =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(shrunk)));
+        assert!(
+            !catch_up_pass
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_))),
+            "sanity: pixels_per_point hasn't changed again, so this pass \
+             must not resend MinInnerSize, got {catch_up_pass:?}"
+        );
+        assert!(
+            catch_up_pass
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "expected logic to grow the window with InnerSize({floor:?}) on \
+             this later pass, once its reported size ({shrunk:?}) finally \
+             catches up and shows up below the floor - even though \
+             pixels_per_point itself didn't change on this pass, got \
+             {catch_up_pass:?}"
+        );
+    }
+
+    /// The companion case: a `pixels_per_point` change where the window's
+    /// current inner size is already comfortably above the new floor on
+    /// both axes must not send any `InnerSize` command - only the
+    /// (unconditional) `MinInnerSize` resend.
+    #[test]
+    fn logic_does_not_grow_a_window_already_above_the_floor() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+        let roomy = floor + egui::vec2(400.0, 400.0);
+
+        let _ =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(roomy)));
+
+        ctx.set_zoom_factor(1.1);
+        let after_zoom =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(roomy)));
+
+        assert!(
+            !after_zoom
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "a window already comfortably above the floor must not be \
+             resized, got {after_zoom:?}"
+        );
+    }
+
+    /// Safety case: a maximized window must never get an `InnerSize`
+    /// command from this fix, even when its reported inner size is
+    /// nominally below the floor (e.g. a small secondary monitor) - resizing
+    /// a maximized window would either be ignored by the OS or fight the
+    /// maximized state, and `window_geometry::GeometryTracker::observe`
+    /// already treats `maximized == Some(true)` as its own special case for
+    /// the same reason.
+    #[test]
+    fn logic_does_not_grow_a_maximized_window_even_when_nominally_below_floor() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+        let tiny = egui::vec2(50.0, 50.0);
+        let mut info = info_with_inner_size(tiny);
+        info.maximized = Some(true);
+
+        let _ = commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info.clone()));
+
+        ctx.set_zoom_factor(1.1);
+        let after_zoom = commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info));
+
+        assert!(
+            after_zoom.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: the zoom change should still resend MinInnerSize, got \
+             {after_zoom:?}"
+        );
+        assert!(
+            !after_zoom
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "a maximized window must never be resized by this fix, got \
+             {after_zoom:?}"
+        );
+    }
+
+    // ---- T118 (3rd round, Finding 27 - code reviewer and ux-reviewer,
+    // independently): tolerance for physical-pixel rounding, and skipping
+    // the exact frame `pixels_per_point` changes ----------------------------
+
+    /// The core anti-infinite-loop regression test: at a `pixels_per_point`
+    /// where the (zoom-invariant) floor doesn't convert to a whole number of
+    /// physical pixels - 2.4 doesn't, since this app's height floor is a
+    /// whole 322.0pt and `322.0 * 2.4 = 772.8` - the size the OS actually
+    /// settles on (`772.8` rounded to `773` physical pixels), read back and
+    /// divided by `pixels_per_point` again, lands a hair off the exact floor
+    /// in raw points forever. The pre-fix exact-equality comparison treated
+    /// that as "still below the floor" on *every* frame, resending
+    /// `InnerSize` - and so requesting a repaint - forever, even completely
+    /// idle (confirmed live: ~21% of a core at zoom 1.6 on a 150% monitor).
+    /// Two consecutive frames already at that settled size must send no
+    /// `InnerSize` on either.
+    #[test]
+    fn logic_does_not_resend_inner_size_forever_at_a_ppp_where_the_floor_rounds_unevenly() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        ctx.set_zoom_factor(2.4);
+        let ppp = 2.4f32;
+        let settled = egui::vec2((floor.x * ppp).round() / ppp, (floor.y * ppp).round() / ppp);
+
+        // The zoom-change pass itself is already skipped by the other half
+        // of this round's fix - run it first so both frames under test see
+        // a stable, already-settled `pixels_per_point`.
+        let _ = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(info_with_inner_size(settled)),
+        );
+
+        let first = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(info_with_inner_size(settled)),
+        );
+        assert!(
+            !first
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "the OS-settled size (the floor rounded to a whole physical \
+             pixel count and back) must not be treated as below the floor, \
+             got {first:?}"
+        );
+
+        let second = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(info_with_inner_size(settled)),
+        );
+        assert!(
+            !second
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "a second consecutive frame at the same OS-settled size must \
+             also not resend InnerSize - this is the core anti-infinite-\
+             loop regression test, got {second:?}"
+        );
+    }
+
+    /// The skip-on-change-frame half of the same round's fix, directly: the
+    /// exact frame `pixels_per_point` changes - with `inner_rect` still
+    /// reporting the old scale's (now stale) reading - must send no
+    /// `InnerSize`, but a normal frame right after (`pixels_per_point`
+    /// unchanged, genuinely undersized well past any rounding tolerance)
+    /// must still grow the window as before.
+    ///
+    /// Feeds a size that is clearly below the floor (not merely *at* it) on
+    /// the change frame itself. An earlier version of this test fed
+    /// `info_with_inner_size(floor)` on the change frame - but a window
+    /// already *at* the floor never triggers a grow regardless of whether
+    /// the skip-on-change-frame logic works at all (`current == floor` is
+    /// never "below" it), so that version passed even with the skip logic
+    /// entirely removed. This version feeds a size well below the floor on
+    /// the change frame, so removing the skip logic would (incorrectly)
+    /// send `InnerSize` there - which the first assertion below would catch.
+    #[test]
+    fn logic_skips_the_grow_check_only_on_the_exact_ppp_change_frame() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let _ =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+
+        ctx.set_zoom_factor(1.3);
+        let undersized = floor - egui::vec2(50.0, 50.0);
+        let change_frame = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(info_with_inner_size(undersized)),
+        );
+        assert!(
+            !change_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "the exact frame pixels_per_point changes must skip the grow \
+             check entirely, even though the (stale) reported size fed \
+             this frame is already clearly below the floor, got \
+             {change_frame:?}"
+        );
+
+        let normal_frame = commands_from_a_real_pass_with_info(
+            &ctx,
+            &mut app,
+            Some(info_with_inner_size(undersized)),
+        );
+        assert!(
+            normal_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "a normal frame (pixels_per_point unchanged, genuinely \
+             undersized) must still grow the window with \
+             InnerSize({floor:?}), got {normal_frame:?}"
+        );
+    }
+}
+
+// ---- T118/F1 (UX review finding 27) MAJOR (code reviewer): a whole-app
+// version of `ui/panel_view.rs`'s own per-panel-only overflow regression
+// test -----------------------------------------------------------------
+
+#[cfg(test)]
+mod min_inner_size_whole_app_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::panel::PanelState;
+
+    /// A tempdir with `file_count` files plus the panel's own `..` row,
+    /// opened as a `PanelState` - the same fixture `ui/panel_view.rs`'s own
+    /// test module builds (private there), duplicated here since this
+    /// module needs a real `CommanderApp`, not a bare panel/`Ui`.
+    fn panel_with_files(file_count: usize) -> (tempfile::TempDir, PanelState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..file_count {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), b"x").expect("write");
+        }
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        (dir, panel)
+    }
+
+    /// One whole frame of `app`, at `size`, with no input.
+    fn frame(ctx: &egui::Context, app: &mut CommanderApp, size: egui::Vec2) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Every `Shape::Rect`, walking into `Shape::Vec` nesting.
+    fn flat_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::RectShape> {
+        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Every `(clip_rect, Shape)` pair, walking into `Shape::Vec` nesting and
+    /// keeping the enclosing `ClippedShape`'s own clip rect - `ui/
+    /// panel_view.rs`'s own private `flat_shapes` test helper, duplicated
+    /// here for the same reason [`panel_with_files`] above is.
+    fn flat_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, &egui::Shape)> {
+        fn walk<'a>(
+            clip: egui::Rect,
+            shape: &'a egui::Shape,
+            out: &mut Vec<(egui::Rect, &'a egui::Shape)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(clip, s, out)),
+                other => out.push((clip, other)),
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// The table area rects (`list_background` fill with the table area's
+    /// own `CONTAINER_RADIUS` - not the scrollbar track's `CONTROL_RADIUS`
+    /// painted in the same colour), sorted left to right so index 0 is the
+    /// left panel's.
+    fn table_area_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &palette::Palette,
+    ) -> Vec<egui::Rect> {
+        let mut rects: Vec<egui::Rect> = flat_rects(shapes)
+            .into_iter()
+            .filter(|r| {
+                r.fill == palette.list_background
+                    && r.corner_radius == egui::CornerRadius::same(palette::CONTAINER_RADIUS)
+            })
+            .map(|r| r.rect)
+            .collect();
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        rects
+    }
+
+    /// The scrollbar track rects (`list_background` fill, any corner radius
+    /// *other* than the table area's own `CONTAINER_RADIUS`), sorted left
+    /// to right so index 0 is the left panel's.
+    fn scrollbar_track_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        palette: &palette::Palette,
+    ) -> Vec<egui::Rect> {
+        let mut rects: Vec<egui::Rect> = flat_rects(shapes)
+            .into_iter()
+            .filter(|r| {
+                r.fill == palette.list_background
+                    && r.corner_radius != egui::CornerRadius::same(palette::CONTAINER_RADIUS)
+            })
+            .map(|r| r.rect)
+            .collect();
+        rects.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+        rects
+    }
+
+    /// Every painted "Date" header text shape's own clip *width* (not its
+    /// clip rect's right edge, which can never fail - `ui/panel_view.rs`'s
+    /// own `header_text_clip_width` doc comment explains why: a clip rect's
+    /// right edge can never exceed the enclosing `Ui`'s own clip rect
+    /// regardless of whether the table underneath actually overflowed).
+    fn date_header_clip_widths(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        flat_shapes(shapes)
+            .iter()
+            .filter_map(|(clip, s)| match s {
+                egui::Shape::Text(t) if t.galley.job.text == "Date" => Some(clip.width()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `min_date_w` floor `ui/panel_view.rs::show` itself computes each
+    /// frame - `column_width(measure_text(ui, ELLIPSIS, font_id))` for the
+    /// same `TextStyle::Body` font `show` measures it from.
+    fn ui_min_date_w(ctx: &egui::Context) -> f32 {
+        let mut min_date_w = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font_id = egui::TextStyle::Body.resolve(ui.style());
+            min_date_w = panel_view::column_width(panel_view::measure_text(
+                ui,
+                crate::format::ELLIPSIS,
+                font_id,
+            ));
+        });
+        output.textures_delta.clear();
+        min_date_w
+    }
+
+    /// T118/F1 (UX review finding 27) MAJOR (code reviewer): a whole-app
+    /// version of `ui/panel_view.rs`'s own per-panel-only `measured_min_
+    /// table_width_is_wide_enough_to_avoid_the_overflow_bug` regression
+    /// test: rendering the *real* `CommanderApp` (both panels, the central
+    /// panel's own margin, the column gutter between them - everything
+    /// `main.rs` actually sizes [`min_inner_size_floor`] to budget for, not
+    /// just one panel's own floor in isolation) at exactly that floor's own
+    /// width, with 40 files in each panel (enough to force a scrollbar in
+    /// both - the narrower, more overflow-prone case that floor always
+    /// budgets for), must not let either panel's table overflow its own
+    /// panel: each panel's own scrollbar track must stay inside that
+    /// panel's own table area rect, and neither panel's Date header clip
+    /// width must have collapsed below its own `min_date_w` floor.
+    #[test]
+    fn whole_app_at_min_inner_size_floor_does_not_overflow_either_panel() {
+        let (_l_dir, left) = panel_with_files(40);
+        let (_r_dir, right) = panel_with_files(40);
+        let state = AppState::new(left, right);
+        let mut app = CommanderApp::new(state);
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        let ctx = egui::Context::default();
+        let floor = min_inner_size_floor(&ctx);
+        let size = egui::vec2(floor.x, 700.0);
+
+        // Same 40-pass settle as `panel_view.rs`'s own `measured_min_table_
+        // width_is_wide_enough_to_avoid_the_overflow_bug`, so `TableBuilder`'s
+        // column widths (and so the scrollbar) have converged in both
+        // panels before asserting.
+        let mut out = frame(&ctx, &mut app, size);
+        for _ in 0..39 {
+            out = frame(&ctx, &mut app, size);
+        }
+
+        let tables = table_area_rects(&out.shapes, &palette);
+        assert_eq!(
+            tables.len(),
+            2,
+            "both panels' table areas should be painted at the floor \
+             width ({}), got {tables:?}",
+            size.x
+        );
+        let tracks = scrollbar_track_rects(&out.shapes, &palette);
+        assert_eq!(
+            tracks.len(),
+            2,
+            "both panels should need a scrollbar with 40 files at the \
+             floor width ({}), got {tracks:?}",
+            size.x
+        );
+        for (side, (table, track)) in ["left", "right"]
+            .into_iter()
+            .zip(tables.iter().zip(tracks.iter()))
+        {
+            assert!(
+                track.right() <= table.right() + 0.5,
+                "the {side} panel's scrollbar track ({track:?}) should stay \
+                 inside its own table area ({table:?}) at the floor width \
+                 ({})",
+                size.x
+            );
+        }
+
+        let min_date_w = ui_min_date_w(&ctx);
+        let date_widths = date_header_clip_widths(&out.shapes);
+        assert_eq!(
+            date_widths.len(),
+            2,
+            "both panels' Date headers should be painted, got {date_widths:?}"
+        );
+        for (side, date_width) in ["left", "right"].into_iter().zip(date_widths.iter()) {
+            assert!(
+                *date_width >= min_date_w - 0.5,
+                "the {side} panel's Date header clip width ({date_width}) \
+                 collapsed below its own min width ({min_date_w}) at the \
+                 floor width ({}) - the table overflowed the panel",
+                size.x
+            );
+        }
     }
 }
 

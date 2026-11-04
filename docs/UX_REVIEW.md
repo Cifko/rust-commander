@@ -763,11 +763,33 @@ scrollbar` per panel) plus the splitter, which works out to roughly 640 logical 
 default font - so the table can never be wider than its panel at any size the user can actually
 set.
 
-- [ ] T118 (F1): Give the main window's `NativeOptions` a `min_inner_size` matching the width
+- [x] T118 (F1): Give the main window's `NativeOptions` a `min_inner_size` matching the width
   both panels need at their full floors (Name, Ext, Size, Date-at-its-floor, column gaps, and
   the scrollbar) plus the splitter - roughly 640 logical px at the default font - so the Date
   column/scrollbar overflow Finding 11/T58 narrowed can never recur at any window size the user
-  can actually set.
+  can actually set. *(Done - took 3 fix rounds, all real bugs caught live, not just in review:
+  the floor is derived precisely (not eyeballed) from the real column-width constants
+  (`measured_min_window_width` ≈ 624x320 logical px at the default style), using the plain
+  `NAME_MIN_WIDTH` hard floor per Finding 29/T120's own note, not the icons-on soft floor. (1)
+  the OS-level minimum was only ever set once, at window creation, so a later Ctrl+Plus/Minus
+  zoom (or any monitor-DPI change) could leave the enforced floor far too small, letting the
+  overflow bug recur - fixed by resending `ViewportCommand::MinInnerSize` whenever
+  `ctx.pixels_per_point()` changes; (2) that resend alone only updates the floor for the *next*
+  interactive resize, it doesn't grow an already-undersized window - fixed by actively sending
+  `ViewportCommand::InnerSize` when the window is found below the floor (skipped while
+  maximized/fullscreen/minimized); (3) the first version of fix 2 had no tolerance for
+  point-to-physical-pixel rounding and read a stale window size on the exact frame the scale
+  changed, which together caused a genuine idle-CPU-burning infinite resend loop at many
+  zoom/DPI combinations (measured ~21% of a core) AND an unwanted shrink-back when zooming back
+  out - fixed by skipping the check entirely on the scale-change frame and comparing in rounded
+  physical pixels with a sub-pixel tolerance. Live-verified at the end: idle CPU back to ~0% at
+  every zoom level tested, no shrink-back, maximized/zoom interaction stable, no crash. Verified
+  the programmatic resize doesn't trigger the separate SetWindowPos crash (logged as Finding
+  44/T145 - confirmed pre-existing, not caused by this task). One intermittent, self-correcting
+  minor gap logged separately as Finding 45/T146 (an occasional skipped grow step that waits for
+  the next input instead of a guaranteed follow-up frame). Tester closed one vacuous test
+  (asserted behavior that passed even with the real fix removed) and mutation-tested every other
+  fix in this task.)*
 
 ### 28. After T88, icons still render resampled for the most common mixed-DPI pairings (100% and 150%, 125% and 100%), because Windows only has two fixed icon sizes (Low-Medium, non-blocking follow-up to T88/Finding 15)
 
@@ -1239,3 +1261,60 @@ measuring a screenshot, not by eye.
   `install_viewer_fonts_from` (`src/ui/viewer_view.rs`). Acceptance: in a line mixing Hebrew and
   Latin text, the bottom of the Hebrew letters is within 1px of the bottom of the Latin
   lowercase, and the U+FFFD glyph no longer drops more than 1px below surrounding brackets.
+
+### 44. Resizing the main window from another process (e.g. a window-snapping tool) crashes the app (High, pre-existing; found live during T118's review)
+
+**What's wrong:** any external resize of the main window through Win32 `SetWindowPos` (as
+window-snapping utilities like PowerToys FancyZones use) crashes the app. Reproduced live with
+300x200, 1300x800 and 1500x900 - each panicked with `wgpu error: Validation Error ... In
+Surface::configure ... Requested was (1278, 65479)`: the height `65479` is a negative delta read
+as unsigned. Confirmed this is not a T118 regression - a HEAD build without T118's diff crashes
+identically. The crash originates inside eframe/egui-wgpu's own resize path
+(`egui_wgpu::winit::Painter::on_window_resized`).
+
+**Why it matters:** this is a crash, not a cosmetic issue, and the trigger (snapping/resizing from
+outside the app) is common for a file-manager-type window on Windows.
+
+**Proposed fix:** needs its own investigation - likely a case where the new size reported to
+`on_window_resized` is computed with a sign error (possibly when the OS briefly reports a
+transitional/negative-delta size during a snap animation), either in this app's own resize
+handling or upstream in eframe/egui-wgpu 0.36.2. Reproduce with a scripted `SetWindowPos` call
+(not a manual drag, which goes through winit's own, unaffected resize path) and find where the
+negative-looking height originates before deciding whether this needs an eframe/egui-wgpu version
+bump, a workaround clamping the requested surface size to a minimum before calling `configure`, or
+an upstream bug report.
+
+- [ ] T145 (F1): Investigate and fix the crash when the main window is resized externally via
+  `SetWindowPos` (e.g. by a window-snapping tool). Reproduce with a scripted `SetWindowPos` call
+  to a small size (e.g. 300x200) and to larger sizes (1300x800, 1500x900); capture the exact
+  panic and trace where `egui_wgpu::winit::Painter::on_window_resized` receives a size that reads
+  as a huge unsigned height. Fix by clamping/validating the requested surface size before
+  `Surface::configure`, or by upgrading/patching the affected eframe/egui-wgpu dependency if the
+  bug is upstream. Test: a scripted external resize to several sizes, including very small ones,
+  no longer panics. Confirmed independently during T118's review (both with and without T118's
+  changes) - this is pre-existing, not caused by T118.
+
+### 45. Zooming past the window's grown minimum size can occasionally skip one grow step until the next input (Low, non-blocking, intermittent; found live during T118's final review)
+
+**What's wrong:** T118's active-grow check (`src/ui/mod.rs`'s `logic`) deliberately skips the one
+frame where `pixels_per_point` changes, to avoid acting on a stale size read (see T118's own done
+note). Seen live once in several dozen zoom-step runs: a Ctrl+= press left the window one zoom
+step too small for over 5 seconds, until the *next* zoom press (at which point it jumped straight
+to the correct size for the new step, confirming the earlier grow had simply never run rather than
+being wrong). Nothing currently guarantees a further frame runs after the skipped one to retry the
+check - it just waits for the next input of any kind.
+
+**Why it matters:** low severity (self-corrects on any further input, and was not reproduced again
+in 64 further zoom steps across 6 runs), but a user could be left looking at a window one zoom
+step below the floor - possibly showing the Finding 27 overflow symptoms again - until they
+happen to touch the window.
+
+**Proposed fix:** when the grow check is skipped specifically because this is the
+`pixels_per_point`-change frame, call `ctx.request_repaint()` so a further frame is guaranteed to
+run and retry the check with the now-settled size.
+
+- [ ] T146 (F1): In `CommanderApp::logic`'s active-grow check (T118), call `ctx.request_repaint()`
+  when the check is skipped because this frame is the `pixels_per_point`-change frame, so a
+  follow-up frame always retries the grow check rather than waiting for the next user input.
+  Test: a `pixels_per_point` change followed by a frame with no further input still results in
+  the window growing to the new floor (a repaint was requested and a second `logic` pass ran).

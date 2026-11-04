@@ -2151,6 +2151,65 @@ pub fn shrink_date_width(
     full_date_w.min(budget.max(min_date_w))
 }
 
+/// T118/F1 (UX review finding 27): the narrowest one panel's table can be
+/// and still never end up wider than the panel itself, for whatever this
+/// frame's already-measured `ext_w`/`size_w`/`min_date_w`/`item_spacing_x`/
+/// `scrollbar_w` are (the same values `show` itself measures every frame -
+/// see [`measured_min_table_width`] for the version that measures them from
+/// a real `egui::Context`). Built from the same per-column floors `show`'s
+/// own `Column::remainder().at_least(..)`/[`shrink_date_width`] call sites
+/// use: the plain [`NAME_MIN_WIDTH`] floor - unconditionally, *not* the
+/// icons-on [`name_min_width`] soft floor, which only ever widens
+/// `shrink_date_width`'s Date budget, never the Name column's own `at_least`
+/// floor passed to the table (see that function's own doc comment, and UX
+/// review finding 29/T120's note: `name_min_width` is not what decides
+/// whether the table overflows) - plus the fixed Ext/Size widths, the
+/// narrowest Date may shrink to (`min_date_w`), the 3 gaps between the
+/// table's 4 columns (`3.0 * item_spacing_x`, mirroring
+/// `shrink_date_width`'s own `column_gaps`), and the scrollbar's own
+/// reserved width (`scrollbar_w`) - always budgeted for here, even for a
+/// panel that doesn't currently need one, since a scrollbar appearing is
+/// the narrower, more overflow-prone case (`show`'s own `available_for_
+/// columns` already subtracts it the same way before `shrink_date_width`
+/// ever runs).
+///
+/// A pure function of its already-measured inputs, unlike `show` itself, so
+/// it can be unit-tested without a live `Ui`.
+pub fn min_table_width(
+    ext_w: f32,
+    size_w: f32,
+    min_date_w: f32,
+    item_spacing_x: f32,
+    scrollbar_w: f32,
+) -> f32 {
+    NAME_MIN_WIDTH + ext_w + size_w + min_date_w + 3.0 * item_spacing_x + scrollbar_w
+}
+
+/// [`min_table_width`]'s inputs, measured from `ctx` the same way `show`
+/// itself measures them (same `EXT_SAMPLE`/`SIZE_SAMPLE`/`ELLIPSIS` samples,
+/// same `ScrollStyle::solid()` override, same `TextStyle::Body` font) via a
+/// throwaway headless pass - the same "open a `run_ui` pass just to read a
+/// style/font value" shape this module's own tests already use (e.g.
+/// `ui_min_date_w`). `main.rs` calls this to size the main window's
+/// `NativeOptions::viewport.min_inner_size` before `eframe::run_native` ever
+/// creates a real window - the only place in startup with no live panel
+/// `Ui` of its own to measure from.
+pub fn measured_min_table_width(ctx: &egui::Context) -> f32 {
+    let mut width = 0.0;
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
+        let font_id = TextStyle::Body.resolve(ui.style());
+        let ext_w = column_width(measure_text(ui, EXT_SAMPLE, font_id.clone()));
+        let size_w = column_width(measure_text(ui, SIZE_SAMPLE, font_id.clone()));
+        let min_date_w = column_width(measure_text(ui, ELLIPSIS, font_id));
+        let item_spacing_x = ui.spacing().item_spacing.x;
+        let scrollbar_w = ui.spacing().scroll.allocated_width();
+        width = min_table_width(ext_w, size_w, min_date_w, item_spacing_x, scrollbar_w);
+    });
+    output.textures_delta.clear();
+    width
+}
+
 /// How many full rows fit in `available_height`, used to keep
 /// `AppState::page_rows` (PageUp/PageDown, F1.8) in sync with the actual
 /// visible height. `egui_extras::TableBuilder` places rows `row_height +
@@ -2365,6 +2424,237 @@ mod tests {
                  got {actual}"
             );
         }
+    }
+
+    /// T118/F1 (UX review finding 27): [`min_table_width`] is just
+    /// `NAME_MIN_WIDTH` plus its 5 arguments, added up - `ext_w` = 30.0,
+    /// `size_w` = 80.0, `min_date_w` = 20.0 (the same fixed values
+    /// `shrink_date_width_examples` above uses), `item_spacing_x` = 8.0
+    /// (egui's own default `Spacing::item_spacing.x`), `scrollbar_w` = 10.0
+    /// (`ScrollStyle::solid()`'s own `bar_inner_margin + bar_width +
+    /// bar_outer_margin`, the override `show` itself applies) - so
+    /// `NAME_MIN_WIDTH` (40.0) + 30.0 + 80.0 + 20.0 + 3 * 8.0 (24.0) + 10.0 =
+    /// 204.0.
+    #[test]
+    fn min_table_width_sums_the_panel_floors_plus_gaps_and_scrollbar() {
+        let actual = min_table_width(30.0, 80.0, 20.0, 8.0, 10.0);
+        assert_eq!(
+            actual, 204.0,
+            "min_table_width(30.0, 80.0, 20.0, 8.0, 10.0) should be 204.0, got {actual}"
+        );
+    }
+
+    /// Unlike [`shrink_date_width`], [`min_table_width`] never clamps - each
+    /// argument should move the result by exactly its own weight (1x for
+    /// `ext_w`/`size_w`/`min_date_w`/`scrollbar_w`, 3x for `item_spacing_x`,
+    /// the 3 gaps between the table's 4 columns).
+    #[test]
+    fn min_table_width_is_a_plain_sum_with_no_hidden_floor() {
+        let base = min_table_width(0.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(base, NAME_MIN_WIDTH);
+        assert_eq!(min_table_width(1.0, 0.0, 0.0, 0.0, 0.0), base + 1.0);
+        assert_eq!(min_table_width(0.0, 1.0, 0.0, 0.0, 0.0), base + 1.0);
+        assert_eq!(min_table_width(0.0, 0.0, 1.0, 0.0, 0.0), base + 1.0);
+        assert_eq!(min_table_width(0.0, 0.0, 0.0, 1.0, 0.0), base + 3.0);
+        assert_eq!(min_table_width(0.0, 0.0, 0.0, 0.0, 1.0), base + 1.0);
+    }
+
+    /// [`overflow_threshold_is_unchanged_by_icons_on`] below fixes its own
+    /// `NAME_MIN_WIDTH + EXT_W + SIZE_W + MIN_DATE_W` threshold at 170.0,
+    /// with the exact same `EXT_W`/`SIZE_W`/`MIN_DATE_W` this test uses -
+    /// that is the threshold below which the table overflows the panel.
+    /// [`min_table_width`] must be exactly that threshold plus the 3 column
+    /// gaps and the scrollbar's own width, so the two formulas - one
+    /// deciding when the table overflows, the other sizing the window so
+    /// the user can never reach that width - can never silently drift apart
+    /// (UX review finding 29/T120's own concern, just for this pair of
+    /// numbers rather than `name_min_width`).
+    #[test]
+    fn min_table_width_matches_the_overflow_threshold_used_elsewhere() {
+        const EXT_W: f32 = 30.0;
+        const SIZE_W: f32 = 80.0;
+        const MIN_DATE_W: f32 = 20.0;
+        const ITEM_SPACING_X: f32 = 8.0;
+        const SCROLLBAR_W: f32 = 10.0;
+        let threshold = NAME_MIN_WIDTH + EXT_W + SIZE_W + MIN_DATE_W;
+        assert_eq!(
+            threshold, 170.0,
+            "sanity check on this test's own arithmetic"
+        );
+
+        let actual = min_table_width(EXT_W, SIZE_W, MIN_DATE_W, ITEM_SPACING_X, SCROLLBAR_W);
+        assert_eq!(
+            actual,
+            threshold + 3.0 * ITEM_SPACING_X + SCROLLBAR_W,
+            "min_table_width should be the overflow threshold plus the 3 \
+             column gaps and the scrollbar's own width, got {actual}"
+        );
+    }
+
+    /// T118/F1 (UX review finding 27) MINOR 4 (code reviewer): the
+    /// render-and-check logic
+    /// [`measured_min_table_width_is_wide_enough_to_avoid_the_overflow_bug`]
+    /// below exercises at exactly [`measured_min_table_width`]'s own floor,
+    /// factored out so a test can also check that it correctly *fails* at a
+    /// width just below the floor (without this, a broken/vacuous check
+    /// could pass at the floor by accident with nothing to catch it - see
+    /// `measured_min_table_width_minus_ten_px_does_overflow_the_panel`
+    /// below). Renders `panel` through `show` at `width`, with enough rows
+    /// to force a scrollbar (the narrower, more overflow-prone case
+    /// [`measured_min_table_width`] always budgets for) and `icons` wired
+    /// in as this panel's own icon cache when `Some` (T89/T120: exercises
+    /// with a real render, not just arithmetic, whether the hard
+    /// [`NAME_MIN_WIDTH`] floor `show`'s own `Column::remainder().
+    /// at_least(..)` actually uses - not the icons-on [`name_min_width`]
+    /// *soft* floor - is what decides overflow, regardless of icons).
+    /// Settles the scroll animation the same way `show_until_scroll_
+    /// settles` does, then returns `None` if neither of T118's two overflow
+    /// symptoms shows (the scrollbar track pushed past the panel's own
+    /// width, or the Date header's clip width collapsed below its own
+    /// `min_date_w` floor - `header_text_clip_width`'s own doc comment:
+    /// that, not the clip rect's right edge, is what actually catches an
+    /// overflow), or `Some(reason)` describing whichever one did.
+    fn overflow_symptoms_at_width(
+        ctx: &egui::Context,
+        panel: &PanelState,
+        palette: &Palette,
+        width: f32,
+        mut icons: Option<&mut IconCache>,
+    ) -> Option<String> {
+        let mut shapes = Vec::new();
+        for _ in 0..40 {
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                ui.allocate_ui(egui::vec2(width, 300.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        true,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &panel.path.display().to_string(),
+                            path_edit: None,
+                            palette,
+                            icons: icons.as_deref_mut(),
+                        },
+                    );
+                });
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+        }
+
+        let tracks = scrollbar_track_rects(&shapes, palette);
+        if tracks.len() != 1 {
+            return Some(format!(
+                "expected exactly one scrollbar track to be painted with \
+                 this many entries at {width}px, got {tracks:?}"
+            ));
+        }
+        if tracks[0].right() > width + 0.5 {
+            return Some(format!(
+                "the scrollbar track's right edge ({}) was pushed past the \
+                 panel's own width ({width}px)",
+                tracks[0].right()
+            ));
+        }
+
+        let min_date_w = ui_min_date_w(ctx);
+        let date_width = header_text_clip_width(&shapes, "Date");
+        if date_width < min_date_w - 0.5 {
+            return Some(format!(
+                "the Date header's clip width ({date_width}) collapsed \
+                 below its own min width ({min_date_w}) at {width}px - the \
+                 table overflowed the panel"
+            ));
+        }
+        None
+    }
+
+    /// T118/F1 (UX review finding 27) regression test: rendering the panel
+    /// at exactly [`measured_min_table_width`]'s own floor must not let the
+    /// table overflow the panel - see [`overflow_symptoms_at_width`]'s own
+    /// doc comment for exactly what that checks.
+    #[test]
+    fn measured_min_table_width_is_wide_enough_to_avoid_the_overflow_bug() {
+        let (_dir, panel) = panel_with_files(40);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let floor = measured_min_table_width(&ctx);
+
+        assert_eq!(
+            overflow_symptoms_at_width(&ctx, &panel, &palette, floor, None),
+            None,
+            "the computed floor ({floor}px) should not overflow the panel"
+        );
+    }
+
+    /// MINOR 4 (code reviewer): without this, a broken or vacuous
+    /// [`overflow_symptoms_at_width`] (e.g. one that always returns `None`)
+    /// would make the test above pass for the wrong reason - this checks
+    /// that it correctly reports an overflow some way *below* the floor,
+    /// where the table genuinely does not fit the panel.
+    ///
+    /// *A few px isn't actually enough, measured live*: `egui_extras`'s
+    /// `Column::remainder().at_least(NAME_MIN_WIDTH)` is enforced as a true
+    /// hard minimum even once the panel can no longer fit it - the deficit
+    /// is absorbed first by the *scrollbar's own* reserved width shrinking
+    /// (gracefully - still no visible symptom, since the whole table area
+    /// still fits exactly inside `width`, scrollbar included), and only
+    /// once that reserved width (a few px at this project's default style)
+    /// is itself exhausted does the scrollbar track actually vanish (one of
+    /// Finding 27's own two reported symptoms - "the scrollbar gets pushed
+    /// out of the panel **or disappears**" - the other being the Date
+    /// header clip collapsing, [`overflow_symptoms_at_width`]'s own other
+    /// check). 10px comfortably clears that margin (checked live down to
+    /// 1px steps: this fixture's own scrollbar reserve is under 7px), with
+    /// headroom against float/font-metric jitter across machines.
+    #[test]
+    fn measured_min_table_width_minus_ten_px_does_overflow_the_panel() {
+        let (_dir, panel) = panel_with_files(40);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let floor = measured_min_table_width(&ctx);
+
+        assert!(
+            overflow_symptoms_at_width(&ctx, &panel, &palette, floor - 10.0, None).is_some(),
+            "10px below the computed floor ({floor}px) should overflow the \
+             panel, but overflow_symptoms_at_width reported no symptoms"
+        );
+    }
+
+    /// T120's own judgement call, exercised with a real render rather than
+    /// only cross-checked against arithmetic the way
+    /// `overflow_threshold_is_unchanged_by_icons_on` does below: the hard
+    /// floor that decides overflow is the plain [`NAME_MIN_WIDTH`]
+    /// regardless of icons, *not* the icons-on [`name_min_width`] soft
+    /// floor (~24px wider) - so [`measured_min_table_width`]'s own floor
+    /// must stay overflow-free with icons on too, the same way
+    /// `measured_min_table_width_is_wide_enough_to_avoid_the_overflow_bug`
+    /// above checks it with icons off.
+    #[test]
+    fn measured_min_table_width_is_wide_enough_with_icons_on_too() {
+        let (_dir, panel) = panel_with_files(40);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let floor = measured_min_table_width(&ctx);
+
+        let (provider, _calls) = FakeIconProvider::empty();
+        let mut cache = IconCache::new(Box::new(provider), &ctx);
+        assert_eq!(
+            overflow_symptoms_at_width(&ctx, &panel, &palette, floor, Some(&mut cache)),
+            None,
+            "the computed floor ({floor}px) should not overflow the panel \
+             with icons on either"
+        );
     }
 
     /// T89 fix round 2 (UX review MAJOR regression): the width below which
