@@ -891,12 +891,20 @@ impl CommanderApp {
                     .history_menu
                     .as_ref()
                     .and_then(|menu| menu.highlighted);
+                // T122 (Finding 31): see `history_popup`'s own doc comment.
+                let nav_generation = self
+                    .state
+                    .history_menu
+                    .as_ref()
+                    .map(|menu| menu.nav_generation)
+                    .unwrap_or(0);
                 let out = command_line::history_popup(
                     &ctx,
                     field_rect,
                     &self.state.settings.command_history.commands,
                     &matches,
                     highlighted,
+                    nav_generation,
                     history_menu_just_opened,
                     &palette,
                 );
@@ -17721,6 +17729,112 @@ mod bookmark_menu_tests {
              {area:?}, row {row0:?}"
         );
     }
+
+    /// T122 (UX review finding 31): mirrors the real-render drive-menu test
+    /// `panel_view.rs::drive_menu_nav_key_noop_at_the_edge_still_scrolls_the_
+    /// highlight_back_into_view` for the bookmark popup, through the real
+    /// app. Opens on the last entry (End, already the bottom edge), manually
+    /// wheel-scrolls it off-screen with the highlight left unchanged
+    /// (exactly as the test above does), then presses a real plain
+    /// `ArrowDown` (`BookmarkDown`, `map_bookmark_menu_key`) - a no-op on
+    /// `highlighted` because it is already at the last entry - and checks
+    /// the highlighted row is scrolled back into view, proving `AppState::
+    /// dispatch`'s `BookmarkDown` arm bumping `nav_generation` even on this
+    /// no-op actually reaches `bookmark_menu_popup`'s own `highlight_changed`
+    /// call and re-scrolls, not just that the counter moves in isolation.
+    #[test]
+    fn bookmark_nav_key_noop_at_the_edge_still_scrolls_the_highlight_back_into_view() {
+        let l_dir = tempfile::tempdir().unwrap();
+        let r_dir = tempfile::tempdir().unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.bookmarks.paths = (0..40).map(|i| format!(r"C:\bm{i:02}")).collect();
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::D, egui::Modifiers::CTRL)],
+            SIZE,
+            time,
+        );
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), 39, "sanity: End highlights the last");
+        let area = popup_area(&ctx, Side::Left);
+
+        // Manually scroll away, with the highlight left unchanged throughout
+        // - already at the bottom edge (the last entry).
+        for _ in 0..10 {
+            time += 0.05;
+            frame_timed(
+                &ctx,
+                &mut app,
+                wheel_events(area.center(), 400.0),
+                SIZE,
+                time,
+            );
+        }
+        let mut out = egui::FullOutput::default();
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let last_visible = texts_named(&out.shapes, r"C:\bm39")
+            .into_iter()
+            .map(painted_rect)
+            .next()
+            .is_some_and(|r| area.intersects(r));
+        assert!(
+            !last_visible,
+            "the manual scroll should have carried the last row off-screen \
+             first"
+        );
+
+        // Plain ArrowDown (BookmarkDown) at the last entry is a no-op on
+        // `highlighted`, but must still bump `nav_generation` and re-scroll.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert_eq!(
+            highlighted(&app),
+            39,
+            "ArrowDown at the last entry is a no-op on highlighted"
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let area = popup_area(&ctx, Side::Left);
+        let row39 = texts_named(&out.shapes, r"C:\bm39")
+            .into_iter()
+            .map(painted_rect)
+            .next()
+            .expect("the last entry should still be painted (off-screen or not)");
+        assert!(
+            area.intersects(row39),
+            "a no-op ArrowDown at the last entry, after a manual scroll \
+             carried the highlight off-screen, must still bring it back \
+             into view: area {area:?}, row {row39:?}"
+        );
+    }
 }
 
 /// T71 (F23.2): the editable path header, driven through the real
@@ -21852,6 +21966,96 @@ mod history_menu_tests {
             "reopening must re-scroll to the current highlighted row, not a \
              stale scroll position left over from before it closed: area \
              {area:?}, row {row39:?}"
+        );
+    }
+
+    /// T122 (UX review finding 31): mirrors the real-render drive-menu test
+    /// `panel_view.rs::drive_menu_nav_key_noop_at_the_edge_still_scrolls_the_
+    /// highlight_back_into_view` for the history popup, through the real
+    /// app. Opens on the newest entry (already the bottom edge), manually
+    /// wheel-scrolls it off-screen with the highlight left unchanged
+    /// (exactly as the test above does), then presses a real plain
+    /// `ArrowDown` (`HistoryNewer`, `map_history_menu_key`) - a no-op on
+    /// `highlighted` because it is already at the newest match - and checks
+    /// the highlighted row is scrolled back into view, proving `AppState::
+    /// dispatch`'s `HistoryNewer` arm bumping `nav_generation` even on this
+    /// no-op actually reaches `history_popup`'s own `highlight_changed` call
+    /// and re-scrolls, not just that the counter moves in isolation.
+    #[test]
+    fn history_nav_key_noop_at_the_edge_still_scrolls_the_highlight_back_into_view() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.settings.command_history.commands =
+            (0..40).map(|i| format!("cmd {i:02}")).collect();
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowUp, ctrl())],
+            SIZE,
+            time,
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert_eq!(highlighted(&app), Some(39), "sanity: newest highlighted");
+        let area = popup_area(&ctx);
+
+        // Manually scroll away, with the highlight left unchanged throughout
+        // - already at the bottom edge (the newest entry).
+        for _ in 0..10 {
+            time += 0.05;
+            frame_timed(
+                &ctx,
+                &mut app,
+                wheel_events(area.center(), 400.0),
+                SIZE,
+                time,
+            );
+        }
+        let mut out = egui::FullOutput::default();
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        assert!(
+            !text_rect(&out.shapes, "cmd 39").is_some_and(|r| area.intersects(r)),
+            "the manual scroll should have carried the newest row off-screen \
+             first"
+        );
+
+        // Plain ArrowDown (HistoryNewer) at the newest match is a no-op on
+        // `highlighted`, but must still bump `nav_generation` and re-scroll.
+        time += 0.05;
+        frame_timed(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            SIZE,
+            time,
+        );
+        assert_eq!(
+            highlighted(&app),
+            Some(39),
+            "ArrowDown at the newest match is a no-op on highlighted"
+        );
+        for _ in 0..30 {
+            time += 0.05;
+            out = frame_timed(&ctx, &mut app, Vec::new(), SIZE, time);
+        }
+        let area = popup_area(&ctx);
+        let row39 = text_rect(&out.shapes, "cmd 39")
+            .expect("the newest row should still be painted (off-screen or not)");
+        assert!(
+            area.intersects(row39),
+            "a no-op ArrowDown at the newest match, after a manual scroll \
+             carried the highlight off-screen, must still bring it back \
+             into view: area {area:?}, row {row39:?}"
         );
     }
 }

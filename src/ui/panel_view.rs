@@ -870,8 +870,17 @@ fn drive_menu_popup(
     let mut choice = None;
     // T106 (Finding 20): only this frame's highlighted row (if any) scrolls
     // itself into view below, not every frame's - see `highlight_changed`'s
-    // own doc comment.
-    let highlight_changed = highlight_changed(ctx, id, menu.highlighted, just_opened);
+    // own doc comment. T122 (Finding 31): `nav_generation` rides along so a
+    // keypress that leaves `highlighted` unchanged (already at that edge of
+    // `drives`) still counts as a change, re-scrolling a manually-scrolled
+    // highlight back into view - see `DriveMenu::nav_generation`'s own doc
+    // comment.
+    let highlight_changed = highlight_changed(
+        ctx,
+        id,
+        (menu.highlighted, menu.nav_generation),
+        just_opened,
+    );
     let response = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(anchor.left_bottom())
@@ -998,8 +1007,14 @@ fn bookmark_menu_popup(
     });
     let content_bottom = ctx.content_rect().bottom();
     let mut choice = None;
-    // T106 (Finding 20): see `drive_menu_popup`'s own identical comment.
-    let highlight_changed = highlight_changed(ctx, id, menu.highlighted, just_opened);
+    // T106 (Finding 20)/T122 (Finding 31): see `drive_menu_popup`'s own
+    // identical comment.
+    let highlight_changed = highlight_changed(
+        ctx,
+        id,
+        (menu.highlighted, menu.nav_generation),
+        just_opened,
+    );
     let response = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(list_rect.min)
@@ -8651,6 +8666,7 @@ mod tests {
             ],
             highlighted: 0,
             labels: vec![None; 3],
+            nav_generation: 0,
         };
 
         let mut images = HashMap::new();
@@ -8782,6 +8798,7 @@ mod tests {
                 None,
                 Some("Backup".to_string()),
             ],
+            nav_generation: 0,
         };
 
         let mut images = HashMap::new();
@@ -8945,6 +8962,7 @@ mod tests {
             drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
             highlighted: 0,
             labels: vec![None; 2],
+            nav_generation: 0,
         };
         let palette = Palette::from(&LIGHT);
         let shown_path = panel.path.display().to_string();
@@ -9028,6 +9046,7 @@ mod tests {
             drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
             highlighted: 0,
             labels: vec![None, None],
+            nav_generation: 0,
         };
         let menu_long = DriveMenu {
             labels: vec![Some(long_label.to_string()), None],
@@ -9149,6 +9168,7 @@ mod tests {
             drives: drives.clone(),
             highlighted: 0,
             labels: labels.clone(),
+            nav_generation: 0,
         };
 
         let mut time = 0.0_f64;
@@ -9240,6 +9260,116 @@ mod tests {
             area_rect.intersects(last_rect),
             "moving the highlight to the last row should still scroll it \
              into view: area {area_rect:?}, entry {last_rect:?}"
+        );
+    }
+
+    /// T122 (UX review finding 31): after a manual wheel scroll carries the
+    /// highlighted row off-screen, a movement key that is a no-op *because*
+    /// the highlight is already at that edge (`DriveMenuUp` on the first
+    /// entry) must still scroll it back into view - unlike T106's own gating
+    /// (the test just above), which only re-scrolls on a frame `highlighted`
+    /// itself changes. Settles with row 0 highlighted (visible), wheels it
+    /// off-screen exactly as the test above does, then - leaving
+    /// `highlighted` at 0, standing in for `AppState::dispatch`'s own
+    /// `DriveMenuUp` no-op at the top (`Command::DriveMenuUp`'s match arm) -
+    /// bumps `nav_generation` alone and checks the first entry is scrolled
+    /// back into view.
+    #[test]
+    fn drive_menu_nav_key_noop_at_the_edge_still_scrolls_the_highlight_back_into_view() {
+        let drives: Vec<PathBuf> = (0..26)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char)))
+            .collect();
+        let labels = vec![None; drives.len()];
+        let palette = Palette::from(&LIGHT);
+        let anchor = egui::Rect::from_min_size(egui::pos2(10.0, 740.0), egui::vec2(100.0, 20.0));
+        let area_id = egui::Id::new("drive_menu_left");
+
+        let ctx = egui::Context::default();
+        crate::ui::palette::apply_theme(&ctx, &LIGHT);
+        let mut menu = DriveMenu {
+            side: Side::Left,
+            drives: drives.clone(),
+            highlighted: 0,
+            labels: labels.clone(),
+            nav_generation: 0,
+        };
+
+        let mut time = 0.0_f64;
+        let mut render = |menu: &DriveMenu,
+                          just_opened: bool,
+                          wheel_delta_y: f32,
+                          pointer: Option<egui::Pos2>|
+         -> Vec<egui::epaint::ClippedShape> {
+            time += 0.05;
+            let mut input = windowed_input();
+            input.time = Some(time);
+            if let Some(pos) = pointer {
+                input.events.push(egui::Event::PointerMoved(pos));
+            }
+            if wheel_delta_y != 0.0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, wheel_delta_y),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut out = ctx.run_ui(input, |_ui| {
+                let _ = drive_menu_popup(
+                    &ctx,
+                    menu,
+                    Side::Left,
+                    anchor,
+                    DriveSelector::Buttons,
+                    just_opened,
+                    &palette,
+                    None,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        // Open and settle with row 0 (already visible) highlighted.
+        render(&menu, true, 0.0, None);
+        for _ in 0..10 {
+            render(&menu, false, 0.0, None);
+        }
+        let area_rect = ctx
+            .memory(|m| m.area_rect(area_id))
+            .expect("the popup should have been drawn");
+        let pointer = area_rect.center();
+
+        // Manually wheel-scroll row 0 off-screen, with `highlighted`
+        // unchanged throughout - exactly as the test above does.
+        for _ in 0..10 {
+            render(&menu, false, -400.0, Some(pointer));
+        }
+        let mut shapes = Vec::new();
+        for _ in 0..30 {
+            shapes = render(&menu, false, 0.0, None);
+        }
+        assert!(
+            !text_rect(&shapes, "A:").is_some_and(|rect| area_rect.intersects(rect)),
+            "the manual scroll should have carried row 0 off-screen first"
+        );
+
+        // `DriveMenuUp` at the top is a no-op on `highlighted` - only
+        // `nav_generation` moves, exactly as `AppState::dispatch`'s own
+        // `Command::DriveMenuUp` arm leaves it when `menu.highlighted` is
+        // already 0.
+        menu.nav_generation += 1;
+        let mut shapes_after_noop_key = Vec::new();
+        for _ in 0..20 {
+            shapes_after_noop_key = render(&menu, false, 0.0, None);
+        }
+        let first_rect = text_rect(&shapes_after_noop_key, "A:")
+            .expect("the first entry should still be painted (off-screen or not)");
+        assert!(
+            area_rect.intersects(first_rect),
+            "a no-op DriveMenuUp at the top, after a manual scroll carried \
+             the highlight off-screen, must still bring it back into view: \
+             area {area_rect:?}, entry {first_rect:?}"
         );
     }
 

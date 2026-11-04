@@ -977,10 +977,21 @@ a change for scrolling purposes, even if the index stayed the same. For example,
 is included in the tracked value. Wheel and scroll-bar scrolling are not affected, because they are
 not key presses.
 
-- [ ] T122 (F30/F24/F20): In the history popup, bookmark popup and drive menu, scroll the
+- [x] T122 (F30/F24/F20): In the history popup, bookmark popup and drive menu, scroll the
   highlighted row into view on any consumed navigation key press (Up/Down/Home/End/PgUp/PgDn), even
   one that leaves the highlight where it was (for example, Down on the last entry). Then, after a
-  manual wheel scroll, an arrow key always brings the highlight back on screen.
+  manual wheel scroll, an arrow key always brings the highlight back on screen. *(Done - PgUp/PgDn
+  don't actually exist as bound commands for any of these three popups, confirmed in keys.rs/
+  command.rs, so nothing to do there. A `nav_generation` counter on each popup, bumped on every
+  navigation dispatch regardless of whether the highlight itself moves, folds into the existing
+  "only re-scroll on the frame something changed" tracked value, so a no-op key at an edge still
+  triggers a re-scroll. Live-verified across all three popups: normal moves still scroll smoothly,
+  a no-op move after a manual wheel-scroll correctly brings the highlight back, no scroll-fighting,
+  no regressions. Tester closed two coverage gaps: the bottom-edge no-op case (Down/End) wasn't
+  separately asserted for the drive menu/bookmark popup, and only the drive menu had a real-render
+  test proving the re-scroll actually happens on screen (not just that the counter increments) -
+  added real-render tests for the bookmark and history popups too, and mutation-tested the fix by
+  reverting it and confirming the new tests catch the regression.)*
 
 ### 32. The command line and the path-edit field have the same Enter race as Finding 9: a character typed in the same input batch as Enter is dropped, and the truncated command runs (Medium, pre-existing; found live during T112's review)
 

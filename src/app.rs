@@ -420,6 +420,17 @@ pub struct DriveMenu {
     /// moves to the other panel, and refreshed again by `poll_volume_labels`
     /// whenever a fresh answer arrives while the menu stays open.
     pub labels: Vec<Option<String>>,
+    /// T122 (UX review finding 31): bumped once by every `DriveMenuUp`/
+    /// `DriveMenuDown`/`DriveMenuHome`/`DriveMenuEnd` dispatch while this
+    /// menu is open, even one that leaves `highlighted` unchanged because it
+    /// was already at that edge of `drives`. `ui/panel_view.rs::
+    /// drive_menu_popup` tracks `(highlighted, nav_generation)` instead of
+    /// plain `highlighted` for its `highlight_changed` call, so a manual
+    /// wheel scroll followed by such a keypress still re-scrolls the
+    /// highlighted row into view - see finding 31's own write-up for why: a
+    /// movement key that is a no-op *because* the highlight is already at
+    /// that edge is still how a keyboard user says "show me where I am".
+    pub nav_generation: u32,
 }
 
 /// F24's bookmark popup (`AppState::bookmark_menu`): `Some` exactly while it
@@ -433,6 +444,11 @@ pub struct BookmarkMenu {
     /// Meaningless while `self.settings.bookmarks.paths` is empty.
     pub highlighted: usize,
     pub error: Option<String>,
+    /// T122 (UX review finding 31): see `DriveMenu::nav_generation`'s own
+    /// doc comment - the same idea, bumped by `BookmarkUp`/`BookmarkDown`/
+    /// `BookmarkHome`/`BookmarkEnd` instead, and read by
+    /// `ui/panel_view.rs::bookmark_menu_popup`.
+    pub nav_generation: u32,
 }
 
 /// F30's history popup (`AppState::history_menu`): `Some` exactly while it
@@ -451,6 +467,12 @@ pub struct HistoryMenu {
     /// `sync_history_filter` keeps this in step with `command_line` as the
     /// field is edited.
     pub query: String,
+    /// T122 (UX review finding 31): see `DriveMenu::nav_generation`'s own
+    /// doc comment - the same idea, bumped by `HistoryOlder`/`HistoryNewer`
+    /// instead (even when `move_history_highlight` itself is a no-op because
+    /// `highlighted` is already at that end of `history_matches()`), and
+    /// read by `ui/command_line.rs::history_popup`.
+    pub nav_generation: u32,
 }
 
 /// F23.2's editable path header (`AppState::path_edit`): `Some` exactly
@@ -1440,25 +1462,32 @@ impl AppState {
             Command::DriveMenu(side) => self.toggle_drive_menu(side),
             // F20.3: the highlight moves stop at the first/last entry (no
             // wrap-around). All of these are ignored while no menu is open.
+            // T122: each bumps `nav_generation` too, even when it leaves
+            // `highlighted` unchanged (already at that edge) - see
+            // `DriveMenu::nav_generation`'s own doc comment.
             Command::DriveMenuUp => {
                 if let Some(menu) = &mut self.drive_menu {
                     menu.highlighted = menu.highlighted.saturating_sub(1);
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::DriveMenuDown => {
                 if let Some(menu) = &mut self.drive_menu {
                     let last = menu.drives.len().saturating_sub(1);
                     menu.highlighted = (menu.highlighted + 1).min(last);
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::DriveMenuHome => {
                 if let Some(menu) = &mut self.drive_menu {
                     menu.highlighted = 0;
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::DriveMenuEnd => {
                 if let Some(menu) = &mut self.drive_menu {
                     menu.highlighted = menu.drives.len().saturating_sub(1);
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::DriveMenuChoose => {
@@ -1489,26 +1518,33 @@ impl AppState {
             // wrap-around), against `self.settings.bookmarks.paths`, not any
             // copy on the menu itself. All of these are ignored while no
             // popup is open.
+            // T122: each bumps `nav_generation` too, even when it leaves
+            // `highlighted` unchanged (already at that edge) - see
+            // `DriveMenu::nav_generation`'s own doc comment.
             Command::BookmarkUp => {
                 if let Some(menu) = &mut self.bookmark_menu {
                     menu.highlighted = menu.highlighted.saturating_sub(1);
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::BookmarkDown => {
                 let last = self.settings.bookmarks.paths.len().saturating_sub(1);
                 if let Some(menu) = &mut self.bookmark_menu {
                     menu.highlighted = (menu.highlighted + 1).min(last);
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::BookmarkHome => {
                 if let Some(menu) = &mut self.bookmark_menu {
                     menu.highlighted = 0;
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             Command::BookmarkEnd => {
                 let last = self.settings.bookmarks.paths.len().saturating_sub(1);
                 if let Some(menu) = &mut self.bookmark_menu {
                     menu.highlighted = last;
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
                 }
             }
             // F24.4: with a non-empty list, go to the highlighted bookmark.
@@ -1597,6 +1633,7 @@ impl AppState {
                     self.history_menu = Some(HistoryMenu {
                         highlighted,
                         query: self.command_line.clone(),
+                        nav_generation: 0,
                     });
                     self.command_line_focus_request = true;
                 }
@@ -1604,14 +1641,23 @@ impl AppState {
             // F30.6: each of the other `History*` commands starts with
             // `sync_history_filter` (5.17 "Dispatch"), then is a no-op while
             // no popup is open, since `history_menu` (and so `highlighted`)
-            // is `None` then.
+            // is `None` then. T122: each still bumps `nav_generation` while
+            // the popup is open, even when `move_history_highlight` itself
+            // is a no-op (already at that end of the matches) - see
+            // `HistoryMenu::nav_generation`'s own doc comment.
             Command::HistoryOlder => {
                 self.sync_history_filter();
                 self.move_history_highlight(false);
+                if let Some(menu) = &mut self.history_menu {
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
+                }
             }
             Command::HistoryNewer => {
                 self.sync_history_filter();
                 self.move_history_highlight(true);
+                if let Some(menu) = &mut self.history_menu {
+                    menu.nav_generation = menu.nav_generation.wrapping_add(1);
+                }
             }
             // F30.7: with nothing highlighted, does nothing and the popup
             // stays open.
@@ -1814,6 +1860,7 @@ impl AppState {
             drives: self.drives.clone(),
             highlighted,
             labels,
+            nav_generation: 0,
         });
     }
 
@@ -1886,6 +1933,7 @@ impl AppState {
             side,
             highlighted,
             error: None,
+            nav_generation: 0,
         });
     }
 

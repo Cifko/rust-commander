@@ -242,12 +242,21 @@ fn text_height(ctx: &egui::Context, text: &str, font_id: egui::FontId, wrap_widt
 /// never shows more than [`HISTORY_POPUP_MAX_ROWS`] rows at once, and never
 /// grows taller than the room between `field_rect`'s top and the top of the
 /// window's content area.
+///
+/// `nav_generation` is `AppState::history_menu`'s own field of that name
+/// (T122, UX review finding 31): bumped by every `HistoryOlder`/
+/// `HistoryNewer` dispatch while the popup is open, even one that leaves
+/// `highlighted` unchanged (already at that end of `matches`) - folded into
+/// the same tracked value `highlight_changed` compares below, so such a
+/// keypress still re-scrolls a manually-scrolled highlight back into view.
+#[allow(clippy::too_many_arguments)]
 pub fn history_popup(
     ctx: &egui::Context,
     field_rect: egui::Rect,
     commands: &[String],
     matches: &[usize],
     highlighted: Option<usize>,
+    nav_generation: u32,
     just_opened: bool,
     palette: &Palette,
 ) -> HistoryPopupOutput {
@@ -284,9 +293,16 @@ pub fn history_popup(
     // and never re-scroll (reviewer finding, round 4). Tracking the matched
     // index list alongside the highlight makes any filter change that alters
     // which rows are visible count as a change too, even when the highlight
-    // lands on the same index as before.
-    let highlight_changed =
-        highlight_changed(ctx, id, (highlighted, matches.to_vec()), just_opened);
+    // lands on the same index as before. T122 (Finding 31): `nav_generation`
+    // rides along the same tuple, for the same reason `drive_menu_popup`/
+    // `bookmark_menu_popup` fold their own menu's `nav_generation` in - see
+    // this function's own doc comment.
+    let highlight_changed = highlight_changed(
+        ctx,
+        id,
+        (highlighted, matches.to_vec(), nav_generation),
+        just_opened,
+    );
 
     // Up-front geometry (5.17, the ux-reviewer's bug 2): the popup's final
     // pixel size *and* position are computed explicitly here, before the

@@ -3853,6 +3853,7 @@ fn f24_9_worked_example() {
             side: Side::Left,
             highlighted: 0,
             error: None,
+            nav_generation: 0,
         })
     );
     assert_eq!(
@@ -4082,6 +4083,74 @@ fn bookmark_up_and_home_move_the_highlight_with_the_popup_open() {
         0,
         "BookmarkHome jumps straight to the top"
     );
+}
+
+/// T122 (UX review finding 31): `BookmarkMenu::nav_generation` is bumped by
+/// every `BookmarkUp`/`BookmarkDown`/`BookmarkHome`/`BookmarkEnd` dispatch
+/// that finds the popup open, including the no-op case (already at that
+/// edge of the list) - `ui/panel_view.rs::bookmark_menu_popup` relies on this
+/// to re-scroll a manually-scrolled highlight back into view even when the
+/// keypress itself moves nothing.
+#[test]
+fn bookmark_nav_generation_bumps_even_on_a_no_op_move_at_the_edge() {
+    let (_l, _r, _s, _loc, mut state) = bookmark_state();
+    state.dispatch(Command::BookmarkMenu);
+    let gen0 = state.bookmark_menu.as_ref().unwrap().nav_generation;
+
+    // Already at the top: BookmarkUp is a no-op on `highlighted`, but must
+    // still bump `nav_generation`.
+    state.dispatch(Command::BookmarkUp);
+    let menu = state.bookmark_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, 0, "BookmarkUp is a no-op at the top");
+    assert_ne!(
+        menu.nav_generation, gen0,
+        "BookmarkUp must still bump nav_generation even as a no-op"
+    );
+    let gen1 = menu.nav_generation;
+
+    // BookmarkHome from the top is also a no-op on `highlighted`.
+    state.dispatch(Command::BookmarkHome);
+    let menu = state.bookmark_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, 0);
+    assert_ne!(
+        menu.nav_generation, gen1,
+        "BookmarkHome must bump nav_generation even as a no-op"
+    );
+
+    // Jump to the last entry (a real move), then BookmarkEnd from there is
+    // a no-op on `highlighted` but must still bump `nav_generation` - the
+    // bottom-edge counterpart of the top-edge checks above (Finding 31
+    // names "Down on the last" explicitly).
+    state.dispatch(Command::BookmarkEnd);
+    let last = state.settings.bookmarks.paths.len() - 1;
+    let menu = state.bookmark_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "End jumps to the last entry");
+    let gen2 = menu.nav_generation;
+
+    state.dispatch(Command::BookmarkEnd);
+    let menu = state.bookmark_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "End at the last entry is a no-op");
+    assert_ne!(
+        menu.nav_generation, gen2,
+        "BookmarkEnd must bump nav_generation even as a no-op at the bottom"
+    );
+    let gen3 = menu.nav_generation;
+
+    // BookmarkDown from the last entry is also a no-op on `highlighted`.
+    state.dispatch(Command::BookmarkDown);
+    let menu = state.bookmark_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "Down at the bottom is a no-op");
+    assert_ne!(
+        menu.nav_generation, gen3,
+        "BookmarkDown must bump nav_generation even as a no-op at the bottom"
+    );
+
+    // Closing (Ctrl+D again) and reopening starts a fresh session: a stale
+    // generation left over from before must never leak into it.
+    state.dispatch(Command::BookmarkMenu);
+    assert!(state.bookmark_menu.is_none());
+    state.dispatch(Command::BookmarkMenu);
+    assert_eq!(state.bookmark_menu.as_ref().unwrap().nav_generation, 0);
 }
 
 /// F24.6, with the popup actually open: Ctrl+Down on a middle entry swaps it
@@ -8573,6 +8642,48 @@ fn history_older_and_newer_stop_at_the_oldest_and_newest_entry() {
     );
 }
 
+/// T122 (UX review finding 31): `HistoryMenu::nav_generation` is bumped by
+/// every `HistoryOlder`/`HistoryNewer` dispatch that finds the popup open,
+/// including the no-op case (already at the oldest/newest match) -
+/// `ui/command_line.rs::history_popup` relies on this to re-scroll a
+/// manually-scrolled highlight back into view even when the keypress itself
+/// moves nothing.
+#[test]
+fn history_nav_generation_bumps_even_on_a_no_op_move_at_the_edge() {
+    let (_l, _r, mut state) = history_menu_state();
+    state.dispatch(Command::HistoryMenu);
+    let gen0 = state.history_menu.as_ref().unwrap().nav_generation;
+    assert_eq!(gen0, 0, "a freshly opened popup starts at generation 0");
+
+    // Already at the newest match (index 4, where the popup opens):
+    // HistoryNewer is a no-op on `highlighted`, but must still bump
+    // `nav_generation`.
+    state.dispatch(Command::HistoryNewer);
+    let menu = state.history_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, Some(4), "HistoryNewer is a no-op here");
+    assert_ne!(
+        menu.nav_generation, gen0,
+        "HistoryNewer must still bump nav_generation even as a no-op"
+    );
+    let gen1 = menu.nav_generation;
+
+    // Move to the oldest match, then HistoryOlder is a no-op there too, and
+    // must still bump the generation again.
+    state.history_menu.as_mut().unwrap().highlighted = Some(0);
+    state.dispatch(Command::HistoryOlder);
+    let menu = state.history_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, Some(0));
+    assert_ne!(
+        menu.nav_generation, gen1,
+        "HistoryOlder must bump nav_generation even as a no-op"
+    );
+
+    // The commands are ignored while no popup is open - nothing to bump.
+    state.dispatch(Command::HistoryClose);
+    state.dispatch(Command::HistoryOlder);
+    assert!(state.history_menu.is_none());
+}
+
 /// F30.7: chooses the highlighted entry, closing the popup, putting its
 /// text into the field, and requesting focus - without running it (no
 /// launcher call) or touching the history itself.
@@ -9045,6 +9156,7 @@ fn drive_menu_opens_highlighting_the_current_drive_without_moving_anything() {
             drives: vec![missing, root],
             highlighted: 1,
             labels: vec![None, None],
+            nav_generation: 0,
         }),
         "the entry for the panel's current drive is highlighted"
     );
@@ -9087,6 +9199,74 @@ fn drive_menu_up_stops_at_the_first_entry_and_esc_changes_nothing() {
     assert!(state.drive_menu.is_none());
     assert_eq!(state.left.path, left_dir.path());
     assert_eq!(state.active, Side::Right);
+}
+
+/// T122 (UX review finding 31): `DriveMenu::nav_generation` is bumped by
+/// every `DriveMenuUp`/`DriveMenuDown`/`DriveMenuHome`/`DriveMenuEnd`
+/// dispatch that finds the menu open, including the no-op case (already at
+/// that edge of `drives`) - `ui/panel_view.rs::drive_menu_popup` relies on
+/// this to re-scroll a manually-scrolled highlight back into view even when
+/// the keypress itself moves nothing.
+#[test]
+fn drive_menu_nav_generation_bumps_even_on_a_no_op_move_at_the_edge() {
+    let (_left_dir, _right_dir, mut state, _missing) = drive_menu_state();
+    state.dispatch(Command::DriveMenu(Side::Left));
+    let gen0 = state.drive_menu.as_ref().unwrap().nav_generation;
+    assert_eq!(gen0, 0, "a freshly opened menu starts at generation 0");
+
+    // Already at the first entry: DriveMenuUp is a no-op on `highlighted`,
+    // but must still bump `nav_generation`.
+    state.dispatch(Command::DriveMenuUp);
+    let menu = state.drive_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, 0, "DriveMenuUp is a no-op at the top");
+    assert_ne!(
+        menu.nav_generation, gen0,
+        "DriveMenuUp must still bump nav_generation even as a no-op"
+    );
+    let gen1 = menu.nav_generation;
+
+    // DriveMenuHome from the top is also a no-op on `highlighted`.
+    state.dispatch(Command::DriveMenuHome);
+    let menu = state.drive_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, 0);
+    assert_ne!(
+        menu.nav_generation, gen1,
+        "DriveMenuHome must bump nav_generation even as a no-op"
+    );
+
+    // Jump to the last entry (a real move), then DriveMenuEnd from there is
+    // a no-op on `highlighted` but must still bump `nav_generation` - the
+    // bottom-edge counterpart of the top-edge checks above (Finding 31
+    // names "Down on the last" explicitly).
+    state.dispatch(Command::DriveMenuEnd);
+    let last = state.drive_menu.as_ref().unwrap().drives.len() - 1;
+    let menu = state.drive_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "End jumps to the last entry");
+    let gen2 = menu.nav_generation;
+
+    state.dispatch(Command::DriveMenuEnd);
+    let menu = state.drive_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "End at the last entry is a no-op");
+    assert_ne!(
+        menu.nav_generation, gen2,
+        "DriveMenuEnd must bump nav_generation even as a no-op at the bottom"
+    );
+    let gen3 = menu.nav_generation;
+
+    // DriveMenuDown from the last entry is also a no-op on `highlighted`.
+    state.dispatch(Command::DriveMenuDown);
+    let menu = state.drive_menu.as_ref().unwrap();
+    assert_eq!(menu.highlighted, last, "Down at the bottom is a no-op");
+    assert_ne!(
+        menu.nav_generation, gen3,
+        "DriveMenuDown must bump nav_generation even as a no-op at the bottom"
+    );
+
+    // Keys ignored while no menu is open never touch any generation at all
+    // (there is nothing to bump).
+    state.dispatch(Command::DriveMenuClose);
+    state.dispatch(Command::DriveMenuUp);
+    assert!(state.drive_menu.is_none());
 }
 
 #[test]
