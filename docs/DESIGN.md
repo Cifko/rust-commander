@@ -8315,6 +8315,64 @@ Rules:
     (`Dialog::MkDir`/`Dialog::Transfer`/`Dialog::Credentials`) - every other dialog's own live
     state (a message, a checkbox) is never the target of a text-field edit, so deferring Enter for
     one there would only ever cost a frame, never fix anything.
+
+    **T124 (UX review Finding 32/33, F32.8): a *second*, earlier mechanism added for the
+    symmetric case - a text-field edit landing on the field a same-batch Tab/Shift+Tab (or a
+    focus-moving arrow, F32.8) just moved focus TO, instead of the field that had it before.**
+    `pending_dialog_enter`'s own step 1-6 above still only fixes the *Enter* half of this; it
+    still reads whatever focus/text egui and `dialogs::show` have settled into by the time it
+    runs, which for a same-batch `[Text, Tab, Text, Enter]` autofill (a password manager's
+    "fill user name, Tab, fill password, Enter" one-shot) is *right*, but only because the new
+    mechanism below has already made sure the "Text, Tab, Text" part landed in the right fields
+    first. `is_dialog_focus_move_key` (step 3's own "Tab... or an arrow key that moves dialog
+    focus" test, F32.8) is now a shared, *focus-aware* predicate taking whether a live text field
+    currently has focus: Tab/Shift+Tab always count; an unmodified arrow key counts only when the
+    focused widget is *not* one of the dialog's own live text fields (`dialogs::is_live_text_field`),
+    matching egui's real per-widget `EventFilter` - a singleline `TextEdit` claims both arrow axes
+    for cursor movement but not Tab, so an arrow pressed while *editing* a field never moves
+    dialog focus, only an arrow pressed while a *button* has focus does. (First implementation
+    got this backwards - treating every arrow as a focus move unconditionally - which broke the
+    ordinary case of fixing a typo with ArrowLeft before Tabbing on; caught live by both
+    reviewers, independently, against a HEAD comparison build.)
+
+    The actual text-after-Tab fix lives in a new `CommanderApp::raw_input_hook` (an `eframe::App`
+    method eframe calls from `prepare_raw_input`, strictly *before* `egui::Context::begin_pass`
+    resolves any focus move for the frame - unlike everything in step 1-6 above, which only runs
+    after egui has already acted on the frame's raw input). While a dialog with a live text field
+    is open, it finds the first event in the frame's *raw* batch that will actually move focus by
+    the above predicate; if a real text-field edit (`is_text_field_edit_event`) follows it later
+    in the same batch, everything from that point on - the edits, and any trailing Enter - is held
+    back in a new `AppState::deferred_dialog_focus_move_events` queue and replayed verbatim at the
+    front of the *next* frame's raw input, before `begin_pass` ever sees it. Only ever one
+    focus-move key's worth of trailing events is held back per frame (not everything after the
+    first match blindly), so a batch with several Tab/Shift+Tab presses serializes into one
+    focus-move-plus-its-own-trailing-edits per frame rather than risking disagreeing with egui's
+    own "only the last Tab in a raw batch is honoured" rule. A held-back trailing Enter is not
+    resolved specially here; once replayed, it flows through steps 1-6 above unchanged (which can
+    defer it *again* if a text edit still precedes it that frame - at most one extra frame beyond
+    the usual case). The queue is cleared by the same `confirm_dialog`/`cancel_dialog`/
+    `replace_dialog` chokepoints `pending_dialog_enter` already uses, plus by `raw_input_hook`
+    itself discarding it outright (not replaying it into the main window or an unrelated dialog)
+    whenever no dialog is open, or the dialog now open has no live text field, *before* it would
+    otherwise splice the held events in. This mechanism never touches pure-button dialogs
+    (`Dialog::ConfirmDelete`/`ConfirmExit`) - nothing there for a held-back event to misapply to,
+    and holding back a Space on a newly-focused button would wrongly delay a case that must stay
+    same-frame - those keep relying solely on steps 1-6's existing Enter-defer logic, unchanged.
+    `pending_dialog_enter_wrap_grace_used` was renamed `dialog_enter_focus_grace_used` and
+    generalized into `resolve_dialog_enter_with_grace`, called only from step 1's deferred path
+    (never from step 4's immediate path, which keeps resolving via the original no-grace rule - a
+    dialog that has never been drawn once still needs its first Enter resolved against the
+    hardcoded default without an extra frame of delay).
+
+    Known, logged, non-blocking gaps left open by this task (not regressions - both already
+    present at HEAD): a second focus-move key in the same batch with *no* text edit after the
+    first one still only moves focus once per frame, since the hold-back above only triggers when
+    a text edit follows (Finding 50/T151); and Create directory/Transfer/Credentials compute
+    their OK-enabled state from the text field's value *before* the current frame's own edit
+    applies, so a same-batch `[name, Tab, Enter]` from an empty field can skip a stale-disabled OK
+    straight to Cancel (Finding 49/T150) - a third instance of the same "read before this frame's
+    edit has landed" root cause as Findings 9 and 32/33, via a disabled-button-skip rather than a
+    text or focus race.
   - **Settings window.** In `settings_view::show_window`, before Enter is consumed, read
     `focused_button(&child_ctx, settings_buttons_scope())`. When Enter is consumed and that is
     `Some(DialogButton::Cancel)`, the outcome is Cancel; otherwise Enter is OK as before.

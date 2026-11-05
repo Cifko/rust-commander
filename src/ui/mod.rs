@@ -1698,6 +1698,31 @@ impl eframe::App for CommanderApp {
         self.frame(ui);
     }
 
+    /// T124 redesign (F32.8; code review + ux-reviewer CHANGES_REQUESTED/
+    /// APPROVE WITH NOTES round, both independently confirming the same
+    /// design flaw, live-confirmed by the ux-reviewer, in the version of
+    /// this fix shipped first): `eframe::native::epi_integration::
+    /// Integration::prepare_raw_input` (eframe 0.36.2) calls this *before*
+    /// handing the frame's `RawInput` to `egui::Context::run_ui`, which is
+    /// what runs `begin_pass` - the one place egui itself resolves a Tab/
+    /// Shift+Tab/cardinal-arrow focus move. Splitting the batch here, rather
+    /// than inside `handle_keyboard` (called later, from `App::ui`, once
+    /// `begin_pass` has already acted on whatever raw input it was given),
+    /// is what lets `AppState::deferred_dialog_focus_move_events` hold back
+    /// events *before* egui ever sees them, instead of trying to undo a
+    /// focus move egui already made. See that field's own doc comment for
+    /// the full design.
+    ///
+    /// Headless tests cannot reach this through `eframe`'s own integration
+    /// at all (they call `egui::Context::run_ui` directly, the same seam
+    /// `CommanderApp::frame`'s own doc comment describes) - `ui/mod.rs::
+    /// dialog_tab_order_tests`'s own `frame` helper calls this method
+    /// directly, immediately before `run_ui`, to exercise exactly the same
+    /// sequence a real run gets.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        apply_dialog_focus_move_hook(ctx, &mut self.state, raw_input);
+    }
+
     /// F33.2 (5.18 "Saving"): called once by eframe, after the last frame,
     /// whichever way the app is exiting (the close button, Alt+F4, Close
     /// from the taskbar, or the F17 confirmation). With a tracker installed,
@@ -1719,6 +1744,90 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
         Some(panel_view::PanelClick::CtrlMark(row)) => state.ctrl_click_row(side, row),
         Some(panel_view::PanelClick::Open(row)) => state.double_click_row(side, row),
         None => {}
+    }
+}
+
+/// T124 redesign (F32.8): `CommanderApp::raw_input_hook`'s own logic - see
+/// `AppState::deferred_dialog_focus_move_events`'s own doc comment for the
+/// full design this implements. Runs, every frame, strictly before egui's
+/// `begin_pass` ever resolves a focus move.
+///
+/// Step 1 only matters while a dialog is open **and** has a live text field
+/// at all (`dialogs::has_live_text_field`) - checked *before* anything held
+/// back by a previous call is spliced in, below, so the check sees the
+/// dialog actually open right now rather than one the splice might
+/// otherwise make it look like there's something to replay into. With no
+/// dialog at all, or a dialog with no live text field (there is nothing for
+/// a held-back text event to misapply to otherwise, so a pure-button
+/// dialog - `ConfirmDelete`/`ConfirmExit` - never has anything replayed
+/// into it here; see `handle_keyboard`'s own `should_defer_enter` for how *those*
+/// dialogs' Tab/Shift+Tab/arrow-before-Enter case is still covered,
+/// independently of this function), the queue is discarded outright (not
+/// replayed) rather than left for whatever next reads this frame's input
+/// (the panels, the command line, ...) - matching `confirm_dialog`/
+/// `cancel_dialog`/`replace_dialog`'s own defensive clears for the same
+/// field (together, the two cover both ways a dialog's lifetime can end:
+/// closing with nothing opening in its place, and closing with a
+/// *different* dialog swapped in the very same frame).
+///
+/// Step 2, once a live text field is confirmed open: replays whatever the
+/// *immediately preceding* call held back, verbatim, at the very front of
+/// `raw_input`'s own events - ahead of anything new this frame brought with
+/// it - so a frame that both replays a held-back batch *and* receives fresh
+/// input (vanishingly unlikely, but possible if a repaint is slow to land)
+/// still processes everything in the order it actually happened.
+///
+/// Step 3 finds the first event in `raw_input`'s (now possibly-replayed) own
+/// events that `is_dialog_focus_move_key` says will actually move dialog
+/// focus, *and* is followed, somewhere later in the same batch, by a
+/// text-field edit (`is_text_field_edit_event`) that would otherwise
+/// misapply to whichever field is still focused when it is built. If so,
+/// every event after that key (not only the first offending one, so a
+/// *second* focus-move key further along the same batch rides this same
+/// queue too - see this field's own doc comment for why that is exactly
+/// what fixes egui's own "only the last Tab/Shift+Tab in a batch is
+/// honored" behavior) is split off into the queue for the next call, and a
+/// repaint is requested. Events up to and including the key itself are left
+/// in `raw_input` for this frame's own `begin_pass`/`handle_keyboard`/
+/// `dialogs::show` to see - so text typed *before* it still applies to the
+/// field focused before it, this same frame, exactly as it does today.
+fn apply_dialog_focus_move_hook(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    raw_input: &mut egui::RawInput,
+) {
+    let Some(dialog) = state.dialog.as_ref() else {
+        state.deferred_dialog_focus_move_events.clear();
+        return;
+    };
+    if !dialogs::has_live_text_field(dialog) {
+        state.deferred_dialog_focus_move_events.clear();
+        return;
+    }
+
+    if !state.deferred_dialog_focus_move_events.is_empty() {
+        let held = std::mem::take(&mut state.deferred_dialog_focus_move_events);
+        let rest = std::mem::take(&mut raw_input.events);
+        raw_input.events = held;
+        raw_input.events.extend(rest);
+    }
+
+    let text_field_has_focus = ctx
+        .memory(|m| m.focused())
+        .is_some_and(|id| dialogs::is_live_text_field(dialog, id));
+
+    if let Some(move_at) = raw_input
+        .events
+        .iter()
+        .position(|event| is_dialog_focus_move_key(event, text_field_has_focus))
+    {
+        let has_trailing_edit = raw_input.events[move_at + 1..]
+            .iter()
+            .any(is_text_field_edit_event);
+        if has_trailing_edit {
+            state.deferred_dialog_focus_move_events = raw_input.events.split_off(move_at + 1);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1878,8 +1987,8 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // still could not survive into a frame with no dialog to resolve it
         // against, and so could never leak forward into whatever dialog
         // opens next.
-        state.pending_dialog_enter = 0;
-        state.pending_dialog_enter_wrap_grace_used = false;
+        state.pending_dialog_enter = false;
+        state.dialog_enter_focus_grace_used = false;
         // F12.3/5.4 "Keyboard (F10-F12)" step 3 vs step 4: which of the two
         // branches below applies this frame depends on whether the command
         // line's own field already has focus - checked once, up front, since
@@ -1963,63 +2072,30 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // can no longer be the dialog open here - no other dialog ever opens
         // an egui popup of its own, so every dialog left in `Dialog` always
         // wants Enter/Esc as OK/Cancel.
+        //
+        // T124: `AppState::deferred_dialog_focus_move_events` is replayed by
+        // `CommanderApp::raw_input_hook` (`apply_dialog_focus_move_hook`),
+        // which runs *before* egui's own `begin_pass` even sees this frame's
+        // input - see that field's own doc comment for the full design. By
+        // the time this function runs, any replayed events are already
+        // indistinguishable from this frame's own, both to `begin_pass` and
+        // to this function.
 
-        // Finding 21/T112: an Enter deferred by *this same function*, on an
-        // earlier frame, because that frame's input batch had a Tab/
-        // Shift+Tab or a focus-moving arrow key (F32.8) before the Enter -
-        // see the bottom of this branch. By now (the next frame to reach
-        // here at all) egui has applied that move while building last
-        // frame's widgets, so `resolve_dialog_enter` below sees the real,
-        // settled focus instead of the stale one from before the move.
-        // Resolved first, and before this frame's own events are even read,
-        // so a fresh Tab/Enter pair typed into this same frame (vanishingly
-        // unlikely, but possible if a repaint is slow to land) is still
-        // handled in order, as its own, independent case below.
-        //
-        // 4th T109 fix round (reviewer MINOR 4, `pending_dialog_enter`'s own
-        // doc comment): decremented once per call, resolved only once it
-        // reaches `0`. Every focus-moving key this mechanism defers for
-        // (plain Tab, Shift+Tab, the arrows) needs exactly one more call:
-        // egui applies the move while building the *same* frame's own `Ui`
-        // the key was read on (`egui::Memory::Focus::begin_pass` resolves
-        // and applies `id_next_frame` before that frame's widgets are ever
-        // visited - 5th T109 fix round, reviewer MAJOR 2, re-derived from
-        // egui 0.36.2's own source, `memory/mod.rs`), so it has already
-        // landed by the top of the very next call either way. (A 4th-round
-        // fix round briefly started this countdown at `2` for Shift+Tab
-        // specifically, on the mistaken premise that its move lands one
-        // frame later than a plain Tab's; it does not - reverted.)
-        //
-        // Finding 23/T114: a *wrapping* plain Tab (pressed while the last
-        // focusable control in the dialog's build order is focused) is the
-        // one case the paragraph above does not cover -
-        // `pending_dialog_enter_wrap_grace_used`'s own doc comment explains
-        // why in full. `ctx.memory(|m| m.focused())` is still `None` at this
-        // exact point when that happens (the widget Tab wrapped to is not
-        // built until *this* frame's own `Ui`, further down), which an
-        // ordinary, non-wrapping Tab/Shift+Tab/arrow never leaves `None` by
-        // now - so that single check is enough to tell the two apart without
-        // having to track which key caused the original deferral. One extra
-        // frame (and the one-shot grace flag, so a dialog with truly nothing
-        // focusable still falls back after exactly one extra frame rather
-        // than waiting forever) is enough: the first widget this frame's
-        // `Ui` build visits picks up the still-pending `give_to_next` that
-        // the wrap left unconsumed, so `focused()` is settled by the top of
-        // the *following* call.
-        if state.pending_dialog_enter > 0 {
-            state.pending_dialog_enter -= 1;
-            if state.pending_dialog_enter == 0 {
-                if ctx.memory(|m| m.focused()).is_none()
-                    && !state.pending_dialog_enter_wrap_grace_used
-                {
-                    state.pending_dialog_enter = 1;
-                    state.pending_dialog_enter_wrap_grace_used = true;
-                    ctx.request_repaint();
-                } else {
-                    state.pending_dialog_enter_wrap_grace_used = false;
-                    resolve_dialog_enter(ctx, state);
-                }
-            }
+        // Finding 9/T112 (F32.4): an Enter deferred by *this same function*,
+        // on the immediately preceding frame, because that frame's own
+        // input batch had a text-field edit before the Enter (see the
+        // bottom of this branch) - resolved first, and before this frame's
+        // own events are even read, so a fresh Enter typed into this same
+        // frame (vanishingly unlikely, but possible if a repaint is slow to
+        // land) is still handled in order, as its own, independent case
+        // below. `resolve_dialog_enter_with_grace` (rather than `resolve_
+        // dialog_enter` directly) is what a Tab/Shift+Tab/focus-moving arrow
+        // key (F32.8) in the very same batch as the Enter now needs too -
+        // see its own doc comment for why resolving against `ctx.memory(|m|
+        // m.focused())` can still be premature even here.
+        if state.pending_dialog_enter {
+            state.pending_dialog_enter = false;
+            resolve_dialog_enter_with_grace(ctx, state);
         }
 
         // F32.2/5.18 "Keyboard" step 1: a Tab (or Shift+Tab) key press this
@@ -2055,33 +2131,45 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // `ConfirmExit`'s own live state (a message/checkbox) and `Error`'s
         // (a message) are never the target of such an edit, so an Enter
         // immediately after one there can only mean something odd happened;
-        // there's nothing to lose by resolving it normally.
-        //
-        // MAJOR (T112 review round): deliberately an exhaustive `match`, with
-        // no `_`/wildcard arm, rather than the `matches!(.., Some(Dialog::
-        // MkDir { .. }) | Some(Dialog::Transfer { .. }))` this used to be -
-        // that shape silently answered `false` for `Dialog::Credentials`
-        // (which has two such fields, `user` and `password`) and would do
-        // the same for any future `Dialog` variant added without updating
-        // this check. A new arm is now a compile error until it makes a
-        // deliberate choice.
-        let has_live_text_field = match &state.dialog {
-            None => false,
-            Some(Dialog::MkDir { .. })
-            | Some(Dialog::Transfer { .. })
-            | Some(Dialog::Credentials { .. }) => true,
-            Some(Dialog::Error { .. })
-            | Some(Dialog::ConfirmDelete { .. })
-            | Some(Dialog::ConfirmExit { .. }) => false,
-        };
+        // there's nothing to lose by resolving it normally. `dialogs::has_
+        // live_text_field` (MAJOR, T112 review round: a deliberately
+        // exhaustive `match`, with no `_`/wildcard arm, so a new `Dialog`
+        // variant is a compile error here until it makes a deliberate
+        // choice) is shared with `CommanderApp::raw_input_hook`'s own
+        // `apply_dialog_focus_move_hook`, so the two can never drift apart.
+        let has_live_text_field = state
+            .dialog
+            .as_ref()
+            .is_some_and(dialogs::has_live_text_field);
 
         // Finding 21/T112: whether this same frame's event list already has
         // a Tab/Shift+Tab or an arrow key that moves dialog focus (F32.8)
         // *before* an Enter key press, in that order, within the one
-        // `RawInput` batch. Mirrors egui 0.36.2's own `Memory::Focus::
-        // begin_pass` key/modifier match (`memory/mod.rs`) so this agrees
-        // with whatever egui itself is about to treat as a focus move -
-        // read-only, like `tab_pressed` above.
+        // `RawInput` batch. `is_dialog_focus_move_key` needs to know whether
+        // a live text field currently has focus (it claims both arrow axes
+        // for cursor movement, egui 0.36.2's default singleline `TextEdit`
+        // `event_filter`) to answer correctly - computed once here, up
+        // front, the same way egui's own `begin_pass` computes its
+        // `event_filter` once per pass rather than per event, so this agrees
+        // with whatever egui itself is about to do with the very same
+        // batch.
+        //
+        // T124 redesign: this is *not* redundant with `CommanderApp::
+        // raw_input_hook`'s own `apply_dialog_focus_move_hook` - that
+        // function only ever splits a batch (holding events back for a
+        // later frame) while the open dialog has a live text field *and* a
+        // text-field edit actually follows the key later in the same batch
+        // (see its own doc comment for why - there is nothing for a
+        // held-back non-text event, e.g. Space pressing an already-focused
+        // button, to misapply to, and holding it back anyway would wrongly
+        // delay it: see `stale_pending_enter_from_a_space_closed_dialog_
+        // does_not_leak_into_the_next_one` and its `Dialog::Transfer`
+        // counterpart below). A Tab/Shift+Tab/arrow followed only by an
+        // Enter - this check's own concern - never meets that condition
+        // (Enter is not a text-field edit), so it always still reaches this
+        // function in the very same frame it was pressed, needing exactly
+        // this deferral to avoid resolving the Enter against the stale,
+        // pre-move focus.
         //
         // Finding 9/T112: the same question for a text-field edit - any of
         // the events `is_text_field_edit_event` below recognizes as one -
@@ -2103,59 +2191,41 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // press": a dialog button can be focused instead of the text field
         // (F32.4, e.g. after a Tab), and a later key in the same batch - e.g.
         // Space, pressing that button directly - must stay able to resolve
-        // this same frame (see `stale_pending_enter_from_a_space_closed_
-        // dialog_does_not_leak_into_the_next_one` and its `Dialog::Transfer`
-        // counterpart below, both of which rely on exactly that); only a key
-        // that is itself a text edit belongs in this check.
+        // this same frame; only a key that is itself a text edit belongs in
+        // this check.
         //
         // If Enter never appears, or nothing above applies before it, this
-        // is `None` and Enter (below) is resolved immediately, exactly as
-        // before this fix.
-        //
-        // 4th T109 fix round (reviewer MINOR 4): `Some` now carries how many
-        // frames (`pending_dialog_enter`) the deferred Enter must wait - `1`
-        // for every key/event this mechanism defers for (a plain Tab, a
-        // Shift+Tab, an arrow key, or - Finding 9/T112 - a text-field edit):
-        // egui applies a focus move, and `dialogs::show` applies a text-field
-        // edit, while *this* frame's own `Ui` is built (the dialog stays
-        // open specifically so that still happens), so either has already
-        // landed by the top of the very next call regardless of which one it
-        // was (5th T109 fix round, reviewer MAJOR 2: a Shift+Tab is not
-        // special-cased to wait `2` here any more - see `pending_dialog_
-        // enter`'s own doc comment for why the premise behind that used to
-        // be wrong).
-        let defer_enter_frames: Option<u8> = ctx.input(|input| {
+        // is `false` and Enter (below) is resolved immediately, via
+        // `resolve_dialog_enter` directly - no grace frame; see the `else`
+        // branch right below `state.pending_dialog_enter = true` for why
+        // (grace is only ever granted on the *deferred* path, via
+        // `resolve_dialog_enter_with_grace`, once `pending_dialog_enter`'s
+        // one-frame wait is over), exactly as before this fix.
+        let text_field_has_focus = state.dialog.as_ref().is_some_and(|dialog| {
+            ctx.memory(|m| m.focused())
+                .is_some_and(|id| dialogs::is_live_text_field(dialog, id))
+        });
+        let should_defer_enter: bool = ctx.input(|input| {
             for event in &input.events {
-                match event {
-                    egui::Event::Key {
-                        key: egui::Key::Tab,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if modifiers.shift_only() || !modifiers.any() => return Some(1),
-                    egui::Event::Key {
-                        key:
-                            egui::Key::ArrowUp
-                            | egui::Key::ArrowDown
-                            | egui::Key::ArrowLeft
-                            | egui::Key::ArrowRight,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.any() => return Some(1),
+                if is_dialog_focus_move_key(event, text_field_has_focus) {
+                    return true;
+                }
+                if matches!(
+                    event,
                     egui::Event::Key {
                         key: egui::Key::Enter,
                         pressed: true,
                         modifiers,
                         ..
-                    } if modifiers.matches_logically(egui::Modifiers::NONE) => return None,
-                    _ => {}
+                    } if modifiers.matches_logically(egui::Modifiers::NONE)
+                ) {
+                    return false;
                 }
                 if has_live_text_field && is_text_field_edit_event(event) {
-                    return Some(1);
+                    return true;
                 }
             }
-            None
+            false
         });
 
         // MINOR 2 (T112 follow-up round, reworking the T112 review round's
@@ -2180,7 +2250,7 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // *before* either `consume_key` call so nothing has shifted yet,
         // walks `input.events` in order with a `seen_enter` flag. The flag
         // is set the first time this loop reaches the exact Enter press
-        // `defer_enter_frames` above reacted to - that event is always kept
+        // `should_defer_enter` above reacted to - that event is always kept
         // (it still needs to be there for `consume_key` to remove, just
         // below); every `is_text_field_edit_event` match from then on is
         // dropped. Nothing before the flag is touched, so an Esc earlier in
@@ -2188,13 +2258,13 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // itself goes on to do with it. Scoped to the same `is_text_field_
         // edit_event` events the deferral check above reacts to - not every
         // event after Enter, so e.g. a Space that presses an already-focused
-        // button in the same batch (see this block's sibling `defer_enter_
-        // frames` above) still applies this same frame, exactly as before
+        // button in the same batch (see this block's sibling `should_defer_
+        // enter` above) still applies this same frame, exactly as before
         // this fix.
         //
         // MINOR (T112 second follow-up round): the `seen_enter` match below
         // now uses the same `modifiers.matches_logically(egui::Modifiers::
-        // NONE)` check as `defer_enter_frames`'s own Enter arm above, rather
+        // NONE)` check as `should_defer_enter`'s own Enter arm above, rather
         // than `!modifiers.any()`. Both used to disagree with `consume_key`
         // below, which resolves "is this event the Enter?" via `Modifiers::
         // matches_logically` (Shift/Alt-insensitive) - so a Shift+Enter or
@@ -2204,9 +2274,9 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         // would then defer correctly (the `r` is a text edit) but never set
         // `seen_enter`, so the trailing `x` was never stripped and leaked
         // into the field alongside the deferred `r`. All three checks -
-        // this one, `defer_enter_frames`'s, and `consume_key`'s own - must
+        // this one, `should_defer_enter`'s, and `consume_key`'s own - must
         // agree on which single event in the batch is "the" Enter.
-        if defer_enter_frames.is_some() {
+        if should_defer_enter {
             ctx.input_mut(|input| {
                 let mut seen_enter = false;
                 input.events.retain(|event| {
@@ -2235,18 +2305,21 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             )
         });
         if enter {
-            if let Some(frames) = defer_enter_frames {
+            if should_defer_enter {
                 // Finding 21/T112: do not resolve this Enter against
-                // `focused_button` now - the move that was seen earlier in
-                // this very batch has not been applied yet (above), so the
-                // answer would still be the button focused *before* it.
+                // `focused_button` now - a Tab/Shift+Tab/arrow seen earlier
+                // in this very batch has not had its move applied yet (egui
+                // only does that once this frame's `Ui` is built, below), so
+                // the answer would still be the button focused *before* it.
                 // Finding 9/T112: for the same reason, do not let
-                // `resolve_dialog_enter` call `confirm_dialog` now either,
-                // when what's stale is a text field rather than focus -
-                // either way, resolving now would act on this frame's
-                // pre-`dialogs::show` state. Consumed (so egui's own "fake
-                // primary click" on whatever currently has focus never also
-                // fires), deferred for `frames` more calls instead, and a
+                // `confirm_dialog` read the text field now either, when
+                // what's stale is a field's text rather than focus - this
+                // frame's own edit, earlier in the batch, has not been
+                // applied to it yet (`dialogs::show` hasn't built the field
+                // this frame). Either way, resolving now would act on this
+                // frame's pre-`dialogs::show` state. Consumed (so egui's own
+                // "fake primary click" on whatever currently has focus never
+                // also fires), deferred for one more call instead, and a
                 // repaint is requested so that frame isn't held up waiting
                 // on more input (the bug needs this, since the two keys
                 // already arrived together with nothing further to prompt a
@@ -2257,14 +2330,62 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
                 // Enter. Other events after it (a Space on an
                 // already-focused button, say) are left alone and still
                 // apply this same frame, exactly as before this fix.
-                state.pending_dialog_enter = frames;
+                state.pending_dialog_enter = true;
                 ctx.request_repaint();
             } else {
+                // 5.18 "Keyboard" step 3's fallback: resolved immediately,
+                // with no grace - see `resolve_dialog_enter_with_grace`'s
+                // own doc comment for why giving *this* branch a grace
+                // frame too would be wrong (`enter_with_nothing_focused_
+                // keeps_the_old_default_rule`'s own scenario relies on it
+                // resolving right here, the instant `should_defer_enter` is
+                // `false`, even while `ctx.memory(|m| m.focused())` is
+                // `None` - e.g. a dialog that has never once been drawn).
                 resolve_dialog_enter(ctx, state);
             }
         } else if esc {
             state.cancel_dialog();
         }
+    }
+}
+
+/// T124 redesign (Finding 23/T114, generalized - see `AppState::dialog_
+/// enter_focus_grace_used`'s own doc comment for the full why): wraps
+/// [`resolve_dialog_enter`] for the *deferred* path only - called at the
+/// very top of `handle_keyboard`'s dialog-open branch, once `AppState::
+/// pending_dialog_enter`'s own one-frame wait (Finding 9/T112's text-edit
+/// case, or Finding 21/T112's Tab/Shift+Tab/arrow case) is over.
+///
+/// Deliberately *not* called from the immediate (`should_defer_enter ==
+/// false`) case right below in this same function: `enter_with_nothing_
+/// focused_keeps_the_old_default_rule` relies on a lone Enter, with nothing
+/// at all deferring it, resolving against the dialog's hardcoded default
+/// the instant `ctx.memory(|m| m.focused())` is `None` - e.g. the very first
+/// frame a dialog is ever set, before `dialogs::show` has run even once to
+/// request focus on anything. Giving *that* case a grace frame too would
+/// still settle correctly one frame later (`dialogs::show` would by then
+/// have requested focus), but would delay a case this crate's own long-
+/// standing fallback rule (5.18 "Keyboard" step 3) has never delayed.
+///
+/// If `ctx.memory(|m| m.focused())` is `None` right here, egui has not
+/// finished settling this frame's own focus yet - resolving `No`/the
+/// dialog's hardcoded default anyway would ignore whatever the user's Tab/
+/// Shift+Tab/arrow actually asked for. The first time that happens for a
+/// given deferred Enter, this gives it exactly one more frame: `pending_
+/// dialog_enter` is re-armed (so the very same top-of-branch check resolves
+/// it again next call) and a repaint is requested, rather than resolving
+/// now. `dialog_enter_focus_grace_used` makes sure that only happens once
+/// per Enter: a second `None` in a row (nothing in the dialog ever takes
+/// focus at all) resolves anyway, against the dialog's hardcoded default,
+/// rather than deferring forever.
+fn resolve_dialog_enter_with_grace(ctx: &egui::Context, state: &mut AppState) {
+    if ctx.memory(|m| m.focused()).is_none() && !state.dialog_enter_focus_grace_used {
+        state.pending_dialog_enter = true;
+        state.dialog_enter_focus_grace_used = true;
+        ctx.request_repaint();
+    } else {
+        state.dialog_enter_focus_grace_used = false;
+        resolve_dialog_enter(ctx, state);
     }
 }
 
@@ -2309,6 +2430,65 @@ fn is_command_line_post_deferred_enter_exempt(event: &egui::Event) -> bool {
     }
 }
 
+/// F32.8, reworked by the T124 redesign (code review + ux-reviewer
+/// CHANGES_REQUESTED/APPROVE WITH NOTES round, both independently
+/// confirming the same design flaw, live-confirmed by the ux-reviewer, in
+/// the version of this fix shipped first): whether `event` is a key press
+/// that will actually move focus between a dialog's widgets *this frame*,
+/// mirroring `egui::Memory::Focus::begin_pass`'s own key/modifier match and
+/// its `event_filter.matches(event)` guard (egui 0.36.2, `memory/mod.rs`) so
+/// this agrees with whatever egui itself is about to do with the same
+/// event, rather than guessing.
+///
+/// A plain Tab or Shift+Tab always counts: no widget any dialog in this
+/// crate ever builds sets `EventFilter::tab`, so egui never lets a
+/// currently-focused widget claim either for itself instead of moving
+/// focus.
+///
+/// An arrow key only counts while `text_field_has_focus` is `false`. egui's
+/// own default singleline `TextEdit` `event_filter` (`widgets/text_edit/
+/// builder.rs`) sets `horizontal_arrows`/`vertical_arrows` to `true`, which
+/// is exactly what lets a dialog's own live text field claim an arrow key
+/// for cursor movement instead of surrendering it to `begin_pass`'s cardinal
+/// focus-move match - a plain button (every other focusable widget any
+/// dialog here builds) sets no such filter, so once focus has moved off the
+/// text field (onto OK/Cancel/Yes/No, say), the very same arrow keys *do*
+/// move dialog focus. The caller (`CommanderApp::raw_input_hook`'s own
+/// `apply_dialog_focus_move_hook`) is what knows, via `ctx.memory(|m| m.
+/// focused())` and `dialogs::is_live_text_field`, whether that is the case
+/// right now.
+///
+/// Confirmed live (a regression in the version of T124 shipped first, which
+/// treated every arrow key here as a focus mover unconditionally): `[Arrow
+/// Left, i, Tab, Enter]` on `newdr` (cursor at the end) must create `newdir`,
+/// not drop the `i` - `ArrowLeft` there only moves the text cursor, exactly
+/// as plain, unmodified egui already does with no dialog-focus meaning at
+/// all, and must never be mistaken for one of this function's own keys while
+/// the field has focus.
+fn is_dialog_focus_move_key(event: &egui::Event, text_field_has_focus: bool) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: egui::Key::Tab,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.shift_only() || !modifiers.any()
+    ) || (!text_field_has_focus
+        && matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::ArrowUp
+                    | egui::Key::ArrowDown
+                    | egui::Key::ArrowLeft
+                    | egui::Key::ArrowRight,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any()
+        ))
+}
+
 /// MINOR (T112 review round, broadened in the T112 follow-up round): whether
 /// `event` edits a text field the way `egui::TextEdit` itself would react to
 /// it - a typed character, a paste, a cut, an IME commit, a Backspace/Delete
@@ -2316,7 +2496,7 @@ fn is_command_line_post_deferred_enter_exempt(event: &egui::Event) -> bool {
 /// `TextEdit` also mutates the field on (egui 0.36.2, `widgets/text_edit/
 /// builder.rs`'s `check_for_mutating_key_press` for Ctrl+H/K/U/W, and the
 /// undo/redo arms just above it in `TextEditOutput::mutate_text` for
-/// Ctrl+Z/Ctrl+Y). Shared by `handle_keyboard`'s `defer_enter_frames` scan
+/// Ctrl+Z/Ctrl+Y). Shared by `handle_keyboard`'s `should_defer_enter` scan
 /// (deciding whether a same-batch Enter must wait) and its pre-consume
 /// stripping (deciding which events at/after that Enter must not reach this
 /// frame's `TextEdit`) - deliberately narrower than "any key press", so a
@@ -3812,6 +3992,33 @@ mod dialog_tab_order_tests {
         fn disconnect(&self, _mount: &Mount) {}
     }
 
+    /// Records the credentials passed to `connect`, if any - T124's own
+    /// Credentials acceptance test's way of checking "connects as bob/pw"
+    /// without `AppState::net_pending`, which is private to `crate::app`.
+    /// Always refuses, like `NoNetBackend`/`ConnectCounter`, so a bug that
+    /// *did* succeed could never be mistaken for the right one either.
+    #[derive(Clone, Default)]
+    struct CredentialsRecorder(Arc<Mutex<Option<Credentials>>>);
+
+    impl CredentialsRecorder {
+        fn last(&self) -> Option<Credentials> {
+            self.0.lock().expect("recorder lock").clone()
+        }
+    }
+
+    impl NetBackend for CredentialsRecorder {
+        fn connect(
+            &self,
+            _share: &ShareName,
+            creds: Option<&Credentials>,
+        ) -> Result<Mount, NetError> {
+            *self.0.lock().expect("recorder lock") = creds.cloned();
+            Err(NetError::Other("test backend refuses".to_string()))
+        }
+
+        fn disconnect(&self, _mount: &Mount) {}
+    }
+
     /// A gate's shared state: closed (`false`) by default.
     type Gate = Arc<(Mutex<bool>, Condvar)>;
 
@@ -3918,13 +4125,23 @@ mod dialog_tab_order_tests {
         (dir, CommanderApp::new(AppState::new(left, right)))
     }
 
+    /// T124 redesign: calls `CommanderApp::raw_input_hook` - the `eframe::
+    /// App` trait method `eframe`'s own `prepare_raw_input` calls before
+    /// ever handing a frame's `RawInput` to `egui::Context::run_ui` (see
+    /// that method's own doc comment) - *before* `run_ui` below, the same
+    /// order a real run uses, so every test in this module exercises the
+    /// real `CommanderApp::raw_input_hook` -> `begin_pass` -> `handle_
+    /// keyboard` sequence rather than skipping the first step.
     fn frame(
         app: &mut CommanderApp,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        use eframe::App as _;
+
         let mut input = windowed_input();
         input.events = events;
+        app.raw_input_hook(ctx, &mut input);
         let mut out = ctx.run_ui(input, |ui| app.frame(ui));
         out.textures_delta.clear();
         out
@@ -4357,15 +4574,20 @@ mod dialog_tab_order_tests {
     /// keyboard` read `focused_button` against the stale, pre-Tab focus
     /// (Yes) within that same call, so Enter confirmed the delete - in the
     /// real app this deleted the file outright (Finding 21's own repro, F8
-    /// then Tab then Enter sent back to back). With the fix, that Enter is
-    /// deferred (`AppState::pending_dialog_enter`) rather than resolved
-    /// against stale focus: right after the combined frame, the dialog
-    /// must still be open and the file must still exist (not merely "not
-    /// deleted yet" - no delete job may be queued/running either). One more
-    /// idle frame lets the fix resolve the deferred Enter against the by-
-    /// then-correct focus (No, exactly as the normal, separate-frames case
-    /// below resolves it) - after that frame, the dialog must be closed via
-    /// No/Cancel's outcome and the file must still exist.
+    /// then Tab then Enter sent back to back). `ConfirmDelete` has no live
+    /// text field, so T124's `CommanderApp::raw_input_hook` (`apply_dialog_
+    /// focus_move_hook`) returns before touching anything here - this is
+    /// still handled, unchanged by that redesign, by `handle_keyboard`'s own
+    /// `should_defer_enter`/`AppState::pending_dialog_enter` mechanism
+    /// (Finding 21/T112), which holds the Enter back for a fresh try next
+    /// frame rather than letting it resolve against stale focus: right after
+    /// the combined frame, the dialog must still be open and the file must
+    /// still exist (not merely "not deleted yet" - no delete job may be
+    /// queued/running either). One more idle frame lets the fix resolve the
+    /// deferred Enter against the by-then-correct focus (No, exactly as the
+    /// normal, separate-frames case below resolves it) - after that frame,
+    /// the dialog must be closed via No/Cancel's outcome and the file must
+    /// still exist.
     #[test]
     fn same_batch_tab_then_enter_on_delete_dialog_does_not_delete() {
         let (dir, mut app) = app_rig();
@@ -4455,12 +4677,13 @@ mod dialog_tab_order_tests {
     /// pressed there is a genuine wrap-around: egui's `give_to_next` has no
     /// later widget left to land on this same pass, so it carries over,
     /// unconsumed, into the *next* frame's own `Ui` build, where Yes (built
-    /// first) finally picks it up. Before the fix, `pending_dialog_enter`'s
-    /// one-frame wait resolved the deferred Enter against `None` (nothing
-    /// focused yet) at the top of that very next call - before this frame's
-    /// own widgets were built - falling back to the dialog's hard-coded
-    /// default (No) and leaving the exit un-approved even though Tab+Enter
-    /// asked for Yes.
+    /// first) finally picks it up. Before the fix, resolving the deferred
+    /// Enter unconditionally one frame later resolved it against `None`
+    /// (nothing focused yet) at the top of that very next call - before
+    /// this frame's own widgets were built - falling back to the dialog's
+    /// hard-coded default (No) and leaving the exit un-approved even though
+    /// Tab+Enter asked for Yes. `resolve_dialog_enter_with_grace` is what
+    /// now catches exactly this and gives it one more frame instead.
     #[test]
     fn same_batch_wrapping_tab_then_enter_on_close_running_dialog_approves_exit() {
         let (_dir, mut app) = app_rig();
@@ -4516,12 +4739,18 @@ mod dialog_tab_order_tests {
              same pass - nothing should be focused yet"
         );
 
-        // One idle frame: `pending_dialog_enter`'s countdown reaches `0`
-        // here, but `focused()` is still `None` (checked above), so the fix
-        // gives it one more frame instead of falling back to No - the
-        // dialog must still be open, un-approved, and this frame's own `Ui`
-        // build (Yes first) should have resolved the wrap, landing focus on
-        // Yes by the time it returns.
+        // One idle frame: the T112 deferred Enter (`AppState::pending_
+        // dialog_enter`, not anything replayed - `ConfirmExit` has no live
+        // text field, so `CommanderApp::raw_input_hook` never touches this
+        // batch) reaches `resolve_dialog_enter_with_grace` here, but
+        // `focused()` is still `None` (checked above)
+        // - this frame's own `handle_keyboard` call runs *before* `dialogs::
+        // show` builds Yes/No, so the wrap's carried-over `give_to_next` is
+        // still unconsumed at that exact point - so the fix gives it one
+        // more frame instead of falling back to No. The dialog must still
+        // be open, un-approved, and this frame's own `Ui` build (Yes first,
+        // later in the same frame) should have resolved the wrap, landing
+        // focus on Yes by the time it returns.
         let _ = idle(&mut app, &ctx);
         assert!(
             matches!(
@@ -4560,20 +4789,25 @@ mod dialog_tab_order_tests {
     }
 
     /// Finding 23/T114 reviewer MINOR: the sibling test above only ever
-    /// exercises the "grace granted" branch of the fix (`ctx.memory(|m| m.
-    /// focused())` is `None` at the countdown's `0`, and the one-shot flag
-    /// has *not* been used yet, so one more frame is granted). This test
-    /// covers the other branch right next to it: the grace flag has
-    /// *already* been used, so the fallback must resolve Enter anyway
+    /// exercises the "grace granted" branch of `resolve_dialog_enter_with_
+    /// grace` (`ctx.memory(|m| m.focused())` is `None` when it runs, and the
+    /// one-shot flag has *not* been used yet, so one more frame is granted).
+    /// This test covers the other branch right next to it: the grace flag
+    /// has *already* been used, so the fallback must resolve Enter anyway
     /// (against no focus, landing on the dialog's hard-coded default)
-    /// instead of granting a second grace frame and deferring forever. With
-    /// nothing ever focused here, an ArrowDown (F32.8) defers the Enter
-    /// exactly like a wrapping Tab would, but `find_widget_in_direction`
-    /// has nothing to move *from* and leaves focus `None` - the same
-    /// observable state a wrap leaves until its one extra frame lands, so
-    /// without the one-shot guard this would grant another grace frame
-    /// (and, since focus stays `None` forever this way, do so again on
-    /// every frame after that, never terminating).
+    /// instead of granting a second grace frame and deferring forever.
+    /// `ConfirmExit` has no live text field, so `CommanderApp::raw_input_
+    /// hook` (`apply_dialog_focus_move_hook`) returns before touching this
+    /// batch at all - the ArrowDown (F32.8) is instead what makes `handle_
+    /// keyboard`'s own `should_defer_enter` hold the Enter back via
+    /// `AppState::pending_dialog_enter`, same as the sibling test's Tab.
+    /// With nothing ever focused here, `find_widget_in_direction` has
+    /// nothing to move *from* and leaves focus `None` even once this
+    /// frame's `Ui` is built - the same observable state a wrap leaves
+    /// until its one extra frame lands, so without the one-shot guard this
+    /// would grant another grace frame (and, since focus stays `None`
+    /// forever this way, do so again on every frame after that, never
+    /// terminating).
     #[test]
     fn grace_already_used_falls_back_to_default_instead_of_deferring_forever() {
         let (_dir, mut app) = app_rig();
@@ -4614,10 +4848,11 @@ mod dialog_tab_order_tests {
             "nothing should be focused after the combined ArrowDown+Enter frame"
         );
 
-        // One idle frame: `pending_dialog_enter`'s countdown reaches `0`
-        // here, but `focused()` is still `None`, and the one-shot grace
-        // flag has not been used yet - the fix grants one extra frame
-        // rather than resolving immediately.
+        // One idle frame: the deferred Enter reaches `resolve_dialog_enter_
+        // with_grace`, but `focused()` is still `None`, and the one-shot
+        // grace flag has not been used yet - the fix re-arms `pending_
+        // dialog_enter` for one more frame rather than resolving
+        // immediately.
         let _ = idle(&mut app, &ctx);
         assert!(
             matches!(
@@ -4630,13 +4865,13 @@ mod dialog_tab_order_tests {
             "the grace frame must not have resolved Enter yet, got {:?}",
             app.state.dialog
         );
-        assert_eq!(
-            app.state.pending_dialog_enter, 1,
-            "the grace frame should have re-armed the one-frame countdown"
+        assert!(
+            app.state.dialog_enter_focus_grace_used,
+            "the one-shot grace flag should now be marked used"
         );
         assert!(
-            app.state.pending_dialog_enter_wrap_grace_used,
-            "the one-shot grace flag should now be marked used"
+            app.state.pending_dialog_enter,
+            "the grace frame should have re-armed the one-frame countdown"
         );
 
         // One more idle frame: focus is still `None` (there was never
@@ -4654,7 +4889,7 @@ mod dialog_tab_order_tests {
             "resolving against no focus must fall back to the hard-coded default, No"
         );
         assert!(
-            !app.state.pending_dialog_enter_wrap_grace_used,
+            !app.state.dialog_enter_focus_grace_used,
             "the one-shot grace flag must be cleared again, ready for the next Enter"
         );
     }
@@ -5044,7 +5279,7 @@ mod dialog_tab_order_tests {
     }
 
     /// MINOR (T112 second follow-up round, code reviewer): the Enter arm in
-    /// `defer_enter_frames`'s scan, and the `seen_enter` flag in the
+    /// `should_defer_enter`'s scan, and the `seen_enter` flag in the
     /// post-Enter stripping `retain` pass just above, both used to require
     /// the Enter be unmodified (`!modifiers.any()`) to count as "the" Enter -
     /// but the `consume_key` call below matches via `Modifiers::
@@ -6138,6 +6373,580 @@ mod dialog_tab_order_tests {
             tab_delay,
             Duration::ZERO,
             "a Tab press while a dialog is open should request an immediate repaint"
+        );
+    }
+
+    /// T124/Finding 32 (F32.8): a password manager's one-shot "fill user
+    /// name, Tab, fill password, Enter" autotype, delivered as a single
+    /// input batch `[b, o, b, Tab, p, w, Enter]` while User name is empty
+    /// and focused. Without this fix, `egui::TextEdit` hands every
+    /// `Event::Text` in the frame to whichever field is focused when *it*
+    /// is built - User name, built before Password, is still focused when
+    /// it builds (Tab's own move only lands once Password is visited later
+    /// in the same pass) - so User name ends up `bobpw` and Password stays
+    /// empty, and the deferred Enter (Finding 9/T112) then submits those
+    /// wrong values.
+    #[test]
+    fn same_batch_text_tab_text_enter_on_credentials_dialog_fills_both_fields() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let recorder = CredentialsRecorder::default();
+        app.state.net_backend = Arc::new(recorder.clone());
+
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let user_id = egui::Id::new("credentials_dialog").with("user");
+        let password_id = egui::Id::new("credentials_dialog").with("password");
+        assert_eq!(
+            focused(&ctx),
+            Some(user_id),
+            "User name should be focused while it is empty"
+        );
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("b".to_string()),
+                egui::Event::Text("o".to_string()),
+                egui::Event::Text("b".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("p".to_string()),
+                egui::Event::Text("w".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::Credentials { user, password, .. }) => {
+                assert_eq!(
+                    user, "bob",
+                    "text typed before the Tab must still apply to User \
+                     name this same frame"
+                );
+                assert_eq!(
+                    password, "",
+                    "text typed after the Tab must not apply this frame - \
+                     it must be held back for the field Tab moved to, \
+                     which this frame's own TextEdit has not built with \
+                     focus yet"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::Credentials, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.last(),
+            None,
+            "the held-back Enter must not have been resolved yet"
+        );
+
+        // The held-back "p", "w" and Enter are reinjected at the front of
+        // the next frame's own input, once Tab's move has landed - this
+        // frame's TextEdit applies them to Password.
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(password_id),
+            "Tab's move should have landed by now"
+        );
+        match &app.state.dialog {
+            Some(Dialog::Credentials { user, password, .. }) => {
+                assert_eq!(user, "bob");
+                assert_eq!(
+                    password, "pw",
+                    "the reinjected p/w should now reach Password, the \
+                     field Tab moved focus to"
+                );
+            }
+            other => panic!(
+                "expected the dialog still open (Enter re-deferred for the \
+                 just-applied p/w, Finding 9/T112), got {other:?}"
+            ),
+        }
+
+        // The re-deferred Enter resolves on the frame after that, against
+        // the now-complete Password, and attempts a connection with it -
+        // on a background thread (`AppState::start_open`), so a few idle
+        // frames with a short sleep between them (the same pattern
+        // `credentials_with_bob_tab_cycle_and_ten_more_tabs_stay_within_
+        // four_controls` above uses) give it a real chance to run before
+        // this asserts what it was called with. `CredentialsRecorder`
+        // always refuses, like `ConnectCounter`, so the dialog reopens
+        // with an error once the background job reports the failure
+        // (F23.5) - this only cares what the one connection attempt that
+        // *does* happen was made with, not the dialog's own state by then.
+        for _ in 0..20 {
+            let _ = idle(&mut app, &ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            recorder.last(),
+            Some(Credentials {
+                user: "bob".to_string(),
+                password: "pw".to_string(),
+            }),
+            "should connect as bob/pw, not bobpw/<empty>"
+        );
+    }
+
+    /// T124/Finding 32 (F32.8): the same bug, the other direction - "Create
+    /// directory" with `newdi` typed and OK focused, then a single batch
+    /// `[Shift+Tab, r, Enter]`. Without this fix the `r` is lost (it is
+    /// still consumed by whichever field/button loses focus when *this*
+    /// frame's own widgets build, before Shift+Tab's move to the text
+    /// field has landed) and `newdi` is created unchanged.
+    #[test]
+    fn same_batch_shift_tab_then_text_then_enter_on_mkdir_dialog_fills_the_field_moved_to() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: "newdi".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field is focused when the dialog opens"
+        );
+        let _ = tab(&mut app, &ctx, false);
+        let ok = ok_id(&ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "sanity: OK is focused after one Tab, matching this task's own \
+             scenario"
+        );
+
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdi",
+                    "the r must be held back, not applied to whatever was \
+                     focused before the Shift+Tab"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "egui's own `focused()` snapshot does not move until the very \
+             next frame's `begin_pass` - still OK right after this frame, \
+             exactly as it would be without this fix"
+        );
+        assert!(
+            !dir.path().join("newdir").exists(),
+            "the held-back Enter must not have created anything yet"
+        );
+
+        // The held-back "r" and Enter are reinjected next frame, once
+        // `focused()` has caught up with Shift+Tab's move (now the field)
+        // - this frame's TextEdit applies the "r".
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "Shift+Tab's move should have landed by now"
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the reinjected r should now reach the field \
+                     Shift+Tab moved focus to"
+                );
+            }
+            other => panic!(
+                "expected the dialog still open (Enter re-deferred for the \
+                 just-applied r, Finding 9/T112), got {other:?}"
+            ),
+        }
+        assert!(
+            !dir.path().join("newdir").exists(),
+            "Enter must still be deferred one further frame"
+        );
+
+        // The re-deferred Enter resolves on the frame after that.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have confirmed and closed the dialog"
+        );
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "should have created newdir, with the r reinjected into the \
+             right field"
+        );
+    }
+
+    /// T124 redesign regression (code reviewer CHANGES_REQUESTED, confirmed
+    /// live by the ux-reviewer): the version of this fix shipped first
+    /// treated *every* arrow key as a dialog focus-mover unconditionally,
+    /// even while a live text field had focus and so claims both arrow axes
+    /// for cursor movement (egui 0.36.2's default singleline `TextEdit`
+    /// `event_filter`) - wrongly splitting this batch right after the
+    /// `ArrowLeft` and holding back the `i` (and the Tab/Enter after it) for
+    /// a later frame, silently dropping it: `newdr` + `ArrowLeft` + `i` +
+    /// `Tab` + `Enter` created `newdr` unchanged instead of `newdir`.
+    /// `is_dialog_focus_move_key` now takes whether a live text field
+    /// currently has focus and leaves an arrow key alone in that case,
+    /// exactly like plain, unmodified egui already would with no dialog-
+    /// focus meaning at all - the `i` is applied to the field by this same
+    /// frame's own `TextEdit` (the batch never needs splitting at all here,
+    /// since nothing after the Tab is itself a text-field edit - see
+    /// `AppState::deferred_dialog_focus_move_events`'s own doc comment), and
+    /// `handle_keyboard`'s own `should_defer_enter` (Finding 9/T112) alone
+    /// is what defers the Enter one frame, against the by-then-correct
+    /// text.
+    #[test]
+    fn same_batch_arrow_left_then_text_then_tab_then_enter_on_mkdir_dialog_does_not_drop_the_text()
+    {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+
+        // Types "newdr" first, leaving the cursor at the end with nothing
+        // selected - the same way every other text-field test in this
+        // module builds up a starting value, rather than relying on the
+        // dialog's own open-time "fully selected" prefill (F2.1), which
+        // would leave a *selection* for `ArrowLeft` to collapse instead of
+        // simply moving the cursor left by one.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            "newdr"
+                .chars()
+                .map(|c| egui::Event::Text(c.to_string()))
+                .collect(),
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "newdr"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // `[ArrowLeft, i, Tab, Enter]` in one batch: `ArrowLeft` moves the
+        // cursor one left (to between "newd" and "r"), `i` is inserted
+        // there, Tab moves focus to OK, and Enter is deferred (Finding
+        // 9/T112) since the `i` precedes it in the very same batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE),
+                egui::Event::Text("i".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "newdir",
+                    "the ArrowLeft must only move the cursor, not be mistaken \
+                     for a dialog focus-mover that holds the following `i` \
+                     back for a later frame"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        assert!(
+            !dir.path().join("newdir").exists(),
+            "the deferred Enter must not have created anything yet"
+        );
+
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have confirmed and closed the dialog"
+        );
+        assert!(
+            dir.path().join("newdir").is_dir(),
+            "should have created newdir, not the newdr the first regressed \
+             version of this fix left behind"
+        );
+    }
+
+    /// T124 redesign regression (code reviewer CHANGES_REQUESTED, confirmed
+    /// live by the ux-reviewer): the `Dialog::Credentials` counterpart of
+    /// the test above - the version of this fix shipped first dropped the
+    /// `o` here too, ending up with user `bb`/password `o` instead of user
+    /// `bob`/password empty, for exactly the same reason (`ArrowLeft`
+    /// wrongly treated as a focus-mover while User name, a live text field,
+    /// has focus). No Enter is in this batch at all, so nothing is
+    /// submitted - this only checks the fields themselves, same frame.
+    #[test]
+    fn same_batch_text_text_arrow_left_text_tab_on_credentials_dialog_does_not_drop_the_text() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::Credentials {
+            side: Side::Left,
+            target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let user_id = egui::Id::new("credentials_dialog").with("user");
+        assert_eq!(
+            focused(&ctx),
+            Some(user_id),
+            "User name should be focused while it is empty"
+        );
+
+        // `[b, b, ArrowLeft, o, Tab]`: types "bb", `ArrowLeft` moves the
+        // cursor one left (between the two "b"s), `o` is inserted there
+        // ("bob"), and Tab moves focus to Password - all in one batch.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("b".to_string()),
+                egui::Event::Text("b".to_string()),
+                key_event(egui::Key::ArrowLeft, egui::Modifiers::NONE),
+                egui::Event::Text("o".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::Credentials { user, password, .. }) => {
+                assert_eq!(
+                    user, "bob",
+                    "the ArrowLeft must only move the cursor, not be mistaken \
+                     for a dialog focus-mover that holds the following `o` \
+                     back for a later frame"
+                );
+                assert_eq!(
+                    password, "",
+                    "Password was never typed into and Tab's own move has \
+                     not landed yet this same frame"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::Credentials, got {other:?}"),
+        }
+    }
+
+    /// T124 redesign regression (code reviewer CHANGES_REQUESTED, confirmed
+    /// live by the ux-reviewer, "a more complex multi-Tab batch gave
+    /// inconsistent results across repeated runs of identical input"): the
+    /// version of this fix shipped first split a batch at the *first*
+    /// Tab/Shift+Tab it found and replayed everything after it verbatim,
+    /// but `egui::Memory::Focus::begin_pass` itself only ever honors the
+    /// *last* Tab/Shift+Tab in a raw batch (it scans the whole thing under
+    /// one `focus_direction`, overwritten event by event) - so splitting at
+    /// the first of two, rather than serializing them one per frame, let
+    /// `begin_pass` resolve a move this fix's own split never accounted
+    /// for. This batch has two: a plain Tab (field -> OK) and a Shift+Tab
+    /// right after some dropped text (OK -> field again).
+    ///
+    /// Primes the field with "ab" in a separate frame *before* the batch
+    /// under test, rather than typing it as part of the same batch: F2.4
+    /// disables OK while the name is empty, and `ui/dialogs.rs::show_mkdir`
+    /// computes that `ok_enabled` from `text` *before* this same frame's own
+    /// `TextEdit` applies any of this frame's own typing to it - so typing
+    /// into a *still-empty* field and Tabbing away in the very same batch
+    /// would (correctly, if confusingly for a test that isn't trying to
+    /// test *that*) still see OK disabled this one frame and skip it,
+    /// landing the Tab on Cancel instead. Priming first means `ok_enabled`
+    /// is already `true`, from the *previous* frame's own text, by the time
+    /// the batch under test's own Tab is read.
+    ///
+    /// Traced end to end against the dialog's own real focusable widgets
+    /// (text field, then OK, then Cancel - `ui/dialogs.rs::text_input_
+    /// modal_with_focus_snapshot`): the first Tab moves focus from the
+    /// (already non-empty, already-enabled-OK) field to OK, same frame;
+    /// `x`, typed next frame while OK (a plain button, not a text field)
+    /// has focus, has nothing to apply to and is correctly dropped, exactly
+    /// as plain unmodified egui already drops a keystroke typed while a
+    /// button has focus; Shift+Tab (OK -> field, since the field is the
+    /// widget built immediately before OK) lands the frame after *that*
+    /// (`egui::Memory::Focus`'s own one-frame delay for a `Previous` move,
+    /// confirmed by this same module's `same_batch_shift_tab_then_enter_on_
+    /// delete_dialog_resolves_against_cancel_one_frame_later`); `c`/`d`
+    /// then type into the now-refocused field ("ab" + "c" + "d" = "abcd"),
+    /// and the deferred Enter (Finding 9/T112, since `c`/`d` precede it)
+    /// resolves against that complete name one further frame after that.
+    #[test]
+    fn same_batch_multi_tab_text_on_mkdir_dialog_resolves_deterministically() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field is focused when the dialog opens"
+        );
+
+        // Primed separately - see this test's own doc comment for why.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("a".to_string()),
+                egui::Event::Text("b".to_string()),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "ab"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        let ok = ok_id(&ctx);
+
+        // The batch under test: `[Tab, x, Shift+Tab, c, d, Enter]`.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("x".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("c".to_string()),
+                egui::Event::Text("d".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(text, "ab", "Tab does not itself edit the field");
+            }
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "the first Tab should have moved focus to OK, same frame"
+        );
+        assert!(!dir.path().join("ab").exists());
+        assert!(!dir.path().join("abcd").exists());
+
+        // The second Tab in the batch (Shift+Tab) was held back alongside
+        // everything after it - this frame replays `x` and the Shift+Tab,
+        // one focus-move key, exactly as the real `begin_pass` is about to
+        // see it. `x` lands on OK (not a text field) and is dropped; the
+        // Shift+Tab's own move has not landed yet (one more frame's delay).
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(focused(&ctx), Some(ok));
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "ab"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+
+        // The Shift+Tab's move lands at the top of this frame, before its
+        // own `Ui` is built - `c`/`d` (replayed next) reach the field it
+        // moved back to.
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "the Shift+Tab should have moved focus back to the field by now"
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "abcd",
+                    "c and d should have reached the field Shift+Tab moved \
+                     focus back to"
+                );
+            }
+            other => panic!(
+                "expected the dialog still open (Enter re-deferred for the \
+                 just-applied c/d, Finding 9/T112), got {other:?}"
+            ),
+        }
+        assert!(!dir.path().join("abcd").exists());
+
+        // The re-deferred Enter resolves on the frame after that.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have confirmed and closed the dialog"
+        );
+        assert!(
+            dir.path().join("abcd").is_dir(),
+            "should have created abcd, deterministically, the same way \
+             every time this exact input is replayed"
+        );
+    }
+
+    /// T124 cleanup round: `apply_dialog_focus_move_hook` checks whether a
+    /// dialog with a live text field is open *before* splicing anything
+    /// held back by the immediately preceding call into this frame's own
+    /// `raw_input.events` (see that function's own doc comment, "Step 1").
+    /// Every normal dialog-close path (`confirm_dialog`/`cancel_dialog`/
+    /// `replace_dialog`) already clears `deferred_dialog_focus_move_events`
+    /// itself, so this ordering is not reachable as a live bug through any
+    /// of them - this test instead seeds the queue directly and calls
+    /// `apply_dialog_focus_move_hook` on its own, bypassing every one of
+    /// those defensive clears, to prove the function's *own* check is what
+    /// keeps a stale held-back event from ever reaching a frame with no
+    /// dialog open (or a dialog with no live text field) at all, rather than
+    /// relying solely on the callers that currently always clear first.
+    #[test]
+    fn apply_dialog_focus_move_hook_checks_dialog_before_splicing_held_events() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = None;
+        app.state.deferred_dialog_focus_move_events = vec![egui::Event::Text("x".to_string())];
+        let mut input = windowed_input();
+        apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut input);
+        assert!(
+            app.state.deferred_dialog_focus_move_events.is_empty(),
+            "a stale queue must be cleared once no dialog is open"
+        );
+        assert!(
+            input.events.is_empty(),
+            "the held-back event must not be spliced into a frame with no \
+             dialog open at all - the dialog check must run before any \
+             splice"
+        );
+
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![_dir.path().join("readme")],
+            message: "Delete readme?".to_string(),
+            permanent: false,
+        });
+        app.state.deferred_dialog_focus_move_events = vec![egui::Event::Text("x".to_string())];
+        let mut input = windowed_input();
+        apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut input);
+        assert!(
+            app.state.deferred_dialog_focus_move_events.is_empty(),
+            "a stale queue must be cleared once the open dialog has no \
+             live text field"
+        );
+        assert!(
+            input.events.is_empty(),
+            "the held-back event must not be spliced into a frame whose \
+             dialog has no live text field - the live-text-field check \
+             must run before any splice"
         );
     }
 }

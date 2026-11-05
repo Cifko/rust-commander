@@ -397,6 +397,63 @@ pub(crate) fn focused_button(ctx: &egui::Context, scope: egui::Id) -> Option<Dia
         .map(|(_, button)| button)
 }
 
+/// T124 redesign (F32.8): whether `id` is one of `dialog`'s own *live* text
+/// fields - the ones `egui::TextEdit`'s default singleline `event_filter`
+/// (egui 0.36.2, `widgets/text_edit/builder.rs`: `horizontal_arrows: true,
+/// vertical_arrows: true, tab: false`) claims both arrow axes for (cursor
+/// movement), rather than letting them fall through to `egui::Memory::
+/// Focus::begin_pass`'s own cardinal-direction match (F32.8's own dialog
+/// focus-moving arrow keys). `ui/mod.rs::CommanderApp::raw_input_hook` is
+/// the only caller - it already knows which `Dialog` is open and what
+/// `ctx.memory(|m| m.focused())` currently is, and needs exactly this one
+/// question to decide whether an arrow key in this frame's own input will
+/// move the text cursor (left alone) or dialog focus (held back for the
+/// next frame, same as a Tab/Shift+Tab) - matching the ids [`text_input_
+/// modal_with_focus_snapshot`]/[`credentials_with_focus_snapshot`] build
+/// their own fields under exactly, field by field, rather than guessing at
+/// a shared naming convention, so the two can never drift apart.
+///
+/// Deliberately an exhaustive `match`, with no wildcard arm, the same
+/// discipline `ui/mod.rs::handle_keyboard`'s own `has_live_text_field` check
+/// already uses: a future `Dialog` variant with a text field of its own must
+/// make a deliberate choice here instead of silently defaulting to "not a
+/// text field", which would make this function wrongly treat one of its own
+/// arrow keys as a focus-mover.
+pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
+    match dialog {
+        Dialog::MkDir { .. } => id == egui::Id::new("mkdir_dialog").with("text_field"),
+        Dialog::Transfer { .. } => id == egui::Id::new("transfer_dialog").with("text_field"),
+        Dialog::Credentials { .. } => {
+            let base = egui::Id::new("credentials_dialog");
+            id == base.with("user") || id == base.with("password")
+        }
+        Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
+    }
+}
+
+/// Finding 9/T112, shared by `ui/mod.rs::handle_keyboard`'s own `should_
+/// defer_enter` check and `CommanderApp::raw_input_hook`'s own `apply_
+/// dialog_focus_move_hook`: whether `dialog` is a variant with at least one
+/// live text field at all (`AppState::confirm_dialog` reads it directly -
+/// see that function's own `Dialog::MkDir`/`Dialog::Transfer`/`Dialog::
+/// Credentials` arms) - unlike [`is_live_text_field`], this does not care
+/// *which* field, or whether one currently has focus, only whether this
+/// `Dialog` variant has one for text to ever misapply to in the first
+/// place. `ConfirmDelete`'s/`ConfirmExit`'s own live state (a message/
+/// checkbox) and `Error`'s (a message) are never the target of a text-field
+/// edit, so neither caller has anything to protect there.
+///
+/// Deliberately an exhaustive `match`, with no wildcard arm, the same
+/// discipline [`is_live_text_field`] already uses: a future `Dialog`
+/// variant with a text field of its own must make a deliberate choice here
+/// too, rather than silently defaulting to "no live field".
+pub(crate) fn has_live_text_field(dialog: &Dialog) -> bool {
+    match dialog {
+        Dialog::MkDir { .. } | Dialog::Transfer { .. } | Dialog::Credentials { .. } => true,
+        Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
+    }
+}
+
 /// T109 (F32.4): `DialogButton::outcome` for all four roles.
 #[cfg(test)]
 mod dialog_button_tests {

@@ -1071,10 +1071,27 @@ applied the focus move, then call `request_repaint()`. Text before the Tab still
 old field this frame. *(Ctrl+H/K/U/W and Ctrl+Z/Ctrl+Y are already covered - T112's fix round
 2/3 added them to `is_text_field_edit_event`.)*
 
-- [ ] T124 (F32): When a dialog's input batch has text-field edits after a Tab, Shift+Tab or
+- [x] T124 (F32): When a dialog's input batch has text-field edits after a Tab, Shift+Tab or
   focus-moving arrow, hold those events (and any later Enter) for the next frame so they reach the
   field the focus moved to. Headless tests: Credentials `[b, o, b, Tab, p, w, Enter]` in one batch
-  connects as `bob`/`pw`; Create directory `[Shift+Tab, r, Enter]` from OK creates `newdir`.
+  connects as `bob`/`pw`; Create directory `[Shift+Tab, r, Enter]` from OK creates `newdir`. *(Done
+  - took a full redesign round after the first implementation shipped a real regression: it
+  treated every arrow key as a focus-move unconditionally, which broke the ordinary case of
+  fixing a typo with ArrowLeft before Tabbing on (live-confirmed: MkDir `[ArrowLeft, i, Tab,
+  Enter]` on "newdr", which creates "newdir" at HEAD, dropped the "i" and created "newdr"
+  instead) - caught by the code reviewer reading egui's real per-widget `EventFilter`, which
+  only lets Tab/Shift+Tab move focus while a text field is focused, not arrows. Redesigned
+  around a new `CommanderApp::raw_input_hook` that runs before egui's own focus resolution
+  (rather than after, which is what made the first attempt's guesswork necessary), splitting the
+  batch at most one real focus-move key at a time; this also fixed a second, independently-found
+  live bug where a multi-Tab batch gave inconsistent results across identical repeated runs.
+  Mutation-tested extensively; one more cheap round fixed several stale doc comments and a
+  latent (currently unreachable) ordering bug in the defensive-clear logic. Two small, pre-
+  existing, non-blocking gaps found along the way were logged separately rather than expanding
+  this task's scope further: Finding 49/T150 (a disabled OK button can be skipped before its
+  own frame's edit re-enables it) and Finding 50/T151 (two focus-move keys with no text between
+  them still only move focus once per frame). See docs/DESIGN.md 5.18 "Keyboard" for the full
+  mechanism writeup.)*
 
 ### 34. Every launch with `maximized = true` shows and hides the window three times before its first frame is painted (Low, pre-existing, not yet seen on screen; found during T117's review)
 
@@ -1487,3 +1504,52 @@ closing every remaining route (keyboard or mouse) at once, rather than relying o
   then (e.g. from a same-batch mouse click on the other panel). Test: `[Text, Enter, click on the
   other panel]` in one batch still runs the deferred command against the originally-active
   panel's folder, not the one the click switched to.
+
+### 49. A same-batch [name, Tab, Enter] on an empty-field dialog skips the (stale-disabled) OK button and lands on Cancel instead, silently discarding the typed name (Low, pre-existing; found live during T124's review)
+
+**What's wrong:** found live, 3/3, on both the pre-T124 and T124 builds. In the Create directory
+dialog, starting from an empty field, one input batch `[n, e, w, Tab, Enter]` moves focus to
+Cancel instead of OK, and Enter then closes the dialog with nothing created - the typed name is
+silently lost. Cause: `dialogs.rs:546`'s `let ok_enabled = mkdir_ok_enabled(text);` computes
+whether OK is enabled from the text field's value BEFORE that same frame's typing is applied to
+it, so OK is built disabled (and thus skipped by egui's own Tab traversal) even though the field
+will read "new" as soon as this frame's edit lands. The Copy/Move (Transfer) dialog likely has
+the same problem (`transfer_ok_enabled`, not checked live); Credentials too, but only for a rarer
+batch shape (username, Tab, Tab).
+
+**Why it matters:** another instance of the same "typed text not yet applied when something else
+reads the field's value" root cause as Findings 9/32/33 (T112/T123/T124), just via a disabled-
+button-skip rather than a focus/text race.
+
+**Proposed fix:** compute `ok_enabled` (and the Transfer/Credentials equivalents) from the text
+AFTER the field has applied this frame's edits, not before - or keep OK focusable-but-inert while
+disabled, so Tab can still reach it structurally even though pressing it does nothing.
+
+- [ ] T150 (F32): Compute Create directory/Copy-Move/Credentials OK-enabled state from the text
+  field's value after it applies the current frame's edits, so a same-batch `[name, Tab, Enter]`
+  lands on OK instead of skipping a stale-disabled OK to Cancel. Test: Create directory from an
+  empty field with `[n, e, w, Tab, Enter]` in one batch creates the folder.
+
+### 50. Two focus-move keys in one input batch with no text after them still only move focus once, so a fast `[Tab, Tab, Enter]` in Create directory creates the folder instead of cancelling (Low, pre-existing, not a T124 regression; found live during T124's re-review)
+
+**What's wrong:** found live, 3/3 on both the HEAD build and the T124 redesign build. Create
+directory with `ab` typed and the field focused; one batch `[Tab, Tab, Enter]` creates `ab`.
+Typed one key at a time, the same keys move focus field -> OK -> Cancel and Enter closes the
+dialog with nothing created. A screenshot after a batched `[Tab, Tab]` alone shows OK focused, not
+Cancel. T124's `apply_dialog_focus_move_hook` (`src/ui/mod.rs:1790`) only splits a batch after a
+focus-move key when a text-field edit follows it, so a second Tab/Shift+Tab/arrow with no text
+after it still meets egui's one-focus-move-per-frame limit.
+
+**Why it matters:** the user (or an auto-type tool) pressed Cancel's position and got OK's action.
+In Create directory the cost is an unwanted folder. In Copy/Move it would be a started transfer.
+The pure-button dialogs (Delete, Close) are not affected by the hook at all, because they have no
+live text field.
+
+**Proposed fix:** in `apply_dialog_focus_move_hook`, also split after a focus-move key when another
+focus-move key or an Enter follows it later in the batch (not only a text-field edit), so each
+focus move gets its own frame. Check the Enter deferral in `handle_keyboard` still resolves
+against the final focus.
+
+- [ ] T151 (F32): Split a dialog's input batch after a Tab/Shift+Tab/focus-moving arrow whenever
+  a later focus-move key or Enter follows it, not only a text edit. Test: Create directory with
+  `ab` and the field focused, `[Tab, Tab, Enter]` in one batch, creates nothing (Cancel).
