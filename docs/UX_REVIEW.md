@@ -1159,11 +1159,16 @@ pastes whatever was on the clipboard before.
 checked before the plain-Enter `run_command_line` arm, which only matches `Modifiers::NONE`
 anyway.
 
-- [ ] T128 (F34): Ctrl+Shift+Enter also copies the cursor entry's path while the command line has
+- [x] T128 (F34): Ctrl+Shift+Enter also copies the cursor entry's path while the command line has
   focus. The field keeps its text and its focus, and the command line does not run. Headless test:
   command line focused with text `abc`, cursor on a file, Ctrl+Shift+Enter gives
   `OutputCommand::CopyText(<file path>)`, the field still reads `abc` and still has focus, and no
-  command ran.
+  command ran. *(Done - small, mechanical fix (`map_command_line_key` gains the same Ctrl+Shift
+  branch `map_key` already had), reviewed and tested without needing a fix round. Explicitly
+  checked composition with tonight's T123 command-line redesign: `Command::CopyCurrentPath` has
+  no side effects relevant to T123's "drop events after a deferred Enter" exemption list (it
+  never touches the command line's text, focus, or any popup state), so no exemption was needed -
+  worst case if it's ever dropped in that rare scenario is a missed, retryable clipboard copy.)*
 
 ### 36. File names in scripts the default egui font lacks (Chinese, Japanese, Korean, Hebrew, Arabic and others) are drawn as empty boxes (Medium, pre-existing; noticed live during T126's review)
 

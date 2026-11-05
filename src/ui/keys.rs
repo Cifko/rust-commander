@@ -151,8 +151,8 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
 /// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1), Ctrl+D
 /// (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98), Ctrl+Up/Ctrl+Down (F30.3,
-/// T101) and Alt+F1/Alt+F2 (F20.1) are mapped here - the same commands
-/// `map_key` already maps those same keys
+/// T101), Ctrl+Shift+Enter (F34, T128) and Alt+F1/Alt+F2 (F20.1) are mapped
+/// here - the same commands `map_key` already maps those same keys
 /// to, kept as a separate
 /// function (rather than reusing `map_key` wholesale) because `map_key`'s
 /// own no-modifier scheme maps far more keys than these, none of which the
@@ -172,6 +172,23 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
         return match key {
             Key::F1 => Some(Command::DriveMenu(Side::Left)),
             Key::F2 => Some(Command::DriveMenu(Side::Right)),
+            _ => None,
+        };
+    }
+    // F34 (T126/T128, UX review Finding 35): Ctrl+Shift+Enter copies the
+    // cursor entry's full path to the clipboard even while the command line
+    // has focus, the same as `map_key`'s own Ctrl+Shift (exact) branch. The
+    // field keeps its text and its focus - `Command::CopyCurrentPath`'s own
+    // dispatch arm only reads the active panel and sets `pending_clipboard_
+    // text`, never touching `command_line` or its focus. Checked here before
+    // the `Modifiers::CTRL`-only branch just below (`mods.matches_exact` on
+    // disjoint modifier sets, so the order between the two never matters) and
+    // long before `handle_command_line_keyboard`'s own plain-Enter
+    // (`Modifiers::NONE`) arm, which this exact-Ctrl+Shift combination can
+    // never reach anyway.
+    if mods.matches_exact(Modifiers::CTRL | Modifiers::SHIFT) {
+        return match key {
+            Key::Enter => Some(Command::CopyCurrentPath),
             _ => None,
         };
     }

@@ -9880,6 +9880,17 @@ mod copy_current_path_tests {
         (dir, CommanderApp::new(AppState::new(left, right)))
     }
 
+    /// A tempdir with one file (`gamma.log`), the active (left) panel's
+    /// cursor already on it.
+    fn app_with_cursor_on_a_file() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("gamma.log")).unwrap();
+        let mut left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        left.focus_name("gamma.log");
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
     /// Ctrl+Shift+Enter, driven through a real frame, copies the cursor
     /// directory's full path to the clipboard (`OutputCommand::CopyText`,
     /// read from this frame's own `FullOutput::platform_output.commands`)
@@ -9925,6 +9936,123 @@ mod copy_current_path_tests {
                 .iter()
                 .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))),
             "a later, unrelated frame must not re-copy stale clipboard text"
+        );
+    }
+
+    /// T128 (F34, UX review Finding 35): Ctrl+Shift+Enter copies the cursor
+    /// entry's path exactly the same way while the command line has focus
+    /// with typed text - `map_command_line_key`'s own new Ctrl+Shift branch,
+    /// exercised end to end through a real frame the same way the test just
+    /// above exercises `map_key`'s. The field keeps its text and its focus,
+    /// and the command line does not run (confirmed by the focus check
+    /// alone: `handle_command_line_keyboard`'s plain-Enter arm always
+    /// surrenders focus, whether `run_command_line` succeeds or not, so focus
+    /// surviving proves that arm never ran).
+    #[test]
+    fn ctrl_shift_enter_copies_the_cursor_path_while_the_command_line_has_focus() {
+        let (dir, mut app) = app_with_cursor_on_a_dir();
+        let ctx = egui::Context::default();
+
+        // Frame 0: idle, matching the app's normal startup.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Seed the field and give it focus, then settle one more frame so
+        // the field is actually rebuilt with the request already in effect
+        // (egui's own focus "dead man's switch" otherwise drops a request
+        // that was never matched by a widget built during the same pass).
+        app.state.command_line = "abc".to_string();
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command line should have focus before Ctrl+Shift+Enter"
+        );
+
+        // Frame 2: Ctrl+Shift+Enter while the field has focus and "abc"
+        // typed.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, ctrl_shift()));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        let expected = dir.path().join("sub").display().to_string();
+        assert!(
+            out.platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(expected.clone())),
+            "Ctrl+Shift+Enter should have copied {expected:?} to the OS \
+             clipboard even while the command line has focus, but the \
+             frame's platform_output.commands were {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            app.state.command_line, "abc",
+            "the command line's typed text must be untouched"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "the command line must keep focus - Ctrl+Shift+Enter must not \
+             run the command line or surrender its focus"
+        );
+    }
+
+    /// T128 (F34, UX review Finding 35), cursor-on-a-file variant: the
+    /// finding's own acceptance criterion specifies "cursor on a file"
+    /// (mirroring the live repro noted in the finding itself, cursor on
+    /// `gamma.log`), so this is the same scenario as the test just above but
+    /// with `app_with_cursor_on_a_file` in place of `app_with_cursor_on_a_dir`.
+    #[test]
+    fn ctrl_shift_enter_copies_the_cursor_path_while_the_command_line_has_focus_with_cursor_on_a_file(
+    ) {
+        let (dir, mut app) = app_with_cursor_on_a_file();
+        let ctx = egui::Context::default();
+
+        // Frame 0: idle, matching the app's normal startup.
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Seed the field and give it focus, then settle one more frame so
+        // the field is actually rebuilt with the request already in effect
+        // (egui's own focus "dead man's switch" otherwise drops a request
+        // that was never matched by a widget built during the same pass).
+        app.state.command_line = "abc".to_string();
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "sanity: the command line should have focus before Ctrl+Shift+Enter"
+        );
+
+        // Frame 2: Ctrl+Shift+Enter while the field has focus and "abc"
+        // typed.
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, ctrl_shift()));
+        let out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+
+        let expected = dir.path().join("gamma.log").display().to_string();
+        assert!(
+            out.platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(expected.clone())),
+            "Ctrl+Shift+Enter should have copied {expected:?} to the OS \
+             clipboard even while the command line has focus, but the \
+             frame's platform_output.commands were {:?}",
+            out.platform_output.commands
+        );
+        assert_eq!(
+            app.state.command_line, "abc",
+            "the command line's typed text must be untouched"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(command_line::command_line_id())),
+            "the command line must keep focus - Ctrl+Shift+Enter must not \
+             run the command line or surrender its focus"
         );
     }
 }
