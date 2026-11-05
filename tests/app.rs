@@ -14468,6 +14468,7 @@ fn begin_path_edit_makes_the_panel_active_and_prefills_the_display_path() {
             side: Side::Right,
             text: right_dir.path().display().to_string(),
             focus_pending: true,
+            enter_pending: false,
         })
     );
 }
@@ -14558,6 +14559,7 @@ fn confirm_path_edit_with_a_relative_subfolder_navigates_like_cd() {
         side: Side::Left,
         text: "src".to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     state.confirm_path_edit();
@@ -14577,6 +14579,7 @@ fn confirm_path_edit_with_dotdot_navigates_like_cd() {
         side: Side::Left,
         text: "..".to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     state.confirm_path_edit();
@@ -14597,6 +14600,7 @@ fn confirm_path_edit_with_an_absolute_local_path_navigates_like_cd() {
         side: Side::Left,
         text: target.display().to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     state.confirm_path_edit();
@@ -14618,6 +14622,7 @@ fn confirm_path_edit_with_an_unmounted_unc_share_opens_it_like_cd() {
         side: Side::Left,
         text: r"\\srv\share".to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     net.state.confirm_path_edit();
@@ -14644,6 +14649,7 @@ fn confirm_path_edit_with_a_missing_target_closes_the_edit_and_shows_the_error()
         side: Side::Left,
         text: "nosuch".to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     state.confirm_path_edit();
@@ -14667,6 +14673,7 @@ fn confirm_path_edit_with_empty_text_only_closes_it() {
         side: Side::Left,
         text: "   ".to_string(),
         focus_pending: false,
+        enter_pending: false,
     });
 
     state.confirm_path_edit();

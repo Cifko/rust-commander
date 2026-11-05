@@ -489,6 +489,29 @@ pub struct PathEdit {
     pub side: Side,
     pub text: String,
     pub focus_pending: bool,
+    /// T123 (UX review Finding 32, mirroring Finding 9/T112): set by
+    /// `ui/mod.rs::handle_path_edit_keyboard` when this frame's Enter is
+    /// preceded, in the same input batch, by a text-field edit
+    /// (`ui/mod.rs::is_text_field_edit_event`) - the field's own `TextEdit`
+    /// (built later this same frame, in `ui/panel_view.rs`) is what applies
+    /// that edit to `text`, so resolving Enter immediately would have
+    /// `confirm_path_edit` read `text` as it stood *before* the edit, and
+    /// close the field before `TextEdit` ever ran, permanently dropping it.
+    /// The Enter is consumed but not acted on.
+    ///
+    /// T123 fix round 3 (UX review Finding 32, second follow-up; code
+    /// review, same round): resolved at the very top of `ui/mod.rs::
+    /// handle_keyboard`, unconditionally, before that frame's own branch
+    /// dispatch (and so before `handle_path_edit_keyboard` itself, if that
+    /// is even the branch this frame takes) ever runs - mirroring
+    /// `AppState::command_line_pending_enter`'s own resolution, right next
+    /// to it, for the same reason (see that field's own doc comment for the
+    /// bug this fixes). No separate defensive clearing is needed: this can
+    /// only ever be set from inside `handle_path_edit_keyboard`'s own Enter
+    /// arm, and is always resolved by the very next call to `handle_
+    /// keyboard`, which is always exactly one frame later. `begin_path_edit`
+    /// always starts a fresh edit with this `false`.
+    pub enter_pending: bool,
 }
 
 /// The whole application's state: both panels, which one is active, the
@@ -663,6 +686,49 @@ pub struct AppState {
     /// or `cd` alone (F12.5) and leaves it as-is on any error (F12.8, F21.6).
     /// `AppState::new`/`new_with_repaint` leave this empty.
     pub command_line: String,
+    /// T123 (UX review Finding 32, mirroring Finding 9/T112): set by
+    /// `ui/mod.rs::handle_command_line_keyboard` when this frame's Enter is
+    /// preceded, in the same input batch, by a text-field edit
+    /// (`ui/mod.rs::is_text_field_edit_event`) - `ui/command_line.rs`'s own
+    /// `TextEdit` is what applies that edit to `command_line`, only once it
+    /// is built later this same frame, so resolving Enter immediately would
+    /// run `run_command_line` against `command_line` as it stood *before*
+    /// the edit. The Enter is consumed but not acted on.
+    ///
+    /// Unlike `pending_dialog_enter`, this never needs to defer for a Tab or
+    /// other focus move too: Tab has an explicit, self-contained meaning
+    /// here (`Command::SwitchPanel`, mapped and dispatched directly by
+    /// `handle_command_line_keyboard` itself, not routed through egui's own
+    /// focus-move bookkeeping), so a plain `bool` - always exactly one frame
+    /// - is enough; there is no wrap-around case to give a second frame to.
+    ///
+    /// T123 fix round 2 (UX review Finding 32 follow-up, live-confirmed): a
+    /// first version of this resolved the deferred Enter only from inside
+    /// the very next call to `handle_command_line_keyboard`, with `ui/
+    /// mod.rs::handle_keyboard` clearing the flag defensively on every frame
+    /// whose dispatch did *not* end up calling that function at all (a drive
+    /// menu/bookmark popup/path edit taking priority that frame, or the
+    /// command line losing focus with the history popup also closed). That
+    /// defensive clear is exactly what silently dropped the command whenever
+    /// the very same input batch that deferred the Enter also opened a
+    /// popup: the next frame's dispatch then favoured the open popup over
+    /// the command line, so `handle_command_line_keyboard` never ran, and
+    /// the clear wiped the flag before anything ever resolved it.
+    ///
+    /// `ui/mod.rs::handle_keyboard` now instead resolves a pending Enter
+    /// unconditionally, every frame, at its own very top - before its
+    /// dialog-open check and its branch-dispatch chain ever run, so no
+    /// branch taken instead of `handle_command_line_keyboard` can prevent
+    /// it. This is always safe: a pending Enter is always exactly one frame
+    /// old (set, if at all, only by the immediately-preceding call to
+    /// `handle_keyboard`), and `ui/command_line.rs`'s `TextEdit` always
+    /// applies that frame's own text-field edit (while building that same
+    /// frame's `Ui`, after `handle_keyboard` returns) before `handle_
+    /// keyboard` is ever called again - so resolving it here can never run
+    /// against text edited any later than the keystroke that deferred it,
+    /// and no separate defensive clearing is needed any more. `AppState::
+    /// new`/`new_with_repaint` leave this `false`.
+    pub command_line_pending_enter: bool,
     /// F30.3/F30.7: set by `HistoryMenu` opening the popup and by
     /// `choose_history`, asking the UI to focus the command line, show it
     /// (F29.2) and move its text cursor to the end - `ui/mod.rs` (T102) is
@@ -1099,6 +1165,7 @@ impl AppState {
             next_viewer_id: 1,
             exit_approved: false,
             command_line: String::new(),
+            command_line_pending_enter: false,
             command_line_focus_request: false,
             pending_dialog_enter: 0,
             pending_dialog_enter_wrap_grace_used: false,
@@ -2834,6 +2901,7 @@ impl AppState {
             side,
             text,
             focus_pending: true,
+            enter_pending: false,
         });
     }
 

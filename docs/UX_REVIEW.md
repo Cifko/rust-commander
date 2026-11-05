@@ -1018,11 +1018,31 @@ and `request_repaint()`, and run the command (or confirm the path) at the start 
 after the field has applied the characters. An Enter with nothing before it in its batch still runs
 immediately.
 
-- [ ] T123 (F12/F23): When Enter in the command line or in a panel's path-edit field arrives in
+- [x] T123 (F12/F23): When Enter in the command line or in a panel's path-edit field arrives in
   the same input batch as typed text (or Backspace/Delete/paste), run the command or confirm the
   path one frame later, after the field has applied that text, instead of using the text from
   before it. Add headless tests: `cd ab` plus a batch of [`c`, Enter] goes to `abc`; the same
-  for the path-edit field.
+  for the path-edit field. *(Done - took 3 fix rounds, each catching a real bug, following the
+  same `pending_dialog_enter` one-frame-defer pattern Finding 9/T112 already established for
+  dialogs: (1) a deferred Enter could be silently dropped forever if the same input batch also
+  opened a popup (drive menu/bookmark/history) - the old defensive-clear mechanism that caused
+  this was found and removed entirely, replaced with resolving the pending Enter unconditionally
+  at the very top of the frame's keyboard handling, before any branch decides what else that
+  frame does; (2) that fix alone wasn't enough - a key later in the SAME batch as the deferred
+  Enter (Tab, Ctrl+PgUp/PgDn, etc.) still applied immediately, before the deferred command, so a
+  live-confirmed repro showed a terminal command actually running in the WRONG folder after a
+  same-batch Tab switched panels first. Fixed by dropping every later keyboard event in the batch
+  once an Enter is deferred, with a narrow, explicit exemption only for the drive-menu/bookmark-
+  popup-opening key itself (verified any key typed after THAT key is still dropped, so a
+  destructive selection can't sneak through). The path-edit field got the same unconditional
+  top-of-frame resolution for consistency, closing a related gap the tester's own mutation pass
+  found no existing test covered. One narrower, much-less-likely residual (a same-batch mouse
+  click, not a key, could in principle still race) was explicitly left as a non-blocking
+  follow-up, Finding 48/T149 - fixing it requires recording which panel was active at defer time
+  rather than relying on dropped events, a cleaner general fix for a case this round's live
+  testing couldn't even reliably trigger. A separate, unrelated pre-existing bug (starting the
+  command line from panel focus mid-batch doesn't defer its own Enter) was found and logged
+  separately as Finding 47/T148, out of this task's scope.)*
 
 ### 33. Text typed right after a Tab or Shift+Tab in the same input batch goes into the field that had focus before the Tab, so a password manager's one-shot "user name, Tab, password, Enter" fills the wrong fields (Medium, pre-existing; found during T112's re-review)
 
@@ -1413,3 +1433,57 @@ now go through the same three-bucket/box-filter path as file icons.
   `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead of the removed
   `choose_small_icon`/boolean-`use_small` signature T119 replaced in section 5.12. Documentation
   only, no code change expected.
+
+### 47. Typing a full command and pressing Enter in the same input batch, while a panel (not the command line) has keyboard focus, silently starts the command line without running anything (Medium, pre-existing; found live during T123's review)
+
+**What's wrong:** `handle_panel_keyboard`'s `command_line_started` path opens the command line in
+response to the first typed character of a batch, then leaves the REST of that same batch
+(including a following Enter) for the newly-built `TextEdit` to consume - but that widget doesn't
+exist yet this frame when the events were captured, so the `TextEdit`'s own Enter handling only
+takes focus away from the field it just received. Live-reproduced with a scripted same-batch
+`[cd abc, Enter]` sent while a panel had focus: the command line ends up showing `cd abc`, with no
+focus, and the command never runs. Confirmed identical on HEAD (pre-existing, not caused by T123).
+
+**Why it matters:** this is exactly the same "typing while the UI hasn't caught up yet"
+root cause as Findings 9 and 32 (T112/T123) - fast typing, or a scripted/macro-driven burst that
+types a whole command and presses Enter together - but via a different entry point (starting the
+command line from panel focus, rather than already having it focused).
+
+**Proposed fix:** when `handle_panel_keyboard`'s `command_line_started` path fires, check whether
+the same batch also contains an Enter after the characters that started the command line; if so,
+defer it through the same `command_line_pending_enter` mechanism T123 just built, rather than
+leaving it for a `TextEdit` that isn't live yet this frame.
+
+- [ ] T148 (F12): When `handle_panel_keyboard` starts the command line mid-batch
+  (`command_line_started`), defer a same-batch Enter that follows the characters which started it
+  through `command_line_pending_enter` (T123), instead of leaving it for the newly-built
+  `TextEdit` to silently swallow. Test: a panel-focused frame processing `[cd abc, Enter]` in one
+  batch runs `cd abc` (navigates), rather than leaving `cd abc` typed with no focus and nothing
+  run.
+
+### 48. A mouse click on the other panel, in the same input batch as a deferred command-line Enter, can still make the deferred command run against the wrong panel (Low, non-blocking, narrow; found during T123's final review)
+
+**What's wrong:** T123's fix drops every *keyboard* event that arrives after a deferred Enter in
+the same batch, closing the "a later key switches panels/folders before the deferred command
+runs" class of bug. But a mouse click isn't one of the dropped `input.events` - egui builds
+`input.pointer`'s clicked-this-frame state separately in `begin_pass`, so a click on the other
+panel later in the same slow-frame batch as `[Text, Enter, click on the other panel]` still
+switches `state.active` this frame, and the deferred command then runs against the newly-active
+panel next frame, not the one that was active when it was typed. This needs an unusually slow
+frame plus a precisely-timed click to trigger, so it's far less likely than the keyboard case
+T123 fixed, but it's the same root cause.
+
+**Why it matters:** low likelihood, but the consequence (a command running in the wrong folder)
+is the same data-safety concern T123's own MAJOR fix was for.
+
+**Proposed fix:** record which `Side` was active when the Enter was deferred (e.g.
+`command_line_pending_enter: Option<Side>` instead of `bool`), and run the deferred command
+against that recorded side regardless of what `state.active` has become by the time it resolves -
+closing every remaining route (keyboard or mouse) at once, rather than relying on dropping events.
+
+- [ ] T149 (F12): Change `AppState::command_line_pending_enter` from `bool` to `Option<Side>`,
+  recording the active side at the moment the Enter is deferred, and run the deferred command
+  against that recorded side when it resolves - regardless of what `state.active` has become by
+  then (e.g. from a same-batch mouse click on the other panel). Test: `[Text, Enter, click on the
+  other panel]` in one batch still runs the deferred command against the originally-active
+  panel's folder, not the one the click switched to.
