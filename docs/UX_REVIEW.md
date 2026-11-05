@@ -1125,6 +1125,18 @@ unchanged, so focus is not affected.
   saved-maximized window are visible. If they are, create the window non-maximized and do the
   maximize under a DWM cloak that is lifted after the first frame's commands have been applied,
   so the first thing drawn is the final maximized window.
+  **Status: inconclusive, not attempted further - read before retrying.** The toggles in
+  question last ~7-25ms total (sub-frame at this machine's 60Hz/16.67ms refresh), so verifying
+  needs a capture tool that samples faster than that. In this sandboxed environment, the one
+  fast-enough method (DXGI Desktop Duplication, `ffmpeg`'s `ddagrab`) hangs indefinitely at
+  startup and never produces a frame; the only working fallback (`gdigrab`, plain GDI BitBlt)
+  tops out at ~5 real fps regardless of requested framerate/region size/encoding - far too slow
+  to resolve or rule out the flicker. Correctly did NOT implement the proposed DWM-cloak fix on
+  pure speculation, since that would risk regressing the already-carefully-tuned T110/T111/T117
+  startup-geometry/cloak sequence for no confirmed benefit. Retry on a normal interactive desktop
+  session (not a remote/virtualized one, where the display pipeline itself may be throttled) with
+  working DXGI capture, or have a human point a high-speed (120fps+) camera at the physical
+  screen during launch.
 
 ### 35. Ctrl+Shift+Enter does nothing while the command line has focus (Low, non-blocking follow-up to T126)
 
