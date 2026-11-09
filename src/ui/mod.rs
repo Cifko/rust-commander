@@ -203,10 +203,12 @@ pub struct CommanderApp {
     /// once ever, whether or not that frame's `ViewportInfo` was complete
     /// enough to compute anything from (5.18 "The fix runs once").
     startup_fix: Option<StartupFix>,
-    /// T117 (F33, Finding 26): bookkeeping for the DWM window-cloak
-    /// `main.rs`'s window-creation closure applies when `window_geometry::
-    /// should_cloak_at_creation` says the saved spot is off every monitor
-    /// and `saved.maximized` is true - see [`CloakState`]'s own doc comment
+    /// T117/T125 (F33, Findings 26 and 34): bookkeeping for the DWM
+    /// window-cloak `main.rs`'s window-creation closure applies when
+    /// `window_geometry::should_cloak_at_creation` says `saved.maximized` is
+    /// true (and there is a usable saved placement) - every saved-maximized
+    /// launch now, on-screen or off (T125; just the off-screen case before
+    /// it, T117) - see [`CloakState`]'s own doc comment
     /// for the exact state machine. `NotCloaked` in `new`, so every test and
     /// every non-Windows build (neither of which ever calls
     /// `set_cloaked_at_creation`) leaves this alone and `logic` never
@@ -395,24 +397,96 @@ struct StartupFix {
     on_screen: fn(window_geometry::PxRect) -> bool,
 }
 
-/// T117 (F33, Finding 26): the DWM-cloak state machine `cloak_state` tracks.
-/// `main.rs`'s window-creation closure cloaks the real window (`window_
-/// geometry::set_window_cloaked`) immediately at creation, before
-/// `startup_fix`'s own `[Maximized(false), Maximized(true)]` re-maximize
-/// cycle has had any chance to run - that cycle only reaches the real
-/// window after the egui pass that requested it returns (winit applies
+/// T117/T125 (F33, Findings 26 and 34): the DWM-cloak state machine
+/// `cloak_state` tracks. `main.rs`'s window-creation closure cloaks the real
+/// window (`window_geometry::set_window_cloaked`) immediately at creation,
+/// before `startup_fix`'s own first-frame `Maximized(true)` command has had
+/// any chance to run - that command only reaches the real window after the
+/// egui pass that requested it returns (winit applies
 /// `ViewportCommand`s once per frame, not mid-pass), so the window cannot
 /// be uncloaked on the very same frame `startup_fix` fires on.
 /// `set_cloaked_at_creation` starts this at `WaitingForFix`; `frame`
-/// (`ui/mod.rs`, below) advances it to `ReadyToUncloak` the instant it
-/// `take()`s `startup_fix` (win or lose, same "fires at most once ever"
-/// shape `startup_fix` itself has - a frame that never becomes maximized,
-/// or whose `ViewportInfo` is incomplete, still must not leave the window
-/// cloaked forever); `logic` (the only place with a real `eframe::Frame`,
-/// and so a real window handle, to call `window_geometry::
-/// set_window_cloaked` through) uncloaks it on the next frame and resets
-/// this to `NotCloaked`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// (`ui/mod.rs`, below) advances it to `WaitingForResize` the instant it
+/// `take()`s `startup_fix`, so that still happens the first time `frame`
+/// actually `take()`s it. MAJOR (review round 2, T125): a frame whose
+/// `ViewportInfo` is incomplete no longer advances this on its own any more,
+/// though, when `startup_fix`'s own saved settings are maximized - `frame`
+/// deliberately leaves both `startup_fix` and this alone in that one case,
+/// so a LATER frame (once its info is complete) is what actually fires the
+/// fix and advances this; see `frame`'s own first-frame-correction block for
+/// the full reasoning. (A frame that never becomes maximized at all - no
+/// usable saved placement for `startup_fix` to maximize from in the first
+/// place - never reaches `WaitingForFix` to begin with: `should_cloak_at_
+/// creation` answers `false` for it, so `set_cloaked_at_creation` is never
+/// called. The guarantee that actually matters once a window *has* been
+/// cloaked (that it cannot then stay cloaked forever, whatever happens
+/// next) is `MAX_RESIZE_WAIT`'s unconditional wall-clock bound, below, not
+/// anything about this transition.)
+///
+/// MAJOR (live re-verification, T125, Finding 34's residual flash): a
+/// second, smaller flash survived the first round of this fix - DWM
+/// uncloaking the window one frame too early, while its back buffer still
+/// held whatever had last been presented at the *old*, normal size, now
+/// stretched/mispositioned inside the already-resized, already-maximized
+/// window frame (confirmed live: ~28-35ms, the stale small frame's content
+/// pinned in the top-left corner of an otherwise black, maximized client
+/// area). The root cause: `ViewportInfo.maximized` flips to `Some(true)`,
+/// and winit actually resizes the real window, a frame *before* that
+/// frame's own content has been rendered and presented at the new,
+/// maximized size - "the command was sent and applied" is not the same
+/// fact as "a frame painted at the new size has reached the screen". So
+/// `WaitingForResize` sits between `WaitingForFix` and `ReadyToUncloak`
+/// now, holding the pre-maximize `inner_rect` size (`stale_size`, `None` if
+/// that frame had no `inner_rect` to capture) as of the very frame the fix
+/// fired on.
+///
+/// MAJOR (live re-verification, T125 round 3, Finding 34's own residual
+/// flash, found *still* reproducing 7/7 launches against the round above):
+/// counting "one frame after a later frame's `ViewportInfo` confirms the
+/// resize" (`resize_confirmed`, below) is still the wrong unit, for the same
+/// underlying reason "one frame after the fix fired" already was - eframe's
+/// own frames are not vsync-paced (confirmed live, frames arriving as little
+/// as ~2.5ms apart), so a frame boundary is not a reliable proxy for "DWM
+/// has actually composed and presented that frame to the screen" either way.
+/// Live experiments: holding the uncloak a FIXED FRAME COUNT after
+/// confirmation still flashed in 5/9 runs; holding it a fixed 50ms OR 150ms
+/// WALL-CLOCK delay after confirmation gave 0/3 flashes in both. So
+/// `WaitingForResize` now also carries `entered_at` (the wall-clock time,
+/// `ctx.input(|i| i.time)`, this state was entered) and `confirmed_at` (the
+/// wall-clock time `resize_confirmed` first returned `true`, once it has -
+/// `None` until then). `frame` advances `WaitingForResize` to
+/// `ReadyToUncloak` (`advance_waiting_for_resize`, below) only once *at
+/// least* `RESIZE_SETTLE_DELAY` of wall-clock time has passed since
+/// `confirmed_at` on some later frame - not on the very next frame after
+/// confirmation, however soon that next frame happens to run.
+///
+/// Also live-confirmed (round 3): `resize_confirmed` has no guarantee of
+/// *ever* becoming `true` at all - a saved window whose normal size already
+/// equals its monitor's maximized client area (e.g. a saved placement that
+/// exactly matches the monitor's full work area) never sees `inner_rect`
+/// visibly change, so without a fallback the window stayed cloaked -
+/// completely invisible, with typed keystrokes still reaching it - forever
+/// (confirmed cloaked 8+ seconds while holding foreground, no recovery short
+/// of killing the process). `advance_waiting_for_resize` therefore also
+/// enforces `MAX_RESIZE_WAIT`, an unconditional wall-clock upper bound
+/// measured from `entered_at`: once it elapses, `cloak_state` advances to
+/// `ReadyToUncloak` regardless of whether `resize_confirmed` ever returned
+/// `true`, falling back to (at worst) the plain flash `WaitingForResize`
+/// itself was built to close - vastly better than permanent invisibility.
+/// The same function also handles a frame reporting `maximized ==
+/// Some(false)` while still waiting (e.g. Win+Down, or Restore from the
+/// cloaked taskbar entry, during the short `WaitingForResize` window): there
+/// is no resize confirmation left to ever come, so it advances straight to
+/// `ReadyToUncloak` rather than waiting out either bound for nothing.
+///
+/// Either way, once `cloak_state` reaches `ReadyToUncloak`, that frame
+/// itself still gets to render and present before anything advances
+/// further: `logic` (the only place with a real `eframe::Frame`, and so a
+/// real window handle, to call `window_geometry::set_window_cloaked`
+/// through) uncloaks the window on the next frame after *that*, i.e. the
+/// frame after `cloak_state` reaches `ReadyToUncloak`, and resets this to
+/// `NotCloaked` - unchanged from every round before this one.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 enum CloakState {
     /// No cloak is pending - the default, and the state once an uncloak has
     /// actually run.
@@ -420,9 +494,136 @@ enum CloakState {
     NotCloaked,
     /// Cloaked at creation; `startup_fix` has not fired yet this run.
     WaitingForFix,
-    /// `startup_fix` has fired (on some earlier pass of this same frame);
-    /// safe to uncloak starting the *next* frame.
+    /// `startup_fix` has fired (on some earlier pass of this same frame),
+    /// sending `Maximized(true)`, but `cloak_state` has not yet advanced to
+    /// `ReadyToUncloak`. `stale_size` is the pre-maximize `inner_rect` size
+    /// (`None` if that frame had none), to compare later frames against
+    /// (`resize_confirmed`). `entered_at` is the wall-clock time (`ctx.
+    /// input(|i| i.time)`) this state was entered - `advance_waiting_for_
+    /// resize`'s unconditional `MAX_RESIZE_WAIT` bound is measured from it.
+    /// `confirmed_at` is `None` until some frame's `ViewportInfo` first
+    /// confirms the resize (`resize_confirmed`), then the wall-clock time
+    /// that happened - `advance_waiting_for_resize`'s `RESIZE_SETTLE_DELAY`
+    /// is measured from it.
+    WaitingForResize {
+        stale_size: Option<egui::Vec2>,
+        entered_at: f64,
+        confirmed_at: Option<f64>,
+    },
+    /// Safe to uncloak starting the *next* frame - either a later frame
+    /// actually confirmed the resize and `RESIZE_SETTLE_DELAY` has since
+    /// passed, `MAX_RESIZE_WAIT` elapsed with no confirmation ever arriving,
+    /// or the window stopped being maximized altogether while waiting (see
+    /// `advance_waiting_for_resize`).
     ReadyToUncloak,
+}
+
+/// T125 (Finding 34's residual-flash fix): the minimum wall-clock delay
+/// `advance_waiting_for_resize` waits, after `resize_confirmed` first
+/// returns `true`, before actually advancing to `ReadyToUncloak` - live
+/// experiments found 50ms sufficient (0/3 flashes) and a fixed frame count
+/// instead of a wall-clock delay was not (5/9 flashes); this adds margin
+/// above that measured minimum.
+const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(80);
+
+/// T125 (Finding 34's stuck-cloaked-forever fix): the unconditional
+/// wall-clock upper bound `advance_waiting_for_resize` enforces on the whole
+/// `WaitingForResize` wait, measured from the state's own `entered_at` -
+/// live-confirmed necessary, since `resize_confirmed` has no guarantee of
+/// ever returning `true` at all (5.18 "Window geometry" and `CloakState`'s
+/// own doc comment have the full live repro). Comfortably above
+/// `RESIZE_SETTLE_DELAY` so the ordinary, successful-confirmation path never
+/// needs it, while still short enough that the worst-case fallback (the
+/// plain, merely cosmetic flash this mechanism exists to avoid) stays brief.
+const MAX_RESIZE_WAIT: Duration = Duration::from_millis(400);
+
+/// T125 (Finding 34's residual-flash fix): true once `info` shows the real
+/// window has actually been resized to its maximized size, not merely that
+/// the `Maximized(true)` command was sent and `info.maximized` flipped to
+/// `Some(true)` - confirmed live, `ViewportInfo.inner_rect` for the frame
+/// right after sending that command still reports the window's *old*,
+/// pre-maximize size, even though `maximized` already reads `true` and the
+/// real window has already been resized on screen; only a later frame's
+/// `inner_rect` actually catches up. `stale_size` (the `inner_rect` size, if
+/// any, from the frame the fix fired on) must therefore have visibly
+/// changed too - more than a tiny rounding epsilon, so a frame that merely
+/// echoes the same stale rect back doesn't count as confirmation.
+/// `stale_size` of `None` (that original frame had no `inner_rect` at all)
+/// confirms as soon as a maximized frame reports any `inner_rect`, since
+/// there is nothing stale left to compare against. This is a necessary
+/// condition for it to be safe to uncloak, but (round 3's own live
+/// re-verification found) not a sufficient one; see `advance_waiting_for_
+/// resize`, below, for the wall-clock timing this is only one input to.
+fn resize_confirmed(info: &egui::ViewportInfo, stale_size: Option<egui::Vec2>) -> bool {
+    if info.maximized != Some(true) {
+        return false;
+    }
+    let Some(current) = info.inner_rect.map(|rect| rect.size()) else {
+        return false;
+    };
+    match stale_size {
+        Some(stale) => (current - stale).length() > 1.0,
+        None => true,
+    }
+}
+
+/// T125 round 3 (Finding 34, both live-confirmed bugs in the previous
+/// round's fix - see `CloakState`'s own doc comment for the full
+/// reasoning): the next `CloakState` for a frame running while
+/// `cloak_state` is `WaitingForResize`, given that state's own fields and
+/// this frame's `info`/wall-clock `now` (`ctx.input(|i| i.time)`). Pure, so
+/// every case below is unit-tested directly rather than only through a real
+/// `CommanderApp::frame` call.
+///
+/// Three ways this can return `ReadyToUncloak`, checked in this order:
+/// 1. `info.maximized == Some(false)` - the window stopped being maximized
+///    altogether while waiting (e.g. Win+Down, or Restore from the cloaked
+///    taskbar entry), so there is no resize confirmation left to ever come;
+///    nothing meaningful is left to wait for, so this does not wait out
+///    either bound below for nothing.
+/// 2. `resize_confirmed` has returned `true` (now, or on some earlier call
+///    this same `WaitingForResize` spell - `confirmed_at` already `Some`),
+///    AND at least `RESIZE_SETTLE_DELAY` of wall-clock time has passed since
+///    the frame it first did.
+/// 3. At least `MAX_RESIZE_WAIT` of wall-clock time has passed since
+///    `entered_at`, regardless of whether `resize_confirmed` ever returned
+///    `true` - the unconditional fallback that keeps the window from
+///    staying cloaked (invisible) forever.
+///
+/// Otherwise, still `WaitingForResize`, with `confirmed_at` set to `now` the
+/// first time `resize_confirmed` returns `true` (and left as it was, `None`
+/// or `Some`, every other time).
+fn advance_waiting_for_resize(
+    info: &egui::ViewportInfo,
+    stale_size: Option<egui::Vec2>,
+    entered_at: f64,
+    confirmed_at: Option<f64>,
+    now: f64,
+) -> CloakState {
+    if info.maximized == Some(false) {
+        return CloakState::ReadyToUncloak;
+    }
+    let confirmed_at = confirmed_at.or_else(|| resize_confirmed(info, stale_size).then_some(now));
+    let settled = confirmed_at
+        .is_some_and(|confirmed_at| now - confirmed_at >= RESIZE_SETTLE_DELAY.as_secs_f64());
+    let timed_out = now - entered_at >= MAX_RESIZE_WAIT.as_secs_f64();
+    if settled || timed_out {
+        CloakState::ReadyToUncloak
+    } else {
+        CloakState::WaitingForResize {
+            stale_size,
+            entered_at,
+            confirmed_at,
+        }
+    }
+}
+
+/// The remaining wall-clock time until `since + total` (seconds, as a
+/// `Duration`), floored at zero so a `since` already past that point (`now`
+/// caught it a little late) asks `request_repaint_after` for an immediate
+/// repaint rather than a nonsensical negative one.
+fn remaining_wait(now: f64, since: f64, total: Duration) -> Duration {
+    Duration::from_secs_f64((total.as_secs_f64() - (now - since)).max(0.0))
 }
 
 impl CommanderApp {
@@ -472,18 +673,26 @@ impl CommanderApp {
         self.window_tracker = Some(window_geometry::GeometryTracker::new(loaded));
     }
 
-    /// F33.6/T111 (5.18 "The fix runs once"): installs the once-only
-    /// first-frame correction - `saved` (the same `[window]` values loaded
-    /// at startup `set_window_tracker` got) and `on_screen` (`window_geometry
-    /// ::rect_on_any_monitor` on Windows). `frame` fires it on pass 0 of the
-    /// first root frame it runs on: `take()`s it (so it can never fire
-    /// again, even if that frame's `ViewportInfo` turns out incomplete),
-    /// computes `window_geometry::startup_fix`'s commands with this frame's
-    /// own `ctx.pixels_per_point()` and `ViewportInfo`, and sends each one
-    /// with `ctx.send_viewport_cmd`. `main.rs` calls this (Windows only)
-    /// right after construction, alongside `set_window_tracker`; nothing
-    /// else in this crate installs a fix, so every test keeps this `None`
-    /// unless it calls this itself.
+    /// F33.6/T111 (5.18 "The fix runs once"): installs the first-frame
+    /// correction - `saved` (the same `[window]` values loaded at startup
+    /// `set_window_tracker` got) and `on_screen` (`window_geometry::
+    /// rect_on_any_monitor` on Windows). `frame` fires it on pass 0 of the
+    /// first root frame whose `ViewportInfo` is complete enough to compute
+    /// anything from: `take()`s it then, computes `window_geometry::
+    /// startup_fix`'s commands with that frame's own `ctx.pixels_per_point()`
+    /// and `ViewportInfo`, and sends each one with `ctx.send_viewport_cmd`.
+    /// MAJOR (review round 2, T125): "complete enough" is only actually
+    /// required when `saved.maximized` is true - a frame whose info is
+    /// incomplete (e.g. launched minimized) is retried on a later frame
+    /// instead of being thrown away, so a saved-maximized window is not
+    /// stuck un-maximized forever just because its very first frame
+    /// happened to be incomplete; `frame`'s own first-frame-correction block
+    /// has the full reasoning. A saved *non*-maximized window still resolves
+    /// on the very first frame regardless of completeness, exactly as
+    /// before - there is no maximize intent to preserve for it either way.
+    /// `main.rs` calls this (Windows only) right after construction,
+    /// alongside `set_window_tracker`; nothing else in this crate installs a
+    /// fix, so every test keeps this `None` unless it calls this itself.
     pub fn set_startup_fix(
         &mut self,
         saved: crate::settings::WindowSettings,
@@ -492,12 +701,12 @@ impl CommanderApp {
         self.startup_fix = Some(StartupFix { saved, on_screen });
     }
 
-    /// T117 (F33, Finding 26): tells `logic` (below) that `main.rs`'s
-    /// window-creation closure has just cloaked the real window (`window_
-    /// geometry::set_window_cloaked`, called there via the `eframe::
-    /// CreationContext` - not available here) because `window_geometry::
-    /// should_cloak_at_creation` answered `true` for the same `saved`/
-    /// `on_screen` just passed to `set_startup_fix`. Sets `cloak_state` to
+    /// T117/T125 (F33, Findings 26 and 34): tells `logic` (below) that
+    /// `main.rs`'s window-creation closure has just cloaked the real window
+    /// (`window_geometry::set_window_cloaked`, called there via the
+    /// `eframe::CreationContext` - not available here) because
+    /// `window_geometry::should_cloak_at_creation` answered `true` for the
+    /// same `saved` just passed to `set_startup_fix`. Sets `cloak_state` to
     /// `CloakState::WaitingForFix`; see that type's own doc comment for the
     /// rest of the state machine. `main.rs` calls this (Windows only) right
     /// after `set_startup_fix`, only when `should_cloak_at_creation` says
@@ -982,46 +1191,210 @@ impl CommanderApp {
         // F33.6/T111 (5.18 "The fix runs once"): the once-only first-frame
         // correction, on pass 0 of the first root frame only - same guard as
         // `window_tracker.observe` just above, for the same reason (a
-        // discard-and-repeat pass carries no new `ViewportInfo`). `take()`
-        // ensures this can fire at most once ever, win or lose: if that
-        // frame's `ViewportInfo` turns out incomplete, `window_geometry::
-        // startup_fix` returns no commands and nothing retries later (the
-        // fix has already been taken). With none installed (every test by
-        // default, and every non-Windows build), nothing happens.
+        // discard-and-repeat pass carries no new `ViewportInfo`).
+        //
+        // MAJOR (review round 2, T125, F33, Finding 34's own fix): "fires at
+        // most once ever" used to mean `take()`ing `self.startup_fix`
+        // unconditionally the first time this runs, win or lose - so a
+        // saved-maximized window whose very first frame's `ViewportInfo`
+        // happens to be incomplete (`outer_rect`/`native_pixels_per_point`
+        // missing - a safeguard against incomplete viewport info on any
+        // frame that does run `ui`, whatever the cause; NOT the minimized-
+        // window case, since eframe skips the `ui` pass entirely while
+        // minimized, running only `logic`, so this code never even executes
+        // then) was never maximized, ever, even once a LATER frame's info
+        // *was* complete: the fix had already been taken and thrown away
+        // for nothing. Now,
+        // specifically when `fix.saved.maximized` is true and this frame's
+        // info is still incomplete, `self.startup_fix` is deliberately left
+        // in place (not `take()`n) and `cloak_state` is left untouched too,
+        // so both are retried on whatever later frame's info finally is
+        // complete - "runs once" now means "once, on the first frame whose
+        // info is complete enough to compute anything from" rather than
+        // "once, on literally the first frame, incomplete or not". Every
+        // other case still resolves on this very first frame, exactly as
+        // before: no usable saved placement at all (`window_geometry::
+        // startup_fix` itself returns nothing for that, permanently, and
+        // there is nothing to retry towards), and - unchanged from before
+        // this fix - a window saved *non*-maximized whose first frame's info
+        // is incomplete also just resolves to no command here, since there
+        // is no pending intent left to retry for it either. With no fix
+        // installed (every test by default, and every non-Windows build),
+        // nothing happens.
         if ctx.current_pass_index() == 0 {
-            if let Some(fix) = self.startup_fix.take() {
+            if let Some(fix) = &self.startup_fix {
                 let info = ctx.input(|i| i.viewport().clone());
-                let commands = window_geometry::startup_fix(
-                    &fix.saved,
-                    &info,
-                    ctx.pixels_per_point(),
-                    &fix.on_screen,
-                );
-                for command in commands {
-                    ctx.send_viewport_cmd(command);
+                let info_complete =
+                    info.outer_rect.is_some() && info.native_pixels_per_point.is_some();
+                if !(fix.saved.maximized && !info_complete) {
+                    // `expect`: just matched `Some` above, and nothing
+                    // between that match and here can have taken it.
+                    let fix = self
+                        .startup_fix
+                        .take()
+                        .expect("self.startup_fix was just Some");
+                    let commands = window_geometry::startup_fix(
+                        &fix.saved,
+                        &info,
+                        ctx.pixels_per_point(),
+                        &fix.on_screen,
+                    );
+                    for command in commands {
+                        ctx.send_viewport_cmd(command);
+                    }
+                    // T117 (F33, Finding 26): `startup_fix` has now had its
+                    // one and only chance to run (win or lose - `self.
+                    // startup_fix` is gone either way) - see `CloakState`'s
+                    // own doc comment for why the actual uncloak must still
+                    // wait for a *later* frame to confirm the resize, and
+                    // one more frame after that, both done below/in `logic`,
+                    // not here.
+                    if self.cloak_state == CloakState::WaitingForFix {
+                        self.cloak_state = CloakState::WaitingForResize {
+                            stale_size: info.inner_rect.map(|rect| rect.size()),
+                            entered_at: ctx.input(|i| i.time),
+                            confirmed_at: None,
+                        };
+                        // T117 MINOR 1 (code reviewer, review round 2): the
+                        // uncloak itself only happens on some *later*
+                        // frame's `logic` (above), which only runs again if
+                        // eframe actually schedules a repaint. `startup_fix`'s
+                        // own commands (if any) usually cause one as a side
+                        // effect (e.g. a resize/focus event from the
+                        // `Maximized` command), but when `commands` is empty
+                        // - the saved spot's predicted maximized condition no
+                        // longer held once this frame actually ran - there
+                        // would otherwise be no guaranteed trigger at all,
+                        // leaving the window cloaked (invisible)
+                        // indefinitely. Requesting a repaint unconditionally
+                        // here closes that gap regardless of what `commands`
+                        // turned out to be.
+                        ctx.request_repaint();
+                    }
                 }
-                // T117 (F33, Finding 26): `startup_fix` has now had its one
-                // and only chance to run (win or lose - `self.startup_fix`
-                // is gone either way) - see `CloakState`'s own doc comment
-                // for why the actual uncloak must still wait one more
-                // frame, done in `logic` below, not here.
-                if self.cloak_state == CloakState::WaitingForFix {
-                    self.cloak_state = CloakState::ReadyToUncloak;
-                    // T117 MINOR 1 (code reviewer, review round 2): the
-                    // uncloak itself only happens on some *later* frame's
-                    // `logic` (above), which only runs again if eframe
-                    // actually schedules a repaint. `startup_fix`'s own
-                    // commands (if any) usually cause one as a side effect
-                    // (e.g. a resize/focus event from the `Maximized` cycle),
-                    // but when `commands` is empty - the saved spot's
-                    // predicted off-screen-and-maximized condition no longer
-                    // held once this frame actually ran - there would
-                    // otherwise be no guaranteed trigger at all, leaving the
-                    // window cloaked (invisible) indefinitely. Requesting a
-                    // repaint unconditionally here closes that gap
-                    // regardless of what `commands` turned out to be.
+                // else: still pending (T125 MAJOR fix above) - `self.
+                // startup_fix` and `self.cloak_state` are both left exactly
+                // as they were, so a later frame gets another chance at the
+                // same `if let Some(fix) = &self.startup_fix` check, and the
+                // window stays cloaked (never shown non-maximized) until
+                // then.
+            } else if let CloakState::WaitingForResize {
+                stale_size,
+                entered_at,
+                confirmed_at,
+            } = self.cloak_state
+            {
+                // T125 round 3 (Finding 34, both live-confirmed bugs - see
+                // `CloakState`'s and `advance_waiting_for_resize`'s own doc
+                // comments for the full reasoning): `self.startup_fix` is
+                // `None` here (the branch above already took it on some
+                // earlier frame), so this is a *later* frame -
+                // `advance_waiting_for_resize` checks both the wall-clock
+                // settle delay after confirmation and the unconditional
+                // maximum wait, and handles the window having stopped being
+                // maximized altogether while waiting. This STATE ADVANCE is
+                // guarded to pass 0 for the same reason every other check in
+                // this block is: a discard-and-repeat pass of this same
+                // frame carries no new `ViewportInfo` worth re-checking. The
+                // ongoing repaint SCHEDULING a still-`WaitingForResize`
+                // result needs to actually matter (T125 round 4) is
+                // deliberately NOT gated the same way - see the match just
+                // after this `if` block closes, below.
+                let now = ctx.input(|i| i.time);
+                let info = ctx.input(|i| i.viewport().clone());
+                let next =
+                    advance_waiting_for_resize(&info, stale_size, entered_at, confirmed_at, now);
+                // T125 round 5 (Finding 34 again, code review of round 4's
+                // own fix): request an immediate repaint exactly once, right
+                // here on the pass-0 frame that actually MAKES this
+                // transition - not as part of the ongoing, every-pass
+                // scheduling match below. A zero-delay `ctx.request_repaint()`
+                // sets egui's `outstanding` repaint counter, which (unlike a
+                // non-zero-delay `request_repaint_after`) survives a
+                // discard-and-repeat pass on its own - see "Repaint-
+                // scheduling must survive a discard pass" at this match's
+                // own call site for why that distinction matters - so one
+                // call here, on the transition frame, is enough; the match
+                // below must NOT also fire a `request_repaint()` for every
+                // later pass spent at `ReadyToUncloak`, or it would override
+                // (same pass, zero delay always wins) `logic`'s own bounded
+                // `request_repaint_after(250ms)` retry whenever an uncloak
+                // attempt fails, busy-looping instead of respecting that
+                // bound.
+                if next == CloakState::ReadyToUncloak {
                     ctx.request_repaint();
                 }
+                self.cloak_state = next;
+            }
+        }
+
+        // T125 round 4 MAJOR fix (code review): re-issues, on EVERY pass of
+        // this frame (not only pass 0, unlike the state advance just above),
+        // whatever repaint `self.cloak_state` still needs to guarantee a
+        // later wake-up - recomputed fresh each time from this pass's own
+        // `ctx.input(|i| i.time)` and whatever `self.cloak_state` already is
+        // (set on pass 0 above, and left unchanged by any later pass of the
+        // same frame). Direct empirical probing of egui 0.36.2's own
+        // internals found the previous pass-0-only version insufficient:
+        // `Context::begin_pass_repaint_logic` resets a viewport's
+        // `repaint_delay` back to `Duration::MAX` at the *start* of every
+        // pass (not just pass 0) whenever `outstanding == 0` - true for any
+        // non-zero-delay `request_repaint_after` call, since only a
+        // zero-delay one (`request_repaint`) sets `outstanding = 1`.
+        // eframe's own winit integration (`native/run.rs`'s
+        // `UserEvent::RequestRepaint` handler) then drops a request as
+        // "outdated" - a no-op - once more than one further pass has
+        // completed since it was issued. So a non-zero-delay request issued
+        // on pass 0 of a frame that goes on to run a further discard-and-
+        // repeat pass afterward (e.g. `ThemeSync`'s own theme change, a
+        // `Grid` starting a new grid, or a `Resize`-triggered sizing pass)
+        // is silently swallowed unless something re-issues it on that later
+        // pass too - leaving nothing to ever wake the app up again if that
+        // frame happens to be the last one that ran while
+        // `WaitingForResize`, defeating the very "eventually uncloaks"
+        // guarantee this mechanism exists to provide. (Zero-delay requests -
+        // `ctx.request_repaint()`, issued once on the transition INTO
+        // `ReadyToUncloak` above, and in the `WaitingForFix` transition
+        // above that - are unaffected: the `outstanding` counter survives
+        // the reset, so neither needs re-issuing here on every later pass.)
+        // Re-issuing fresh on every pass, for the `WaitingForResize` case
+        // below, closes the gap: whichever pass turns out to be this
+        // frame's last always leaves a fresh, un-outdated request behind.
+        // T125 round 4 MINOR 1 (code review): once `confirmed_at` is
+        // `Some`, the delay requested is the SMALLER of the time remaining
+        // until `RESIZE_SETTLE_DELAY` and until `MAX_RESIZE_WAIT` elapse -
+        // not the settle delay alone, which could otherwise overshoot the
+        // unconditional max-wait bound for a late confirmation (e.g. one
+        // that only happens shortly before `MAX_RESIZE_WAIT` itself).
+        //
+        // T125 round 5 MAJOR fix (code review of round 4's own fix): this
+        // match must NOT have a `ReadyToUncloak` arm that requests a
+        // repaint on every pass any more - round 4 added exactly that,
+        // which (same pass, zero delay always wins) silently overrode
+        // `logic`'s own bounded `ctx.request_repaint_after(250ms)` retry
+        // whenever an uncloak attempt failed, turning that bounded retry
+        // into a busy loop and defeating the very anti-busy-loop reasoning
+        // `logic`'s own comment next to that call already spells out. The
+        // one-shot request this state needs is issued once, on the
+        // transition frame, above instead; while stuck at `ReadyToUncloak`
+        // after a failed attempt, `logic`'s own 250ms retry is the only
+        // thing scheduling further wake-ups, which is exactly the intended,
+        // bounded (not busy-looping) behaviour.
+        match self.cloak_state {
+            CloakState::ReadyToUncloak | CloakState::NotCloaked | CloakState::WaitingForFix => {}
+            CloakState::WaitingForResize {
+                entered_at,
+                confirmed_at: Some(confirmed_at),
+                ..
+            } => {
+                let now = ctx.input(|i| i.time);
+                let settle_remaining = remaining_wait(now, confirmed_at, RESIZE_SETTLE_DELAY);
+                let max_wait_remaining = remaining_wait(now, entered_at, MAX_RESIZE_WAIT);
+                ctx.request_repaint_after(settle_remaining.min(max_wait_remaining));
+            }
+            CloakState::WaitingForResize { entered_at, .. } => {
+                let now = ctx.input(|i| i.time);
+                ctx.request_repaint_after(remaining_wait(now, entered_at, MAX_RESIZE_WAIT));
             }
         }
 
@@ -1644,49 +2017,76 @@ impl eframe::App for CommanderApp {
             }
         }
 
-        // T117 (F33, Finding 26): the uncloak half of the DWM-cloak
-        // workaround - see `CloakState`'s own doc comment for the full
-        // state machine. This needs a real `eframe::Frame` (and so a real
-        // window handle) to call `window_geometry::set_window_cloaked`
+        // T117/T125 (F33, Findings 26 and 34): the uncloak half of the
+        // DWM-cloak workaround - see `CloakState`'s own doc comment for the
+        // full state machine. This needs a real `eframe::Frame` (and so a
+        // real window handle) to call `window_geometry::set_window_cloaked`
         // through, which is why it cannot live in `CommanderApp::frame`
         // (headless tests drive that through `ctx.run_ui` with no
         // `eframe::Frame` at all - see that method's own doc comment).
         // Guarded to pass 0: `cloak_state` reaches `ReadyToUncloak` *during*
-        // `frame`'s own pass-0 handling of the fix-taking frame (`ui` runs
+        // `frame`'s own pass-0 handling of whatever later frame's call to
+        // `advance_waiting_for_resize` first returns it (whether because the
+        // resize was confirmed and `RESIZE_SETTLE_DELAY` has since passed,
+        // `MAX_RESIZE_WAIT` elapsed with no confirmation ever arriving, or
+        // the window stopped being maximized while waiting - `CloakState`'s
+        // own doc comment has the full reasoning for all three; `ui` runs
         // right after `logic`, in that same pass, per `EpiIntegration::
         // update`) - so without this guard, a discard-and-repeat pass of
         // that very same frame (e.g. `ThemeSync`'s own) would see `logic`
         // called a second time, now with `cloak_state` already
         // `ReadyToUncloak`, and uncloak the window one whole frame too early
-        // - before `startup_fix`'s `ViewportCommand`s have had a frame
-        // boundary to actually reach the real window (winit applies them
-        // once per frame, not mid-pass). Windows only - every test and every
-        // non-Windows build never reaches `ReadyToUncloak` in the first
-        // place (`set_cloaked_at_creation` is never called there), so this
-        // never fires on them.
+        // - before that frame has had a chance to actually render and
+        // present at the resized, maximized size (the residual flash T125's
+        // live re-verification found: DWM uncloaking the window one frame
+        // before a frame painted at the new size had reached the screen, so
+        // the client area still showed the stale, normal-size content pinned
+        // in a corner of the now-larger, otherwise-black window). Windows
+        // only - every test and every non-Windows build never reaches
+        // `ReadyToUncloak` in the first place (`set_cloaked_at_creation` is
+        // never called there), so this never fires on them.
         #[cfg(windows)]
-        if ctx.current_pass_index() == 0 && self.cloak_state == CloakState::ReadyToUncloak {
-            // T117 MINOR 2 (code reviewer, review round 2): only consume
-            // `ReadyToUncloak` once the uncloak call actually succeeds. A
-            // failed `DwmSetWindowAttribute` call here is dangerous, unlike
-            // a failed *cloak* call (harmless - at worst the old cosmetic
-            // flash this task fixed): if the window is never actually
-            // uncloaked, it stays invisible to the user forever. There is no
-            // logger in this crate to report the failure, so this simply
-            // retries on every later frame's pass 0 until it succeeds,
-            // rather than silently giving up with the window stuck cloaked.
-            if (self.uncloak_window)(frame) {
-                self.cloak_state = CloakState::NotCloaked;
-            } else {
-                // T117 MINOR (code reviewer, review round 3): the retry
-                // above only happens on a *later* frame's pass 0 if
-                // something else actually causes one - with no mouse input
-                // and no other pending repaint, eframe might otherwise never
-                // schedule another frame, leaving the window invisible
-                // indefinitely. Request one explicitly, bounded by a short
-                // fixed delay rather than a bare `request_repaint` (which
-                // would busy-loop): this is a rare failure path, not a hot
-                // one, so a short delay is cheap insurance.
+        {
+            if ctx.current_pass_index() == 0 && self.cloak_state == CloakState::ReadyToUncloak {
+                // T117 MINOR 2 (code reviewer, review round 2): only consume
+                // `ReadyToUncloak` once the uncloak call actually succeeds. A
+                // failed `DwmSetWindowAttribute` call here is dangerous,
+                // unlike a failed *cloak* call (harmless - at worst the old
+                // cosmetic flash this task fixed): if the window is never
+                // actually uncloaked, it stays invisible to the user
+                // forever. There is no logger in this crate to report the
+                // failure, so this simply retries on every later frame's
+                // pass 0 until it succeeds, rather than silently giving up
+                // with the window stuck cloaked. The attempt itself stays
+                // pass-0-gated (unlike the retry-scheduling just below) so a
+                // discard-and-repeat pass of this same frame never calls the
+                // real `DwmSetWindowAttribute` a second time for nothing.
+                if (self.uncloak_window)(frame) {
+                    self.cloak_state = CloakState::NotCloaked;
+                }
+            }
+            // T117 MINOR (code reviewer, review round 3): the attempt above
+            // only happens on a *later* frame's pass 0 if something else
+            // actually causes one - with no mouse input and no other pending
+            // repaint, eframe might otherwise never schedule another frame,
+            // leaving the window invisible indefinitely. Request one
+            // explicitly, bounded by a short fixed delay rather than a bare
+            // `request_repaint` (which would busy-loop): this is a rare
+            // failure path, not a hot one, so a short delay is cheap
+            // insurance.
+            //
+            // T125 round 4 MAJOR fix (code review): re-issued on EVERY pass
+            // of this frame, not gated to pass 0 like the attempt above -
+            // same reasoning as the `WaitingForResize` scheduling in
+            // `frame`'s own match (see that call site's comment for the
+            // full mechanism): a non-zero-delay `request_repaint_after`
+            // issued on pass 0 alone can be silently dropped as "outdated"
+            // by eframe's winit integration if this same frame goes on to
+            // run a further discard-and-repeat pass afterward. `self.
+            // cloak_state` reflects the attempt's outcome consistently
+            // across every pass of this frame (it is only ever mutated on
+            // pass 0), so re-checking it here on every pass is safe.
+            if self.cloak_state == CloakState::ReadyToUncloak {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
@@ -24428,7 +24828,34 @@ mod window_geometry_wiring_tests {
         app: &mut CommanderApp,
         info: egui::ViewportInfo,
     ) -> Vec<egui::ViewportCommand> {
+        commands_from_frame_at_impl(ctx, app, info, None)
+    }
+
+    /// Like [`commands_from_frame`], but with `RawInput::time` set
+    /// explicitly to `time` (seconds) instead of left for egui to derive by
+    /// advancing its own previous time by `predicted_dt` (1/60s) each frame.
+    /// T125 round 3 (Finding 34's own wall-clock settle-delay/max-wait
+    /// timing, `advance_waiting_for_resize`): needed so a test can place a
+    /// frame at a precise, known offset from an earlier one's `entered_at`/
+    /// `confirmed_at`, rather than only at whatever multiple of 1/60s a
+    /// fixed number of plain frames happens to land on.
+    fn commands_from_frame_at(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        info: egui::ViewportInfo,
+        time: f64,
+    ) -> Vec<egui::ViewportCommand> {
+        commands_from_frame_at_impl(ctx, app, info, Some(time))
+    }
+
+    fn commands_from_frame_at_impl(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        info: egui::ViewportInfo,
+        time: Option<f64>,
+    ) -> Vec<egui::ViewportCommand> {
         let mut raw_input = windowed_input();
+        raw_input.time = time;
         raw_input.viewports.insert(egui::ViewportId::ROOT, info);
         let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
         out.textures_delta.clear();
@@ -24442,6 +24869,31 @@ mod window_geometry_wiring_tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Asserts `state` is `WaitingForResize` with the given `stale_size` and
+    /// `confirmed_at`, ignoring `entered_at` - the exact wall-clock value it
+    /// carries depends on how many frames/warm-up passes already ran before
+    /// it, which is incidental to what the tests using this actually care
+    /// about (T125 round 3, Finding 34's own wall-clock timing fix).
+    #[track_caller]
+    fn assert_waiting_for_resize(
+        state: CloakState,
+        stale_size: Option<egui::Vec2>,
+        confirmed_at: Option<f64>,
+        msg: &str,
+    ) {
+        match state {
+            CloakState::WaitingForResize {
+                stale_size: actual_stale_size,
+                confirmed_at: actual_confirmed_at,
+                ..
+            } => {
+                assert_eq!(actual_stale_size, stale_size, "{msg}");
+                assert_eq!(actual_confirmed_at, confirmed_at, "{msg}");
+            }
+            other => panic!("{msg}: expected WaitingForResize, got {other:?}"),
+        }
     }
 
     /// A fix installed with a mismatching `ViewportInfo` on the first frame
@@ -24479,24 +24931,27 @@ mod window_geometry_wiring_tests {
         );
     }
 
-    /// T117 (F33, Finding 26): a fix installed with the saved spot off every
-    /// monitor (`never_on_screen`) and `saved.maximized` true, whose first
-    /// frame already reports the window maximized, produces the
-    /// `[Maximized(false), Maximized(true)]` re-maximize cycle through
+    /// T117/T125 (F33, Findings 26 and 34): a fix installed with the saved
+    /// spot off every monitor (`never_on_screen`) and `saved.maximized`
+    /// true produces the single `[Maximized(true)]` command through
     /// `CommanderApp::frame` itself - not just `window_geometry::
-    /// startup_fix` in isolation (`window_geometry.rs`'s own `startup_fix_
-    /// off_screen_saved_maximized_and_reported_maximized_forces_remaximize`
-    /// covers that) - confirming the wiring in `frame` forwards every
-    /// command `startup_fix` returns, in order, with none dropped or
-    /// reordered. No `Visible` bracket (T117, Finding 26's own revert: see
-    /// `window_geometry::startup_fix`'s doc comment for why that bracket
-    /// was a foreground-focus regression, not a fix) - keeping the cycle
-    /// invisible is `main.rs`'s/`logic`'s DWM-cloak job now, covered
-    /// separately below (`cloak_state_*`), not this one. A second frame
-    /// produces nothing, same one-shot guarantee as the mismatching-position
-    /// case above.
+    /// startup_fix` in isolation (`window_geometry.rs`'s own
+    /// `startup_fix_off_screen_saved_maximized_sends_maximize_reported_
+    /// maximized` covers that) - confirming the wiring in `frame` forwards
+    /// every command `startup_fix` returns, in order, with none dropped or
+    /// reordered. T125 replaced the old multi-command re-maximize cycle
+    /// (`[Maximized(false), Maximized(true)]`, or with an `OuterPosition`
+    /// between them) with this single first-frame command - see
+    /// `window_geometry::startup_fix`'s own doc comment for why creating the
+    /// window non-maximized from the start removed the need for a cycle at
+    /// all. No `Visible` bracket (T117, Finding 26's own revert: see that
+    /// same doc comment for why that bracket was a foreground-focus
+    /// regression, not a fix) - keeping this invisible is `main.rs`'s/
+    /// `logic`'s DWM-cloak job now, covered separately below
+    /// (`cloak_state_*`), not this one. A second frame produces nothing,
+    /// same one-shot guarantee as the mismatching-position case above.
     #[test]
-    fn startup_fix_off_screen_maximized_sends_remaximize_cycle_through_frame() {
+    fn startup_fix_off_screen_maximized_sends_maximize_command_through_frame() {
         let (_l, _r, _s, _loc, mut app) = app_with_location();
         let saved = WindowSettings {
             x: Some(50_000),
@@ -24520,30 +24975,27 @@ mod window_geometry_wiring_tests {
             ..Default::default()
         };
         let first = commands_from_frame(&ctx, &mut app, info.clone());
-        assert_eq!(
-            first,
-            vec![
-                egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::Maximized(true),
-            ]
-        );
+        assert_eq!(first, vec![egui::ViewportCommand::Maximized(true)]);
 
         let second = commands_from_frame(&ctx, &mut app, info);
         assert!(second.is_empty(), "the fix must not retry on a later frame");
     }
 
-    /// T117 (F33, Finding 26): `set_cloaked_at_creation` starts `cloak_state`
-    /// at `WaitingForFix`; once `frame` has `take()`n `startup_fix` on the
-    /// first root frame's pass 0 - the exact same off-screen-and-maximized
-    /// case the test above drives - `cloak_state` advances to
-    /// `ReadyToUncloak`. The actual uncloak Win32 call (`logic`, Windows
-    /// only) needs a real `eframe::Frame`/window handle and so cannot be
-    /// driven from this headless test - see `window_geometry::
+    /// T117/T125 (F33, Findings 26 and 34): `set_cloaked_at_creation` starts
+    /// `cloak_state` at `WaitingForFix`; once `frame` has `take()`n
+    /// `startup_fix` on the first root frame's pass 0 - the exact same
+    /// off-screen-and-maximized case the test above drives - `cloak_state`
+    /// advances to `WaitingForResize`, carrying that very frame's own
+    /// `inner_rect` size as `stale_size` (T125, Finding 34's residual-flash
+    /// fix: not straight to `ReadyToUncloak` any more - see `CloakState`'s
+    /// own doc comment for why). The actual uncloak Win32 call (`logic`,
+    /// Windows only) needs a real `eframe::Frame`/window handle and so
+    /// cannot be driven from this headless test - see `window_geometry::
     /// set_window_cloaked`'s own doc comment for why that half is untestable
     /// here; this only proves the state machine's own transition, which
     /// `frame` alone drives.
     #[test]
-    fn cloak_state_advances_to_ready_once_startup_fix_has_run() {
+    fn cloak_state_advances_to_waiting_for_resize_once_startup_fix_has_run() {
         let (_l, _r, _s, _loc, mut app) = app_with_location();
         let saved = WindowSettings {
             x: Some(50_000),
@@ -24569,21 +25021,35 @@ mod window_geometry_wiring_tests {
             ..Default::default()
         };
         let _ = commands_from_frame(&ctx, &mut app, info);
-        assert_eq!(
+        assert_waiting_for_resize(
             app.cloak_state,
-            CloakState::ReadyToUncloak,
-            "startup_fix has now fired once (win or lose), so the next \
-             frame's `logic` must be told it is safe to uncloak"
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "startup_fix has now fired once (win or lose), so a later \
+             frame must now be watched for confirmation that the resize \
+             it requested has actually taken visual effect",
         );
     }
 
-    /// The same transition fires even when `startup_fix` ends up sending no
-    /// command at all (e.g. an incomplete `ViewportInfo`) - `cloak_state`
-    /// must still advance, or a window cloaked at creation would otherwise
-    /// stay invisible forever once `startup_fix`'s own one-shot has been
-    /// spent with nothing to show for it.
+    /// T125 (Finding 34's own residual-flash fix, live re-verification): the
+    /// new intermediate state end to end. FRAME 1 fires the fix exactly as
+    /// the test above does. FRAME 2 reproduces the exact residual-flash bug
+    /// this closes - `maximized` has already flipped to `Some(true))` (the
+    /// real window has been told to, and has, resized) but this frame's own
+    /// `inner_rect` still echoes back the stale, pre-maximize size (the real
+    /// bug: a frame boundary is not the same thing as a frame actually
+    /// *painted* at the new size) - so `cloak_state` must stay at
+    /// `WaitingForResize`, unchanged, rather than advancing. FRAME 3's
+    /// `inner_rect` finally reports the real, grown maximized size, so
+    /// `resize_confirmed` is now true - but (T125 round 3, Finding 34's own
+    /// *second* residual-flash fix) that alone is still not enough: FRAME 4,
+    /// a mere 30ms (simulated) later, must still not have advanced, since
+    /// `RESIZE_SETTLE_DELAY` has not fully elapsed yet. Only FRAME 5, safely
+    /// past that delay, must advance to `ReadyToUncloak` - the one later
+    /// frame `logic` (Windows only, untestable headlessly - see the test
+    /// above) then uncloaks on.
     #[test]
-    fn cloak_state_advances_to_ready_even_when_startup_fix_sends_nothing() {
+    fn cloak_state_stays_waiting_for_resize_until_settled_after_a_later_frame_confirms_it() {
         let (_l, _r, _s, _loc, mut app) = app_with_location();
         let saved = WindowSettings {
             x: Some(50_000),
@@ -24597,39 +25063,144 @@ mod window_geometry_wiring_tests {
         app.set_cloaked_at_creation();
 
         let ctx = egui::Context::default();
-        // No `outer_rect`: `window_geometry::startup_fix` returns no
-        // command for this frame (minimized/incomplete info), but the fix
-        // is still `take()`n.
-        let info = egui::ViewportInfo {
-            outer_rect: None,
+        let stale = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+
+        // FRAME 1 (t = 0.0): the fix fires.
+        let fix_frame = egui::ViewportInfo {
+            outer_rect: Some(stale),
+            inner_rect: Some(stale),
             native_pixels_per_point: Some(1.0),
-            maximized: Some(true),
-            minimized: Some(true),
+            maximized: Some(false),
+            minimized: Some(false),
             fullscreen: Some(false),
             ..Default::default()
         };
-        let commands = commands_from_frame(&ctx, &mut app, info);
-        assert!(commands.is_empty());
-        assert_eq!(app.cloak_state, CloakState::ReadyToUncloak);
+        let _ = commands_from_frame_at(&ctx, &mut app, fix_frame, 0.0);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix-taking frame must not have confirmed anything yet",
+        );
+
+        // FRAME 2 (t = 0.010s): the exact residual-flash shape - `maximized`
+        // already `Some(true)`, but `inner_rect` still the stale, pre-
+        // maximize size.
+        let stale_but_maximized = egui::ViewportInfo {
+            outer_rect: Some(stale),
+            inner_rect: Some(stale),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame_at(&ctx, &mut app, stale_but_maximized, 0.010);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "maximized == Some(true) alone must not confirm the resize - \
+             inner_rect still reports the old size, so the window must \
+             stay cloaked a while longer",
+        );
+
+        // FRAME 3 (t = 0.020s): `inner_rect` finally reports the real,
+        // grown maximized size - `resize_confirmed` is now true, so
+        // `confirmed_at` becomes `Some(0.020)`, but it is not yet safe to
+        // uncloak - `RESIZE_SETTLE_DELAY` has not passed since `confirmed_at`
+        // yet (0 of it has).
+        let grown = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        let resized = egui::ViewportInfo {
+            outer_rect: Some(grown),
+            inner_rect: Some(grown),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame_at(&ctx, &mut app, resized.clone(), 0.020);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            Some(0.020),
+            "inner_rect now reports the real maximized size, so this frame \
+             must have confirmed the resize - but it must not be safe to \
+             uncloak on the very next frame regardless, before \
+             RESIZE_SETTLE_DELAY has actually passed",
+        );
+
+        // FRAME 4 (t = 0.050s, i.e. 30ms after confirmation): still well
+        // short of RESIZE_SETTLE_DELAY (80ms) - must still not have
+        // advanced. This is the core of T125 round 3's own fix: a LATER
+        // FRAME confirming the resize is not, on its own, enough - enough
+        // wall-clock time must also have passed.
+        let _ = commands_from_frame_at(&ctx, &mut app, resized.clone(), 0.050);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            Some(0.020),
+            "only 30ms has passed since confirmation - well short of \
+             RESIZE_SETTLE_DELAY - so this must still not be safe to uncloak",
+        );
+
+        // FRAME 5 (t = 0.101s, i.e. 81ms after confirmation): past
+        // RESIZE_SETTLE_DELAY - now it's safe to advance.
+        let _ = commands_from_frame_at(&ctx, &mut app, resized, 0.101);
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "RESIZE_SETTLE_DELAY has now passed since confirmation, so the \
+             next frame's logic must be told it is safe to uncloak"
+        );
     }
 
-    /// T117 MINOR 1 (code reviewer, review round 2): the actual uncloak only
-    /// happens on some *later* frame's `logic` (Windows only), which only
-    /// runs again if eframe schedules a repaint for it. When `startup_fix`
-    /// sends no command at all (this test's exact setup, matching the one
-    /// above) there is no resize/focus event from a `Maximized` cycle to
-    /// trigger one some other way, so the transition to `ReadyToUncloak`
-    /// must itself request an immediate repaint, or a window cloaked at
-    /// creation could stay invisible forever with nothing left to wake it
-    /// up. `startup_frames` (3) is drained first (same idiom as
-    /// `tab_press_while_a_dialog_is_open_requests_an_immediate_repaint`) so
-    /// its own unrelated startup repaint request cannot mask this one.
+    /// T125 round 3 (Finding 34)'s single most important test, driven
+    /// end-to-end through the real `CommanderApp::frame` rather than just
+    /// `advance_waiting_for_resize` in isolation (`advance_waiting_for_
+    /// resize_tests`'s own `resize_confirmed_that_can_never_return_true_
+    /// still_eventually_uncloaks`, above the pure-function module below,
+    /// covers the same guarantee at that lower level): a saved window whose
+    /// normal size already equals its monitor's maximized client area never
+    /// sees `inner_rect` change once maximized, so `resize_confirmed` never
+    /// returns `true` on any frame - confirmed live to otherwise leave the
+    /// window cloaked (completely invisible, with keystrokes still reaching
+    /// it) forever. Proves the real state machine, wired through `frame`
+    /// exactly as `main.rs` drives it, still reaches `ReadyToUncloak` once
+    /// `MAX_RESIZE_WAIT` elapses, with no confirmation ever having happened.
+    /// Also proves (T125 round 4, code review MINOR 2) that, while still
+    /// waiting, the repaint this needs is requested with an actual bounded,
+    /// non-zero delay via `ctx.set_request_repaint_callback` - the
+    /// mechanism eframe's real wgpu/winit integration acts on, unlike the
+    /// `FullOutput`-level `repaint_delay` field it ignores entirely.
     #[test]
-    fn cloak_state_frame_requests_a_repaint_even_when_startup_fix_sends_nothing() {
+    fn cloak_state_eventually_uncloaks_via_max_wait_when_resize_never_confirms() {
         let (_l, _r, _s, _loc, mut app) = app_with_location();
         let ctx = egui::Context::default();
+        // T125 round 4 (code review MINOR 2): drains the context's own
+        // built-in first-pass zero-delay quirk and `startup_frames`' own 3
+        // remaining repaint requests *before* `set_startup_fix`/`set_
+        // cloaked_at_creation` even run, same idiom as `eframe_frame_
+        // waiting_for_resize_survives_a_discarded_repeat_pass`'s own
+        // warm-up - without this, FRAME 2 below (the bounded-non-zero-delay
+        // assertion) would otherwise still be within `startup_frames`' own
+        // window and see its unconditional zero-delay request instead of
+        // the one this test actually means to observe. Pinned to `time =
+        // Some(0.0)` (rather than leaving it `None`, which would let egui
+        // auto-advance its own clock by `predicted_dt` each call) so FRAME
+        // 1 below, which also explicitly starts at `t = 0.0`, is not a
+        // *backward* time jump relative to these - a backward jump
+        // destabilizes `egui::ScrollArea`'s scrollbar-visibility animation
+        // (`ctx.animate_bool_responsive`) badly enough that it never
+        // settles across this test's later, irregular explicit timestamps
+        // either, adding its own zero-delay noise throughout and defeating
+        // FRAME 2's whole point below (confirmed empirically while writing
+        // this fix).
+        let mut warm_up_input = windowed_input();
+        warm_up_input.time = Some(0.0);
         for _ in 0..4 {
-            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            let mut out = ctx.run_ui(warm_up_input.clone(), |ui| app.frame(ui));
             out.textures_delta.clear();
         }
 
@@ -24644,12 +25215,522 @@ mod window_geometry_wiring_tests {
         app.set_startup_fix(saved, never_on_screen);
         app.set_cloaked_at_creation();
 
-        let mut raw_input = windowed_input();
-        // No `outer_rect`: `window_geometry::startup_fix` returns no
-        // command for this frame (minimized/incomplete info), but the fix
-        // is still `take()`n - the exact "nothing else would schedule the
-        // uncloaking frame" case this test targets.
-        let info = egui::ViewportInfo {
+        // T125 round 4 (code review MINOR 2): installed up front so FRAME 2
+        // below (which keeps `inner_rect` unchanged from FRAME 1's, so
+        // `egui::ScrollArea` has no `show_scroll_this_frame` change, or any
+        // other reason, to add its own extra repaint request and muddy the
+        // signal - see this test module's other doc comments for the full
+        // reasoning) can assert on the actual delay passed to eframe's real
+        // wake-up mechanism, not the `FullOutput`-level field eframe ignores.
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+        // The saved placement's own maximized size: every later frame
+        // reports exactly the same `inner_rect`, so `resize_confirmed` can
+        // never return `true` - there is nothing stale to ever differ from.
+        let same_size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1522.0, 1106.0));
+
+        // FRAME 1 (t = 0.0): the fix fires, entering WaitingForResize.
+        let fix_frame = egui::ViewportInfo {
+            outer_rect: Some(same_size),
+            inner_rect: Some(same_size),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame_at(&ctx, &mut app, fix_frame, 0.0);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix-taking frame must not have confirmed anything yet",
+        );
+
+        let maximized_but_same_size = egui::ViewportInfo {
+            outer_rect: Some(same_size),
+            inner_rect: Some(same_size),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+
+        // Throwaway warm-up frame (t = 1ms): egui's own `request_repaint_
+        // after(Duration::ZERO, ...)` unconditionally re-arms `outstanding
+        // = 1` for FRAME 1's zero-delay transition request above ("each
+        // [zero-delay] request results in two repaints, just to give some
+        // things time to settle" - `Context::request_repaint_after`'s own
+        // doc comment) - that leftover credit fires the callback with a
+        // stale zero delay at the very start of whichever frame runs next,
+        // before any app code in it runs, which would otherwise mask the
+        // bounded, non-zero delay FRAME 2 below means to observe (same
+        // T118 MAJOR lesson `eframe_app_logic_retries_the_uncloak_next_
+        // frame_when_it_fails` learned, applied here to a single leftover
+        // credit rather than two). This frame still reports `maximized:
+        // Some(true)` with the same (unconfirmed) `inner_rect` as FRAME 1's
+        // `stale_size`, so `cloak_state` stays `WaitingForResize`,
+        // unconfirmed, exactly as it already was.
+        let _ = commands_from_frame_at(&ctx, &mut app, maximized_but_same_size.clone(), 0.001);
+
+        // FRAME 2 (t = MAX_RESIZE_WAIT - 100ms = 0.300s): T125 round 4 (code
+        // review MINOR 2)'s own bounded-non-zero-delay assertion - `inner_
+        // rect` is unchanged from FRAME 1's, so there is no reason for
+        // `egui::ScrollArea` (or anything else) to add its own extra
+        // repaint request this frame, making the delay this test's own
+        // scheduling match requests the only one in play. 100ms (rather
+        // than the 1ms FRAME 3, below, uses) leaves enough margin that
+        // `request_repaint_after`'s own `predicted_dt` subtraction (egui's
+        // `Context::request_repaint_after`, ~16.7ms at the default 60Hz
+        // `predicted_dt`) cannot zero it out, so this frame can assert
+        // "non-zero" meaningfully.
+        *requested_delay.lock().unwrap() = None;
+        let _ = commands_from_frame_at(
+            &ctx,
+            &mut app,
+            maximized_but_same_size.clone(),
+            MAX_RESIZE_WAIT.as_secs_f64() - 0.100,
+        );
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "100ms short of MAX_RESIZE_WAIT, with resize_confirmed never \
+             once true, must still be waiting",
+        );
+        let delay = *requested_delay.lock().unwrap();
+        match delay {
+            Some(delay) => assert!(
+                delay > Duration::ZERO && delay <= MAX_RESIZE_WAIT,
+                "expected a short, bounded repaint request (not an \
+                 immediate, busy-looping one, and not an unbounded wait), \
+                 got {delay:?}"
+            ),
+            None => panic!(
+                "WaitingForResize must explicitly request a repaint (via \
+                 ctx.request_repaint_after), not rely on something else to \
+                 wake eframe up"
+            ),
+        }
+
+        // FRAME 3 (t = MAX_RESIZE_WAIT - 1ms): the window reports maximized,
+        // but `inner_rect` is identical to `stale_size` - `resize_confirmed`
+        // never returns `true`. Still within the max-wait bound - must
+        // still be waiting.
+        let just_within_bound = MAX_RESIZE_WAIT.as_secs_f64() - 0.001;
+        let _ = commands_from_frame_at(
+            &ctx,
+            &mut app,
+            maximized_but_same_size.clone(),
+            just_within_bound,
+        );
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "1ms short of MAX_RESIZE_WAIT, with resize_confirmed never once \
+             true, must still be waiting",
+        );
+
+        // FRAME 4 (t = MAX_RESIZE_WAIT + 1ms): the max-wait bound has now
+        // elapsed - must uncloak regardless of resize_confirmed, which has
+        // STILL never returned true, exactly the live-confirmed stuck case.
+        let just_past_bound = MAX_RESIZE_WAIT.as_secs_f64() + 0.001;
+        let _ = commands_from_frame_at(&ctx, &mut app, maximized_but_same_size, just_past_bound);
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "MAX_RESIZE_WAIT must force an uncloak even though \
+             resize_confirmed never once returned true - this is what \
+             guarantees the window can never stay cloaked (invisible) \
+             forever"
+        );
+    }
+
+    /// T125 round 3 (Finding 34)'s other live-reasoned (not live-tested)
+    /// case, driven end-to-end through the real `CommanderApp::frame`: the
+    /// window stops being maximized altogether while `WaitingForResize`
+    /// (e.g. Win+Down, or Restore from the cloaked taskbar entry, during the
+    /// short window before a resize is ever confirmed) - there is no resize
+    /// confirmation left to ever come, so `frame` must move straight to
+    /// `ReadyToUncloak` rather than waiting out either bound for nothing.
+    #[test]
+    fn cloak_state_moves_on_when_the_window_is_unmaximized_while_waiting() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+
+        let ctx = egui::Context::default();
+        let stale = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+
+        // FRAME 1 (t = 0.0): the fix fires, entering WaitingForResize.
+        let fix_frame = egui::ViewportInfo {
+            outer_rect: Some(stale),
+            inner_rect: Some(stale),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame_at(&ctx, &mut app, fix_frame, 0.0);
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix-taking frame must not have confirmed anything yet",
+        );
+
+        // FRAME 2 (t = 0.010s): the window is reported as no longer
+        // maximized at all - e.g. restored from the cloaked taskbar entry
+        // before any resize was ever confirmed. Must move straight to
+        // ReadyToUncloak, well short of either wall-clock bound.
+        let restored = egui::ViewportInfo {
+            outer_rect: Some(stale),
+            inner_rect: Some(stale),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let _ = commands_from_frame_at(&ctx, &mut app, restored, 0.010);
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "a frame reporting the window as no longer maximized at all \
+             must move straight to ReadyToUncloak, not keep waiting for a \
+             resize confirmation that can now never come"
+        );
+    }
+
+    /// T125 (Finding 34's residual-flash fix): `resize_confirmed`'s own
+    /// pure-function cases, in isolation from the rest of the state
+    /// machine.
+    mod resize_confirmed_tests {
+        use super::resize_confirmed;
+        use eframe::egui;
+
+        fn info(maximized: Option<bool>, inner_rect: Option<egui::Rect>) -> egui::ViewportInfo {
+            egui::ViewportInfo {
+                maximized,
+                inner_rect,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn not_maximized_never_confirms_regardless_of_size() {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3840.0, 2160.0));
+            assert!(!resize_confirmed(
+                &info(Some(false), Some(rect)),
+                Some(egui::vec2(1522.0, 1106.0))
+            ));
+            assert!(!resize_confirmed(&info(None, Some(rect)), None));
+        }
+
+        #[test]
+        fn maximized_with_no_inner_rect_never_confirms() {
+            assert!(!resize_confirmed(&info(Some(true), None), None));
+            assert!(!resize_confirmed(
+                &info(Some(true), None),
+                Some(egui::vec2(1522.0, 1106.0))
+            ));
+        }
+
+        #[test]
+        fn maximized_with_the_same_stale_size_does_not_confirm() {
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+            assert!(!resize_confirmed(
+                &info(Some(true), Some(rect)),
+                Some(egui::vec2(1522.0, 1106.0))
+            ));
+        }
+
+        #[test]
+        fn maximized_with_a_visibly_different_size_confirms() {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3840.0, 2160.0));
+            assert!(resize_confirmed(
+                &info(Some(true), Some(rect)),
+                Some(egui::vec2(1522.0, 1106.0))
+            ));
+        }
+
+        /// A sub-point rounding jitter (not a real resize) must not count -
+        /// `resize_confirmed`'s own tolerance exists precisely so a frame
+        /// that merely echoes back the same stale rect, give or take
+        /// floating-point noise, is not mistaken for confirmation.
+        #[test]
+        fn maximized_with_a_trivially_different_size_does_not_confirm() {
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.1, 1106.0));
+            assert!(!resize_confirmed(
+                &info(Some(true), Some(rect)),
+                Some(egui::vec2(1522.0, 1106.0))
+            ));
+        }
+
+        #[test]
+        fn maximized_with_any_inner_rect_confirms_when_there_was_no_stale_size() {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1522.0, 1106.0));
+            assert!(resize_confirmed(&info(Some(true), Some(rect)), None));
+        }
+    }
+
+    /// T125 round 3 (Finding 34, both live-confirmed bugs in the previous
+    /// round's fix): `advance_waiting_for_resize`'s own pure-function cases,
+    /// in isolation from the rest of the state machine - mirrors
+    /// `resize_confirmed_tests`' own shape just above. All three tests the
+    /// task that opened this round explicitly asked for live directly here,
+    /// since this is the one place that can check each in a single,
+    /// deterministic call rather than needing a full `CommanderApp::frame`
+    /// sequence to set each scenario up.
+    mod advance_waiting_for_resize_tests {
+        use super::{advance_waiting_for_resize, CloakState, MAX_RESIZE_WAIT, RESIZE_SETTLE_DELAY};
+        use eframe::egui;
+
+        const STALE: egui::Vec2 = egui::vec2(1522.0, 1106.0);
+
+        fn maximized_info(size: egui::Vec2) -> egui::ViewportInfo {
+            egui::ViewportInfo {
+                maximized: Some(true),
+                inner_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            }
+        }
+
+        fn unmaximized_info() -> egui::ViewportInfo {
+            egui::ViewportInfo {
+                maximized: Some(false),
+                ..Default::default()
+            }
+        }
+
+        /// BUG 1's own settle delay: a frame that confirms the resize
+        /// (`maximized` true, `inner_rect` visibly grown) only records
+        /// `confirmed_at`, it does not advance to `ReadyToUncloak` on that
+        /// same call, nor on a later call still short of
+        /// `RESIZE_SETTLE_DELAY` since `confirmed_at` - only once that delay
+        /// has actually passed.
+        #[test]
+        fn confirmation_alone_does_not_advance_before_the_settle_delay_passes() {
+            let entered_at = 0.0;
+
+            // The confirming call itself: `confirmed_at` becomes `Some(now)`,
+            // but `now - confirmed_at == 0`, nowhere near
+            // `RESIZE_SETTLE_DELAY` - must not advance.
+            let confirmed_now = 0.020;
+            let after_confirmation = advance_waiting_for_resize(
+                &maximized_info(egui::vec2(3840.0, 2160.0)),
+                Some(STALE),
+                entered_at,
+                None,
+                confirmed_now,
+            );
+            assert_eq!(
+                after_confirmation,
+                CloakState::WaitingForResize {
+                    stale_size: Some(STALE),
+                    entered_at,
+                    confirmed_at: Some(confirmed_now),
+                },
+                "the confirming frame itself must not advance straight to \
+                 ReadyToUncloak"
+            );
+
+            // A LATER call, still short of RESIZE_SETTLE_DELAY since
+            // `confirmed_at` - must still not advance, even though a later
+            // frame genuinely did run.
+            let too_soon = confirmed_now + RESIZE_SETTLE_DELAY.as_secs_f64() - 0.001;
+            let still_waiting = advance_waiting_for_resize(
+                &maximized_info(egui::vec2(3840.0, 2160.0)),
+                Some(STALE),
+                entered_at,
+                Some(confirmed_now),
+                too_soon,
+            );
+            assert_eq!(
+                still_waiting,
+                CloakState::WaitingForResize {
+                    stale_size: Some(STALE),
+                    entered_at,
+                    confirmed_at: Some(confirmed_now),
+                },
+                "1ms short of RESIZE_SETTLE_DELAY since confirmation must \
+                 still not be safe to uncloak"
+            );
+
+            // Once RESIZE_SETTLE_DELAY has actually passed since
+            // `confirmed_at` - now it is safe.
+            let settled = confirmed_now + RESIZE_SETTLE_DELAY.as_secs_f64() + 0.001;
+            let ready = advance_waiting_for_resize(
+                &maximized_info(egui::vec2(3840.0, 2160.0)),
+                Some(STALE),
+                entered_at,
+                Some(confirmed_now),
+                settled,
+            );
+            assert_eq!(ready, CloakState::ReadyToUncloak);
+        }
+
+        /// BUG 2's single most important test: a saved window whose normal
+        /// size already equals its monitor's maximized client area never
+        /// sees `inner_rect` change, so `resize_confirmed` never returns
+        /// `true` - `stale_size` and the current size are identical on every
+        /// call. Without `MAX_RESIZE_WAIT`'s unconditional fallback, this
+        /// would stay `WaitingForResize` (cloaked, invisible) forever; with
+        /// it, a frame running after that bound has elapsed must still
+        /// advance to `ReadyToUncloak`.
+        #[test]
+        fn resize_confirmed_that_can_never_return_true_still_eventually_uncloaks() {
+            let entered_at = 0.0;
+            let never_resized = maximized_info(STALE); // identical to stale_size.
+
+            // Shortly after entering the wait: must still be waiting - the
+            // max-wait bound has not elapsed yet, and confirmation (which
+            // can never come) has not happened either.
+            let still_within_bound = advance_waiting_for_resize(
+                &never_resized,
+                Some(STALE),
+                entered_at,
+                None,
+                MAX_RESIZE_WAIT.as_secs_f64() - 0.001,
+            );
+            assert_eq!(
+                still_within_bound,
+                CloakState::WaitingForResize {
+                    stale_size: Some(STALE),
+                    entered_at,
+                    confirmed_at: None,
+                },
+                "1ms short of MAX_RESIZE_WAIT, with no confirmation ever \
+                 having happened, must still be waiting"
+            );
+
+            // Once MAX_RESIZE_WAIT has elapsed since `entered_at` - the
+            // window must never stay cloaked (invisible) forever, no matter
+            // what `resize_confirmed` says.
+            let timed_out = advance_waiting_for_resize(
+                &never_resized,
+                Some(STALE),
+                entered_at,
+                None,
+                MAX_RESIZE_WAIT.as_secs_f64() + 0.001,
+            );
+            assert_eq!(
+                timed_out,
+                CloakState::ReadyToUncloak,
+                "MAX_RESIZE_WAIT must unconditionally force an uncloak even \
+                 though resize_confirmed never once returned true - this is \
+                 what guarantees the window can never stay cloaked forever"
+            );
+        }
+
+        /// BUG 2's other live-reasoned case: the window stops being
+        /// maximized altogether while `WaitingForResize` (e.g. Win+Down, or
+        /// Restore from the cloaked taskbar entry) - there is no resize
+        /// confirmation left to ever come, so this must move on immediately,
+        /// not wait out either bound for nothing.
+        #[test]
+        fn unmaximizing_while_waiting_moves_on_immediately() {
+            let entered_at = 0.0;
+            let immediately = advance_waiting_for_resize(
+                &unmaximized_info(),
+                Some(STALE),
+                entered_at,
+                None,
+                entered_at + 0.001,
+            );
+            assert_eq!(
+                immediately,
+                CloakState::ReadyToUncloak,
+                "a frame reporting the window as no longer maximized at all \
+                 must move straight to ReadyToUncloak, not keep waiting"
+            );
+
+            // Even with a `confirmed_at` already set (the window was
+            // un-maximized sometime after the resize was confirmed but
+            // before the settle delay elapsed) - still moves on immediately.
+            let with_confirmed_at = advance_waiting_for_resize(
+                &unmaximized_info(),
+                Some(STALE),
+                entered_at,
+                Some(entered_at + 0.0005),
+                entered_at + 0.001,
+            );
+            assert_eq!(with_confirmed_at, CloakState::ReadyToUncloak);
+        }
+
+        /// Neither bound has elapsed and the window is still maximized but
+        /// not yet (re)confirmed - must keep waiting with `confirmed_at`
+        /// still `None`, the ordinary non-edge-case tick of the wait.
+        #[test]
+        fn still_within_both_bounds_and_unconfirmed_keeps_waiting() {
+            let entered_at = 0.0;
+            let still_stale = advance_waiting_for_resize(
+                &maximized_info(STALE),
+                Some(STALE),
+                entered_at,
+                None,
+                0.010,
+            );
+            assert_eq!(
+                still_stale,
+                CloakState::WaitingForResize {
+                    stale_size: Some(STALE),
+                    entered_at,
+                    confirmed_at: None,
+                }
+            );
+        }
+    }
+
+    /// MAJOR (review round 2, T125, F33, Finding 34's own fix): `startup_fix`
+    /// must NOT be `take()`n (and `cloak_state` must NOT advance) on a frame
+    /// whose `ViewportInfo` is incomplete while `saved.maximized` is true -
+    /// the exact regression this pins. Renamed and rewritten from
+    /// `cloak_state_advances_to_ready_even_when_startup_fix_sends_nothing`,
+    /// which asserted exactly the opposite, now-wrong, "sends nothing and
+    /// never retries" behavior: before this fix, the first (incomplete)
+    /// frame below `take()`d the fix anyway and advanced `cloak_state`
+    /// regardless, so a LATER, complete frame (e.g. once the window is
+    /// restored from the taskbar after being launched minimized) could
+    /// never retry it - the window was never maximized at all, and the
+    /// `WaitingForFix` cloak had already been lifted before the fix had
+    /// actually run.
+    #[test]
+    fn startup_fix_stays_pending_when_the_first_frame_is_incomplete_and_retries_on_a_later_one() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+
+        let ctx = egui::Context::default();
+        // No `outer_rect` - e.g. launched minimized from a shortcut.
+        // `window_geometry::startup_fix` cannot compute anything from this,
+        // but - unlike before this fix - the intent to maximize must
+        // survive this frame for a later one to pick up.
+        let incomplete = egui::ViewportInfo {
             outer_rect: None,
             native_pixels_per_point: Some(1.0),
             maximized: Some(true),
@@ -24657,17 +25738,235 @@ mod window_geometry_wiring_tests {
             fullscreen: Some(false),
             ..Default::default()
         };
-        raw_input.viewports.insert(egui::ViewportId::ROOT, info);
+        let first = commands_from_frame(&ctx, &mut app, incomplete);
+        assert!(
+            first.is_empty(),
+            "an incomplete first frame must send no command"
+        );
+        assert_eq!(
+            app.cloak_state,
+            CloakState::WaitingForFix,
+            "the window must stay cloaked - the fix has not actually fired \
+             yet, so uncloaking now would show the un-maximized window"
+        );
+
+        // A later frame, now with complete info (e.g. the window has been
+        // restored from the taskbar) - the fix finally fires.
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let complete = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        let second = commands_from_frame(&ctx, &mut app, complete.clone());
+        assert_eq!(
+            second,
+            vec![egui::ViewportCommand::Maximized(true)],
+            "the fix must still fire, and still maximize, on this later frame"
+        );
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix has now actually fired, so a later frame must now be \
+             watched for confirmation that the resize it requested has \
+             actually taken visual effect (T125, Finding 34's \
+             residual-flash fix)",
+        );
+
+        // A third frame must not retry again (5.18 "The fix runs once" -
+        // once, but now meaning once it has actually fired, not once per
+        // frame regardless).
+        let third = commands_from_frame(&ctx, &mut app, complete);
+        assert!(third.is_empty(), "the fix must not retry a second time");
+    }
+
+    /// T117 MINOR 1 (code reviewer, review round 2)'s own repaint-forcing
+    /// guarantee, re-pointed (T125) at the frame that actually fires a
+    /// pending fix rather than the frame that merely leaves one pending:
+    /// once a fix left pending by an earlier incomplete frame (the test
+    /// above's exact scenario) finally fires on a later, complete frame,
+    /// the transition to `WaitingForResize` must still request an immediate
+    /// repaint - there is no resize/focus event from `startup_fix`'s single
+    /// `Maximized` command guaranteed to trigger one some other way, so a
+    /// window cloaked at creation could otherwise stay invisible one frame
+    /// longer than necessary even after the real fix has actually run. A
+    /// final frame below, once `RESIZE_SETTLE_DELAY` has actually passed
+    /// since a confirming frame (advancing to `ReadyToUncloak`), must
+    /// request its own immediate repaint too, for the same reason as the
+    /// first transition.
+    ///
+    /// This test does NOT also assert a bounded (non-zero, non-busy-
+    /// looping) delay for the confirming-but-not-yet-settled frame in
+    /// between, the way `eframe_app_logic_retries_the_uncloak_next_frame_
+    /// when_it_fails` does for its own failed-uncloak retry (and the way
+    /// `cloak_state_eventually_uncloaks_via_max_wait_when_resize_never_
+    /// confirms`, below, now also does for its own equivalent frame):
+    /// unlike those, this one drives the real `frame`/`ui`, which renders
+    /// this app's actual panel tables - and `egui::ScrollArea` itself can
+    /// also request its own zero-delay repaints on unrelated frames while
+    /// they exist, for reasons unrelated to this fix (kinetic/scroll-
+    /// animation decay, or `show_scroll_this_frame` changing between
+    /// frames, confirmed live via `ctx.repaint_causes()`/`set_request_
+    /// repaint_callback` while developing this test, where it happened to
+    /// be `true` for this test's own viewport-size jump between frames,
+    /// NOT unconditionally on every frame), which can win the cross-widget
+    /// "smallest delay requested this pass" race egui runs - so a bounded-
+    /// but-non-zero delay this test could observe for the confirming frame
+    /// is not a reliable signal for THIS specific case once real panel
+    /// content is involved, independent of whether `advance_waiting_for_
+    /// resize`'s own call is correct. That call's exact duration is instead
+    /// covered precisely, with no such noise, by `advance_waiting_for_
+    /// resize_tests`' own pure-function cases (above) and by direct
+    /// inspection of `frame`'s own call site. `startup_frames` (3) is
+    /// drained first (same idiom as `tab_press_while_a_dialog_is_open_
+    /// requests_an_immediate_repaint`) so its own unrelated startup repaint
+    /// request cannot mask either of the two zero-delay assertions this
+    /// test does make. Those two assertions are made via `ctx.
+    /// set_request_repaint_callback` (T125 round 4, code review), not by
+    /// reading `FullOutput.viewport_output[..].repaint_delay` as earlier
+    /// rounds did: eframe's own wgpu/winit integration never reads that
+    /// field at all (only the callback actually drives a real wake-up), so
+    /// asserting on it could not, even in principle, prove an eframe
+    /// wake-up will really happen.
+    #[test]
+    fn cloak_state_frame_requests_a_repaint_once_the_pending_fix_finally_fires() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        // T125 round 4 (code review): captures the delay actually passed to
+        // `ctx.set_request_repaint_callback` - the mechanism eframe's real
+        // wgpu/winit integration acts on - rather than the `FullOutput`-
+        // level `repaint_delay` field it ignores. Installed once, after the
+        // warm-up frames above (so their own unrelated repaint requests
+        // never land in it), and reset to `None` right before each frame
+        // whose own request this test actually asserts on.
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        let saved = WindowSettings {
+            x: Some(50_000),
+            y: Some(50_000),
+            width: Some(1000),
+            height: Some(700),
+            dpi: Some(144),
+            maximized: true,
+        };
+        app.set_startup_fix(saved, never_on_screen);
+        app.set_cloaked_at_creation();
+
+        // First frame (t = 0.0): incomplete info - the fix stays pending,
+        // and nothing here is asserted to force a repaint on its own
+        // account.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.0);
+        let incomplete = egui::ViewportInfo {
+            outer_rect: None,
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(true),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .insert(egui::ViewportId::ROOT, incomplete);
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(app.cloak_state, CloakState::WaitingForFix);
+
+        // Second frame (t = 0.010s): complete info - the fix finally fires,
+        // and this is the transition that must force the repaint.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.010);
+        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        let complete = egui::ViewportInfo {
+            outer_rect: Some(outer),
+            inner_rect: Some(outer),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(false),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        raw_input.viewports.insert(egui::ViewportId::ROOT, complete);
+        *requested_delay.lock().unwrap() = None;
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix-taking frame must not have confirmed anything yet",
+        );
+        let delay = *requested_delay.lock().unwrap();
+        assert_eq!(
+            delay,
+            Some(Duration::ZERO),
+            "transitioning to WaitingForResize must request an immediate \
+             repaint via ctx.set_request_repaint_callback, got {delay:?}"
+        );
+
+        // Third frame (t = 0.020s): a later frame whose `inner_rect`
+        // actually confirms the resize - T125 round 3's own fix means this
+        // must NOT advance to `ReadyToUncloak` yet (RESIZE_SETTLE_DELAY has
+        // not passed). See this test's own doc comment above for why the
+        // repaint delay this frame requests is not also asserted here.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.020);
+        let grown = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        let resized = egui::ViewportInfo {
+            outer_rect: Some(grown),
+            inner_rect: Some(grown),
+            native_pixels_per_point: Some(1.0),
+            maximized: Some(true),
+            minimized: Some(false),
+            fullscreen: Some(false),
+            ..Default::default()
+        };
+        raw_input
+            .viewports
+            .insert(egui::ViewportId::ROOT, resized.clone());
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            Some(0.020),
+            "this frame must have confirmed the resize, but must not yet be \
+             safe to uncloak",
+        );
+
+        // Fourth frame (t = 0.101s, 81ms after confirmation): RESIZE_SETTLE_
+        // DELAY has now passed - this must advance to `ReadyToUncloak` and
+        // request its own immediate repaint.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.101);
+        raw_input.viewports.insert(egui::ViewportId::ROOT, resized);
+        *requested_delay.lock().unwrap() = None;
         let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
         out.textures_delta.clear();
 
         assert_eq!(app.cloak_state, CloakState::ReadyToUncloak);
-        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        let delay = *requested_delay.lock().unwrap();
         assert_eq!(
             delay,
-            std::time::Duration::ZERO,
+            Some(Duration::ZERO),
             "transitioning to ReadyToUncloak must request an immediate \
-             repaint even though startup_fix sent no command, got {delay:?}"
+             repaint via ctx.set_request_repaint_callback, got {delay:?}"
         );
     }
 
@@ -24753,22 +26052,29 @@ mod window_geometry_wiring_tests {
         assert_eq!(app.cloak_state, CloakState::WaitingForFix);
     }
 
-    /// T117 MAJOR, tests (a) and (c) (code reviewer, review round 2): drives
-    /// the real `<CommanderApp as eframe::App>::logic` trait method through
-    /// the exact two-call-site order `EpiIntegration::update` uses every
-    /// pass - `app.logic(ctx, frame)` immediately followed by `app.ui(ui,
-    /// frame)` (`frame`, here), inside the very same `ctx.run_ui` closure -
-    /// end to end: FRAME 1 (the fix-taking frame) must leave `cloak_state`
-    /// at `ReadyToUncloak`, *not* `NotCloaked` (its own `logic` call runs
-    /// *before* `frame` advances the state that same pass, so there is
-    /// nothing yet for it to uncloak); only FRAME 2's `logic` actually
-    /// uncloaks, and only because `uncloak_window` is swapped for a fake
-    /// that reports success (the real Win32 call cannot succeed against
-    /// `eframe::Frame::_new_kittest()`'s nonexistent window handle). Catches
-    /// every mutation the code reviewer named: the `== ReadyToUncloak`
-    /// check, the pass-0 guard, or deleting the branch outright would all
-    /// leave the final assertion at `ReadyToUncloak` instead of
-    /// `NotCloaked`.
+    /// T117 MAJOR, tests (a) and (c) (code reviewer, review round 2),
+    /// extended (T125, Finding 34's residual-flash fix, then round 3's own
+    /// wall-clock settle delay) to the new four-frame sequence: drives the
+    /// real `<CommanderApp as eframe::App>::logic` trait method through the
+    /// exact two-call-site order `EpiIntegration::update` uses every pass -
+    /// `app.logic(ctx, frame)` immediately followed by `app.ui(ui, frame)`
+    /// (`frame`, here), inside the very same `ctx.run_ui` closure - end to
+    /// end: FRAME 1 (the fix-taking frame) must leave `cloak_state` at
+    /// `WaitingForResize`, not `ReadyToUncloak` or `NotCloaked` (its own
+    /// `logic` call runs *before* `frame` advances the state that same pass,
+    /// so there is nothing yet for it to uncloak, and `frame` itself only
+    /// reaches `WaitingForResize` now, not `ReadyToUncloak` directly - the
+    /// residual flash's own root cause this closes). FRAME 2, whose
+    /// `inner_rect` confirms the resize, must still leave `cloak_state` at
+    /// `WaitingForResize` (round 3's own fix: a mere later frame confirming
+    /// is not enough on its own - `RESIZE_SETTLE_DELAY` has not passed).
+    /// Only FRAME 3, run safely past that delay, advances to
+    /// `ReadyToUncloak` - still not uncloaked (its own `logic` call, which
+    /// alone can uncloak, runs *before* `frame` advances the state). Only
+    /// FRAME 4's `logic` actually uncloaks, and only because `uncloak_window`
+    /// is swapped for a fake that reports success (the real Win32 call
+    /// cannot succeed against `eframe::Frame::_new_kittest()`'s nonexistent
+    /// window handle).
     #[cfg(windows)]
     #[test]
     fn eframe_app_logic_uncloaks_one_frame_after_the_fix_not_the_same_frame() {
@@ -24788,20 +26094,88 @@ mod window_geometry_wiring_tests {
         let ctx = egui::Context::default();
         let mut frame = eframe::Frame::_new_kittest();
 
-        // FRAME 1: the fix-taking frame. `logic` runs first, while
-        // `cloak_state` is still `WaitingForFix`, so this branch must not
-        // fire yet regardless of what `uncloak_window` would report -
+        // FRAME 1 (t = 0.0): the fix-taking frame. `logic` runs first,
+        // while `cloak_state` is still `WaitingForFix`, so this branch must
+        // not fire yet regardless of what `uncloak_window` would report -
         // `fake_uncloak_succeeds` is set from the start so a premature fire
         // (the reviewer's named `== WaitingForFix` mutation) shows up as a
         // wrong *state* below rather than needing a panicking sentinel.
         app.uncloak_window = fake_uncloak_succeeds;
         let mut raw_input = windowed_input();
-        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+        raw_input.time = Some(0.0);
+        let stale = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
         raw_input.viewports.insert(
             egui::ViewportId::ROOT,
             egui::ViewportInfo {
-                outer_rect: Some(outer),
-                inner_rect: Some(outer),
+                outer_rect: Some(stale),
+                inner_rect: Some(stale),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(false),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the window must not be uncloaked in the very same frame \
+             startup_fix ran, and must now wait for a later frame to \
+             confirm the resize",
+        );
+
+        // FRAME 2 (t = 0.020s): `logic` alone must not uncloak (`cloak_
+        // state` is still `WaitingForResize` when it runs); `app.frame`
+        // then confirms the resize, but (T125 round 3) must NOT advance
+        // straight to `ReadyToUncloak` - RESIZE_SETTLE_DELAY has not passed.
+        app.uncloak_window = fake_uncloak_succeeds;
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.020);
+        let grown = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(grown),
+                inner_rect: Some(grown),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(true),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            Some(0.020),
+            "the resize must be confirmed now, but still not safe to \
+             uncloak before RESIZE_SETTLE_DELAY has passed",
+        );
+
+        // FRAME 3 (t = 0.101s, 81ms after confirmation): RESIZE_SETTLE_DELAY
+        // has now passed - `app.frame` advances to `ReadyToUncloak`, but
+        // `logic`'s own call this same pass (which runs first) must still
+        // not uncloak - it must still get its own chance to render and
+        // present at the correct size first.
+        app.uncloak_window = fake_uncloak_succeeds;
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.101);
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(grown),
+                inner_rect: Some(grown),
                 native_pixels_per_point: Some(1.0),
                 maximized: Some(true),
                 minimized: Some(false),
@@ -24817,11 +26191,12 @@ mod window_geometry_wiring_tests {
         assert_eq!(
             app.cloak_state,
             CloakState::ReadyToUncloak,
-            "the window must not be uncloaked in the very same frame \
-             startup_fix ran"
+            "the window must not be uncloaked in the very same frame that \
+             advances to ReadyToUncloak either - it must still get its own \
+             chance to render and present at the correct size first"
         );
 
-        // FRAME 2: `logic` alone (no `App::ui`, matching eframe's own
+        // FRAME 4: `logic` alone (no `App::ui`, matching eframe's own
         // `update_logic_only`) actually uncloaks.
         app.uncloak_window = fake_uncloak_succeeds;
         let _ = ctx.run_logic(&windowed_input(), |ctx| {
@@ -24830,31 +26205,42 @@ mod window_geometry_wiring_tests {
         assert_eq!(
             app.cloak_state,
             CloakState::NotCloaked,
-            "a successful uncloak call on frame 2's logic must reset \
+            "a successful uncloak call on frame 4's logic must reset \
              cloak_state"
         );
     }
 
     /// T117 MAJOR, test (c)'s discard variant (code reviewer, review round
-    /// 2): exercises the pass-0-specifically guard in `logic`'s uncloak
-    /// branch - the one piece the test above cannot distinguish, since
-    /// `cloak_state` only ever reaches `ReadyToUncloak` on pass 0 of the
-    /// fix-taking frame there. Forcing a discard-and-repeat pass on that
-    /// very frame (`ctx.request_discard`, the same mechanism a real
+    /// 2), re-pointed (T125 round 3, Finding 34's own wall-clock settle
+    /// delay) at the frame that now actually advances `cloak_state` to
+    /// `ReadyToUncloak` - the settled frame, once `RESIZE_SETTLE_DELAY` has
+    /// passed since confirmation, not the confirming frame itself any more
+    /// (confirmation and settling cannot happen within the same frame any
+    /// more either way - `confirmed_at` is set to that frame's own `now`, so
+    /// zero time has passed since it, within that same frame, however many
+    /// repeat passes it gets). Exercises the pass-0-specifically guard in
+    /// `logic`'s uncloak branch - the one piece the previous test cannot
+    /// distinguish, since `cloak_state` only ever reaches `ReadyToUncloak`
+    /// on pass 0 of whichever frame does so. FRAME 1 (plain, no discard)
+    /// gets the fix fired, leaving `cloak_state` at `WaitingForResize`.
+    /// FRAME 2 (plain) confirms the resize, still not settled. FRAME 3, run
+    /// safely past `RESIZE_SETTLE_DELAY`, is where a forced discard-and-
+    /// repeat pass (`ctx.request_discard`, the same mechanism a real
     /// `ThemeSync` change can trigger) makes `logic` run a *second* time
-    /// still within frame 1, now with `cloak_state` already `ReadyToUncloak`
-    /// but `current_pass_index() == 1` - which must still not uncloak:
-    /// `startup_fix`'s `Maximized` cycle has not reached the real window yet
-    /// (winit only applies `ViewportCommand`s once per frame, not
-    /// mid-pass). Mutating the pass-0 guard (e.g. to `!= 0`, or deleting it)
-    /// would uncloak right here instead, one whole frame too early.
-    /// `uncloak_window` is `fake_uncloak_succeeds` throughout (not a
+    /// still within frame 3, now with `cloak_state` already `ReadyToUncloak`
+    /// but `current_pass_index() == 1` - which must still not uncloak: that
+    /// frame itself has not finished rendering/presenting at the correct
+    /// size yet (winit only applies `ViewportCommand`s, and egui only
+    /// presents, once per frame, not mid-pass). Mutating the pass-0 guard
+    /// (e.g. to `!= 0`, or deleting it) would uncloak right here instead,
+    /// one whole frame too early - exactly the residual flash this fix
+    /// closes. `uncloak_window` is `fake_uncloak_succeeds` throughout (not a
     /// panicking sentinel - see the "still waiting for the fix" test above
     /// for why), so a broken guard shows up as the final assertion seeing
     /// `NotCloaked` instead of `ReadyToUncloak`.
     #[cfg(windows)]
     #[test]
-    fn eframe_app_logic_does_not_uncloak_on_a_discarded_repeat_pass_of_the_fix_frame() {
+    fn eframe_app_logic_does_not_uncloak_on_a_discarded_repeat_pass_of_the_settled_frame() {
         let (_l, _r, _s, _loc, mut app) = app_with_location();
         let saved = WindowSettings {
             x: Some(50_000),
@@ -24870,13 +26256,74 @@ mod window_geometry_wiring_tests {
 
         let ctx = egui::Context::default();
         let mut frame = eframe::Frame::_new_kittest();
-        let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
+
+        // FRAME 1 (t = 0.0): the fix-taking frame, plain - advances to
+        // `WaitingForResize` only.
+        let stale = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
         let mut raw_input = windowed_input();
+        raw_input.time = Some(0.0);
         raw_input.viewports.insert(
             egui::ViewportId::ROOT,
             egui::ViewportInfo {
-                outer_rect: Some(outer),
-                inner_rect: Some(outer),
+                outer_rect: Some(stale),
+                inner_rect: Some(stale),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(false),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "the fix-taking frame must not have confirmed anything yet",
+        );
+
+        // FRAME 2 (t = 0.020s): confirms the resize, but not yet settled.
+        let grown = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.020);
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(grown),
+                inner_rect: Some(grown),
+                native_pixels_per_point: Some(1.0),
+                maximized: Some(true),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            Some(0.020),
+            "the resize must be confirmed now, but not yet settled",
+        );
+
+        // FRAME 3 (t = 0.101s, 81ms after confirmation): RESIZE_SETTLE_DELAY
+        // has now passed - this frame advances to `ReadyToUncloak` on pass
+        // 0, with a forced discard-and-repeat pass.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.101);
+        raw_input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                outer_rect: Some(grown),
+                inner_rect: Some(grown),
                 native_pixels_per_point: Some(1.0),
                 maximized: Some(true),
                 minimized: Some(false),
@@ -24902,8 +26349,126 @@ mod window_geometry_wiring_tests {
         assert_eq!(
             app.cloak_state,
             CloakState::ReadyToUncloak,
-            "a discarded repeat pass of the very frame that just advanced \
-             to ReadyToUncloak must not itself uncloak the window"
+            "a discarded repeat pass of the very frame that just settled \
+             and advanced to ReadyToUncloak must not itself uncloak the \
+             window"
+        );
+    }
+
+    /// T125 round 4 MAJOR fix (code review) - the single most important new
+    /// test for this round, directly proving the fix for the MAJOR the
+    /// reviewer found by direct empirical probing of egui 0.36.2's own
+    /// internals (see the scheduling `match` in `frame`, right after
+    /// `advance_waiting_for_resize`'s own call site, for the full write-up
+    /// of the mechanism this proves).
+    ///
+    /// `Context::begin_pass_repaint_logic` resets a viewport's `repaint_
+    /// delay` back to `Duration::MAX` at the *start* of every pass (not
+    /// just pass 0) whenever `outstanding == 0` - true for any non-zero-
+    /// delay `request_repaint_after` call, since only a zero-delay one
+    /// (`request_repaint`) sets `outstanding = 1`. eframe's own winit
+    /// integration (`native/run.rs`'s `UserEvent::RequestRepaint` handler)
+    /// then only accepts a captured `RequestRepaintInfo::current_cumulative_
+    /// pass_nr` that still equals the viewport's current `cumulative_pass_
+    /// nr` (`Context::cumulative_pass_nr_for`) or is exactly one less than
+    /// it; anything older is logged and dropped as "outdated". Before this
+    /// round's fix, `WaitingForResize`'s own `request_repaint_after` call
+    /// only ran on pass 0, under the same guard as the state advance next
+    /// to it - so a forced discard-and-repeat pass of that same frame (the
+    /// same mechanism a real `ThemeSync` theme change, a `Grid` starting
+    /// fresh, or a `Resize`-triggered sizing pass can trigger) would run
+    /// `begin_pass_repaint_logic` again for pass 1 with nothing left to
+    /// re-request the non-zero delay, silently dropping it.
+    ///
+    /// Forces exactly that discard (`ctx.request_discard`, the same idiom
+    /// `eframe_app_logic_does_not_uncloak_on_a_discarded_repeat_pass_of_
+    /// the_settled_frame`, above, already uses) on a frame that runs while
+    /// `cloak_state` is `WaitingForResize`, and asserts a non-zero-delay
+    /// `ctx.set_request_repaint_callback` invocation is still captured
+    /// *after* that discard, with a `current_cumulative_pass_nr` eframe's
+    /// own acceptance check above would actually honour - not reject as
+    /// outdated. Two full warm-up passes beyond the usual one (4 total,
+    /// same idiom as `cloak_state_frame_requests_a_repaint_once_the_
+    /// pending_fix_finally_fires`) drain both the context's own built-in
+    /// first-pass zero-delay quirk and `startup_frames`' own 3 remaining
+    /// repaint requests first, so the callback installed afterward only
+    /// ever sees delays this test's own `WaitingForResize` state is
+    /// responsible for - a zero-delay leftover from either of those would
+    /// otherwise mask the very bug this test exists to catch (zero-delay
+    /// requests survive a discard pass regardless, via the `outstanding`
+    /// counter, unlike the non-zero-delay ones this mechanism relies on).
+    #[test]
+    fn eframe_frame_waiting_for_resize_survives_a_discarded_repeat_pass() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        app.cloak_state = CloakState::WaitingForResize {
+            stale_size: Some(egui::vec2(1522.0, 1106.0)),
+            entered_at: 0.0,
+            confirmed_at: None,
+        };
+
+        let requested: Arc<Mutex<Option<(Duration, u64)>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&requested);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured.lock().unwrap() = Some((info.delay, info.current_cumulative_pass_nr));
+        });
+
+        // 50ms short of MAX_RESIZE_WAIT (400ms) from `entered_at` (0.0) -
+        // comfortably bounded and non-zero even after `request_repaint_
+        // after`'s own `predicted_dt` subtraction (~16.7ms at the default
+        // 60Hz `predicted_dt`); `maximized` is left `None` (same as
+        // `windowed_input`'s own default), so `resize_confirmed` returns
+        // `false` immediately and `confirmed_at` stays `None` - this frame
+        // keeps waiting on the `MAX_RESIZE_WAIT` branch of the scheduling
+        // match, exactly what is being proven here.
+        let mut raw_input = windowed_input();
+        raw_input.time = Some(0.350);
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            app.frame(ui);
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx()
+                    .request_discard("force a repeat pass for this test");
+            }
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the discard was actually honoured"
+        );
+        assert_waiting_for_resize(
+            app.cloak_state,
+            Some(egui::vec2(1522.0, 1106.0)),
+            None,
+            "a discarded repeat pass carries no new ViewportInfo, so this \
+             must still be waiting, unconfirmed",
+        );
+
+        let (delay, captured_pass_nr) = requested.lock().unwrap().expect(
+            "WaitingForResize must still have a repaint request captured \
+             via ctx.set_request_repaint_callback even after a discard-and-\
+             repeat pass of the same frame",
+        );
+        assert!(
+            delay > Duration::ZERO && delay <= MAX_RESIZE_WAIT,
+            "expected a short, bounded, non-busy-looping delay to have \
+             survived the discard, got {delay:?}"
+        );
+        let current = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        assert!(
+            captured_pass_nr == current || captured_pass_nr + 1 == current,
+            "eframe's own winit integration (native/run.rs) only accepts a \
+             repaint request whose current_cumulative_pass_nr is the \
+             viewport's current cumulative_pass_nr or exactly one less than \
+             it - anything older is dropped as \"outdated\"; got \
+             captured_pass_nr={captured_pass_nr}, current={current}, \
+             meaning this request would have been silently dropped by a \
+             real eframe event loop"
         );
     }
 
@@ -24994,6 +26559,103 @@ mod window_geometry_wiring_tests {
             "expected a short, bounded retry delay (not an immediate, \
              busy-looping `request_repaint`, and not an unbounded wait), \
              got {delay:?}"
+        );
+    }
+
+    /// T125 round 5 (Finding 34 again, code review of round 4's own fix).
+    /// Round 4's MAJOR fix (re-issuing `WaitingForResize`'s own non-zero-
+    /// delay `ctx.request_repaint_after` on every pass, to survive a
+    /// discard - proven by `eframe_frame_waiting_for_resize_survives_a_
+    /// discarded_repeat_pass`, above) ALSO moved `frame`'s own `ReadyTo
+    /// Uncloak` match arm to run on every pass, which was wrong: unlike the
+    /// `WaitingForResize` scheduling it was copied from, this one does not
+    /// need re-issuing (it is a zero-delay `ctx.request_repaint()`, and the
+    /// state-advance call site now issues it exactly once, on the
+    /// transition frame - see that call site's own comment), and reissuing
+    /// it anyway on every later pass silently overrides, same pass, zero
+    /// delay always winning, `logic`'s own bounded `ctx.request_repaint_
+    /// after(250ms)` retry whenever an uncloak attempt fails - busy-looping
+    /// exactly the case the comment next to that call already warns
+    /// against.
+    ///
+    /// `eframe_app_logic_retries_the_uncloak_next_frame_when_it_fails`
+    /// (above) alone cannot catch this: it drives `logic` through `ctx.
+    /// run_logic`, never calling `frame`/`ui` at all, so it never reaches
+    /// the very match this regression lives in. This test instead drives
+    /// `logic` AND `app.frame(ui)` TOGETHER, inside one real `ctx.run_ui`
+    /// pass, in the same `app.logic(ctx, frame)` immediately-followed-by-
+    /// `app.ui(ui, frame)` order `EpiIntegration::update` really uses every
+    /// pass (same idiom as `eframe_app_logic_uncloaks_one_frame_after_the_
+    /// fix_not_the_same_frame`, above) - the only way to actually reproduce
+    /// the regression.
+    ///
+    /// Warms up 5 such combined passes first, with the callback not
+    /// installed yet, to drain: the context's own built-in first-pass
+    /// zero-delay quirk and `logic`'s own first-call `MinInnerSize` zero-
+    /// delay send (both needing 2 passes to fully settle - see `eframe_app_
+    /// logic_retries_the_uncloak_next_frame_when_it_fails`'s own doc
+    /// comment), and `frame`'s own `startup_frames` (3 unconditional zero-
+    /// delay requests, one per call, needing a further pass after the third
+    /// to drain its own leftover `outstanding` credit - see `eframe_frame_
+    /// waiting_for_resize_survives_a_discarded_repeat_pass`'s own "4 total"
+    /// warm-up) - so the callback, installed only afterward, captures
+    /// nothing but what this test's own `ReadyToUncloak`/failed-uncloak
+    /// setup actually requests. `windowed_input()` (fixed size, no time
+    /// field) is reused unchanged for every pass including the final one -
+    /// deliberately no viewport-size jump between passes, unlike the two
+    /// real panels this rig renders could otherwise make `egui::ScrollArea`
+    /// request its own unrelated zero-delay repaint (`cloak_state_frame_
+    /// requests_a_repaint_once_the_pending_fix_finally_fires`'s own doc
+    /// comment has the full story) and mask the very override this test
+    /// exists to catch.
+    #[cfg(windows)]
+    #[test]
+    fn eframe_logic_and_frame_together_do_not_busy_loop_a_failed_uncloak() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+
+        for _ in 0..5 {
+            let mut out = ctx.run_ui(windowed_input(), |ui| {
+                <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+                app.frame(ui);
+            });
+            out.textures_delta.clear();
+        }
+
+        app.cloak_state = CloakState::ReadyToUncloak;
+        app.uncloak_window = fake_uncloak_fails;
+
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(
+            app.cloak_state,
+            CloakState::ReadyToUncloak,
+            "a failed uncloak call must retry on a later frame, not give up"
+        );
+
+        let delay = requested_delay.lock().unwrap().expect(
+            "a failed uncloak must still end up with a repaint actually \
+             requested once `logic` and `frame` both run in the same pass, \
+             exactly as eframe's own EpiIntegration::update calls them",
+        );
+        assert!(
+            delay > Duration::ZERO && delay <= Duration::from_secs(1),
+            "expected logic's own short, bounded retry delay to survive \
+             frame's own scheduling match running right after it in the \
+             same pass (not an immediate, busy-looping `request_repaint` \
+             from frame's ReadyToUncloak arm overriding it, and not an \
+             unbounded wait), got {delay:?}"
         );
     }
 

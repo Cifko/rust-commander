@@ -4338,6 +4338,24 @@ Acceptance criteria:
     only place with a real `eframe::Frame`/window handle to call it through), once `startup_fix`'s
     cycle has had a frame boundary to actually reach the real window - see 5.18 "Window geometry"
     for the exact state machine (`CommanderApp::set_cloaked_at_creation`, `CloakState`).
+  - **T125, Finding 34: the cycle itself, and its cloak, widened to every saved-maximized launch.**
+    Both paragraphs just above describe the mechanism as T117 first built it, for the off-screen
+    case only - at the time, an on-screen saved-maximized window was requested `maximized` directly
+    on `NativeOptions` at creation, which needed none of this. T125's own live, high-frame-rate
+    screen capture (see 5.18's "Capture-verification method" note) found that up-front request
+    itself visibly flashed a blank window on screen too, on *every* saved-maximized launch, not
+    just the off-screen one - winit's own window-creation code shows, then hides, then re-shows the
+    window before the GPU device for it even exists. The fix: creation now requests `maximized` up
+    front only when there is no usable saved placement at all (nothing else to work from either
+    way); otherwise the window is always created non-maximized, at its saved normal rect, exactly
+    like a saved *non*-maximized window - so creation itself never shows or hides it - and
+    `startup_fix` does the actual maximizing on the first frame instead, with a single
+    `Maximized(true)` command (not the two/three-command cycle above - creating the window
+    non-maximized from the start removes the winit-bookkeeping mismatch that cycle existed to
+    reconcile). The DWM cloak this bullet describes now runs for every one of those launches,
+    on-screen or off (`should_cloak_at_creation(saved)` no longer takes an `on_screen` parameter),
+    since creation no longer maximizes any window with a usable saved placement itself. See 5.18
+    "Window geometry" for the exact current mechanism.
 - F33.8 **Scope.** Only the main window. The Settings and Queue windows open as before (Q42,
   Q46). The app has no fullscreen command, so fullscreen is not handled. There is no setting and
   nothing in the Settings window. Windows only in this pass: on macOS and Linux nothing is saved
@@ -4361,10 +4379,11 @@ Acceptance criteria:
   - First frame, saved normal at (3000, 200), the window reported at (2000, 133.3) points with
     `pixels_per_point` 1.5 (that is (3000, 200) physical): no command. Reported at (2000, 200)
     points with `pixels_per_point` 1.0: one `OuterPosition((3000, 200))`.
-  - First frame, saved maximized with the normal placement centred at (3600, 600) physical, the
-    window reported maximized with frame (0, 0)-(1920, 1040) points at `pixels_per_point` 1.0:
-    `Maximized(false)`, `OuterPosition((3000, 200))`, `Maximized(true)`, in that order. Reported
-    maximized at (1920, 0)-(3840, 1040): no command.
+  - First frame, saved maximized at (3000, 200) (the window is never already maximized at this
+    point any more - T125 - so creation placed it at its saved normal rect first): reported at
+    (2000, 200) points with `pixels_per_point` 1.0 (not yet moved there): `OuterPosition((3000,
+    200))`, `Maximized(true)`, in that order. Reported already at (3000, 200): `Maximized(true)`
+    alone.
   - Manual (T111): move the window to a second monitor, resize it, exit and start; maximize it
     there, exit, start and Restore; disconnect that monitor (or move it in Display settings) and
     start; monitors at 100 % and 150 %; close while minimized from the taskbar; exit through the
@@ -8411,7 +8430,24 @@ Rules:
       is what keeps that upfront clamp running in the ordinary (on-screen) case. Computing this
       raw size needs no Win32 monitor call, so, unlike the hook below, it is safe before the event
       loop exists;
-    - `if saved.maximized { native_options.viewport.maximized = Some(true) }`;
+    - `if should_request_maximized_at_creation(&saved) { native_options.viewport.maximized =
+      Some(true) }` - T125 (UX review Finding 34) narrowed this from the unconditional `if
+      saved.maximized { ... }` an earlier version had here: requesting `maximized` up front made
+      winit's own window-creation code (egui-winit's `apply_viewport_builder_to_window` calling
+      `set_maximized(true)` on the still-hidden window, then winit's own `apply_diff` reacting to
+      it) call Win32 `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` (both of which show the
+      window) before `SW_HIDE` hid it again, all before the GPU device for this window even
+      exists - a blank window visibly flashed on screen on *every* launch with a saved maximized
+      window, confirmed live (see "Capture-verification method" below). `should_request_
+      maximized_at_creation(saved)`: `saved.maximized && saved.normal().is_none()` - `true` only
+      when there is no usable saved placement for the window to be created at non-maximized first
+      (see "`startup_fix`" below for what replaces the up-front request in every other case); pure,
+      unit-tested in isolation (`main.rs`'s own `if` has no test harness of its own to drive).
+      MAJOR (review round 2, T125): without this one remaining case, a settings file with
+      `maximized = true` but no usable `x`/`y`/`width`/`height`/`dpi` would never open maximized at
+      all - `startup_fix`/`should_cloak_at_creation` (below) both require a usable `saved.normal()`
+      placement before they do anything, so there would be nothing left to request it at all
+      (F33.3: "`maximized` is used on its own either way").
     - `native_options.window_builder = Some(Box::new(move |b| { let b = match
       startup_position(&saved, &rect_on_any_monitor, &primary_monitor_work_area) { Some(p) =>
       b.with_position(p), None => b }; let cap = fallback_size_clamp(&saved, &rect_on_any_monitor,
@@ -8424,10 +8460,14 @@ Rules:
       case, and is a **true no-op** - not merely a cap that happens not to bind - everywhere else,
       including the ordinary on-screen case. `narrow_inner_size` is pulled out as its own function
       (T116 review, MINOR 2, code reviewer) purely so a unit test can call the real narrowing logic
-      instead of a copy of it.
+      instead of a copy of it. T125: whenever there IS a usable saved placement, this is also what
+      places a saved-*maximized* window now - the exact same request a saved non-maximized window
+      already got - since creation itself is never asked to maximize in that case any more.
     - The title is left to eframe (`run_native`'s `"Commander"`), as today.
     - In the creation closure: `app.set_window_tracker(saved)` and
-      `app.set_startup_fix(saved, rect_on_any_monitor)`.
+      `app.set_startup_fix(saved, rect_on_any_monitor)`, then (T125) `if
+      should_cloak_at_creation(&saved) && set_window_cloaked(cc, true) { app.
+      set_cloaked_at_creation() }` - see "Hiding the cloak-and-maximize cycle" below.
   - **`startup_size_raw(saved)`**: `normal()` mapped to `vec2(width, height)` (points equal logical
     pixels at start, when the zoom is 1), always unclamped. `None` with no usable normal
     placement (F33.3), which leaves `NativeOptions.viewport.inner_size` untouched so winit's own
@@ -8472,74 +8512,235 @@ Rules:
     placement, or `on_screen` false with no fallback work area known): `None`.
   - **`startup_fix(saved, info, ppp, on_screen)`**: returns no command if `normal()` is None, or
     if `info.outer_rect` or `info.native_pixels_per_point` is None.
-    - `on_screen(title_bar_rect(p))` is false (F33.7's off-screen case): no command, UNLESS
-      `saved.maximized` and `info.maximized == Some(true)`, in which case return
-      `[Maximized(false), Maximized(true)]` (the winit-reconciliation fix described in F33.7).
-      This cycle carries no `Visible` bracket of its own (T117/Finding 26: see below for why the
-      window still never visibly shows the small pre-fix frame regardless, and why an earlier
-      version of this fix that *did* bracket it with `Visible(false)`/`Visible(true)` was reverted
-      as a foreground-focus regression). Otherwise, with `target = pos2(x / ppp, y / ppp)`:
-    - not `saved.maximized`: if `|outer.min.x * ppp - x| > 2` or `|outer.min.y * ppp - y| > 2`,
-      return `[OuterPosition(target)]`;
-    - `saved.maximized`: let `c` be the centre of the normal placement in physical pixels,
-      `(x + width * dpi / 192, y + height * dpi / 192)`. If `info.maximized == Some(true)` and
-      `outer_rect * ppp`, expanded by 16 on every side, contains `c`, return nothing. Otherwise
-      return `[Maximized(false), OuterPosition(target), Maximized(true)]`.
-  - **The fix runs once.** `CommanderApp` keeps it as an `Option`. On pass 0 of the first root
-    frame, `take()` it, compute the commands with `ctx.pixels_per_point()`, and send each with
-    `ctx.send_viewport_cmd`. If that frame's info is incomplete, nothing is sent and nothing is
-    retried. With no fix installed (tests by default, other platforms), nothing happens.
-  - **Hiding the re-maximize cycle (T117/Finding 26).** `should_cloak_at_creation(saved,
-    on_screen)`: pure, platform-independent, makes the exact same check `startup_fix`'s
-    off-screen-and-maximized branch does (`saved.normal()` is `Some` and `saved.maximized` and
-    `!on_screen(title_bar_rect(p))`) - `true` when the window about to be created is going to need
-    `startup_fix`'s re-maximize cycle. `main.rs`'s window-creation closure calls it with the same
-    `saved`/`on_screen` given to `set_startup_fix`, and only when it returns `true` AND
-    `set_window_cloaked(cc, true)` (Windows only) itself returns `true` (cloaking actually
-    succeeded) does it call `app.set_cloaked_at_creation()` - if cloaking failed, the state
-    machine below is never armed, and the window falls back to the old (merely cosmetic)
-    re-maximize flash rather than being armed for an uncloak that would never be needed.
-    `set_window_cloaked<H: HasWindowHandle>(handle, cloaked) -> bool`: resolves
-    `handle.window_handle()?.as_raw()`, returns `false` (no-op) unless it is
+    - T125 (UX review Finding 34): the window is never already maximized at this point any more -
+      `main.rs` only ever requests `maximized` up front when there is no usable saved placement for
+      `startup_fix` to work from at all (`should_request_maximized_at_creation`, above), and in
+      every other case creation places the window at its saved *normal* rect regardless of
+      `saved.maximized`. So this function no longer reads `info.maximized` at all, and sends a
+      single `Maximized(true)` command itself (not a multi-command re-maximize cycle - see below
+      for why creating the window non-maximized from the start removed the need for one) whenever
+      `saved.maximized` is true, alongside whatever position correction follows:
+    - `on_screen(title_bar_rect(p))` is false (F33.7's off-screen case): no position to move to -
+      `[Maximized(true)]` if `saved.maximized`, otherwise nothing.
+    - Otherwise, with `target = pos2(x / ppp, y / ppp)`: if `|outer.min.x * ppp - x| > 2` or
+      `|outer.min.y * ppp - y| > 2`, `OuterPosition(target)` first; then, if `saved.maximized`,
+      `Maximized(true)` as well. So an on-screen, saved-maximized window can send
+      `[OuterPosition(target), Maximized(true)]`, `[Maximized(true)]` alone (position already
+      close enough), or - not maximized at all - just `[OuterPosition(target)]` or nothing.
+  - **The fix runs once** - more precisely now (T125; see "Retrying when the first frame is
+    incomplete" just below for the one exception), once it has actually computed something from a
+    complete `ViewportInfo`. `CommanderApp` keeps it as an `Option`. On pass 0 of the first root
+    frame whose info is complete enough (see below), `take()` it, compute the commands with
+    `ctx.pixels_per_point()`, and send each with `ctx.send_viewport_cmd`. With no fix installed
+    (tests by default, other platforms), nothing happens.
+  - **Retrying when the first frame is incomplete (MAJOR, review round 2, T125).** An earlier
+    version of this mechanism `take()`d the fix unconditionally the first time `frame` ran, even
+    when that frame's info was incomplete (`outer_rect`/`native_pixels_per_point` missing - a
+    safeguard against incomplete viewport info on any frame that does run `ui`, whatever the
+    cause; this is *not* the minimized-window case, since eframe skips the `ui` pass entirely
+    while minimized, running only `logic`, so `frame` never even executes then) - so a
+    saved-maximized window whose very first frame happened to be incomplete was never maximized at
+    all, ever, even once a *later* frame's info became complete: the fix had already been thrown
+    away for nothing. Now, `frame`
+    only `take()`s the fix on a frame whose info is incomplete when `saved.maximized` is false (in
+    which case there is nothing to retry towards anyway, and this resolves exactly as before);
+    when `saved.maximized` is true and the info is incomplete, both `self.startup_fix` and
+    `cloak_state` (below) are left exactly as they were, so a later frame gets another chance at
+    the same check - "runs once" now means "once, on the first frame whose info is complete enough
+    to compute anything from" for a saved-maximized window, rather than "once, on literally the
+    first frame, incomplete or not".
+  - **Hiding the cloak-and-maximize cycle (T117/Finding 26, widened by T125/Finding 34).**
+    `should_cloak_at_creation(saved)`: pure, platform-independent, `saved.maximized &&
+    saved.normal().is_some()` - `true` whenever the window about to be created is going to need
+    `startup_fix`'s first-frame `Maximized(true)` command, on-screen or off. T125 widened this from
+    its first version (T117), which only answered `true` for the off-screen case
+    (`!on_screen(title_bar_rect(p))` as an extra condition) - on-screen saved-maximized windows used
+    to get `maximized` requested directly at creation instead (the mechanism T125 as a whole
+    removed, per "Restoring" above), so only the off-screen re-maximize cycle needed hiding before;
+    now that creation never requests `maximized` for any window with a usable saved placement,
+    every saved-maximized launch needs the same hiding, not just the off-screen one. `main.rs`'s
+    window-creation closure calls it with the same `saved` given to `set_startup_fix` (no `on_screen`
+    parameter any more - T125 also dropped it from this function's own signature, since it no
+    longer affects the answer), and only when it returns `true` AND `set_window_cloaked(cc, true)`
+    (Windows only) itself returns `true` (cloaking actually succeeded) does it call `app.
+    set_cloaked_at_creation()` - if cloaking failed, the state machine below is never armed, and the
+    window falls back to the old (merely cosmetic) flash rather than being armed for an uncloak
+    that would never be needed. `set_window_cloaked<H: HasWindowHandle>(handle, cloaked) -> bool`:
+    resolves `handle.window_handle()?.as_raw()`, returns `false` (no-op) unless it is
     `RawWindowHandle::Win32(Win32WindowHandle { hwnd, .. })`; otherwise calls
     `DwmSetWindowAttribute` (`#[link(name = "dwmapi")]`, added to the same private `win` module
     below) with `DWMWA_CLOAK` (13) and a `BOOL` (`i32`) `pv_attribute`, returning `true` only when
     the returned `HRESULT` is `>= 0`. Cloaking (`cloaked = true`) hides the real window from the
     user while leaving Win32's own shown/activated bookkeeping untouched, so the
-    `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` calls winit's `apply_diff` makes for
-    `startup_fix`'s `[Maximized(false), Maximized(true)]` cycle can run - and leave the window
-    activated - without anything appearing on screen; this is why a cloak, not a
-    `ViewportCommand::Visible` bracket, is the fix (see F33.7's own "T117, Finding 26" bullet for
-    the regression that bracket caused - a real `Visible`/`ShowWindow`-based hide/show cycle lost
-    Commander the OS foreground/keyboard focus on every launch, measured 0/12 vs 10/12 against the
-    pre-T117 baseline). `CommanderApp::set_cloaked_at_creation()` sets a new `cloak_state:
-    CloakState` field to `CloakState::WaitingForFix` (`CloakState` also has `NotCloaked`, the
-    default, and `ReadyToUncloak`). `CommanderApp::frame`, on the same pass-0 `take()` as "the fix
-    runs once" above, advances `WaitingForFix` to `ReadyToUncloak` unconditionally once
-    `startup_fix` has been taken - whether or not it produced any command (a window cloaked at
-    creation must eventually be uncloaked even if that frame's info turned out incomplete) - and
-    calls `ctx.request_repaint()` on that same transition, so the uncloak's own frame is
-    guaranteed to run rather than depending on some other repaint trigger (e.g. a resize event
-    from the re-maximize cycle) that might not fire if `startup_fix` sent nothing. `eframe::App::
-    logic` (`CommanderApp`'s `logic`, which - unlike `ui`/`frame` - is given a real `eframe::
-    Frame`, and so a real window handle) checks, on pass 0 only, `cloak_state == ReadyToUncloak`;
-    if so, calls `(self.uncloak_window)(frame)` - a `fn(&mut eframe::Frame) -> bool` field on
-    `CommanderApp`, defaulting to `real_uncloak_window` (a thin wrapper around
+    `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` call winit's `apply_diff` makes for
+    `startup_fix`'s `Maximized(true)` command can run - and leave the window activated - without
+    anything appearing on screen; this is why a cloak, not a `ViewportCommand::Visible` bracket, is
+    the fix (see F33.7's own "T117, Finding 26" bullet for the regression that bracket caused - a
+    real `Visible`/`ShowWindow`-based hide/show cycle lost Commander the OS foreground/keyboard
+    focus on every launch, measured 0/12 vs 10/12 against the pre-T117 baseline).
+    `CommanderApp::set_cloaked_at_creation()` sets a new `cloak_state: CloakState` field to
+    `CloakState::WaitingForFix` (`CloakState` also has `NotCloaked`, the default,
+    `WaitingForResize { stale_size: Option<Vec2>, entered_at: f64, confirmed_at: Option<f64> }`,
+    and `ReadyToUncloak`). `CommanderApp::frame`, on the same pass-0 `take()` as "the fix runs
+    once" above, advances `WaitingForFix` to `WaitingForResize` the instant it actually `take()`s
+    `startup_fix` - whether or not that produced any command (a window cloaked at creation must
+    eventually be uncloaked even if the fix that finally fired sent nothing) - capturing that same
+    frame's own `inner_rect` size (if any) as `stale_size`, that same frame's own wall-clock time
+    (`ctx.input(|i| i.time)`) as `entered_at`, and `None` for `confirmed_at`, and calls `ctx.
+    request_repaint()` on that same transition, so a later frame is guaranteed to run rather than
+    depending on some other repaint trigger that might not fire. MAJOR (review round 2, T125): a
+    frame whose info is incomplete, while `saved.maximized` is true, does *not* trigger this
+    transition any more either (see "Retrying when the first frame is incomplete" above) -
+    `cloak_state` stays `WaitingForFix`, and the window stays cloaked, until whatever later frame
+    actually fires the fix is the one that advances it; this is also what keeps that later firing
+    invisible, which advancing (and so uncloaking) on the earlier, incomplete frame would not have.
+    `WaitingForResize` (MAJOR, live re-verification, T125 round 2, Finding 34's own residual
+    flash): the first round of this fix shipped with `frame` advancing straight from
+    `WaitingForFix` to `ReadyToUncloak` on the very frame it took the fix, and `logic` uncloaking
+    one frame later. Live high-frame-rate re-verification (same method as "Capture-verification
+    method" below) found a second, smaller flash survived that: for about 28-35 ms right at the
+    moment the window was uncloaked, the screen showed the already-resized maximized title
+    bar/frame, but the *client area* still showed the stale, normal-size content pinned in a
+    corner (roughly 1200x820 px out of a 3840x2160 screen), the rest pure black. Root cause:
+    `ViewportInfo.maximized` flipping to `Some(true)`, and the real window actually being resized,
+    happens a frame *before* that frame's own content has been rendered and presented at the new,
+    larger size - "the command was sent and applied" is not the same fact as "a frame painted at
+    the new size has reached the screen" - so uncloaking one frame after the fix fired was still
+    one frame too early. Round 2's own fix put `WaitingForResize` between `WaitingForFix` and
+    `ReadyToUncloak`, holding `stale_size` (the pre-maximize `inner_rect` size as of the
+    fix-taking frame, `None` if that frame had none), and advanced straight to `ReadyToUncloak`
+    on the first later frame whose own `resize_confirmed(info, stale_size)` (below) returned
+    `true` - `false` unless `info.maximized == Some(true)` AND `info.inner_rect` is `Some` with a
+    size that has visibly changed from `stale_size` (more than a 1-point rounding epsilon; `true`
+    outright if `stale_size` was `None`, since there is nothing stale left to compare against).
+    MAJOR (live re-verification, T125 round 3, Finding 34's own residual flash, found *still*
+    reproducing on 7/7 launches against round 2's fix): "one frame after `resize_confirmed` first
+    returns `true`" is still the wrong unit, for the same underlying reason "one frame after the
+    fix fired" already was in round 2 - eframe's own frames are not vsync-paced (confirmed live,
+    frames arriving as little as ~2.5ms apart), so a frame boundary is not a reliable proxy for
+    "DWM has actually composed and presented that frame to the screen" either way. Live
+    experiments: holding the uncloak a FIXED FRAME COUNT after confirmation still flashed in 5/9
+    runs; holding it a fixed 50ms OR 150ms WALL-CLOCK delay after confirmation gave 0/3 flashes in
+    both. Also live-confirmed in this same round: `resize_confirmed` has no guarantee of *ever*
+    returning `true` at all - a saved window whose normal size already equals its monitor's
+    maximized client area (e.g. a saved placement that exactly matches the monitor's full work
+    area) never sees `inner_rect` visibly change, so round 2's fix, with no fallback, left the
+    window cloaked - completely invisible, with typed keystrokes still reaching it - forever
+    (confirmed cloaked 8+ seconds while holding foreground, no recovery short of killing the
+    process).
+    Round 3's fix: `WaitingForResize` now also carries `entered_at` (the wall-clock time this
+    state was entered, above) and `confirmed_at` (the wall-clock time `resize_confirmed` first
+    returned `true`, `None` until then). On every later pass-0 frame while `cloak_state` is
+    `WaitingForResize` (a plain `else` arm alongside "the fix runs once" `if let Some(fix) = &self.
+    startup_fix` check above, since `self.startup_fix` is `None` by then), `frame` calls
+    `advance_waiting_for_resize(info, stale_size, entered_at, confirmed_at, now)` (`now`, like
+    `entered_at`, is `ctx.input(|i| i.time)`), a pure function that returns the next `CloakState`,
+    checked in this order:
+      1. `info.maximized == Some(false)` (the window stopped being maximized altogether while
+         waiting - e.g. Win+Down, or Restore from the cloaked taskbar entry, during the short
+         `WaitingForResize` window; reasoned, not live-tested): there is no resize confirmation
+         left to ever come, so this returns `ReadyToUncloak` immediately, without waiting out
+         either bound below for nothing.
+      2. `resize_confirmed` has returned `true` (now, or on some earlier frame this same
+         `WaitingForResize` spell, i.e. `confirmed_at` already `Some`) AND at least
+         `RESIZE_SETTLE_DELAY` (80ms; live experiments found 50ms sufficient, this adds margin)
+         of wall-clock time has passed since the frame it first did: returns `ReadyToUncloak`.
+      3. At least `MAX_RESIZE_WAIT` (400ms; comfortably above `RESIZE_SETTLE_DELAY` so the
+         ordinary successful-confirmation path never needs it) of wall-clock time has passed
+         since `entered_at`, regardless of whether `resize_confirmed` ever returned `true`:
+         returns `ReadyToUncloak` anyway - the unconditional fallback that guarantees the window
+         can never stay cloaked (invisible) forever, falling back at worst to the plain, merely
+         cosmetic flash this mechanism exists to avoid.
+      4. Otherwise: still `WaitingForResize`, with `confirmed_at` set to `now` the first time
+         `resize_confirmed` returns `true` (left as it was, `None` or `Some`, every other time).
+    `frame` then requests a repaint bounded by exactly the wall-clock time remaining until the
+    next point that needs re-checking at (the end of `RESIZE_SETTLE_DELAY` since `confirmed_at`, or
+    the end of `MAX_RESIZE_WAIT` since `entered_at`, WHICHEVER COMES FIRST - T125 round 4, code
+    review MINOR 1: once `confirmed_at` is `Some`, taking the settle delay alone, rather than the
+    smaller of the two, could schedule the next check past `MAX_RESIZE_WAIT` itself for a late
+    confirmation) when still `WaitingForResize` - this scheduling, unlike the state advance it is
+    paired with, is re-issued on EVERY pass of the frame, not gated to pass 0 - see "Repaint-
+    scheduling must survive a discard pass" below for why that distinction is what actually makes
+    the guarantee true, so the `MAX_RESIZE_WAIT` bound in particular is guaranteed to fire even
+    with no other repaint trigger in the meantime. The transition TO `ReadyToUncloak` itself - the
+    first pass-0 frame `advance_waiting_for_resize` actually returns it on - instead gets an
+    immediate `ctx.request_repaint()`, issued exactly once, right at that pass-0-gated state-
+    advance call site - same guarantee as the `WaitingForFix` transition above - and deliberately
+    NOT re-issued on every later pass while `cloak_state` remains `ReadyToUncloak` (T125 round 5,
+    Finding 34 again, a regression in round 4's own fix found in code review: a version that re-issued it
+    on every pass defeated `logic`'s own bounded 250ms retry-on-failure below, since the zero-
+    delay `ctx.request_repaint()` in that same pass always overrides `logic`'s non-zero-delay `ctx.
+    request_repaint_after(250ms)` call whenever the uncloak attempt itself fails, turning the
+    intended bounded retry into a busy loop - exactly the thing the code comment next to that
+    250ms call already warned a bare `request_repaint` would cause). This is safe without
+    re-issuing because a zero-delay request survives a discard pass on its own, via egui's own
+    `outstanding` repaint counter - see "Repaint-scheduling must survive a discard pass" below -
+    which is exactly why the `WaitingForFix` transition's own zero-delay request already did not
+    need the every-pass treatment `WaitingForResize`'s non-zero-delay scheduling needed. Either
+    way, once `cloak_state` reaches `ReadyToUncloak`,
+    that frame itself still gets to render and present before anything advances further, which is
+    the whole point either way: uncloaking one frame after *that* frame, not one frame after the
+    fix merely fired or `resize_confirmed` merely returned `true`, is what gets a frame actually
+    painted at the new size in front of the cloak lifting - and, now, what a wall-clock delay
+    (not just a frame boundary) actually confirms happened, except in the rare `MAX_RESIZE_WAIT`
+    fallback case, where there is nothing further worth waiting for anyway.
+    `eframe::App::logic` (`CommanderApp`'s `logic`, which - unlike `ui`/`frame` - is given a real
+    `eframe::Frame`, and so a real window handle) checks, on pass 0 only, `cloak_state ==
+    ReadyToUncloak`; if so, calls `(self.uncloak_window)(frame)` - a `fn(&mut eframe::Frame) ->
+    bool` field on `CommanderApp`, defaulting to `real_uncloak_window` (a thin wrapper around
     `set_window_cloaked(frame, false)`), swappable in tests so they can drive the real `logic`
     trait method without a live Win32 window. Only on `true` (the uncloak genuinely succeeded)
     does it reset `cloak_state` to `NotCloaked`; on `false` it stays at `ReadyToUncloak` and calls
-    `ctx.request_repaint_after(Duration::from_millis(250))` so a failed uncloak retries on a
-    bounded schedule rather than only if something else happens to wake the event loop again. This
-    one-frame delay before the first uncloak attempt matters: `startup_fix`'s `ViewportCommand`s
-    are only applied to the real window once the egui pass that requested them returns, so
-    uncloaking on the very same frame would reveal the cycle before it has run. The real
-    `DwmSetWindowAttribute` call (both its cloak-at-creation and uncloak-in-`logic` uses) needs a
-    real OS window and so its actual success/failure on a live window cannot be unit-tested
-    headlessly - everything else (`should_cloak_at_creation`, the `cloak_state` state machine's
+    `ctx.request_repaint_after(Duration::from_millis(250))`, re-issued on every pass of the frame
+    (not gated to pass 0 like the uncloak attempt itself - same "Repaint-scheduling must survive a
+    discard pass" reasoning below) so a failed uncloak retries on a bounded schedule rather than
+    only if something else happens to wake the event loop again. The
+    real `DwmSetWindowAttribute` call (both its cloak-at-creation and uncloak-in-`logic` uses)
+    needs a real OS window and so its actual success/failure on a live window cannot be
+    unit-tested headlessly - everything else (`should_cloak_at_creation`, `resize_confirmed`'s and
+    `advance_waiting_for_resize`'s own pure logic - the latter unit-tested directly, covering the
+    settle delay, the max-wait fallback with `resize_confirmed` never once returning `true`, and
+    the un-maximized-while-waiting case, each in isolation - the `cloak_state` state machine's
     transitions including the pass-0-only and success-gated-reset rules, and the repaint-request
     timing, all driven through the real `eframe::App::logic`/`ui` trait methods via `eframe::
     Frame::_new_kittest()` and the `uncloak_window` test seam) is covered headlessly in
     `window_geometry.rs`'s and `ui/mod.rs`'s own test modules.
+  - **Repaint-scheduling must survive a discard pass (MAJOR, code review, T125 round 4).** The
+    two `ctx.request_repaint_after(...)` call sites above (the `WaitingForResize` scheduling in
+    `frame`, and the failed-uncloak retry in `logic`) used to be gated to `ctx.current_pass_index()
+    == 0`, the same guard as the STATE transition next to each. Direct empirical probing of egui
+    0.36.2's own internals found this insufficient: `Context::begin_pass_repaint_logic` resets a
+    viewport's `repaint_delay` back to `Duration::MAX` at the *start* of every pass (not only pass
+    0) whenever `outstanding == 0` - true for any non-zero-delay `request_repaint_after` call,
+    since only a zero-delay one (`request_repaint`) sets `outstanding = 1`. eframe's own winit
+    integration (`native/run.rs`'s `UserEvent::RequestRepaint` handler) then only honours a
+    captured request whose `RequestRepaintInfo::current_cumulative_pass_nr` still equals the
+    viewport's current `cumulative_pass_nr` (`Context::cumulative_pass_nr_for`) or is exactly one
+    less than it; anything older is dropped as "outdated". So a non-zero-delay request issued on
+    pass 0 of a frame that goes on to run a further discard-and-repeat pass afterward (e.g.
+    `ThemeSync`'s own theme change, a `Grid` starting a new grid, or a `Resize`-triggered sizing
+    pass) was silently swallowed with nothing left to re-request it - if that frame happened to be
+    the last one that ran while `WaitingForResize` (or the last failed-uncloak-retry frame), the
+    window could stay cloaked until some unrelated input happened to arrive by chance, defeating
+    the very guarantee these mechanisms exist to provide. (Zero-delay requests - `ctx.
+    request_repaint()`, used for the `WaitingForFix`->`WaitingForResize` transition and once
+    `ReadyToUncloak` - are unaffected: the `outstanding` counter survives the reset.) Fix: both
+    `request_repaint_after` call sites are now re-issued fresh on EVERY pass of the frame
+    (recomputed each time from that pass's own `ctx.input(|i| i.time)` and whatever `self.
+    cloak_state` already is), while the STATE advance itself (`advance_waiting_for_resize`'s own
+    call, and the uncloak attempt in `logic`) stays pass-0-gated exactly as before - only the
+    scheduling needed un-gating. Proven by a new test, `eframe_frame_waiting_for_resize_survives_
+    a_discarded_repeat_pass` (`ui/mod.rs`), which installs `ctx.set_request_repaint_callback`,
+    forces a real discard-and-repeat pass (`ctx.request_discard`) on a frame running while
+    `cloak_state` is `WaitingForResize`, and asserts a non-zero-delay callback invocation is still
+    captured afterward with a `current_cumulative_pass_nr` eframe's own acceptance check above
+    would actually honour. Also fixed in the same round: two tests asserted on `FullOutput.
+    viewport_output[..].repaint_delay`, a field eframe's wgpu/winit integration never actually
+    reads (only the `set_request_repaint_callback` callback drives a real wake-up) - both now
+    assert via that callback instead; and one of those same tests' doc comments wrongly claimed
+    `egui::ScrollArea` "unconditionally" requests a repaint every frame (it only does so for
+    kinetic/scroll-animation reasons, or when `show_scroll_this_frame` changes between frames -
+    which happened to be true in that test's own viewport-size-jump scenario, not unconditionally).
   - **Monitor check (Windows).** `rect_on_any_monitor(r)`: a private `#[link(name = "user32")]`
     `extern "system"` block with `MonitorFromRect(lprc: *const Rect, flags: u32) -> *mut c_void`
     and a `#[repr(C)] struct Rect { left, top, right, bottom: i32 }`; returns
@@ -8557,6 +8758,20 @@ Rules:
     `CommanderApp::frame`, read commands from
     `output.viewport_output[&egui::ViewportId::ROOT].commands`, and call `eframe::App::on_exit(&mut
     app)` directly. `on_screen` and `fallback_work_area` are closures or fns the test chooses.
+  - **Capture-verification method (T125/Finding 34, recorded for future similar investigations).**
+    The show/hide toggles this fix targets last single-digit-to-low-double-digit milliseconds -
+    sub-frame at a typical 60 Hz/16.67 ms refresh - so confirming them live needs a capture method
+    that samples faster than that. A first attempt (UX_REVIEW.md Finding 34's own T125 entry)
+    found `ffmpeg`'s `ddagrab` (DXGI Desktop Duplication, fast enough in principle) **hangs
+    indefinitely** with a plain/unbounded invocation in this sandboxed environment, and `gdigrab`
+    (plain GDI `BitBlt`) is real-time-only and tops out around 5 fps regardless of requested
+    framerate - far too slow to resolve a sub-frame flash either way. The method that actually
+    worked: the same `ddagrab` input, but with a **hard `-t 3`** (3-second) duration limit on the
+    `ffmpeg` command line - this avoids the hang entirely and still captures at a high enough
+    frame rate to resolve the flash. Use this shape (bounded `-t`, `ddagrab`) for any future
+    investigation that needs to confirm or rule out a sub-frame visual artifact live in this
+    environment, rather than retrying an unbounded `ddagrab` call or falling back to the
+    too-slow `gdigrab`.
 - **Spacing invariant (F19.7).** F31 changes only the drive menu overlay's width (it can grow to
   fit a label, as F26.8 already lets it grow for icons). F32 and F33 draw nothing new. No
   `Style::spacing` field, margin, panel, column or row size changes.
@@ -10726,7 +10941,18 @@ touching `src/ui/**` also needs the ux-reviewer's approval, same as any other ta
   only the real `DwmSetWindowAttribute` call's actual success/failure on a live window cannot be.
   Whether this cloak-based build actually eliminates both the visible flash and the
   foreground-focus regression still needs the ux-reviewer's own live re-verification, the same way
-  the regression itself was found. See 5.18 "Window geometry".)*
+  the regression itself was found. See 5.18 "Window geometry".
+  T125/Finding 34 later found the up-front `maximized` request this task left in place for the
+  *on-screen* case also visibly flashes a blank window (creation itself shows/hides/shows it,
+  before `startup_fix` or this cloak ever run), and widened both the cloak and the re-maximize
+  mechanism above to cover every saved-maximized launch, on-screen or off - see 5.18 "Window
+  geometry" for the current mechanism; `should_cloak_at_creation` no longer takes an `on_screen`
+  parameter, and `startup_fix`'s off-screen branch now sends a single `Maximized(true)` rather
+  than the two-command cycle described above.
+  T125 round 4 (code review MAJOR): the `ctx.request_repaint_after` scheduling this mechanism
+  relies on (both the `WaitingForResize` wait and the failed-uncloak retry) is now re-issued on
+  every pass of a frame, not only pass 0 - see 5.18 "Repaint-scheduling must survive a discard
+  pass" for why the pass-0-only version could silently fail to ever wake the app up again.)*
 - [ ] T119 (F25): Finding 28 (discovered during T88's ux-review). Make the Windows icon provider
   return an image of exactly the requested `px` size - fetch the smallest Windows icon size that
   is at least `px` (Windows' small or large icon, or `SHGetImageList`'s extra-large one through

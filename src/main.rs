@@ -127,10 +127,60 @@ fn main() -> anyhow::Result<()> {
         // column at all - every row's name collapses to `…` from the very
         // first frame a new user sees.
         native_options.viewport.inner_size = Some(window_geometry::startup_size(&saved));
-        // F33.5: requesting `maximized` up front here (rather than only via
-        // `startup_fix` later) is what makes the window open maximized at
-        // all when the creation and saved monitors agree.
-        if saved.maximized {
+        // T125 (F33, Finding 34, UX review): deliberately NOT requesting
+        // `maximized` here any more for the ordinary case (an earlier
+        // version of this code did, right here, unconditionally whenever
+        // `saved.maximized` was true). Requesting it up front made winit's
+        // own window-creation code - egui-winit's
+        // `apply_viewport_builder_to_window` calling `set_maximized(true)` on
+        // the still-hidden window, then winit's own `apply_diff` reacting to
+        // it - call Win32 `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)`
+        // (both of which show the window) before `SW_HIDE` hid it again, all
+        // before the GPU device for this window even exists: a blank window
+        // visibly flashed on screen (confirmed live, screen-captured at high
+        // frame rate) on *every* launch with a saved maximized window, not
+        // just the off-screen one T117/Finding 26 already covered. Whenever
+        // there IS a usable saved placement (`saved.normal()` is `Some`),
+        // the window is instead always created non-maximized, at that saved
+        // normal rect (`inner_size` just above, `window_builder`'s position
+        // below - the same request a saved *non*-maximized window gets);
+        // creation itself therefore never shows or hides it.
+        // `window_geometry::startup_fix` does the actual maximizing instead,
+        // with a first-frame `Maximized(true)` `ViewportCommand`, while this
+        // closure's `should_cloak_at_creation`/`set_window_cloaked` call
+        // below (unconditionally now, not just for the off-screen case) DWM-
+        // cloaks the window first so that command's own `ShowWindow` call
+        // stays invisible too.
+        //
+        // MAJOR (review round 2, T125): when there is NO usable saved
+        // placement at all (`saved.normal()` is `None` - a settings file
+        // whose `maximized` is `true` but whose `x`/`y`/`width`/`height`/
+        // `dpi` are missing or out of range), the cloak-and-defer mechanism
+        // above has nothing to work from - `startup_fix`/
+        // `should_cloak_at_creation` both require a usable `saved.normal()`
+        // placement before they do anything at all (5.18 "The fix runs
+        // once"'s first check), so without this `maximized` is silently
+        // dropped and the window opens at the plain default size, never
+        // maximized: a real regression from the previous (pre-T125)
+        // behavior (F33.3: "`maximized` is used on its own either way").
+        // The up-front request is kept, specifically for this one case, not
+        // because it can't flash - it still goes through the very same
+        // winit window-creation `set_maximized(true)`/Win32 `SW_MAXIMIZE`/
+        // `SW_RESTORE` sequence described above, and (via
+        // `first_run_position`, chained into `window_builder`'s position
+        // below) this case still gets a position from somewhere, just not a
+        // *saved* one. The up-front request is kept because there is no
+        // saved position for the cloak-and-defer mechanism above to place
+        // the window at non-maximized first and maximize in place
+        // afterwards - this one rare case (a settings file with
+        // `maximized: true` but broken or missing position/size fields) is
+        // an accepted, unfixed leftover flash.
+        // `should_request_maximized_at_creation` is the pure decision,
+        // unit-tested in `window_geometry.rs` (this inline `if` has no test
+        // of its own - `main.rs` is a binary entry point with no test
+        // harness of its own, same reason `should_cloak_at_creation`'s own
+        // call just below is only verified live).
+        if window_geometry::should_request_maximized_at_creation(&saved) {
             native_options.viewport.maximized = Some(true);
         }
         // F33.4/F33.7/T116: the position, and the off-screen-fallback size
@@ -302,24 +352,27 @@ fn main() -> anyhow::Result<()> {
                 // installed, so every test and every non-Windows build sends
                 // no startup-fix command (F33.8).
                 app.set_startup_fix(saved, window_geometry::rect_on_any_monitor);
-                // T117 (F33, Finding 26): cloaks the real window right now,
-                // before it can ever be shown, when `startup_fix`'s
-                // off-screen-and-maximized re-maximize cycle is about to run
+                // T117/T125 (F33, Findings 26 and 34): cloaks the real
+                // window right now, before it can ever be shown, whenever
+                // `startup_fix` is about to run its cloak-and-maximize cycle
                 // for it (`should_cloak_at_creation` makes the exact same
                 // check `startup_fix` itself will, on the first frame) -
-                // `set_cloaked_at_creation` then tells `app` so its `logic`
-                // knows to uncloak it again, one frame later, once that
-                // cycle has actually reached the real window. See
-                // `window_geometry::set_window_cloaked`'s own doc comment
-                // for why a DWM cloak, not a `ViewportCommand::Visible`
-                // bracket (the earlier version of this fix), is what keeps
-                // that cycle invisible without handing window-manager
-                // activation to whatever window was previously in the
-                // foreground. `cc` (an `eframe::CreationContext`) is the
-                // only place in this closure with a window handle to cloak
-                // through - `HasWindowHandle::window_handle`, via the real
-                // Win32 `HWND` winit has already created the window with by
-                // the time this closure runs.
+                // every saved-maximized launch now, on-screen or off (T125,
+                // Finding 34), not just the off-screen one this was first
+                // built for (T117, Finding 26). `set_cloaked_at_creation`
+                // then tells `app` so its `logic` knows to uncloak it again,
+                // one frame later, once that cycle has actually reached the
+                // real window. See `window_geometry::set_window_cloaked`'s
+                // own doc comment for why a DWM cloak, not a
+                // `ViewportCommand::Visible` bracket (the earlier version of
+                // the T117 fix), is what keeps that cycle invisible without
+                // handing window-manager activation to whatever window was
+                // previously in the foreground. `cc` (an
+                // `eframe::CreationContext`) is the only place in this
+                // closure with a window handle to cloak through -
+                // `HasWindowHandle::window_handle`, via the real Win32
+                // `HWND` winit has already created the window with by the
+                // time this closure runs.
                 //
                 // T117 MINOR 2 (code reviewer, review round 2): `app.
                 // set_cloaked_at_creation()` only runs when the cloak call
@@ -334,10 +387,8 @@ fn main() -> anyhow::Result<()> {
                 // stuck. This branch depends on a real Win32 call's actual
                 // success/failure, which cannot be driven from this crate's
                 // test suite - verified live only.
-                if window_geometry::should_cloak_at_creation(
-                    &saved,
-                    &window_geometry::rect_on_any_monitor,
-                ) && window_geometry::set_window_cloaked(cc, true)
+                if window_geometry::should_cloak_at_creation(&saved)
+                    && window_geometry::set_window_cloaked(cc, true)
                 {
                     app.set_cloaked_at_creation();
                 }

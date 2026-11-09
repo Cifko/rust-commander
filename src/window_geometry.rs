@@ -8,10 +8,17 @@
 //! 26) adds [`should_cloak_at_creation`] (the pure "does this window need
 //! the DWM-cloak workaround" decision) and [`set_window_cloaked`] (the Win32
 //! FFI that applies it) - `main.rs` and `ui/mod.rs` call both to keep
-//! `startup_fix`'s off-screen-and-maximized re-maximize cycle invisible
-//! without the foreground-focus regression a `ViewportCommand::Visible`
-//! hide/show bracket caused. T121 (UX review Finding 30, code reviewer
-//! CHANGES_REQUESTED on the first pass) adds [`FIRST_RUN_DEFAULT_SIZE`]/
+//! `startup_fix`'s cloak-and-maximize cycle invisible without the
+//! foreground-focus regression a `ViewportCommand::Visible` hide/show
+//! bracket caused. T125 (UX review Finding 34) widens that cycle to every
+//! saved-maximized launch, on-screen or off: `main.rs` no longer requests
+//! `NativeOptions.viewport.maximized` up front at all (doing so made
+//! winit's own window-creation code visibly show/hide/show the window
+//! before the GPU device even existed), so [`startup_fix`] now does the
+//! actual maximizing itself, with a first-frame `Maximized(true)` command,
+//! kept invisible by the same DWM cloak T117 built. T121 (UX review Finding
+//! 30, code reviewer CHANGES_REQUESTED on the first pass) adds
+//! [`FIRST_RUN_DEFAULT_SIZE`]/
 //! [`startup_size`] (the first-run default size itself) and
 //! [`first_run_size_clamp`]/[`first_run_position`] (narrowing that default,
 //! and placing it, to the primary monitor's work area on a true first run -
@@ -478,70 +485,79 @@ pub fn first_run_position(
     Some(work_area_top_left(&wa))
 }
 
-/// F33.6 (5.18 "Window geometry"): the `ViewportCommand`s, if any, that
-/// `CommanderApp::frame` must send on pass 0 of the first root frame to
-/// correct the window's place when the monitor it was actually created on
-/// (now known, through `info`/`pixels_per_point`) turns out to use a
-/// different scale than the saved one. No command (an empty `Vec`) when
-/// `saved` has no usable normal placement, or when `info.outer_rect` or
+/// F33.6/T125 (5.18 "Window geometry"): the `ViewportCommand`s, if any, that
+/// `CommanderApp::frame` must send on pass 0 of a root frame to put the
+/// window where it was saved. No command (an empty `Vec`) when `saved`
+/// has no usable normal placement, or when `info.outer_rect` or
 /// `info.native_pixels_per_point` is `None` (the window is minimized, or
 /// this frame's info is otherwise incomplete) - checked first, before
 /// anything below, so a minimized window is never touched here regardless
-/// of what follows; in every one of those cases nothing is sent and nothing
-/// is retried later (5.18 "The fix runs once").
+/// of what follows. The no-usable-placement case is a permanent no-op: there
+/// is nothing to compute no matter how many more times this gets called.
+/// The incomplete-info case is only a permanent no-op for a saved
+/// *non*-maximized window (there is no pending intent left worth retrying
+/// for it either way); for a saved-maximized window, MAJOR (review round 2,
+/// T125, F33, Finding 34's own fix) has `CommanderApp::frame` deliberately
+/// call this again on a later frame once that frame's info is complete,
+/// rather than giving up for good after one incomplete-info call - see
+/// `frame`'s own doc comment in `ui/mod.rs`.
 ///
-/// Next, when the title-bar strip does not touch a connected monitor
-/// (`on_screen`, same check `startup_position` makes), there is no position
-/// to move to, so no `OuterPosition` is ever sent for it (F33.7: "there is
-/// no first-frame move") - but if `saved.maximized` is also true and this
-/// first frame already reports `info.maximized == Some(true)` (the
-/// `outer_rect`/`native_pixels_per_point` check above has already ruled out
-/// `None`, so this is a real, known maximized state, not an unknown one),
-/// `[Maximized(false), Maximized(true)]` is sent anyway: a one-time,
-/// same-monitor re-maximize cycle that forces winit's internal "is this
-/// window maximized" bookkeeping to reconcile with the real OS state (it
-/// otherwise diverges, because `NativeOptions`'s up-front `maximized`
-/// request together with its up-front `inner_size` request leaves winit
-/// believing the later `set_maximized(true)` is a no-op, when the real
-/// window's rect is not actually the maximized one).
+/// T125 (UX review Finding 34): `main.rs` no longer requests `NativeOptions.
+/// viewport.maximized` up front for a saved-maximized window that also has a
+/// usable saved position - the case this function handles. An earlier
+/// version requested it unconditionally for every saved-maximized window,
+/// which made winit's own window-creation code - egui-winit's
+/// `apply_viewport_builder_to_window` calling `set_maximized(true)` on the
+/// still-hidden window, then winit's own `apply_diff` reacting to it - call
+/// Win32 `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` (both of which
+/// show the window) before `SW_HIDE` hid it again, all before the GPU device
+/// for this window even exists: a blank window visibly flashed on screen
+/// (confirmed live, screen-captured at high frame rate) on *every* launch
+/// with a saved maximized window - not just the off-screen one T117/Finding
+/// 26 already covered. Whenever there is a usable saved placement, the
+/// window is instead always created non-maximized, at its saved normal rect
+/// (`main.rs`'s upfront `inner_size` plus `window_builder`'s position - the
+/// exact same request a saved *non*-maximized window already gets); this
+/// function does the actual maximizing itself, below, with a first-frame
+/// `Maximized(true)` command. MAJOR (review round 2) carves out one narrow
+/// exception to the "no longer requests up front" rule, kept for the
+/// opposite case - no usable saved position at all - where this function has
+/// nothing to work from either way: see [`should_request_maximized_at_creation`]'s
+/// own doc comment.
 ///
-/// T117 (F33, Finding 26): this cycle is *not* bracketed with
-/// `ViewportCommand::Visible` here (an earlier version of this fix was, and
-/// that was the bug both reviewers converged on reverting: `winit`'s own
-/// `apply_diff` - `platform_impl/windows/window_state.rs` - calls Win32
-/// `ShowWindow(SW_MAXIMIZE)`/`ShowWindow(SW_RESTORE)` for every `Maximized`
-/// change regardless of any prior `Visible(false)`, and both of those calls
-/// show *and activate* the window; hiding it again afterward then handed
-/// window-manager activation to whatever window was previously in the
-/// foreground, and Windows' foreground-lock rules could not reliably
-/// reclaim it - measured live as Commander losing keyboard focus on every
-/// launch with a saved off-screen-maximized window, worse than the cosmetic
-/// flash it was meant to fix). The real fix is a DWM window-cloak instead,
-/// entirely outside this function: `main.rs`'s window-creation closure calls
-/// [`should_cloak_at_creation`] with the same `saved`/`on_screen` this
-/// function is called with, and if it answers `true`, cloaks the real
-/// window via [`set_window_cloaked`] (`DWMWA_CLOAK`) *before* this function
-/// ever runs - a cloaked window is invisible to the user but Win32 still
-/// considers it shown for activation/z-order purposes, so the `ShowWindow`
-/// calls this cycle triggers can proceed (and leave Commander activated)
-/// without anything appearing on screen. `CommanderApp` (`ui/mod.rs`)
-/// uncloaks it again one frame later, once this cycle has actually reached
-/// the real window.
+/// That command still shows (and activates) the window, via the same
+/// winit `apply_diff`/`ShowWindow` path described above, so `main.rs`'s
+/// window-creation closure keeps the window DWM-cloaked
+/// ([`should_cloak_at_creation`]/[`set_window_cloaked`], `DWMWA_CLOAK`) from
+/// creation until one frame after this function has run - a cloaked window
+/// is invisible to the user but Win32 still considers it shown for
+/// activation/z-order purposes, so that `ShowWindow` call can proceed (and
+/// leave Commander activated) without anything appearing on screen.
+/// `CommanderApp` (`ui/mod.rs`) uncloaks it again one frame later, once this
+/// has actually reached the real window. T117 (F33, Finding 26): *not* a
+/// `ViewportCommand::Visible` bracket instead (an earlier version of that
+/// fix was, and that was the bug both reviewers converged on reverting:
+/// hiding the window again after showing it handed window-manager
+/// activation to whatever window was previously in the foreground, and
+/// Windows' foreground-lock rules could not reliably reclaim it - measured
+/// live as Commander losing keyboard focus on every launch with a saved
+/// off-screen-maximized window, worse than the cosmetic flash it was meant
+/// to fix).
+///
+/// When the title-bar strip does not touch a connected monitor (`on_screen`,
+/// same check [`startup_position`] makes), there is no position to move to
+/// (F33.7: "there is no first-frame move") - `[Maximized(true)]` when
+/// `saved.maximized`, nothing otherwise.
 ///
 /// Otherwise, with `target = pos2(x / pixels_per_point, y / pixels_per_point)`
-/// (the saved physical position, converted to this frame's own points):
-/// - not `saved.maximized`: if the window's current physical position
-///   (`outer.min * pixels_per_point`) differs from the saved one by more
-///   than 2 px on either axis, one `OuterPosition(target)`; otherwise
-///   nothing (already close enough - F33.4's "no visible move" case, or a
-///   rounding difference too small to matter);
-/// - `saved.maximized`: nothing if the window is reported maximized
-///   (`info.maximized == Some(true)`) and its current physical frame,
-///   expanded by 16 px on every side, contains the saved normal placement's
-///   centre point; otherwise `[Maximized(false), OuterPosition(target),
-///   Maximized(true)]`, in that order, so the window un-maximizes to the
-///   right monitor, moves there exactly, then re-maximizes on it (F33.5,
-///   F33.6).
+/// (the saved physical position, converted to this frame's own points): if
+/// the window's current physical position (`outer.min * pixels_per_point` -
+/// always the window's *normal* rect at this point, since it is never
+/// already maximized here any more) differs from the saved one by more than
+/// 2 px on either axis, `OuterPosition(target)` (already close enough -
+/// F33.4's "no visible move" case, or a rounding difference too small to
+/// matter - adds nothing); then `Maximized(true)` as well, when
+/// `saved.maximized`.
 pub fn startup_fix(
     saved: &WindowSettings,
     info: &egui::ViewportInfo,
@@ -556,36 +572,12 @@ pub fn startup_fix(
     };
     if !on_screen(title_bar_rect(&p)) {
         // The saved spot is off every connected monitor, so there is no
-        // position to move to (F33.7: "there is no first-frame move") - but
-        // a window saved maximized was still requested maximized up front
-        // (`main.rs`'s `NativeOptions.viewport.maximized`), on whatever
-        // monitor Windows actually created it on. winit's
-        // `request_inner_size` (also requested up front, for the saved
-        // size) resizes that already-maximized window directly, so its
-        // internal "is this window maximized" bookkeeping never gets
-        // cleared, and the later `set_maximized(true)` is then a no-op
-        // against winit's (wrong) belief that it's already maximized - the
-        // real window ends up a small frame that merely looks maximized
-        // (Restore glyph, no resize borders). A one-time un-maximize/
-        // re-maximize cycle, with no `OuterPosition` (so this stays a
-        // same-monitor state fix, not a move), forces winit to reconcile its
-        // internal flag with the real OS state. Only when the window is
-        // actually reported maximized on this first frame - `info.maximized
-        // == Some(true)` - since that is the only situation the bug occurs
-        // in; otherwise (saved not maximized, or maximized but not yet
-        // reported as such) nothing is sent, as before.
-        //
-        // T117 (Finding 26): no `Visible` bracket here - see this function's
-        // own doc comment for why that caused a foreground-focus regression,
-        // and why a DWM window-cloak outside this function
-        // (`should_cloak_at_creation`/`set_window_cloaked`, applied by
-        // `main.rs`/`ui/mod.rs`) is what actually keeps this cycle invisible
-        // now.
-        if saved.maximized && info.maximized == Some(true) {
-            return vec![
-                egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::Maximized(true),
-            ];
+        // position to move to (F33.7: "there is no first-frame move") - just
+        // maximize in place, on whatever monitor the off-screen fallback
+        // placed the window on (`window_geometry::startup_position`'s own
+        // fallback branch), when the saved window was maximized.
+        if saved.maximized {
+            return vec![egui::ViewportCommand::Maximized(true)];
         }
         return Vec::new();
     }
@@ -593,56 +585,72 @@ pub fn startup_fix(
     let x = p.x as f32;
     let y = p.y as f32;
     let target = egui::pos2(x / ppp, y / ppp);
-
-    if !saved.maximized {
-        let dx = (outer.min.x * ppp - x).abs();
-        let dy = (outer.min.y * ppp - y).abs();
-        if dx > 2.0 || dy > 2.0 {
-            return vec![egui::ViewportCommand::OuterPosition(target)];
-        }
-        return Vec::new();
+    let dx = (outer.min.x * ppp - x).abs();
+    let dy = (outer.min.y * ppp - y).abs();
+    let mut commands = Vec::new();
+    if dx > 2.0 || dy > 2.0 {
+        commands.push(egui::ViewportCommand::OuterPosition(target));
     }
-
-    let centre = egui::pos2(
-        x + (p.width as f32 * p.dpi as f32) / 192.0,
-        y + (p.height as f32 * p.dpi as f32) / 192.0,
-    );
-    let physical_outer = egui::Rect::from_min_max(
-        egui::pos2(outer.min.x * ppp, outer.min.y * ppp),
-        egui::pos2(outer.max.x * ppp, outer.max.y * ppp),
-    );
-    if info.maximized == Some(true) && physical_outer.expand(16.0).contains(centre) {
-        return Vec::new();
+    if saved.maximized {
+        commands.push(egui::ViewportCommand::Maximized(true));
     }
-    vec![
-        egui::ViewportCommand::Maximized(false),
-        egui::ViewportCommand::OuterPosition(target),
-        egui::ViewportCommand::Maximized(true),
-    ]
+    commands
 }
 
-/// T117 (F33, Finding 26): true exactly when the window about to be created
-/// will hit `startup_fix`'s off-screen-and-maximized branch - `saved` has a
-/// usable normal placement, `saved.maximized` is true, and the saved spot's
-/// title-bar strip touches no connected monitor (`on_screen` rejects
-/// `title_bar_rect`, the same check `startup_fix` itself makes). `main.rs`'s
-/// window-creation closure calls this (with the same `saved`/`on_screen`
-/// `set_startup_fix` is given) before the window can be shown at all, and
-/// cloaks it via [`set_window_cloaked`] when this answers `true` -
-/// `startup_fix`'s own doc comment explains why a cloak, not a
-/// `ViewportCommand::Visible` bracket, is what has to do this job. `false`
-/// when `saved.normal()` is `None` (nothing for the re-maximize cycle to fix
-/// either), matching `startup_fix`'s own first check. Platform-independent
-/// and pure (unlike [`set_window_cloaked`]) so it can be unit-tested
-/// headlessly with a fake `on_screen`.
-pub fn should_cloak_at_creation(
-    saved: &WindowSettings,
-    on_screen: &dyn Fn(PxRect) -> bool,
-) -> bool {
-    let Some(p) = saved.normal() else {
-        return false;
-    };
-    saved.maximized && !on_screen(title_bar_rect(&p))
+/// T117/T125 (F33, Findings 26 and 34): true exactly when the window about
+/// to be created needs [`startup_fix`]'s cloak-and-maximize treatment -
+/// `saved` has a usable normal placement and `saved.maximized` is true.
+/// `main.rs`'s window-creation closure calls this before the window can be
+/// shown at all, and cloaks it via [`set_window_cloaked`] when this answers
+/// `true` - [`startup_fix`]'s own doc comment explains why a cloak, not a
+/// `ViewportCommand::Visible` bracket, is what has to do this job. Covers
+/// every saved-maximized launch now (T125, Finding 34), on-screen or off -
+/// unlike its first version (T117, Finding 26), this no longer checks
+/// `on_screen` at all: [`startup_fix`] needs the window cloaked for its
+/// first-frame `Maximized(true)` command regardless of whether the saved
+/// spot is on-screen, now that `main.rs` only ever requests `maximized` up
+/// front (see [`should_request_maximized_at_creation`]) in the one case
+/// where `saved.normal()` is `None` - exactly the case this already answers
+/// `false` for, so the two never disagree. `false` when `saved.normal()` is
+/// `None` (nothing for `startup_fix` to maximize either), matching that
+/// function's own first check. Pure (unlike [`set_window_cloaked`]) so it
+/// can be unit-tested headlessly.
+pub fn should_cloak_at_creation(saved: &WindowSettings) -> bool {
+    saved.maximized && saved.normal().is_some()
+}
+
+/// MAJOR (review round 2, T125, F33, Finding 34's own fix): true exactly
+/// when `main.rs` must still request `NativeOptions.viewport.maximized`
+/// up front, at window creation, rather than leaving the actual maximizing
+/// to [`startup_fix`]'s first-frame command - `saved.maximized` is true and
+/// `saved.normal()` is `None` (no usable saved position/size at all, e.g. a
+/// settings file whose `maximized` is `true` but whose `x`/`y`/`width`/
+/// `height`/`dpi` are missing or out of range). [`startup_fix`] and
+/// [`should_cloak_at_creation`] both require a usable `saved.normal()`
+/// placement before they do anything (5.18 "The fix runs once"'s first
+/// check) - a window has to be created *somewhere* for the cloak-and-defer
+/// mechanism to place it at non-maximized first and then maximize in place,
+/// and there is no saved position to place it at in this case. Without this
+/// fallback, `maximized` would be silently dropped for exactly this one
+/// settings shape and the window would open at the plain default size,
+/// never maximized - a real regression from the pre-T125 behavior (F33.3:
+/// "`maximized` is used on its own either way"). This does *not* avoid the
+/// flash T125 otherwise fixes: the flash comes from winit maximizing the
+/// still-hidden window during window creation itself (`set_maximized(true)`,
+/// then Win32 `SW_MAXIMIZE`/`SW_RESTORE` - see [`startup_fix`]'s own doc
+/// comment), which happens whenever creation requests `maximized` at all,
+/// whether or not a specific saved position/size came with it - and this
+/// case still gets a position, from `main.rs`'s `first_run_position`
+/// fallback, even though `saved.normal()` itself is `None`. Requesting
+/// `maximized` up front here is an accepted, unfixed leftover flash for this
+/// one rare case (a settings file with `maximized: true` but broken or
+/// missing position/size fields) - it is kept not because this case can't
+/// flash, but because there is no *saved* position for the cloak-and-defer
+/// mechanism ([`startup_fix`]/[`should_cloak_at_creation`]) to place the
+/// window at non-maximized first and maximize in place afterwards. Pure, so
+/// it can be unit-tested headlessly; `main.rs` is the only caller.
+pub fn should_request_maximized_at_creation(saved: &WindowSettings) -> bool {
+    saved.maximized && saved.normal().is_none()
 }
 
 /// F33.6/F33.7/T116 (5.18 "Monitor check (Windows)"): the Win32 FFI itself -
@@ -1894,55 +1902,61 @@ mod tests {
         }
     }
 
-    /// F33.9: saved maximized, normal placement centred at (3600, 600)
-    /// physical; reported maximized with frame (0, 0)-(1920, 1040) points at
-    /// `pixels_per_point` 1.0: `Maximized(false)`, `OuterPosition((3000,
-    /// 200))`, `Maximized(true)`, in that order.
+    /// T125 (F33, Finding 34): saved maximized, position already matching
+    /// (same placement `startup_fix_example_matching_position_no_command`
+    /// uses for the non-maximized case): `Maximized(true)` alone - the
+    /// window is never already maximized when this runs any more (`main.rs`
+    /// no longer requests it up front), so there is no "already correct,
+    /// skip" case the way there briefly was before T125; maximizing is
+    /// always needed once, whenever `saved.maximized`.
     #[test]
-    fn startup_fix_example_maximized_wrong_monitor_gives_three_commands() {
+    fn startup_fix_maximized_on_screen_matching_position_sends_maximize_only() {
         let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
-        let info = viewport_info(outer, outer, 1.0, Some(true));
+        let outer =
+            egui::Rect::from_min_size(egui::pos2(2000.0, 133.333_33), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.5, Some(false));
+        assert_eq!(
+            startup_fix(&saved, &info, 1.5, &|_| true),
+            vec![egui::ViewportCommand::Maximized(true)]
+        );
+    }
+
+    /// T125: the same saved maximized placement, reported at a mismatched
+    /// position (same placement/report `startup_fix_example_mismatched_
+    /// position_gives_outer_position` uses for the non-maximized case):
+    /// `OuterPosition` first, to put the still-normal-sized window exactly
+    /// where it was saved, then `Maximized(true)`.
+    #[test]
+    fn startup_fix_maximized_on_screen_mismatched_position_sends_position_then_maximize() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        let outer = egui::Rect::from_min_size(egui::pos2(2000.0, 200.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.0, Some(false));
         assert_eq!(
             startup_fix(&saved, &info, 1.0, &|_| true),
             vec![
-                egui::ViewportCommand::Maximized(false),
                 egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
                 egui::ViewportCommand::Maximized(true),
             ]
         );
     }
 
-    /// F33.9: the same saved maximized placement, reported maximized at
-    /// (1920, 0)-(3840, 1040): no command (the centre (3600, 600) is already
-    /// inside the expanded frame).
-    #[test]
-    fn startup_fix_example_maximized_right_monitor_no_command() {
-        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(3840.0, 1040.0));
-        let info = viewport_info(outer, outer, 1.0, Some(true));
-        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
-    }
-
     /// MINOR 1, maximized path: the same scale-conversion exposure as
-    /// `startup_fix_scaled_ppp_outer_position` above, but through the
-    /// three-command branch (`target` is computed identically either way, so
-    /// a dropped or hardcoded `/ ppp` would corrupt it there too). Same
-    /// saved placement as `startup_fix_example_maximized_wrong_monitor_
-    /// gives_three_commands` (frame (0, 0)-(1920, 1040) physical, which does
-    /// not contain the centre (3600, 600)), but reported in LOGICAL points
-    /// at `pixels_per_point = 1.5` instead of matching physical pixels at
-    /// 1.0.
+    /// `startup_fix_scaled_ppp_outer_position` above (`target`'s `/ ppp`
+    /// division is the exact same code either way, maximized or not), now
+    /// through the maximized branch.
     #[test]
-    fn startup_fix_scaled_ppp_maximized_three_commands() {
+    fn startup_fix_scaled_ppp_maximized_sends_position_then_maximize() {
         let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 693.333_3));
-        let info = viewport_info(outer, outer, 1.5, Some(true));
+        let outer = egui::Rect::from_min_size(egui::pos2(1000.0, 100.0), egui::vec2(800.0, 600.0));
+        let info = viewport_info(outer, outer, 1.5, Some(false));
         let got = startup_fix(&saved, &info, 1.5, &|_| true);
-        assert_eq!(got.len(), 3, "expected exactly three commands: {got:?}");
-        assert_eq!(got[0], egui::ViewportCommand::Maximized(false));
-        assert_eq!(got[2], egui::ViewportCommand::Maximized(true));
-        match got[1] {
+        assert_eq!(
+            got.len(),
+            2,
+            "expected OuterPosition then Maximized: {got:?}"
+        );
+        assert_eq!(got[1], egui::ViewportCommand::Maximized(true));
+        match got[0] {
             egui::ViewportCommand::OuterPosition(p) => {
                 assert!((p.x - 2000.0).abs() < 0.01, "x: {p:?}");
                 assert!((p.y - 133.333_33).abs() < 0.01, "y: {p:?}");
@@ -1951,81 +1965,26 @@ mod tests {
         }
     }
 
-    /// Re-review MINOR: the OTHER half of the ppp-scaling fix - the
-    /// "already on the right monitor" branch's own `physical_outer`
-    /// computation (`outer.min/max * ppp`) was never exercised at a ppp
-    /// other than 1.0, so a mutant dropping its `* ppp` scaling would still
-    /// pass every existing containment test (which only covers the
-    /// `target`/`OuterPosition` side at non-1.0 scales, not this side).
-    /// Same saved placement as the examples above (centre (3600, 600)
-    /// physical), reported maximized at LOGICAL (1280, 0)-(2560, 693.333)
-    /// points with `pixels_per_point = 1.5` - exactly (1920, 0)-(3840, 1040)
-    /// physical, which contains the centre, so the window is already on the
-    /// right monitor and no command should be sent. Without the `* ppp`
-    /// scaling, `physical_outer` would wrongly stay at the LOGICAL rect
-    /// (1280, 0)-(2560, 693.333), which does not contain (3600, 600), and
-    /// the mutant would wrongly send the three re-maximize commands instead.
+    /// T125: `startup_fix` no longer looks at `info.maximized` at all for
+    /// the on-screen branch (an earlier version used it to detect an
+    /// already-correct maximized window and skip the fix - no longer
+    /// possible, since the window is never already maximized here any more).
+    /// Same matching-position placement as `startup_fix_maximized_on_screen_
+    /// matching_position_sends_maximize_only` above, but with
+    /// `info.maximized` hand-set to `Some(true)` (a value that can no longer
+    /// occur for real at this point, but a pure function must still behave
+    /// predictably if given it): still exactly `Maximized(true)`, not
+    /// nothing - pins that this branch's result depends only on `saved` and
+    /// the reported position, never on the reported maximized flag.
     #[test]
-    fn startup_fix_scaled_ppp_maximized_already_on_right_monitor_sends_nothing() {
+    fn startup_fix_maximized_on_screen_ignores_reported_maximized_flag() {
         let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
         let outer =
-            egui::Rect::from_min_size(egui::pos2(1280.0, 0.0), egui::vec2(1280.0, 693.333_3));
+            egui::Rect::from_min_size(egui::pos2(2000.0, 133.333_33), egui::vec2(800.0, 600.0));
         let info = viewport_info(outer, outer, 1.5, Some(true));
-        assert!(startup_fix(&saved, &info, 1.5, &|_| true).is_empty());
-    }
-
-    /// MINOR 2 (code reviewer): every other maximized-path test passes or
-    /// fails the containment check by a wide margin, which would hide a
-    /// mutation changing `expand(16.0)` to `expand(0.0)`. Saved maximized,
-    /// normal placement centred at (3600, 600) physical (as in the examples
-    /// above); reported maximized with its physical outer rect's right edge
-    /// at `x = 3584` - exactly 16 px short of the centre. `expand(16.0)`
-    /// moves that edge out to exactly `x = 3600`, which `Rect::contains`
-    /// (`<=` on every side, confirmed against `emath`'s own source) treats
-    /// as containing the centre: no command.
-    #[test]
-    fn startup_fix_expand_tolerance_16px_boundary_no_command() {
-        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(3584.0, 1040.0));
-        let info = viewport_info(outer, outer, 1.0, Some(true));
-        assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
-    }
-
-    /// MINOR 2's companion: the same frame, but its right edge one pixel
-    /// further at `x = 3583` - 17 px short of the centre, just outside even
-    /// the 16 px expanded tolerance (`expand(16.0)` only reaches `x =
-    /// 3599`). The three commands are produced.
-    #[test]
-    fn startup_fix_expand_tolerance_17px_just_outside_gives_three_commands() {
-        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(3583.0, 1040.0));
-        let info = viewport_info(outer, outer, 1.0, Some(true));
         assert_eq!(
-            startup_fix(&saved, &info, 1.0, &|_| true),
-            vec![
-                egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
-                egui::ViewportCommand::Maximized(true),
-            ]
-        );
-    }
-
-    /// Saved maximized but reported *not* maximized - even with a position/
-    /// size that would otherwise read as "the right monitor" - gives the
-    /// three commands unconditionally (the `info.maximized == Some(true)`
-    /// check fails).
-    #[test]
-    fn startup_fix_saved_maximized_but_reported_normal_gives_three_commands() {
-        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        let outer = egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(1920.0, 1040.0));
-        let info = viewport_info(outer, outer, 1.0, Some(false));
-        assert_eq!(
-            startup_fix(&saved, &info, 1.0, &|_| true),
-            vec![
-                egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::OuterPosition(egui::pos2(3000.0, 200.0)),
-                egui::ViewportCommand::Maximized(true),
-            ]
+            startup_fix(&saved, &info, 1.5, &|_| true),
+            vec![egui::ViewportCommand::Maximized(true)]
         );
     }
 
@@ -2037,46 +1996,44 @@ mod tests {
         assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
     }
 
-    /// F33.7's exact "monitor is gone" scenario for a window saved
-    /// maximized: `on_screen` rejects the strip (the saved spot is off every
-    /// monitor), but this first frame already reports the window maximized
-    /// (`NativeOptions`'s up-front `maximized` request did visually take
-    /// effect, even though winit's own internal bookkeeping about it has
-    /// not; that is the bug this fix targets). The result is exactly the
-    /// two-command re-maximize cycle, with no `OuterPosition` at all (there
-    /// is genuinely no valid position to move to, so this must stay a
-    /// same-monitor state fix, not a move - F33.7: "there is no first-frame
-    /// move") and no `Visible` bracket (T117, Finding 26: that bracket
-    /// caused a foreground-focus regression - see `startup_fix`'s own doc
-    /// comment - and keeping the cycle invisible is now `main.rs`'s/
-    /// `ui/mod.rs`'s job, via a DWM window-cloak, entirely outside this
-    /// function).
+    /// T125 (F33, Finding 34): F33.7's "monitor is gone" scenario for a
+    /// window saved maximized - `on_screen` rejects the strip (the saved
+    /// spot is off every monitor): `[Maximized(true)]` alone, with no
+    /// `OuterPosition` at all (there is genuinely no valid position to move
+    /// to, so this stays a same-monitor state fix, not a move - F33.7:
+    /// "there is no first-frame move") and no `Visible` bracket (T117,
+    /// Finding 26: that bracket caused a foreground-focus regression - see
+    /// `startup_fix`'s own doc comment - and keeping this invisible is now
+    /// `main.rs`'s/`ui/mod.rs`'s job, via a DWM window-cloak, entirely
+    /// outside this function). Unlike before T125, this no longer depends on
+    /// what `info.maximized` reports (the three variants below all give the
+    /// same result) - the window is never already maximized at this point,
+    /// so there is nothing to detect.
     #[test]
-    fn startup_fix_off_screen_saved_maximized_and_reported_maximized_forces_remaximize() {
+    fn startup_fix_off_screen_saved_maximized_sends_maximize_reported_maximized() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
         let outer = egui::Rect::from_min_size(egui::pos2(-11.0, -11.0), egui::vec2(1522.0, 1106.0));
         let info = viewport_info(outer, outer, 1.0, Some(true));
         assert_eq!(
             startup_fix(&saved, &info, 1.0, &|_| false),
-            vec![
-                egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::Maximized(true),
-            ]
+            vec![egui::ViewportCommand::Maximized(true)]
         );
     }
 
     /// The companion case: `on_screen` rejects the strip, saved maximized,
-    /// but this first frame reports the window as *not* maximized
-    /// (`info.maximized == Some(false)`). That is not the bug's symptom (the
-    /// real OS window and winit's own bookkeeping already agree that it is
-    /// not maximized), so there is nothing to reconcile - no command, same
-    /// as every other "off screen, not the exact bug shape" case.
+    /// this first frame reports the window as *not* maximized
+    /// (`info.maximized == Some(false)`) - still `[Maximized(true)]` (T125:
+    /// no longer gated on the reported flag, unlike before T125, when this
+    /// case sent nothing).
     #[test]
-    fn startup_fix_off_screen_saved_maximized_but_reported_not_maximized_sends_nothing() {
+    fn startup_fix_off_screen_saved_maximized_sends_maximize_reported_not_maximized() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
         let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
         let info = viewport_info(outer, outer, 1.0, Some(false));
-        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| false),
+            vec![egui::ViewportCommand::Maximized(true)]
+        );
     }
 
     /// The same off-screen scenario, but `saved.maximized` is false (an
@@ -2091,33 +2048,26 @@ mod tests {
         assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
     }
 
-    /// Re-review MINOR: the re-maximize branch's own `info.maximized ==
-    /// Some(true)` guard was only ever exercised against `Some(false)`
-    /// (above), never against `None` (the window's maximized state isn't
-    /// known yet on this frame) - a mutant loosening that guard to
-    /// `!= Some(false)` would wrongly fire here too, since `None !=
-    /// Some(false)`, and this test is what catches it. No command: without
-    /// a known maximized state there is nothing confirmed to reconcile.
+    /// T125: `info.maximized == None` (the window's maximized state isn't
+    /// known yet on this frame) is, like `Some(true)`/`Some(false)` above,
+    /// no longer relevant to this branch at all - still `[Maximized(true)]`.
     #[test]
-    fn startup_fix_off_screen_saved_maximized_but_maximized_state_unknown_sends_nothing() {
+    fn startup_fix_off_screen_saved_maximized_sends_maximize_reported_state_unknown() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
         let outer = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 600.0));
         let info = viewport_info(outer, outer, 1.0, None);
-        assert!(startup_fix(&saved, &info, 1.0, &|_| false).is_empty());
+        assert_eq!(
+            startup_fix(&saved, &info, 1.0, &|_| false),
+            vec![egui::ViewportCommand::Maximized(true)]
+        );
     }
 
-    /// Re-review MINOR: `startup_fix_off_screen_saved_maximized_and_reported_
-    /// maximized_forces_remaximize` above used `on_screen: &|_| false`
-    /// together with `outer_rect`/`native_pixels_per_point` both present,
-    /// so it could not distinguish "off-screen" from "info incomplete" -
-    /// both independently lead to an empty-or-fix result through different
-    /// code paths. This pins the ordering explicitly: the
-    /// outer_rect/native_pixels_per_point check must run BEFORE the
-    /// off-screen check, so a minimized window (no `outer_rect`) with an
-    /// off-screen, saved-maximized, reported-maximized placement still sends
-    /// nothing - the re-maximize cycle must never run against incomplete
-    /// info, even though `saved.maximized && info.maximized == Some(true)`
-    /// alone would otherwise satisfy the re-maximize branch's own guard.
+    /// The outer_rect/native_pixels_per_point check must still run BEFORE
+    /// the off-screen check, so a minimized window (no `outer_rect`) with an
+    /// off-screen, saved-maximized placement still sends nothing - the
+    /// maximize command must never fire against incomplete info, even
+    /// though `saved.maximized` alone would otherwise satisfy the
+    /// off-screen branch's own guard.
     #[test]
     fn startup_fix_off_screen_saved_maximized_but_outer_rect_missing_sends_nothing() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
@@ -2190,47 +2140,114 @@ mod tests {
         assert!(startup_fix(&saved, &info, 1.0, &|_| true).is_empty());
     }
 
-    // ---- should_cloak_at_creation (T117, F33, Finding 26) ------------------
+    // ---- should_cloak_at_creation (T117/T125, F33, Findings 26 and 34) -----
 
-    /// The exact shape `startup_fix`'s own re-maximize branch fires for:
-    /// `saved.maximized` true, and the saved spot's title-bar strip touches
-    /// no connected monitor.
+    /// The off-screen shape `startup_fix`'s own cloak-and-maximize branch
+    /// fired for even before T125: `saved.maximized` true, saved spot off
+    /// every monitor.
     #[test]
     fn should_cloak_at_creation_true_for_off_screen_saved_maximized() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), true);
-        assert!(should_cloak_at_creation(&saved, &|_| false));
+        assert!(should_cloak_at_creation(&saved));
     }
 
-    /// `saved.maximized` false: nothing for the re-maximize cycle to fix
-    /// even if the spot is off-screen, so no cloak either.
+    /// T125 (F33, Finding 34): unlike before T125, an on-screen saved spot
+    /// now needs the cloak too - `startup_fix` always maximizes a
+    /// saved-maximized window with its own first-frame command now, on or
+    /// off screen, since this placement (a usable saved position) is not the
+    /// one case `main.rs` still requests `maximized` up front for
+    /// (`should_request_maximized_at_creation`, which only fires when there
+    /// is no usable saved position at all). This is the test that pins the
+    /// T125 widening: before it, this exact placement answered `false`.
+    #[test]
+    fn should_cloak_at_creation_true_for_on_screen_saved_maximized() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        assert!(should_cloak_at_creation(&saved));
+    }
+
+    /// `saved.maximized` false: nothing for `startup_fix` to maximize, so no
+    /// cloak either.
     #[test]
     fn should_cloak_at_creation_false_when_not_maximized() {
         let saved = window_settings(placement(50000, 50000, 1000, 700, 144), false);
-        assert!(!should_cloak_at_creation(&saved, &|_| false));
-    }
-
-    /// `on_screen` accepts the strip: the saved spot is usable as-is, so
-    /// `startup_fix`'s off-screen branch (and so its re-maximize cycle)
-    /// never runs - no cloak needed.
-    #[test]
-    fn should_cloak_at_creation_false_when_on_screen() {
-        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
-        assert!(!should_cloak_at_creation(&saved, &|_| true));
+        assert!(!should_cloak_at_creation(&saved));
     }
 
     /// No usable normal placement at all (`saved.normal()` is `None`), even
-    /// with `maximized` true and an `on_screen` that would otherwise reject
-    /// the strip: `startup_fix` itself would return no command regardless,
-    /// so there is nothing to hide either - matches `startup_fix`'s own
-    /// first check, and confirms this is checked before `saved.maximized`,
-    /// not short-circuited by it.
+    /// with `maximized` true: `startup_fix` itself would return no command
+    /// regardless, so there is nothing to hide either - matches
+    /// `startup_fix`'s own first check, and confirms this is checked before
+    /// `saved.maximized`, not short-circuited by it.
     #[test]
     fn should_cloak_at_creation_false_without_a_valid_placement() {
         let saved = WindowSettings {
             maximized: true,
             ..Default::default()
         };
-        assert!(!should_cloak_at_creation(&saved, &|_| false));
+        assert!(!should_cloak_at_creation(&saved));
+    }
+
+    // ---- should_request_maximized_at_creation (T125, F33, Finding 34) -----
+
+    /// MAJOR (review round 2, T125): the exact regression this function
+    /// fixes - `saved.maximized` true, but no usable saved position/size at
+    /// all (`saved.normal()` is `None`, `WindowSettings::default()`'s own
+    /// shape). Without this, `main.rs` would never request `maximized` up
+    /// front *and* `should_cloak_at_creation`/`startup_fix` both already
+    /// answer "nothing to do" for this exact shape (the test right below,
+    /// and `should_cloak_at_creation_false_without_a_valid_placement`
+    /// above), so the window would silently never end up maximized at all.
+    #[test]
+    fn should_request_maximized_at_creation_true_when_no_usable_position() {
+        let saved = WindowSettings {
+            maximized: true,
+            ..Default::default()
+        };
+        assert!(should_request_maximized_at_creation(&saved));
+    }
+
+    /// The complementary case `should_cloak_at_creation_false_without_a_
+    /// valid_placement` pins for `should_cloak_at_creation`: the same
+    /// `saved` this test uses answers `false` there (nothing for
+    /// `startup_fix`'s cloak-and-defer mechanism to work from) and `true`
+    /// here (so `main.rs` requests `maximized` up front instead) - the two
+    /// functions are never both `true` for the same `saved`.
+    #[test]
+    fn should_request_maximized_at_creation_and_should_cloak_at_creation_never_agree() {
+        let saved = WindowSettings {
+            maximized: true,
+            ..Default::default()
+        };
+        assert!(should_request_maximized_at_creation(&saved));
+        assert!(!should_cloak_at_creation(&saved));
+    }
+
+    /// A usable saved position/size: even with `saved.maximized` true, the
+    /// cloak-and-defer mechanism (`should_cloak_at_creation`, `true` here)
+    /// has somewhere to place the window non-maximized first, so the
+    /// up-front request must NOT be made - this is the ordinary, T125-fixed
+    /// case (previously, before this task's own fix, `main.rs` requested
+    /// `maximized` up front unconditionally whenever `saved.maximized` was
+    /// true, which is what caused the startup flash this task's own `T125`
+    /// work fixes).
+    #[test]
+    fn should_request_maximized_at_creation_false_with_a_usable_position() {
+        let saved = window_settings(placement(3000, 200, 1200, 800, 96), true);
+        assert!(!should_request_maximized_at_creation(&saved));
+        assert!(should_cloak_at_creation(&saved));
+    }
+
+    /// `saved.maximized` false: nothing to request up front either way,
+    /// usable position or not.
+    #[test]
+    fn should_request_maximized_at_creation_false_when_not_maximized() {
+        let saved = WindowSettings {
+            maximized: false,
+            ..Default::default()
+        };
+        assert!(!should_request_maximized_at_creation(&saved));
+        let saved_with_position = window_settings(placement(3000, 200, 1200, 800, 96), false);
+        assert!(!should_request_maximized_at_creation(&saved_with_position));
     }
 
     // ---- rect_on_any_monitor (Windows only) --------------------------------
