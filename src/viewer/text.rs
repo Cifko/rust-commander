@@ -21,6 +21,7 @@
 //! expanded TABs and `·` for the other control characters.
 
 use std::io;
+use std::ops::Range;
 
 use super::source::FileSource;
 
@@ -287,6 +288,22 @@ fn move_forward_to_utf8_boundary(src: &mut FileSource, pos: u64) -> io::Result<u
     Ok(pos + shift)
 }
 
+/// One token [`decode_line_mapped`] turned from input bytes into output
+/// characters: `bytes` is that token's range in the *input* `bytes` slice
+/// passed to [`decode_line_mapped`] (not shifted by anything the line's own
+/// caller might add, e.g. [`DisplayLine::start`]), and `chars` is the range
+/// of `char` *positions* (not byte offsets) it became in the output
+/// `String` - `out.chars().skip(chars.start).take(chars.len())` is that
+/// token's own slice of the output. A BOM's `chars` range is empty (it
+/// produces no output at all); a TAB's spans 1-8 (how many columns it
+/// expanded to); every other token - one real `char`, or one maximal
+/// invalid byte sequence folded to one U+FFFD - spans exactly 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharSpan {
+    pub bytes: Range<usize>,
+    pub chars: Range<usize>,
+}
+
 /// Decodes one display line's raw content bytes into what F36.6 says is
 /// shown: a leading UTF-8 BOM (`EF BB BF`) dropped, but only when
 /// `at_file_start` (the line's `start == 0`) - a BOM is never hidden
@@ -296,32 +313,144 @@ fn move_forward_to_utf8_boundary(src: &mut FileSource, pos: u64) -> io::Result<u
 /// to the next multiple of [`TAB_WIDTH`] columns, counted in characters from
 /// the start of the (BOM-stripped) line; and every other C0 control
 /// character, DEL (U+007F) and the C1 controls (U+0080-U+009F) shown as `·`
-/// (U+00B7).
+/// (U+00B7). T152 (F37): a thin wrapper around [`decode_line_mapped`], kept
+/// around since most callers never need its byte/char mapping.
 pub fn decode_line(bytes: &[u8], at_file_start: bool) -> String {
-    let bytes = if at_file_start && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
+    decode_line_mapped(bytes, at_file_start).0
+}
+
+/// [`decode_line`]'s own decoding, plus one [`CharSpan`] per input token
+/// mapping its byte range in `bytes` to the range of output `char`s it
+/// became (T152, F37 - the file-compare window aligns characters inside a
+/// differing region by this same mapping). The returned `String` is always
+/// identical to what [`decode_line`] on the same arguments gives - this
+/// reimplements `String::from_utf8_lossy`'s own chunking (a maximal valid
+/// run, then a maximal invalid run, alternating) via `str::from_utf8`'s
+/// `Utf8Error::valid_up_to`/`error_len` rather than calling it directly,
+/// since nothing public exposes *where* each lossy replacement came from
+/// otherwise.
+///
+/// Note one easily-missed consequence of "maximal invalid *sequence*": two
+/// bytes that are each independently invalid as a lead byte (as opposed to
+/// one lead byte followed by too few/wrong continuation bytes) are two
+/// separate maximal invalid sequences, not one - `std::str::from_utf8`
+/// reports each as its own, length-1 error, so each gets its own `CharSpan`
+/// and its own U+FFFD (verified against `String::from_utf8_lossy` itself:
+/// `[0xFF, 0xFE]` decodes to *two* U+FFFD, not one).
+pub fn decode_line_mapped(bytes: &[u8], at_file_start: bool) -> (String, Vec<CharSpan>) {
+    let (bom_len, rest) = if at_file_start && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (3usize, &bytes[3..])
     } else {
-        bytes
+        (0usize, bytes)
     };
-    let decoded = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(decoded.len());
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut spans = Vec::new();
+    if bom_len > 0 {
+        spans.push(CharSpan {
+            bytes: 0..bom_len,
+            chars: 0..0,
+        });
+    }
+
     let mut column = 0usize;
-    for ch in decoded.chars() {
+    let mut char_count = 0usize;
+    let mut offset = 0usize;
+    let mut remaining = rest;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                push_chars(
+                    valid,
+                    bom_len + offset,
+                    &mut out,
+                    &mut column,
+                    &mut char_count,
+                    &mut spans,
+                );
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = std::str::from_utf8(&remaining[..valid_up_to]).unwrap_or("");
+                    push_chars(
+                        valid,
+                        bom_len + offset,
+                        &mut out,
+                        &mut column,
+                        &mut char_count,
+                        &mut spans,
+                    );
+                }
+                let error_len = error.error_len().unwrap_or(remaining.len() - valid_up_to);
+                let bad_start = bom_len + offset + valid_up_to;
+                out.push('\u{FFFD}');
+                spans.push(CharSpan {
+                    bytes: bad_start..bad_start + error_len,
+                    chars: char_count..char_count + 1,
+                });
+                char_count += 1;
+                column += 1;
+                let consumed = valid_up_to + error_len;
+                offset += consumed;
+                remaining = &remaining[consumed..];
+            }
+        }
+    }
+    (out, spans)
+}
+
+/// [`decode_line_mapped`]'s own per-char loop over one maximal *valid* UTF-8
+/// run: TAB-expands, middle-dot-substitutes or passes each `char` through
+/// unchanged exactly like [`decode_line`]'s old direct loop over
+/// `decoded.chars()` did, while recording one [`CharSpan`] per char (pushed
+/// to `out`/`spans`, `column`/`char_count` threaded through across calls so
+/// a TAB right after an invalid-byte run still expands from the right
+/// column). `base_byte_offset` is where `valid` starts in
+/// [`decode_line_mapped`]'s own input `bytes` (already shifted by a hidden
+/// BOM's length, if any).
+fn push_chars(
+    valid: &str,
+    base_byte_offset: usize,
+    out: &mut String,
+    column: &mut usize,
+    char_count: &mut usize,
+    spans: &mut Vec<CharSpan>,
+) {
+    let mut byte_offset = base_byte_offset;
+    for ch in valid.chars() {
+        let char_len = ch.len_utf8();
         if ch == '\t' {
-            let spaces = TAB_WIDTH - (column % TAB_WIDTH);
+            let spaces = TAB_WIDTH - (*column % TAB_WIDTH);
             for _ in 0..spaces {
                 out.push(' ');
             }
-            column += spaces;
+            spans.push(CharSpan {
+                bytes: byte_offset..byte_offset + char_len,
+                chars: *char_count..*char_count + spaces,
+            });
+            *char_count += spaces;
+            *column += spaces;
         } else if is_shown_as_middle_dot(ch) {
             out.push('\u{B7}');
-            column += 1;
+            spans.push(CharSpan {
+                bytes: byte_offset..byte_offset + char_len,
+                chars: *char_count..*char_count + 1,
+            });
+            *char_count += 1;
+            *column += 1;
         } else {
             out.push(ch);
-            column += 1;
+            spans.push(CharSpan {
+                bytes: byte_offset..byte_offset + char_len,
+                chars: *char_count..*char_count + 1,
+            });
+            *char_count += 1;
+            *column += 1;
         }
+        byte_offset += char_len;
     }
-    out
 }
 
 /// F36.6: every C0 control character besides TAB, DEL, and the C1 controls
@@ -428,6 +557,112 @@ mod tests {
     fn control_characters_become_middle_dot() {
         assert_eq!(decode_line(&[0x00, 0x07, 0x1B, 0x7F], false), "····");
         assert_eq!(decode_line("\u{85}".as_bytes(), false), "\u{B7}");
+    }
+
+    /// T152 (F37): `"a\tb"` gives spans `0..1 -> 0..1` (`a`), `1..2 -> 1..8`
+    /// (the TAB's 7 expanded spaces) and `2..3 -> 8..9` (`b`).
+    #[test]
+    fn decode_line_mapped_tab_spans() {
+        let (text, spans) = decode_line_mapped(b"a\tb", false);
+        assert_eq!(text, "a       b");
+        assert_eq!(
+            spans,
+            vec![
+                CharSpan {
+                    bytes: 0..1,
+                    chars: 0..1
+                },
+                CharSpan {
+                    bytes: 1..2,
+                    chars: 1..8
+                },
+                CharSpan {
+                    bytes: 2..3,
+                    chars: 8..9
+                },
+            ]
+        );
+    }
+
+    /// T152 (F37): `EF BB BF 61` at the file's start gives the BOM an empty
+    /// output range (`0..3 -> 0..0`) and `a` right after it (`3..4 -> 0..1`).
+    #[test]
+    fn decode_line_mapped_hidden_bom_span_is_empty() {
+        let bytes = [0xEFu8, 0xBB, 0xBF, b'a'];
+        let (text, spans) = decode_line_mapped(&bytes, true);
+        assert_eq!(text, "a");
+        assert_eq!(
+            spans,
+            vec![
+                CharSpan {
+                    bytes: 0..3,
+                    chars: 0..0
+                },
+                CharSpan {
+                    bytes: 3..4,
+                    chars: 0..1
+                },
+            ]
+        );
+    }
+
+    /// T152 (F37): `é` (`C3 A9`, one valid 2-byte character) gives
+    /// `0..2 -> 0..1` - one span, one output `char`, even though it took 2
+    /// input bytes.
+    #[test]
+    fn decode_line_mapped_multi_byte_char_span() {
+        let (text, spans) = decode_line_mapped(&[0xC3, 0xA9], false);
+        assert_eq!(text, "é");
+        assert_eq!(
+            spans,
+            vec![CharSpan {
+                bytes: 0..2,
+                chars: 0..1
+            }]
+        );
+    }
+
+    /// T152 (F37): `6F FF FE 20` ("o", then two always-invalid lead bytes,
+    /// then a space) gives *two* separate spans for `FF`/`FE`, not one
+    /// combined one - verified against `String::from_utf8_lossy` itself
+    /// just below, which this function's own `String` half must always
+    /// match exactly (`decode_line` is a thin wrapper around it): each of
+    /// `0xFF`/`0xFE` is independently invalid as a lead byte (as opposed to
+    /// one lead byte followed by too few/wrong continuation bytes), so
+    /// `std::str::from_utf8` reports each as its own, length-1 error and so
+    /// gets its own U+FFFD - this function's own doc comment has the exact
+    /// rule and why.
+    #[test]
+    fn decode_line_mapped_two_independently_invalid_bytes_get_separate_spans() {
+        let bytes = [0x6Fu8, 0xFF, 0xFE, 0x20];
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).chars().count(),
+            4,
+            "sanity: two separate U+FFFD, matching this function's own \"String\" half"
+        );
+        let (text, spans) = decode_line_mapped(&bytes, false);
+        assert_eq!(text, "o\u{FFFD}\u{FFFD} ");
+        assert_eq!(
+            spans,
+            vec![
+                CharSpan {
+                    bytes: 0..1,
+                    chars: 0..1
+                },
+                CharSpan {
+                    bytes: 1..2,
+                    chars: 1..2
+                },
+                CharSpan {
+                    bytes: 2..3,
+                    chars: 2..3
+                },
+                CharSpan {
+                    bytes: 3..4,
+                    chars: 3..4
+                },
+            ]
+        );
     }
 
     /// 3000 bytes of `a` with no LF give lines `0..1024`, `1024..2048`,

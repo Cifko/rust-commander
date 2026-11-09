@@ -68,7 +68,8 @@ use eframe::egui;
 use crate::app::AppState;
 use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
-use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
+use crate::ui::palette::{Palette, ThemeSync};
+use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
 use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 
 /// T134 (F36.10, Q177): the `#[cfg(windows)]`-only half of
@@ -354,67 +355,37 @@ fn viewer_key_actions(ctx: &egui::Context) -> Vec<ViewerAction> {
 /// [`show_hex_content`]'s own `ScrollArea::horizontal()` in a narrow window -
 /// is skipped entirely rather than also moving `top`, so reaching for the
 /// ASCII column no longer also scrambles which row is on screen.
+///
+/// *Changed by T152 (F37):* the event collection and per-unit arithmetic
+/// above moved, unchanged, into `ui/scroll.rs::wheel_moves` (mode-agnostic,
+/// for the new compare window to reuse) - this function is now a thin
+/// wrapper turning each `WheelMove` it returns into [`apply_wheel_steps`]'s
+/// repeated `Viewer::apply` calls. The Hex-mode Shift skip above is now
+/// `wheel_moves`'s own `skip_shift` parameter, and the pass-0 guard is now
+/// inside `wheel_moves` itself.
 fn apply_viewer_wheel(ctx: &egui::Context, ui: &egui::Ui, viewer: &mut Viewer) {
-    if ctx.current_pass_index() != 0 {
-        return;
-    }
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-    let events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::Modifiers)> = ctx.input_mut(|input| {
-        let mut collected = Vec::new();
-        input.events.retain(|event| {
-            if let egui::Event::MouseWheel {
-                unit,
-                delta,
-                modifiers,
-                ..
-            } = event
-            {
-                collected.push((*unit, *delta, *modifiers));
-                return false;
+    let skip_shift = viewer.mode == ViewMode::Hex;
+    for mv in scroll::wheel_moves(ctx, row_height, &mut viewer.wheel_remainder, skip_shift) {
+        match mv {
+            WheelMove::Lines(steps) => {
+                apply_wheel_steps(viewer, steps, ViewerAction::LineUp, ViewerAction::LineDown)
             }
-            true
-        });
-        collected
-    });
-    for (unit, delta, modifiers) in events {
-        if viewer.mode == ViewMode::Hex && modifiers.shift {
-            // T133 fix round 2 (ux-reviewer MAJOR): Shift+wheel is the
-            // standard way to reach Hex mode's own `ScrollArea::horizontal()`
-            // (this function's own doc comment) - egui scrolls that from its
-            // own pre-processed `smooth_scroll_delta`, computed from this
-            // very event before this function's own `input_mut` call above
-            // ever runs, not from the `Event::MouseWheel` consumed just
-            // above (so that sideways scroll is unaffected either way).
-            // Also advancing `top` here on top of it, though, scrambled
-            // which row was on screen every time - the standard way to
-            // reach the ASCII column in a narrow window otherwise also
-            // moved `top` by 3 rows alongside it. Ignoring it here, instead
-            // of also consuming it for a vertical move, costs the sideways
-            // scroll nothing and leaves `top` untouched.
-            continue;
-        }
-        let (up, down, steps) = match unit {
-            egui::MouseWheelUnit::Line => (
-                ViewerAction::LineUp,
-                ViewerAction::LineDown,
-                (delta.y * 3.0).round() as i64,
-            ),
-            egui::MouseWheelUnit::Page => (
-                ViewerAction::PageUp,
-                ViewerAction::PageDown,
-                delta.y.round() as i64,
-            ),
-            egui::MouseWheelUnit::Point => {
-                let total = delta.y / row_height.max(1.0) + viewer.wheel_remainder;
-                let whole = total.trunc();
-                viewer.wheel_remainder = total - whole;
-                (ViewerAction::LineUp, ViewerAction::LineDown, whole as i64)
+            WheelMove::Pages(steps) => {
+                apply_wheel_steps(viewer, steps, ViewerAction::PageUp, ViewerAction::PageDown)
             }
-        };
-        let action = if steps > 0 { up } else { down };
-        for _ in 0..steps.unsigned_abs() {
-            viewer.apply(action);
         }
+    }
+}
+
+/// Applies `up` (`steps > 0`) or `down` that many times - [`wheel_moves`]'s
+/// own signed line/page count turned into the repeated `Viewer::apply` calls
+/// it used to be inlined as, before T152 (F37) moved the counting itself out
+/// into `ui/scroll.rs`.
+fn apply_wheel_steps(viewer: &mut Viewer, steps: i64, up: ViewerAction, down: ViewerAction) {
+    let action = if steps > 0 { up } else { down };
+    for _ in 0..steps.unsigned_abs() {
+        viewer.apply(action);
     }
 }
 
@@ -963,6 +934,14 @@ fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
 ///   `drag_started()`), rather than snapping the thumb's top straight to
 ///   the pointer - which used to jump the view by however far below the
 ///   thumb's own top the user happened to grab it.
+///
+/// *Changed by T152 (F37):* the painting, grab-offset and click/drag logic
+/// above moved, unchanged, into `ui/scroll.rs::byte_scroll_bar`
+/// (mode-agnostic, for the new compare window to reuse) - this function is
+/// now a thin wrapper computing `top_frac`/`shown_frac`/`nothing_to_scroll`
+/// from `viewer`, then mapping the returned [`ScrollBarAction`] onto
+/// `Viewer::scroll_to_fraction`/`Viewer::apply`. The `Id` used is unchanged:
+/// `ui.id().with(("viewer_scrollbar", viewer.id))`.
 fn show_text_scrollbar(
     ui: &mut egui::Ui,
     viewer: &mut Viewer,
@@ -971,10 +950,6 @@ fn show_text_scrollbar(
 ) {
     let len = viewer.source.len();
     let id = ui.id().with(("viewer_scrollbar", viewer.id));
-    let response = ui.interact(bar_rect, id, egui::Sense::click_and_drag());
-
-    let track_top = bar_rect.top();
-    let track_height = bar_rect.height().max(1.0);
     let (top_frac, shown_frac) = if len == 0 {
         (0.0, 1.0)
     } else {
@@ -983,67 +958,22 @@ fn show_text_scrollbar(
             viewer.layout.page_end.saturating_sub(viewer.top) as f64 / len as f64,
         )
     };
-    let min_thumb = 16.0_f32;
-    let thumb_height = ((shown_frac as f32) * track_height)
-        .max(min_thumb)
-        .min(track_height);
-    let thumb_top =
-        (track_top + (top_frac as f32) * track_height).min(bar_rect.bottom() - thumb_height);
-    let thumb_rect = egui::Rect::from_min_size(
-        egui::pos2(bar_rect.left(), thumb_top),
-        egui::vec2(bar_rect.width(), thumb_height),
-    );
-
     let nothing_to_scroll = viewer.top == 0 && viewer.layout.eof_visible;
-    if !nothing_to_scroll {
-        ui.painter().rect_filled(bar_rect, 0.0, palette.background);
-        let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
-        let thumb_color =
-            if response.dragged() || response.is_pointer_button_down_on() || response.hovered() {
-                active_thumb
-            } else {
-                palette.muted_text
-            };
-        ui.painter()
-            .rect_filled(thumb_rect, CONTROL_RADIUS as f32, thumb_color);
-    }
 
-    let grab_offset_id = id.with("grab_offset");
-    if response.drag_started() {
-        // The *original* press position, not `interact_pointer_pos()`'s
-        // current one - by the frame a drag is first confirmed, the
-        // pointer has typically already moved a few points away from where
-        // it was actually pressed (egui's own click-vs-drag distance
-        // threshold needs some movement before it can tell the two apart),
-        // which for a thumb this thin could already have slipped the
-        // pointer's *current* position outside it even though the press
-        // itself landed squarely inside.
-        if let Some(pos) = ui.ctx().input(|i| i.pointer.press_origin()) {
-            let grab = if thumb_rect.contains(pos) {
-                pos.y - thumb_rect.top()
-            } else {
-                thumb_height / 2.0
-            };
-            ui.data_mut(|data| data.insert_temp(grab_offset_id, grab));
-        }
-    }
-
-    if response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let grab = ui
-                .data(|data| data.get_temp::<f32>(grab_offset_id))
-                .unwrap_or(thumb_height / 2.0);
-            let f = ((pos.y - grab - track_top) / track_height).clamp(0.0, 1.0);
-            viewer.scroll_to_fraction(f as f64);
-        }
-    } else if response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            if pos.y < thumb_rect.top() {
-                viewer.apply(ViewerAction::PageUp);
-            } else if pos.y > thumb_rect.bottom() {
-                viewer.apply(ViewerAction::PageDown);
-            }
-        }
+    let action = scroll::byte_scroll_bar(
+        ui,
+        id,
+        bar_rect,
+        top_frac,
+        shown_frac,
+        nothing_to_scroll,
+        palette,
+    );
+    match action {
+        Some(ScrollBarAction::DragTo(f)) => viewer.scroll_to_fraction(f),
+        Some(ScrollBarAction::PageUp) => viewer.apply(ViewerAction::PageUp),
+        Some(ScrollBarAction::PageDown) => viewer.apply(ViewerAction::PageDown),
+        None => {}
     }
 }
 

@@ -36,6 +36,23 @@ edges sit before reporting or clearing anything.
 When you flag one of these, give the file:line (or the widget) where the offset comes from and say
 how far off it is in pixels, so the fix can be checked numerically, not by eye.
 
+**Everything here must be headless.** This runs on the user's own machine, alongside their own
+work - a real OS window stealing focus, or real mouse/keyboard automation, interferes with
+whatever they're doing. Never launch the app as a visible OS window, never drive it with real
+OS-level input, and never do a real desktop screen capture. Instead:
+- Drive the app through egui's own headless harness - `egui::Context::run` with synthetic
+  `RawInput` - the same pattern the project's own `headless UI` tests already use (search the
+  test suite for that phrase for worked examples). This gives you widget `Response`/`Rect` data
+  directly, which is a more precise way to check centering, padding and alignment than eyeballing
+  a screenshot ever was - compute the numbers from the rects instead of measuring an image.
+- When you genuinely need to see rendered pixels (colors, font rendering, truncation, icons),
+  render the same headless `ctx.run` output to an offscreen buffer (a headless GPU context, or a
+  software rasterizer) and save it as a PNG under the scratchpad - never to a real, visible
+  window. Zoom into or crop that PNG, not a desktop screenshot.
+- If you cannot get headless rendering working for something, say so explicitly in your report
+  and explain what you could check instead (e.g. from rects alone) - don't fall back to a real
+  window, and don't invent findings from source reading alone either.
+
 ## Mode 1: Sweep - propose improvements
 
 Produce (or refresh) `docs/UX_REVIEW.md`, a prioritized list of concrete UI/UX findings for the
@@ -47,11 +64,10 @@ Process:
    project deliberately does *not* copy from the reference.
 2. Skim `reference/` (screenshots, notes.md) for how the original app handled the same screens -
    context only, never a license to demand pixel-fidelity the spec didn't ask for.
-3. Build the app (`cargo build`) and actually run it. Drive it for real: launch the binary, click
-   through its real windows (main window, Settings, the Queue window, dialogs, the command line),
-   and look at real screenshots (PowerShell + a screenshot helper, then read the PNG back) rather
-   than reasoning about the UI from source code alone. If you cannot get a real window on screen,
-   say so explicitly in your report instead of inventing findings from code reading alone.
+3. Build the app (`cargo build`) and drive it headlessly through `egui::Context::run` with
+   synthetic `RawInput` (main window, Settings, the Queue window, dialogs, the command line),
+   checking the returned widget rects and, where you need actual pixels, an offscreen-rendered
+   PNG - never a real window - rather than reasoning about the UI from source code alone.
 4. Judge what you see against ordinary usability fundamentals - clarity, consistency with the
    rest of this app's own UI, discoverability, error recovery, keyboard/mouse parity, layout at
    different window sizes - not against your own aesthetic preference, and not by inventing scope
@@ -74,9 +90,10 @@ The orchestrator gives you a task ID whose diff touches `src/ui/**` (or any user
 Review only that diff's UX, not the whole app:
 1. Read the task's entry and its feature's acceptance criteria in `docs/DESIGN.md`.
 2. Read the diff (`git diff`, plus new untracked files).
-3. Where practical, build and run the app for real and look at the actual change on screen - a
-   layout claim ("fills the width", "truncates", "fits one line") is not verified by reading the
-   code that's supposed to do it.
+3. Build the app and drive the actual change headlessly (`egui::Context::run` with synthetic
+   `RawInput`, same as Mode 1) - a layout claim ("fills the width", "truncates", "fits one line")
+   is not verified by reading the code that's supposed to do it, but it also doesn't need a real
+   visible window to check: the rects and paint output from a headless run are enough.
 4. Check: does this change read clearly, behave consistently with how the rest of the app already
    does the same kind of thing, stay usable at small/large window sizes, and keep keyboard and
    mouse interaction both working? Does it match what the task's acceptance criteria actually

@@ -36,6 +36,21 @@ Run it with `/build` (uses `SPEC.md`) or `/build path/to/spec.md`.
   filesystem instead of returning. Use the `Grep`/`Glob` tools for any file or content search
   instead - they don't have this problem. The same goes for `grep`/`cat`/`head`/`tail`/`sed`/`awk`
   invoked directly as shell commands: use the dedicated tools.
+- **All testing and review must be headless.** This runs on the user's own machine, alongside
+  their own work. Never launch the real app as a visible OS window for testing or review, never
+  drive it with real OS-level mouse/keyboard automation (it can steal foreground focus and send
+  keystrokes into whatever the user is actually doing), and never do a real desktop screen
+  capture (`ddagrab`/`gdigrab`/similar) as a routine verification step. Use egui's own headless
+  harness instead - `egui::Context::run` with synthetic `RawInput`, the same pattern the test
+  suite already uses throughout (see any `headless UI` test for the pattern) - for both
+  functional checks and pixel-level UX checks (widget rects/paint output are available from
+  `ctx.run`'s return value without ever creating a visible window). Where an actual rendered
+  image is useful, render offscreen (e.g. a headless GPU context, or a software rasterizer) to a
+  PNG file under the scratchpad, never to a real screen. The one narrow exception is an
+  investigation that is inherently about real OS/DWM-level window behavior (e.g. a startup
+  show/hide flicker) that cannot be observed any other way - even then, ask the user for
+  up-front, explicit permission before launching anything real or starting a screen capture,
+  every time, not just once.
 
 ## Project conventions
 - Language: **Rust** (stable toolchain, edition 2021 unless the design says otherwise).

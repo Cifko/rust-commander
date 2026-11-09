@@ -11,6 +11,7 @@ pub mod ops_strip;
 pub mod palette;
 pub mod panel_view;
 pub mod queue_view;
+pub(crate) mod scroll;
 pub mod settings_view;
 pub mod viewer_view;
 

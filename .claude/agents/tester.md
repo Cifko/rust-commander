@@ -11,7 +11,11 @@ Process:
 2. Write tests (in the project's existing test framework and layout) that cover each acceptance
    criterion plus the obvious edge cases and failure paths. Only edit test files.
 3. Run `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
-4. Where practical, exercise the real thing (run the CLI/server and try it), not just unit tests.
+4. Where practical, exercise the real thing beyond unit tests too - but headlessly: this is a
+   GUI app running on the user's own machine, so never launch it as a visible OS window or drive
+   it with real mouse/keyboard automation (it steals focus and interferes with the user's own
+   work). Use `egui::Context::run` with synthetic `RawInput`, the project's existing `headless UI`
+   test pattern, for anything that would otherwise mean clicking through a real window.
 5. Parity testing: there is no reference source and you should not run/automate the proprietary
    Windows binary yourself. Instead, compare the Rust version's output against the sample
    input/output files and acceptance criteria captured in `reference/` and docs/DESIGN.md, and

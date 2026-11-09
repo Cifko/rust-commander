@@ -4608,6 +4608,456 @@ assumption, not a confirmed answer):
   no search, copy, encoding switch or word-wrap toggle in this pass, since SPEC item 36 asks for
   none. *Alternatives:* a different title format; remembering the last viewer window's size.
 
+### F37 - File compare (Shift+F2)
+Source: SPEC item 37 and the user's three settled decisions only:
+- it compares the file under the left panel's cursor with the file under the right panel's cursor, with no file-picker dialog;
+- the two files are shown side by side in two panes with synced scrolling, not in a unified view;
+- it is a new window type that reuses item 36's Text/Hex toggle and chunked reading, not a mode of the viewer window.
+
+Nothing in `reference/` shows the reference app's compare tool. Every key, layout, colour and
+algorithm detail below is therefore our own choice (Q179-Q189, just below the examples). The
+mechanism is in tasks T152-T159.
+
+Shift+F2 opens a new compare window for the two cursor files. It is a separate OS window, and it
+starts in Text mode. The two files are shown in two panes of equal width that always scroll
+together, and the differing regions are highlighted.
+
+How the comparison works:
+- Text mode aligns the files by display line (F36.6's line rule) and then marks the exact
+  inserted and deleted characters inside each differing region.
+- F2 switches to Hex mode and back. Hex mode aligns the files byte by byte, with gap cells where
+  one side has bytes the other lacks.
+- Both levels use Myers' diff, which gives a shortest edit script. So `abbb` against `bbb` shows
+  only the `a` as changed (F37.5).
+- The comparison runs on a background thread, so the window opens at once and very large files
+  stay usable. It first skips the identical start and end of the two files, then diffs the rest
+  in bounded windows (F37.8).
+- Reads use item 36's `FileSource` 64 KiB pages, and the display reuses item 36's line splitting,
+  decoding, hex formatting, scroll bar and wheel handling.
+
+Both modes are read-only. F3, F4 and the viewer windows are unchanged.
+
+Acceptance criteria:
+- F37.1 **Opening.**
+  - Shift+F2 in the main window compares the file under the left panel's cursor with the file
+    under the right panel's cursor. Only Shift counts (exact Shift).
+  - The left panel's file is always in the left pane, whichever panel is active. Marks are
+    ignored in both panels.
+  - A new compare window opens in Text mode, scrolled to the start, and gets keyboard focus.
+  - Like F22.1 and F36.1:
+    - Shift+F2 is ignored while a modal dialog is open or the command line has focus.
+      `map_command_line_key` does not map it, so the field keeps the key.
+    - It is ignored while the drive menu, the bookmark popup or the history popup is open,
+      because they take every key.
+    - It ends a Shift sweep and closes an open quick search first.
+  - Any number of compare windows can be open at once, including several for the same pair.
+    Shift+F2 twice gives two windows.
+  - The `Viewer` and `Editor` settings have no effect on compare.
+- F37.2 **Errors.** These are shown in the main window's Error dialog, and then no compare window
+  opens. The left panel is checked before the right, and the first failure wins.
+  - The message is `To compare, put the cursor on a file in both panels.` when either of these
+    is true:
+    - either panel shows a server's share list (F23.14);
+    - either panel's cursor is on a directory or `[..]`, or that panel is empty.
+  - A file deleted since the last refresh gives F22.6's `The file "<path>" does not exist.`.
+  - A file that exists but cannot be opened for reading gives F36.3's
+    `Cannot open "<path>": <reason>`.
+  - Example: left cursor on `[..]` and right cursor on `b.txt` gives the first message. Left on
+    `a.txt` (deleted outside the app) and right on a directory also gives the first message,
+    because the right panel's kind check comes before any file-system check.
+  - Order of checks: first both panels' kinds, then left exists, right exists, left opens, right
+    opens.
+- F37.3 **Windows.**
+  - Each compare window is a separate top-level OS window, titled
+    `<left file name> - <right file name> - Compare`, for example `a.txt - b.txt - Compare`.
+  - Its initial content size is 1200 x 720, with a minimum of 640 x 360.
+  - Esc, the window's own close button, or Alt+F4 while it has focus closes only that window and
+    stops its background comparison. Nothing else changes.
+  - Keys pressed in a compare window never reach the main window, and the reverse is also true.
+    F3, F4, Tab and Shift+F2 inside a compare window do nothing.
+  - A compare window keeps working while the main window is minimized.
+  - Closing the main window (after F17, which counts neither viewers nor compare windows) closes
+    every compare window without asking.
+  - Compare windows follow the app's theme live (F10.5, F13). The F36.10 Monospace fallback fonts
+    are installed the first time a viewer *or* a compare window opens.
+- F37.4 **Layout and synced scrolling.** From top to bottom:
+  - two pane headers side by side (F37.11);
+  - the two panes, each half of the width, separated by a 1-px vertical line in
+    `palette.border`, with one shared vertical scroll bar at the right edge of the window;
+  - the status bar (F37.11).
+
+  Both panes always show the same aligned rows, because there is a single scroll position. No
+  key, wheel movement or scroll-bar action can move one pane without the other. Row *i* of the
+  left pane and row *i* of the right pane are always the same aligned row.
+- F37.5 **The diff.**
+  - The result is an *alignment*: an ordered list of regions, each of which is one of two kinds:
+    - *equal*: the same bytes on both sides;
+    - a *difference*: a left part and a right part, either of which may be empty.
+  - The left parts of all regions tile the left file exactly, and the right parts tile the right
+    file.
+  - Within each comparison window of F37.8, the number of units marked inserted or deleted is
+    the minimum possible: `n + m - 2 * LCS(left, right)`. Units are display lines and then
+    characters in Text mode (F37.7), and bytes in Hex mode.
+  - Worked examples:
+    - `abbb` (left) vs `bbb` (right), Text: one difference. The left row `abbb` has only the `a`
+      highlighted as changed, and the right row `bbb` has no character highlighted. It is never
+      shown as `a` replaced by `b` plus a `b` deleted at the end.
+    - The same pair in Hex: row 0 has left cells `61 62 62 62` with ASCII `abbb`, and right
+      cells *gap*, `62 62 62` with ASCII ` bbb`. Only left cell 0 is highlighted, and right cell
+      0 is a gap. Both offsets read `00000000`.
+    - `abc` vs `axc`: in Text mode `b` (left) and `x` (right) are highlighted. In Hex mode cell 1
+      is highlighted on both sides.
+    - Left `a\nb\nc\n`, right `a\nX\nb\nc\n`, Text: four rows, `a|a`, *filler*`|X`, `b|b` and
+      `c|c`, and the status shows `1 difference`.
+    - Two files with identical bytes: nothing is highlighted, and the status shows `Identical`.
+- F37.6 **Text mode display.**
+  - Each side's lines are split, decoded and shown exactly as F36.6 describes:
+    - LF and CRLF end a line and are not shown;
+    - a UTF-8 BOM at offset 0 is hidden;
+    - invalid UTF-8 shows as one U+FFFD per maximal invalid sequence;
+    - a TAB expands to the next multiple of 8 columns;
+    - control characters show as `·`;
+    - a line is hard-split at 1024 bytes.
+
+    Lines wrap to the *pane's* width, and there is no horizontal scrolling.
+  - In an equal region, each line is shown beside its copy.
+  - A difference with *k* left lines and *m* right lines takes `max(k, m)` rows:
+    - row *i* pairs left line *i* with right line *i*;
+    - the side with fewer lines gets *filler* rows below its own lines.
+  - A row is as tall as the taller of its two wrapped sides.
+  - Colours (F37.15):
+    - every row of a difference has the `diff_line` background behind each side that has a line
+      there;
+    - filler rows have the `diff_filler` background and no text;
+    - every inserted or deleted character (F37.7) has the `diff_char` background.
+  - A line terminator that is part of the change shows as `¶` after that line's text, on
+    `diff_char`. For example, `a\r\n` vs `a\n` is one difference, and both rows read `a¶` with
+    the `¶` highlighted.
+  - A BOM that is part of the change shows as `·` on `diff_char` at the start of line 1.
+  - A difference over F37.7's cap has the `diff_line` row tint only, with no character
+    highlighting.
+- F37.7 **Character-level highlighting (Text).**
+  - For each difference where both sides have lines, the two sides are diffed again by
+    character, using Myers again (F37.5).
+  - Tokens:
+    - each valid UTF-8 character;
+    - each byte of an invalid sequence, on its own;
+    - each line terminator, with LF or CRLF as one token (a lone CR is a character).
+  - The diff runs over the whole difference, all its left lines against all its right lines, not
+    line by line. So a line break that moved is found too: `ab\ncd\n` vs `a\nbcd\n` highlights
+    exactly 2 tokens in total.
+  - Invalid bytes compare by value: `FF` vs `FE` is a change even though both show as `�`. A
+    shown `�` is highlighted if any of its bytes is.
+  - Highlighting never covers half a character: `é` (2 bytes) vs `e` highlights the whole `é`
+    and the whole `e`.
+  - Where one side has no lines (a pure insertion or deletion), every character on the other side
+    is highlighted.
+  - Cap: a difference larger than 64 KiB on either side gets no character highlighting (F37.6).
+    So does one whose character diff does not finish within 20 ms.
+- F37.8 **Very large files.**
+  - The comparison runs on a background thread, and the window opens at once.
+  - The part already compared is shown and can be scrolled while the rest is compared. Below the
+    last compared row, the panes show `Comparing... <p>%` in muted text.
+  - *Identical start and end.* The worker first finds where the files start to differ and where
+    they stop differing:
+    - it reads both files forward from the start, and then backward from the end, 64 KiB at a
+      time;
+    - in Text mode, the identical start is cut back to the start of its last line, and the
+      identical end is moved forward to just after its first LF, so both border on whole lines;
+    - only the region between them is diffed.
+
+    So two files that differ in a few nearby places, such as a log with lines appended or a
+    patched binary, cost about one sequential read of each file, whatever their size.
+  - *Windows.* The region between is diffed in windows, with Myers:
+    - a window is 65,536 display lines (Text) or 256 KiB (Hex) per side;
+    - after each window, everything up to the window's last equal run is kept, and the trailing
+      difference is diffed again together with the next window. A difference that crosses a
+      window boundary is therefore still aligned.
+
+    A window that comes out as one single difference, with no equal run at all, triggers a
+    *resync*:
+    - the 4 lines (Text) or 64 bytes (Hex) that follow one side's window are searched for in the
+      other side, up to 1,000,000 lines (Text) or 64 MiB (Hex) ahead, in both directions;
+    - the nearer match re-aligns the files, and the content skipped on the other side becomes one
+      difference;
+    - with no match in range, the two windows are kept as one difference, and both sides move on.
+  - Each window's Myers run has a 250 ms deadline. After a window that hit its deadline, the next
+    window gets 25 ms, and the deadline goes back to 250 ms after a window that finishes in time.
+    Past its deadline a window still gives a valid alignment, just not a minimal one.
+  - Whenever a deadline was hit or a resync ran, the status adds ` (approximate)`.
+  - After 100,000 differences, the comparison stops. The view ends at that point, and the status
+    shows `Stopped: more than 100,000 differences`.
+  - Memory does not grow with the file size, apart from two things:
+    - the alignment, at most 100,000 differences plus the equal regions between them;
+    - Text mode's line checkpoints for differences, at 8 bytes per 64 changed lines per side.
+  - Examples:
+    - two identical 8 GiB files on a local disk are compared in about the time it takes to read
+      both once;
+    - one byte changed in the middle of an 8 GiB file gives `1 difference` after one read of
+      each file;
+    - a 300 KiB insertion into a 1 GiB binary is found by a resync and shows as one inserted
+      region, followed by equal content.
+- F37.9 **Reading from disk.**
+  - Rendering reads through one `FileSource` per side: F36.9's 64 KiB pages, at most 16 cached
+    per side.
+  - The worker opens its own `FileSource` for each side, in its own thread. No read, by the
+    renderer or the worker, asks for more than one 64 KiB page.
+  - Files are opened sharing read, write and delete access, as in F36.9, and their sizes are read
+    when they open.
+  - The comparison is a snapshot, and there is no reload. A file that changes during or after
+    the comparison can show stale highlighting. A file that shrinks is treated as ending at its
+    new end.
+  - A read error in the worker stops the comparison and shows `Cannot read "<path>": <reason>`
+    in the status bar, in the error colour. The part already compared stays visible and can be
+    scrolled.
+  - A read error while rendering shows that same message in place of the content, as F36.9
+    does, and the next frame tries the read again.
+- F37.10 **Keys and scrolling** (both modes, unless noted).
+  - F2 switches between Text and Hex (F37.12).
+  - Up and Down move one row. PageUp and PageDown move one window-full.
+  - Home or Ctrl+Home goes to the start. End or Ctrl+End goes to the last window-full of what has
+    been compared so far.
+  - N goes to the next difference and P to the previous one (F37.13).
+  - Hex only: Left and Right scroll both panes sideways by 4 character columns together, and so
+    does Shift+wheel. In Text mode Left and Right do nothing, because lines wrap.
+  - The mouse wheel moves 3 rows per notch.
+  - The scroll bar works like F36.5's:
+    - the thumb's top shows the top row's place in the aligned file pair;
+    - each region counts as the larger of its two sides' byte lengths;
+    - a row inside a Text-mode difference counts in proportion to its row number;
+    - dragging jumps there, and a click on the track is PageUp or PageDown.
+  - Scrolling down stops once the end of the compared part is fully visible, and scrolling up
+    stops at the start.
+  - Esc closes the window.
+  - Tab and every other key do nothing. There is no focus per pane, because the panes always
+    scroll together (Q186).
+- F37.11 **Pane headers and status bar.**
+  - Each pane's header shows its file's full path, then `<size> bytes` in F1.5's format, in the
+    muted text colour. A path too long for the header is cut at its end by egui's truncation.
+  - The status bar, left to right:
+    - `Text` or `Hex`;
+    - the state: `Comparing... <p>%`, `Identical`, `1 difference`, `<n> differences`, or after
+      N/P `Difference <i> of <n>`, followed by ` (approximate)` when F37.8 says so. In place of
+      these it shows the F37.8 stop message or the F37.9 read error;
+    - `<p>%`, F36.11's position rule applied to the scroll bar's measure in F37.10;
+    - the hints `F2 Hex` (or `F2 Text`), `N Next`, `P Prev` and `Esc Close`, in the muted text
+      colour.
+  - In `Comparing... <p>%`, *p* is the bytes consumed on both sides, times 100, divided by
+    `left size + right size`, rounded down.
+  - `<n>` counts difference *regions* (maximal runs of difference), not characters or bytes.
+- F37.12 **Switching modes keeps the place.**
+  - The new mode's top row is the row that holds the byte the old top row starts with, on the
+    left side. When the left side has only filler or gaps in that row, the right side's byte is
+    used.
+  - Each mode's comparison is computed once per window and then kept. The Hex comparison starts
+    the first time Hex is shown.
+  - If the new mode has not compared that far yet, the top is the last row compared so far. The
+    view does not follow later progress.
+  - Example: a pair of files whose first 200 bytes are the same 8-byte lines `line 00`... (each
+    ending in LF), which then differ. Text at `line 13` (left offset 104) gives Hex row
+    `00000060`, and F2 again gives Text at `line 12`, mirroring F36.8.
+- F37.13 **Next and previous difference.**
+  - N moves the top to the first row of the first difference that starts *below* the current top
+    row.
+  - P moves the top to the first row of the last difference that starts *above* the current top
+    row.
+  - Either does nothing when there is no such difference. End's limit can stop the move short.
+  - After N or P, the status shows `Difference <i> of <n>`. Any other movement brings back
+    `<n> differences`.
+  - Only differences already found count while the comparison is still running.
+  - Example: 100-line files that differ only at lines 10, 50 and 90, in a window 20 rows high:
+    - from the top, N gives top row 10 and `Difference 1 of 3`;
+    - N again gives 50 and `Difference 2 of 3`;
+    - N again gives 80 (End's limit) and `Difference 3 of 3`;
+    - a fourth N does nothing;
+    - P from 80 gives 50.
+- F37.14 **Edge cases.**
+  - The same file on both sides (both panels in one folder, both cursors on `a.txt`, or two
+    paths that `std::fs::canonicalize` resolves to the same file): `Identical` at once, with no
+    comparison read.
+  - Two different files with identical bytes: `Identical` after reading them.
+  - Two empty files: `Identical` and no rows.
+  - An empty file vs a 3-line file: in Text mode three rows, with filler on the left and the
+    right lines highlighted, and `1 difference`. In Hex mode every right byte is highlighted and
+    the left side is all gaps.
+  - Sizes that differ greatly (10 bytes vs 1 GiB) are just a long insertion. Hex mode does not
+    read the rest of the larger file for the comparison, because once one side is used up, the
+    other side's remainder is one difference by definition. Text mode reads it once to count its
+    lines.
+  - A non-UTF-8 or binary file in Text mode is compared byte for byte, by display line, and shown
+    with F36.6's lossy decoding. A clearer view of binary content is one F2 away.
+- F37.15 **Colours** are derived from the active theme's own palette and change with it live.
+  There are no new theme roles. The pane background is `list_background`, and text is `text`.
+  - `diff_line` = `blend_towards(list_background, accent, 0.18)`.
+  - `diff_char` = `blend_towards(list_background, accent, 0.45)`.
+  - `diff_filler` = `blend_towards(list_background, muted_text, 0.12)`.
+
+  Text mode uses two levels: the row tint, plus the changed characters on top of it. Hex mode
+  uses cells only: each changed byte, both its hex cell and its ASCII character, is on
+  `diff_char`, each gap cell is on `diff_filler`, and rows get no tint. A one-byte change
+  therefore stands out on its own, instead of being lost in a tinted 16-byte row.
+- F37.16 **Settings.** Nothing changes in Settings.
+
+Judgment calls (SPEC item 37 and the user's three settled decisions leave these open; each is an
+assumption, not a confirmed answer):
+- **Q179 - The shortcut.** *Assumption:* Shift+F2.
+  - It was checked against `ui/keys.rs` at HEAD:
+    - `map_key`'s exact-Shift branch maps only ArrowUp, ArrowDown, PageUp and PageDown (F7);
+    - plain F2 and Ctrl+F2 are unmapped;
+    - Alt+F2 is the right panel's drive menu (F20.1);
+    - plain F3-F8, Ctrl+F3-F6, Ctrl+`,`, Ctrl+PageUp/PageDown, Ctrl+`\`, Ctrl+D and Ctrl+arrows
+      are all taken;
+    - exact Ctrl+Shift maps only Enter (F34).
+  - It is not mapped in `map_command_line_key`, as with F3 and F4 (F22.1). Inside a compare or
+    viewer window it means nothing.
+  - Why Shift+F2 over the alternatives:
+    - over Ctrl+F2, to keep the Ctrl+F-key row for list ordering (F28);
+    - over plain F9-F12, because F10 is Windows' menu-activation key and F12 is Windows'
+      user-debugger hotkey while a debugger is attached;
+    - over a letter chord such as Ctrl+Shift+C, because some platforms' egui backends may also
+      report it as a Copy event.
+  - Not checked against the reference app, because nothing in `reference/` covers compare.
+  - *Alternatives:* Ctrl+F2; a Settings entry for the key.
+- **Q180 - Invocation rules.** *Assumption:*
+  - The left panel's file always goes in the left pane.
+  - Marks are ignored, as with F3.
+  - A cursor that is not on a file gives an error, rather than F3's silent no-op. Compare depends
+    on the *inactive* panel's cursor too, which the user may not be looking at, so silence would
+    look like a broken key.
+  - Share lists are handled by that same message rather than by `is_blocked_in_share_list`,
+    because that check only looks at the active panel.
+
+  *Alternatives:* do nothing silently; compare the two marked files when exactly two are marked
+  in one panel; a file-picker dialog for the second file (ruled out by the user).
+- **Q181 - The diff algorithm.** *Assumption:* Myers' O((N+M)·D) diff, in its linear-space form
+  (divide and conquer on the "middle snake"), from the `similar` crate
+  (`capture_diff_slices_deadline` with `Algorithm::Myers`), applied twice: to display lines, then
+  to characters (Text), or once to bytes (Hex).
+  - Myers finds a *shortest edit script*: the fewest inserted plus deleted units, which is
+    `n + m - 2 * LCS`. That is exactly SPEC's "minimize the number of changed characters/bytes",
+    and why `abbb` vs `bbb` is one deletion and not a substitution plus a deletion.
+  - Its cost grows with N + M times D, the number of edits, so files that are mostly alike, the
+    common case, are fast. Its space is linear.
+  - A plain O(N·M) edit-distance table cannot hold even two 1 MiB windows (10^12 cells).
+  - Patience and histogram diffs give nicer-looking hunks in source code, but they are not
+    minimal, so they would break SPEC's rule.
+  - `similar` is well maintained and generic over any `Hash + Eq` slice, so lines (as `u64`
+    hashes), tokens and bytes all go through one implementation. Its deadline gives a valid,
+    non-minimal result instead of running without bound.
+
+  *Alternatives:* our own Myers implementation, with no new crate (about 200 lines plus tests);
+  `imara-diff`.
+- **Q182 - Scaling to multi-GB files, and its limits.** *Assumption:* F37.8's pipeline:
+  identical start and end, then windowed Myers with carry-over, then a bounded resync, deadlines,
+  and a cap on the number of differences. Every step is linear in the file size, with bounded
+  memory, and runs on a background thread with live progress.
+  - A full-file Myers is not used, because it needs every line hash or every byte of both files
+    in memory at once, and its worst case is quadratic.
+  - Accepted limitations:
+    - Minimality holds *within* a window. A difference that spans a window boundary is carried
+      over, but alignment choices that would only pay off more than a window away are not seen.
+    - An insertion or deletion longer than the resync range (1,000,000 lines or 64 MiB) is not
+      aligned. Everything after it shows as changed, and the status says ` (approximate)`.
+    - In Text mode, lines are compared by a 64-bit SipHash (`std::hash::DefaultHasher`, so no new
+      crate). Lines whose hashes are equal are not compared byte by byte, so the chance of a
+      missed difference is about 2^-64 per line pair. This is accepted.
+    - Two totally different multi-GB files take as long as reading both plus about 25 ms per
+      window of CPU. For 8 GiB in Hex mode that is roughly 15 minutes, with progress shown and
+      the window closable at any time.
+    - More than 100,000 differences stops the comparison.
+
+  *Alternatives:* larger windows (more memory, longer worst case); a pre-pass that indexes
+  rolling-hash anchors over the whole file (finds any move, but needs memory per GB); stopping
+  outright above a size limit.
+- **Q183 - The unit in Text mode.** *Assumption:* two levels.
+  - First, display lines, F36.6's own `text::line_at` rule including its 1024-byte hard split,
+    compared with their terminators. This is the alignment unit. It is far cheaper than
+    characters, and it gives the familiar side-by-side row pairing that SPEC's "two panes with
+    synced scrolling" implies.
+  - Then a character pass inside each difference gives the exact inserted and deleted
+    characters, which is what SPEC's example asks for.
+  - Accepted limitations:
+    - The two levels are not a single global character-level optimum. An edit is only ever found
+      inside the line-level difference that contains it.
+    - Because the hard split depends on position, an insertion early in a line over 1024 bytes
+      long makes every later 1024-byte piece of that line differ at the line level. The character
+      pass still pins it down, provided the difference is within the 64 KiB cap.
+    - Line endings count: CRLF vs LF is a difference, shown as `¶`. There is no "ignore
+      whitespace, case or line endings" option.
+    - "Characters" are Unicode scalar values, not grapheme clusters, so a combining mark can be
+      highlighted apart from its base letter.
+
+  *Alternatives:* logical lines (LF to LF, no hard split) as the unit; ignoring line-ending
+  differences; character-level only (does not scale).
+- **Q184 - Hex mode.** *Assumption:*
+  - Bytes are the only unit, with no line pass.
+  - The alignment shows gap cells: a byte present on one side only faces a blank cell on the
+    other side.
+  - Rows are 16 *aligned* cells. Each pane's offset column shows the offset of that side's first
+    real byte in the row, or is blank when the row is all gaps on that side, so after an
+    insertion the two offset columns drift apart.
+  - The offset width is `hex::offset_width(max(left size, right size))` on both panes, so the
+    rows line up.
+  - A difference with *k* left and *m* right bytes pairs its first `min(k, m)` cells as
+    substitutions (both highlighted). The rest are gaps on the shorter side.
+
+  *Alternatives:* keep native 16-byte rows on each side and only colour differences (cannot show
+  insertions); 8 bytes per row so both panes fit in narrower windows.
+- **Q185 - Colours.** *Assumption:*
+  - F37.15's three tints are blended from existing palette roles, so every built-in theme and
+    every user theme gets them without a schema change.
+  - There is no red/green pair, because in a side-by-side view the side already says
+    "deleted" (left only) or "inserted" (right only).
+  - The UX review should check contrast on Light, Dark, Warm Paper and System.
+
+  *Alternatives:* new `diff_*` roles in `ThemeColors` (a settings-file and theme-editor change,
+  F9); a red/green pair.
+- **Q186 - Keys, panes and navigating differences.** *Assumption:*
+  - There is one shared position and no per-pane focus or cursor, so Tab does nothing. The user
+    never needs to "move between panes", because both panes always show the same aligned rows.
+  - N/P (next/previous difference) is added even though SPEC does not ask for it. It is standard
+    in compare tools, cheap here (the alignment already lists the differences), and the only
+    practical way to find one change in a large file.
+  - The keys are plain letters, because the window takes every key itself.
+  - Movement keys are the viewer's (F36.5), so they work the same in both windows.
+
+  *Alternatives:* Alt+Down/Alt+Up or F8/Shift+F8 for next/previous; no difference navigation;
+  Tab to choose which pane Left/Right scroll on their own.
+- **Q187 - Background work.** *Assumption:*
+  - There is one worker thread per compare window and mode. It talks over an `mpsc` channel and
+    wakes the UI with `AppState`'s existing `repaint` callback, at most every 50 ms.
+  - Closing the window sets a cancel flag. The worker checks it before every 64 KiB read and
+    every window, so it ends within about one window's deadline. A `similar` run cannot be
+    stopped part way.
+  - The worker is not joined. Results are shown as they arrive.
+  - There is no reload or re-compare key, so the result is a snapshot (F37.9).
+  - Unlike the viewer's synchronous reads (Q173), a slow SMB share stalls only the worker. The
+    render still reads synchronously through `FileSource`, as the viewer does.
+
+  *Alternatives:* compare synchronously before opening (blocks the UI); a reload key; showing
+  nothing until the comparison is done.
+- **Q188 - Window chrome, and what is not built.** *Assumption:*
+  - The window has F37.3's title and sizes, the OS's default placement, and no remembered
+    geometry (F33 covers only the main window).
+  - It has F37.11's pane headers and status bar, and no menu or toolbar.
+  - Not built:
+    - merging, copying a difference across, editing or saving;
+    - comparing folders;
+    - a unified (inline) view;
+    - line numbers, which would need a full newline scan, as in Q171;
+    - search;
+    - ignore options;
+    - swapping the sides;
+    - an external compare-program setting.
+
+  *Alternatives:* a wider default size so both Hex panes fit side by side without sideways
+  scrolling at 100% scaling (about 1400 px); remembering the last compare window's size.
+- **Q189 - Same file.** *Assumption:* two paths that `std::fs::canonicalize` resolves to the same
+  path count as the same file, giving `Identical` without reading. Hard links to one file are not
+  detected (they are compared, and come out `Identical` after reading). *Alternatives:* compare
+  Windows file IDs (`GetFileInformationByHandle`), which needs a Win32 call and is not worth it
+  for this case alone.
+
 ## 5. Architecture
 
 ```
@@ -11383,6 +11833,422 @@ largest single `read` buffer it was asked to fill.
   (Segoe UI's fallback glyphs sit ~2px below the text baseline, an egui font-mixing artifact).
   Tester's mutation pass found the guard-order regression wasn't actually caught by any existing
   test (a correctness-preserving, performance-only bug) and added one that catches it.)*
+
+### File compare (F37)
+
+Eight tasks, in order.
+
+They add one crate, `similar` (latest 2.x, for Myers' diff with a deadline, Q181). Everything else
+is `std`, the pinned egui/eframe 0.36.2, and what F36 already built:
+- `viewer::source::FileSource` and its `SyntheticSource` test helper;
+- `viewer::text::{line_at, prev_line_start, line_start_containing, MAX_LINE_BYTES}`;
+- `viewer::hex::{offset_width, ascii_char, BYTES_PER_ROW}`;
+- `format::format_size`.
+
+Only SPEC item 37 and the user's three decisions are settled: the two cursor files, side-by-side
+synced panes, and a new window type that reuses the viewer's building blocks. Every other choice
+is Q179-Q189 in F37.
+
+T152 and T155-T159 touch `src/ui/**`, so each of them also needs the ux-reviewer's
+`VERDICT: APPROVE`. T153 and T154 are egui-free. All verification, including the ux-reviewer's
+own, is headless (`egui::Context::run` with synthetic `RawInput`) - no task here opens a real,
+visible window or drives the app with real OS-level input.
+
+Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSource` in
+`compare/diff.rs`.
+- It is a `Read + Seek` over a base `SyntheticSource` of length `len`, plus a short list of edits
+  `(offset, Edit::Insert(Vec<u8>) | Edit::Delete(u64) | Edit::Replace(u8))`.
+- It computes every byte from its position and never allocates the file.
+- So two multi-MiB or GiB sources that differ in known places cost no memory in tests.
+
+- [x] T152 (F37): Move the viewer's reusable pieces into shared helpers, with no change in
+  behaviour.
+  *(Done. Code review and ux-review both APPROVE after independently re-deriving every claim -
+  the ux-review in particular diffed old-vs-new scroll/wheel behaviour across hundreds of
+  synthetic cases and fuzzed `decode_line`/`decode_line_mapped` over 4,000,000 inputs headlessly,
+  finding 0 differences. One correction made to this entry's own test example: `6F FF FE 20`
+  actually gives two separate U+FFFD/spans, not one combined one - `0xFF`/`0xFE` are each
+  independently invalid as a UTF-8 lead byte, confirmed against `String::from_utf8_lossy` and the
+  pre-existing `lossy_decoding_examples` test. Tester's mutation pass found one real but minor
+  coverage gap (the scroll bar's 16px minimum-thumb-size constant had no dedicated test - every
+  existing test derived its expected geometry from the painted rect rather than a known
+  un-floored value) and closed it with `thumb_height_floors_at_sixteen_pixels_when_naturally_smaller`
+  in `src/ui/scroll.rs`, confirmed to fail against the mutation and pass on the real code.)*
+  - In `src/viewer/text.rs`:
+    - add `pub struct CharSpan { pub bytes: Range<usize>, pub chars: Range<usize> }`;
+    - add `pub fn decode_line_mapped(bytes: &[u8], at_file_start: bool) -> (String, Vec<CharSpan>)`.
+      It returns the same `String` as `decode_line`, plus one span per input token, mapping its
+      input byte range to the range of output `char`s it became:
+      - a TAB maps to its 1-8 spaces;
+      - a maximal invalid sequence maps to its one U+FFFD;
+      - a hidden BOM maps to an empty output range;
+    - `decode_line` becomes `decode_line_mapped(..).0`.
+  - New `src/ui/scroll.rs`, `pub(crate)`, declared in `ui/mod.rs`:
+    - `pub(crate) enum ScrollBarAction { DragTo(f64), PageUp, PageDown }`.
+    - `pub(crate) fn byte_scroll_bar(ui, id: egui::Id, bar_rect, top_frac: f64, shown_frac: f64, nothing_to_scroll: bool, palette: &Palette) -> Option<ScrollBarAction>`.
+      It is `viewer_view::show_text_scrollbar`'s painting, grab-offset and click/drag logic,
+      moved over unchanged.
+    - `pub(crate) enum WheelMove { Lines(i64), Pages(i64) }`, where a positive value is up.
+    - `pub(crate) fn wheel_moves(ctx, row_height: f32, remainder: &mut f32, skip_shift: bool) -> Vec<WheelMove>`.
+      It is `apply_viewer_wheel`'s event collection and per-unit arithmetic, moved over
+      unchanged, with the pass-0 guard and the T133 Shift skip (`skip_shift`).
+  - `viewer_view::show_text_scrollbar` and `apply_viewer_wheel` become thin wrappers that map
+    these results onto `Viewer::scroll_to_fraction` and `Viewer::apply`. Keep the `Id`s they
+    use exactly as they are now: `ui.id().with(("viewer_scrollbar", viewer.id))`.
+  - **Tests:**
+    - every existing `viewer_view.rs` and `text.rs` test passes unchanged;
+    - new `decode_line_mapped` cases:
+      - `"a\tb"` gives spans `0..1 -> 0..1`, `1..2 -> 1..8` and `2..3 -> 8..9`;
+      - `6F FF FE 20` gives *two* separate spans, `1..2 -> 1..2` and `2..3 -> 2..3`, one U+FFFD
+        each - `0xFF` and `0xFE` are each independently invalid as a UTF-8 lead byte, so
+        `std::str::from_utf8` reports two separate length-1 errors, not one length-2 error (this
+        matches `String::from_utf8_lossy`'s own real behavior, which the pre-existing
+        `lossy_decoding_examples` test already relies on for this exact byte pair);
+      - `EF BB BF 61` at the file's start gives `0..3 -> 0..0` and `3..4 -> 0..1`;
+      - `é` (`C3 A9`) gives `0..2 -> 0..1`;
+    - `wheel_moves` unit table: `Line` 1.0 gives `Lines(3)`, `Page` -1.0 gives `Pages(-1)`, and
+      `Point` keeps its remainder across calls.
+  - **Headless check:** through `egui::Context::run` with synthetic `RawInput` (no real window),
+    confirm the viewer's scroll bar and wheel paint and behave exactly as before the move.
+
+  Deps: none.
+- [ ] T153 (F37): The diff core. Add `similar` to `[dependencies]`. New egui-free module
+  `src/compare/mod.rs` (add `pub mod compare;` in `lib.rs`; its module doc points at F37), with
+  `src/compare/diff.rs`.
+  - **Types:**
+    - `pub struct Region { pub left: Range<u64>, pub right: Range<u64>, pub kind: RegionKind }`.
+    - `pub enum RegionKind { Equal, Diff { left_lines: u64, right_lines: u64, left_marks: Vec<u64>, right_marks: Vec<u64> } }`:
+      - the line counts and marks are used in Text mode only, and are 0 and empty in Hex mode;
+      - `*_marks` holds the start offsets of lines 0, 64, 128, ... of that side.
+    - `pub enum DiffEvent { Regions(Vec<Region>), Progress { done: u64 }, Approximate, Stopped, Done }`.
+    - `pub struct Limits { text_window_lines: usize, hex_window_bytes: usize, deadline: Duration, short_deadline: Duration, resync_lines: u64, resync_bytes: u64, anchor_lines: usize, anchor_bytes: usize, max_differences: usize }`,
+      with `Limits::DEFAULT` = F37.8's numbers (65,536 lines, 256 KiB, 250 ms, 25 ms,
+      1,000,000 lines, 64 MiB, 4 lines, 64 bytes, 100,000).
+    - `pub struct Alignment`:
+      - `push(&mut self, region)` merges into the last region when both are `Equal`, or both are
+        `Diff` (counts are added and marks re-based);
+      - it keeps `regions`, each region's cumulative *weight* start (weight =
+        `max(left.len(), right.len())`, F37.10) and each region's cumulative Hex cell start
+        (the same number);
+      - `diff_indices()` lists the indices of `Diff` regions;
+      - `region_at_weight(w)` uses binary search.
+  - **`pub fn run(left: &mut FileSource, right: &mut FileSource, mode: ViewMode, limits: &Limits, cancel: &AtomicBool, sink: &mut dyn FnMut(DiffEvent)) -> io::Result<()>`**
+    runs F37.8's steps in order, and checks `cancel` before every read and every window:
+    1. **Prefix.** Compare `PAGE_SIZE` blocks forward, then the first differing block byte by
+       byte. Emit the identical start as `Equal` in pieces of at most 64 MiB, so the UI can show
+       it while the scan goes on. In Text mode, each piece and the final prefix end just after
+       an LF in it (or the piece is held back until one appears).
+    2. **Suffix.** The same scan backward from both ends, never past the prefix. In Text mode,
+       move the suffix start forward to just after the first LF inside it. Without such an LF
+       there is no suffix.
+    3. **Middle, in windows.**
+       - Units:
+         - Hex: bytes, read with `FileSource::read`.
+         - Text: display lines from `text::line_at`, chained from the middle's start and cut at
+           the middle's end. Each line is hashed over `[start, next)` with
+           `std::hash::DefaultHasher`, keeping the hash and the start offset.
+       - A window is at most `*_window` units per side. Diff it with
+         `similar::capture_diff_slices_deadline(Algorithm::Myers, ..)`, using `deadline`, or
+         `short_deadline` straight after a window that hit its own. Emit `Approximate` once when
+         a deadline is hit.
+       - **Commit rule:**
+         - if this is the last window on both sides, commit everything;
+         - otherwise commit the ops up to and including the last `Equal` op, as long as that
+           moves at least one side forward by `window / 4` or more;
+         - otherwise, with no usable `Equal` op, **resync**: look for the `anchor_*` units that
+           follow the left window inside the right side, up to `resync_*` ahead, with a rolling
+           hash in Hex or a sequence of line hashes in Text, and the same with the sides swapped.
+           Skip anchors of a single repeated byte value, moving forward at most 16 times. On a
+           match, commit the skipped span as one `Diff` and continue aligned. On no match, commit
+           both windows as one `Diff`. Either way, emit `Approximate`.
+       - When one side's middle is used up, the other side's rest is one `Diff`. Hex mode does
+         not read it. Text mode reads it only to count its lines and marks.
+       - After each commit, emit `Progress`.
+    4. Emit the suffix as `Equal`, then `Done`.
+
+    At the `max_differences`-th `Diff`, emit `Stopped` and return. A read error returns `Err`
+    straight away; the caller turns it into F37.9's message.
+  - **Tests** use small `Limits` and `Cursor` sources unless noted. A helper `check_tiling`
+    asserts that the left ranges tile `[0, len)`, the right ranges tile `[0, len)`, and every
+    `Equal` region's bytes are identical. It is applied in every test.
+    - `abbb` vs `bbb`:
+      - Hex: `[Diff{0..1, 0..0}, Equal{1..4, 0..3}]`;
+      - Text: one `Diff` with 1 line on each side.
+    - `abc` vs `axc` in Hex gives `Equal, Diff{1..2, 1..2}, Equal`.
+    - `a\nb\nc\n` vs `a\nX\nb\nc\n` in Text gives a `Diff` with 0 left lines and 1 right line.
+    - `a\r\n` vs `a\n` in Text gives one `Diff`, 1 line against 1.
+    - Text prefix and suffix snap to lines: `x\nsame\nA\nsame2\n` vs `x\nsame\nB\nsame2\n` gives
+      `Diff{7..9, 7..9}`.
+    - Identical, both empty, empty vs non-empty, and non-empty vs empty all give the expected
+      single region, or none.
+    - **Minimality property:** 500 pairs from a fixed-seed LCG over `{a, b, c}`, lengths 0-40,
+      in Hex with a window of at least 64. The total bytes in `Diff` regions equal
+      `n + m - 2 * LCS`, with LCS from a plain DP table in the test.
+    - **Carry-over:** Hex window of 16 bytes, a 1000-byte pair with 5 single-byte replacements
+      spread out gives exactly 5 `Diff`s of 1 byte against 1 byte.
+    - **Resync:** Hex window 16, `resync_bytes` 4096, right = left with 100 bytes inserted at 300.
+      The result is `Equal`, `Diff{300..300, 300..400}`, `Equal`, with `Approximate` emitted.
+      Out of range (an insertion of 8000 bytes) still passes `check_tiling`, emits
+      `Approximate`, and has at least one `Diff`.
+    - **Deadline:** `deadline` 0 still passes `check_tiling` and emits `Approximate`.
+    - **Cap:** `max_differences` 3 with 5 edits gives exactly 3 `Diff`s, then `Stopped`.
+    - **Cancel:** with `cancel` set before the call, it returns `Ok` after at most one read per
+      side.
+    - **Large:** two 64 MiB `SyntheticSource`s that are identical give one `Equal` region. With
+      `EditedSource`, one byte replaced at 32 MiB gives `Equal, Diff{1, 1}, Equal`. In both
+      cases no read is larger than `PAGE_SIZE`, and at most 2 x 64 MiB plus 1 MiB is handed out
+      per side.
+
+  Deps: none.
+- [ ] T154 (F37): The background worker and the `Compare` model, still with no UI.
+  - **`src/compare/worker.rs`:**
+    - `pub struct Job`, holding the cancel `Arc<AtomicBool>`, a `Receiver<DiffEvent or error>`
+      and, under `cfg(test)`, its `JoinHandle`.
+    - `Job::spawn(left: PathBuf, right: PathBuf, mode, repaint: Arc<dyn Fn() + Send + Sync>) -> Job`.
+      It opens its own `FileSource` per side inside the thread and calls `diff::run` with
+      `Limits::DEFAULT`, sending batched events and calling `repaint` at most every 50 ms and
+      once at the end.
+    - `Job::spawn_with(open: impl FnOnce() -> io::Result<(FileSource, FileSource)> + Send + 'static, ..)`
+      is the test seam.
+    - `Drop` sets the cancel flag.
+    - A read error arrives as `Failed(String)`, already formatted as F37.9's
+      `Cannot read "<path>": <reason>`.
+  - **`src/compare/mod.rs`:**
+    - `pub struct Compare { pub id, pub left_path, pub right_path, pub mode: ViewMode, pub left: FileSource, pub right: FileSource, pub text: ModeState, pub hex: Option<ModeState>, pub focus_pending: bool, .. }`,
+      where `left` and `right` are the render sources.
+    - `pub struct ModeState { pub alignment: Alignment, pub status: CompareStatus, job: Option<Job> }`.
+    - `pub enum CompareStatus { Running { done: u64 }, Identical, Differences { approximate: bool }, Stopped, Failed(String) }`.
+      `Identical` is chosen at `Done` when no `Diff` region exists.
+    - `Compare::open(id, left, right, repaint) -> Result<Self, (PathBuf, io::Error)>`. It opens
+      both render sources, left first; the `Err` carries the failing path. If
+      `canonicalize(left) == canonicalize(right)` (Q189), the alignment is one `Equal` region
+      for the whole file, the status is `Identical` and no `Job` is spawned. Otherwise it spawns
+      the Text job.
+    - `Compare::poll(&mut self)` drains both modes' channels into their `Alignment` and status.
+      It is called once per frame.
+    - `Compare::ensure_hex(&mut self, repaint)` starts the Hex job the first time it is called,
+      or builds the same-file `Identical` state.
+  - **Tests:**
+    - two temp files (`abbb`/`bbb`): poll until done, then 1 difference in both modes;
+    - identical temp files give `Identical`;
+    - the same path twice gives `Identical`, with `text.job` being `None`;
+    - a missing right file gives `Err` with the right path;
+    - a seam source that fails on its 3rd read gives `Failed("Cannot read \"<path>\": ..")`, and
+      the regions already received are kept;
+    - dropping a `Compare` while a job runs over two 1 GiB `EditedSource`s that differ in every
+      page lets the thread finish within 2 s (join the test-only handle with a timeout loop);
+    - `repaint` is called at least once and at most 1 + elapsed / 50 ms times.
+
+  Deps: T153.
+- [ ] T155 (F37): Shift+F2, the `AppState` plumbing, and the window shell. The content area
+  stays a placeholder until T156.
+  - **Command:**
+    - `Command::Compare`. In `map_key`'s exact-Shift branch, `Key::F2 => Some(Command::Compare)`.
+      Update `map_key`'s doc comment.
+    - `map_command_line_key` stays as it is, so Shift+F2 there is `None`.
+  - **`AppState`:**
+    - `pub compares: Vec<Compare>` and a private `next_compare_id: u64`, which starts at 1 and is
+      never reused.
+    - `pub fn close_compare(&mut self, id)`.
+    - The dispatch arm `Command::Compare => self.open_compare()`. It is not added to
+      `is_blocked_in_share_list` (Q180).
+    - `open_compare` applies F37.2 in its order:
+      - `share_list_server(side).is_some()`, or the cursor entry is missing or not
+        `EntryKind::File`, on either side, gives the first message;
+      - then `is_file()` on left and then right gives F22.6's text;
+      - then `Compare::open(.., self.repaint.clone())`, whose `Err((path, e))` gives
+        `Cannot open "<path>": <e>`.
+  - **Keys:**
+    - `pub enum CompareAction { ToggleMode, Close, LineUp, LineDown, PageUp, PageDown, Top, Bottom, NextDiff, PrevDiff, ScrollLeft, ScrollRight }`
+      in `compare/mod.rs`.
+    - `ui/keys.rs::map_compare_key`:
+      - plain F2, Esc, Up, Down, PageUp, PageDown, Home and End map as `map_viewer_key` maps
+        them;
+      - Ctrl+Home and Ctrl+End map to `Top` and `Bottom`;
+      - plain N and P map to `NextDiff` and `PrevDiff`;
+      - plain Left and Right map to `ScrollLeft` and `ScrollRight`;
+      - anything else is `None`.
+  - **Window:** new `src/ui/compare_view.rs` with `pub fn show_windows(ctx, state, theme_sync)`,
+    following `viewer_view::show_windows` and `show_one` line for line:
+    - viewport id `("compare_window", id)`, the F37.3 title, `with_inner_size([1200.0, 720.0])`
+      and `with_min_inner_size([640.0, 360.0])`;
+    - `begin_pass` and `end_pass`, the one-shot focus, and the pass-0 guard;
+    - keys collected in order and applied up to the first `Close`;
+    - `close_requested` read on `Immediate` and `Deferred` only;
+    - closing applied outside the callback.
+    - The callback first calls `compare.poll()`.
+    - It shows the F37.11 status bar (bottom), then the two F37.11 pane headers (a top strip
+      split in half), then a central area that shows `Comparing... <p>%` or the status text in
+      muted text, for now.
+  - **Wiring:** `CommanderApp::frame` calls it right after `viewer_view::show_windows`.
+    `install_viewer_fonts`' `viewers_open` argument becomes
+    `!state.viewers.is_empty() || !state.compares.is_empty()`.
+  - **Tests:**
+    - `map_compare_key` table, including `None` for F3, F4, Tab, Shift+F2, Enter and Space;
+    - `map_key(F2, SHIFT)` is `Compare`, and `map_command_line_key(F2, SHIFT)` is `None`;
+    - `tests/app.rs`:
+      - each F37.2 case, in its order, including `#[cfg(windows)]` `share_mode(0)` for
+        `Cannot open`;
+      - success gives one compare with the left panel's file on the left, also when the right
+        panel is active;
+      - twice gives two compares with distinct ids;
+      - a dialog open gives nothing;
+      - closing the middle one of three removes only it;
+    - headless UI, through a `ctx.run` that calls `compare_view::show_windows` alone, as in
+      T131:
+      - identical files show `Text` and `Identical` after the job finishes (poll in a loop with
+        a timeout);
+      - F2 shows `Hex`;
+      - Esc closes one compare and leaves a second.
+  - **Headless check:** same `ctx.run`-driven harness as T131's, for compare windows: Esc and a
+    simulated close-request each close only their own window; no keys leak to a second compare
+    window driven in the same harness; closing the main window's state closes every compare
+    window's state too. No real OS window is opened for this.
+
+  Deps: T154.
+- [ ] T156 (F37): Text mode, the rows, synced scrolling, the scroll bar and the wheel.
+  - New egui-free `src/compare/text_rows.rs`:
+    - `pub struct TextPos { pub region: usize, pub at: u64 }`. In an `Equal` region, `at` is a
+      left-side display-line start inside it. In a `Diff`, `at` is a row index below
+      `max(left_lines, right_lines)`.
+    - `row_lines(pos, alignment, left_src, right_src) -> io::Result<(Option<DisplayLine>, Option<DisplayLine>)>`:
+      - in an `Equal` region, the left line comes from `line_at(left, at)` and the right line
+        from `line_at(right, at - left.start + right.start)`, both cut at the region's end;
+      - in a `Diff`, the row's left line is found from the nearest `left_marks` checkpoint
+        followed by at most 63 `line_at` steps (and the same for the right), or is `None` past
+        that side's line count.
+    - `next_row(pos)` and `prev_row(pos)` step across region boundaries:
+      - stepping up from row 0 of a region enters the previous region's last row: for a `Diff`,
+        `rows - 1`; for an `Equal` region, `prev_line_start(left.end)` clamped to `left.start`;
+      - stepping down past a region's last row enters row 0 or `at = left.start` of the next.
+    - `weight_of(pos)` and `pos_at_weight(w)` map positions to F37.10's scroll measure and
+      back, snapping to a line start in `Equal` regions (`line_start_containing`).
+    - Only the computed part of `Alignment` is reachable.
+  - **Model:** `Compare` gains, for each mode, `top`, a `PageLayout`-like layout (`page_rows`,
+    `page_end`, `end_visible`), `error`, `action_error_pending` and `wheel_remainder`. They follow
+    F36's T132 rules exactly, including the movement-error persistence. `apply(CompareAction)`
+    handles the movement actions for Text mode.
+  - **Rendering** (`compare_view.rs`):
+    - split the central area into two panes, the 1-px separator, and T152's scroll bar strip;
+    - from `top`, lay out row after row: `decode_line_mapped` text in `TextStyle::Monospace`,
+      wrapped to the pane width, as one `LayoutJob` per side;
+    - the row height is the larger of the two sides;
+    - paint `diff_line` behind a `Diff` row's present sides and `diff_filler` behind the absent
+      side;
+    - stop when the next row would not fully fit;
+    - call `note_layout`, then run T132's same-frame backward correction near the end;
+    - below the last computed row, while running, show `Comparing... <p>%` in muted text.
+  - **Colours:** add `pub(crate) struct DiffColors { line, char, filler }` and
+    `pub(crate) fn diff_colors(&Palette) -> DiffColors` (F37.15) in `ui/palette.rs`.
+  - **Scroll bar and wheel:** use T152's `byte_scroll_bar` and `wheel_moves` with
+    `skip_shift = false`.
+  - The status bar's `<p>%` is computed from `weight_of`.
+  - **Tests:**
+    - unit tests, on F37.5's line-insert pair: the rows are `a|a`, `None|X`, `b|b`, `c|c`;
+    - entering a 3-vs-5-line `Diff` from below with `prev_row` gives `None|R5`, `None|R4`,
+      `L3|R3`, `L2|R2`, `L1|R1`, then the previous `Equal` region's last line, which is the same
+      pairing as from above;
+    - `Bottom` and `Top`;
+    - `pos_at_weight(weight_of(p)) == p` for every row start of a mixed 200-line pair;
+    - a 200-line `Diff` region reaches rows 0, 63, 64 and 199 with at most 63 `line_at` calls
+      each;
+    - headless UI:
+      - the first frame shows both panes' first lines;
+      - Down changes the top row of *both* panes;
+      - a filler row paints `diff_filler`, and a `Diff` row paints `diff_line`;
+      - lines longer than a pane wrap inside their own pane;
+    - an `EditedSource` pair of 64 MiB with one line changed in the middle: once the job is done,
+      End followed by rendering hands out less than 2 MiB from the *render* sources.
+
+  Deps: T152, T155.
+- [ ] T157 (F37): Character-level highlighting in Text mode (F37.6, F37.7).
+  - New egui-free `src/compare/refine.rs`:
+    - `pub enum TokenKind { Char, InvalidByte, Eol }`.
+    - `tokenize(bytes, base: u64) -> Vec<(Range<u64>, TokenKind)>`. Tokens are compared by their
+      bytes.
+    - `pub fn refine(left: &[u8], left_base: u64, right: &[u8], right_base: u64) -> Option<(Vec<Range<u64>>, Vec<Range<u64>>)>`.
+      It runs Myers on the token slices with a 20 ms deadline, and returns the merged changed
+      byte ranges on each side. It returns `None` when either side is over `REFINE_MAX_BYTES`
+      (64 KiB), or when the deadline was hit.
+    - When one side is empty, the other side is changed in full, without running a diff.
+  - `Compare` keeps an LRU of 64 refined regions, keyed by region index. It is filled when a
+    region is first drawn, and dropped on mode switch.
+  - **Rendering:**
+    - turn each changed byte range into `diff_char` sections through `decode_line_mapped`'s
+      spans, so a U+FFFD covering 2 bytes is highlighted if either byte is changed;
+    - a changed `Eol` token draws `¶` after the line, on `diff_char`;
+    - a changed BOM draws `·` at the start of line 1, on `diff_char`;
+    - `None` from `refine` means the row tint only.
+  - **Tests:**
+    - `abbb`/`bbb`: the left side has `[0..1]` and the right side `[]`;
+    - `abc`/`axc`: `[1..2]` and `[1..2]`;
+    - `a\r\n`/`a\n`: both terminator tokens are changed;
+    - `FF`/`FE`: changed;
+    - `é`/`e`: the left side is `[0..2]`, never `[0..1]`;
+    - `ab\ncd\n` vs `a\nbcd\n`: exactly 2 tokens changed in total;
+    - a 70 KiB side gives `None`;
+    - headless UI: the `abbb` pair paints exactly one `diff_char` section, behind the left `a`.
+      In the `a\r\n` pair, `¶` appears on both sides.
+
+  Deps: T156.
+- [ ] T158 (F37): Hex mode, sideways scrolling, and keeping the place when switching (F37.12).
+  - New egui-free `src/compare/hex_rows.rs`:
+    - `pub struct Cell { pub left: Option<u64>, pub right: Option<u64>, pub changed: bool }`.
+    - `cells_for_row(alignment, row) -> Vec<Cell>`, with at most 16 cells, through
+      `region_at_weight(row * 16)`:
+      - an `Equal` region's cells are both present and unchanged;
+      - a `Diff` region's cell *i* has `left` when *i* < k and `right` when *i* < m, and is
+        `changed` whenever a side is present.
+    - `format_side(cells, side, bytes, width) -> (String, Vec<(Range<usize>, Highlight)>)`:
+      - F36.7's layout;
+      - the offset is the side's first present byte, or blank;
+      - a gap cell is two spaces, and a space in the ASCII column;
+      - highlights are `Changed` or `Gap`, over both the hex and ASCII positions.
+    - The width is `offset_width(max(left len, right len))`.
+  - **Movement** is F36's T133 arithmetic over `total_cells` (the computed alignment's weight
+    sum), with `rows = ceil(total_cells / 16)`.
+  - **Horizontal scrolling:** a shared horizontal offset in columns. `ScrollLeft` and
+    `ScrollRight` move it by ±4, clamped to the row's width minus the pane's. Shift+wheel uses
+    `wheel_moves(.., skip_shift = true)`'s skipped events, in columns. Both panes draw with the
+    same offset, with no `ScrollArea`.
+  - **`ToggleMode`** follows F37.12:
+    - Text to Hex: `ensure_hex`, take the top row's left (or right) byte offset, find its region
+      with binary search over the left (or right) starts, and turn it into a cell index, then a
+      row;
+    - Hex to Text: take the top row's first present left (or right) byte, find its region, and
+      take `line_start_containing` (Equal) or the row holding it (Diff).
+    - Clamp to what has been computed.
+  - **Tests:**
+    - `abbb`/`bbb` rows, side by side: left cells `61 62 62 62`, ASCII `abbb`; right cell 0 a
+      gap (`Gap` highlight), then `62 62 62`, ASCII ` bbb`; both offsets `00000000`; only left
+      cell 0 is `Changed`;
+    - right = a 64-byte left with one byte inserted at 16: 5 rows, and row 2's offsets are
+      `0000001F` (left) and `00000020` (right);
+    - F37.12's `line 13` example, both ways;
+    - Left at offset 0 does nothing, and Right stops at the clamp;
+    - headless UI: F2 shows `Hex`, the first row starts with `00000000  `, and a gap cell paints
+      `diff_filler`;
+    - an `EditedSource` pair of 64 MiB with one inserted byte: once the Hex job is done, End
+      followed by rendering hands out less than 2 MiB from the render sources.
+
+  Deps: T156.
+- [ ] T159 (F37): Next and previous difference (F37.13).
+  - `NextDiff` and `PrevDiff` in both modes use `Alignment::diff_indices()` and each region's
+    first row (Text: `TextPos { region, at: 0 }` or `left.start`; Hex: the cell start / 16). The
+    move is clamped by `Bottom`'s target.
+  - `Compare` keeps a `current_diff: Option<usize>` for the status bar. N and P set it, and
+    every other movement, the scroll bar and the wheel clear it.
+  - **Tests:**
+    - F37.13's 100-line example, step by step, in Text mode;
+    - the same pattern in Hex mode, over a 1600-byte pair with single-byte changes at bytes
+      160, 800 and 1440, giving rows 10, 50 and 90;
+    - P at the top does nothing;
+    - while a job is still running (a seam source gated on a channel), N reaches only the
+      differences received so far;
+    - headless UI: after N the status shows `Difference 1 of 3`, and after Down it shows
+      `3 differences`.
+
+  Deps: T156, T158.
 
 ## 7. Open questions (resolved)
 
