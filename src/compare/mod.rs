@@ -14,8 +14,14 @@
 //! [`Compare::open`]; Hex only once [`Compare::ensure_hex`] is first
 //! called, F37.12's lazy build) - still with no `egui` dependency; T155
 //! onward adds the window shell and the rest of the UI on top of this.
+//!
+//! `refine.rs` (T157) is Text mode's own character-level diff (F37.7), on
+//! top of a `Diff` region's bytes rather than `diff::run`'s own display
+//! lines: [`ModeState::refine_cache`] is the LRU `ui/compare_view.rs`'s
+//! renderer fills lazily, one region at a time, as it draws them.
 
 pub mod diff;
+pub mod refine;
 pub mod text_rows;
 pub mod worker;
 
@@ -28,6 +34,7 @@ use crate::viewer::text;
 use crate::viewer::ViewMode;
 
 use diff::{Alignment, DiffEvent, Region, RegionKind};
+use refine::RefineCache;
 use text_rows::TextPos;
 use worker::{Job, JobMsg};
 
@@ -123,6 +130,13 @@ pub struct ModeState {
     /// Mirrors `Viewer::wheel_remainder` (F36.5/T132): the leftover fraction
     /// of a `Point`-unit wheel delta, carried to the next event.
     pub wheel_remainder: f32,
+    /// F37.7's own LRU of already-[`refine::refine`]d `Diff` regions, keyed
+    /// by region index (`refine::RefineCache`'s own doc comment) -
+    /// `ui/compare_view.rs`'s renderer fills it lazily, the first time a
+    /// region is actually drawn, and [`Compare::apply`]'s `ToggleMode` drops
+    /// it. Always present, but only ever filled in `ViewMode::Text` - a Hex
+    /// `ModeState` (T158 on) simply never draws into it.
+    pub refine_cache: RefineCache,
 }
 
 /// [`ModeState::layout`]'s own type (T156): the Text-mode counterpart of
@@ -190,6 +204,7 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            refine_cache: RefineCache::new(),
         }
     }
 
@@ -205,6 +220,7 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            refine_cache: RefineCache::new(),
         }
     }
 
@@ -378,6 +394,11 @@ impl Compare {
                 if self.mode == ViewMode::Hex {
                     self.ensure_hex(repaint);
                 }
+                // F37.7: "dropped on mode switch" - every switch, either
+                // direction, rather than only away from Text, since the
+                // cache's own value is only ever meaningful while Text mode
+                // is actually what is on screen.
+                self.text.refine_cache.clear();
             }
             CompareAction::Close => {}
             CompareAction::LineUp
@@ -635,6 +656,7 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            refine_cache: RefineCache::new(),
         }
     }
 }

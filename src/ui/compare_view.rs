@@ -45,14 +45,29 @@
 //! module's own former `apply_compare_action`, T155) - `NextDiff`/`PrevDiff`
 //! (T159) and `ScrollLeft`/`ScrollRight` (T158's Hex sideways scroll) are
 //! still no-ops.
+//!
+//! T157 (F37.6/F37.7) adds character-level highlighting on top of a `Diff`
+//! row's own text: [`line_galley_with_highlights`] turns
+//! `crate::compare::refine::refine`'s own changed byte ranges for that row's
+//! region (fetched or computed through [`ensure_region_refined`], which
+//! fills `ModeState::refine_cache` the first time a region is drawn) into
+//! `egui::text::LayoutJob` sections with `diff_char` as their own
+//! `TextFormat::background` - baked straight into the returned `Galley`'s
+//! row mesh by `epaint`'s own text layout, so painting it is no different
+//! from painting any other galley ([`show_text_body`]'s existing
+//! `content_painter.galley` calls, unchanged). A changed line terminator
+//! shows as a trailing `¶` section, and a changed BOM as a leading `·` one,
+//! both the same way.
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui;
 
 use crate::app::AppState;
+use crate::compare::refine::{self, RefineCache};
 use crate::compare::text_rows::{self, TextPos};
 use crate::compare::{Compare, CompareAction, CompareStatus, ModeState};
 use crate::format::format_size;
@@ -625,6 +640,163 @@ fn line_galley(
     Ok(painter.layout(text, font_id.clone(), text_color, wrap_width))
 }
 
+/// [`line_galley`]'s own character-highlighted counterpart (F37.6/F37.7,
+/// T157), used for a `Diff` row's own lines only (an `Equal` row has
+/// nothing to highlight and keeps using plain [`line_galley`]). On top of
+/// the same decode (`text::decode_line_mapped`), `changed` - that side's
+/// own changed byte ranges from [`crate::compare::refine::refine`], already
+/// in absolute file-offset terms, the same ones `line.start` is - becomes
+/// one `egui::text::LayoutJob` section per contiguous run of changed/
+/// unchanged characters, with `params.diff_char_bg` as that section's own
+/// `TextFormat::background`. `epaint`'s own text layout bakes a section's
+/// background straight into the returned `Galley`'s row mesh at layout
+/// time, so painting it is no different from painting any other galley -
+/// no separate highlight-rectangle painting of this module's own needed.
+///
+/// A changed terminator (the line's own LF/CRLF, `[line.content_end, line.
+/// next)` - absent, `content_end == next`, for a hard split or a final line
+/// with no trailing LF) is shown as `¶` appended after the text; a changed
+/// BOM (`line.start == 0` and `decode_line_mapped`'s own hidden-BOM span,
+/// `CharSpan { chars: 0..0, .. }`, F36.6) is shown as `·` prepended before
+/// it - both on `diff_char_bg` too (F37.6/F37.7).
+fn line_galley_with_highlights(
+    src: &mut FileSource,
+    line: DisplayLine,
+    params: &PageLayoutParams<'_>,
+    wrap_width: f32,
+    changed: &[Range<u64>],
+) -> io::Result<Arc<egui::Galley>> {
+    let bytes = src.read(line.start, (line.content_end - line.start) as usize)?;
+    let (text, spans) = text::decode_line_mapped(&bytes, line.start == 0);
+    let char_bytes = char_byte_offsets(&text);
+
+    let changed_format = egui::text::TextFormat {
+        font_id: params.font_id.clone(),
+        color: params.text_color,
+        background: params.diff_char_bg,
+        // ux-review MINOR: `TextFormat`'s own default `expand_bg` (1.0) grows
+        // the background rect by 1px on every side, past the glyph cell's
+        // own height - two adjacent differing rows' highlights then overlap
+        // by 2px and visually merge into one tall column. 0.0 keeps the
+        // highlight flush with the row's own tint instead.
+        expand_bg: 0.0,
+        ..Default::default()
+    };
+    let plain_format = egui::text::TextFormat {
+        font_id: params.font_id.clone(),
+        color: params.text_color,
+        ..Default::default()
+    };
+
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    if let Some(bom_span) = spans.first().filter(|s| s.chars.is_empty()) {
+        let bom_range =
+            line.start + bom_span.bytes.start as u64..line.start + bom_span.bytes.end as u64;
+        if ranges_overlap_any(changed, &bom_range) {
+            job.append("\u{B7}", 0.0, changed_format.clone());
+        }
+    }
+
+    for span in &spans {
+        if span.chars.is_empty() {
+            continue; // The hidden BOM span, already handled above.
+        }
+        let abs = line.start + span.bytes.start as u64..line.start + span.bytes.end as u64;
+        let format = if ranges_overlap_any(changed, &abs) {
+            changed_format.clone()
+        } else {
+            plain_format.clone()
+        };
+        let slice = &text[char_bytes[span.chars.start]..char_bytes[span.chars.end]];
+        job.append(slice, 0.0, format);
+    }
+
+    if line.next > line.content_end && ranges_overlap_any(changed, &(line.content_end..line.next)) {
+        job.append("\u{B6}", 0.0, changed_format);
+    }
+
+    if job.sections.is_empty() {
+        // An empty line with nothing changed at all: `LayoutJob::append` is
+        // never called above, but `painter.layout_job` expects at least one
+        // section covering the (here, empty) text.
+        job.append("", 0.0, plain_format);
+    }
+
+    Ok(params.painter.layout_job(job))
+}
+
+/// Whether any of `ranges` overlaps `target` - [`line_galley_with_highlights`]'s
+/// own "is this byte range part of the change" test. `ranges` is always
+/// [`crate::compare::refine::refine`]'s own output, sorted by `start` and
+/// non-overlapping (one range per edit op, each strictly after the last -
+/// code review MINOR, T157 fix round 1), so the one range that could
+/// possibly overlap `target`, if any, is found by binary search rather than
+/// a linear scan of up to 1024 bytes' worth of ranges per character.
+fn ranges_overlap_any(ranges: &[Range<u64>], target: &Range<u64>) -> bool {
+    let idx = ranges.partition_point(|r| r.end <= target.start);
+    ranges.get(idx).is_some_and(|r| r.start < target.end)
+}
+
+/// Every char boundary's own byte offset in `text`, plus `text.len()` at
+/// the end - `offsets[k]` is the byte offset of char `k`, so a
+/// [`text::CharSpan`]'s own `chars` range (a *char*-position range) can be
+/// turned into a byte range into `text` with `offsets[span.chars.start]..
+/// offsets[span.chars.end]`.
+fn char_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    offsets
+}
+
+/// Ensures `cache` has an entry for `Diff` region `region_idx` (F37.7,
+/// T157): computes it via [`refine::refine`] from `left_range`/
+/// `right_range`'s own raw bytes if not already cached. Skips the read
+/// entirely (reporting `None`, same as `refine` itself would) whenever
+/// either range is already over [`refine::REFINE_MAX_BYTES`], since
+/// reading up to that many bytes just to immediately discard them would be
+/// wasted work on every one of a region's own rows.
+fn ensure_region_refined(
+    left_src: &mut FileSource,
+    right_src: &mut FileSource,
+    region_idx: usize,
+    left_range: Range<u64>,
+    right_range: Range<u64>,
+    cache: &mut RefineCache,
+) -> Result<(), (ReadSide, io::Error)> {
+    if cache.get(region_idx).is_some() {
+        return Ok(());
+    }
+    let left_len = left_range.end - left_range.start;
+    let right_len = right_range.end - right_range.start;
+    let refined = if left_len > refine::REFINE_MAX_BYTES as u64
+        || right_len > refine::REFINE_MAX_BYTES as u64
+    {
+        None
+    } else {
+        let left_bytes = left_src
+            .read(left_range.start, left_len as usize)
+            .map_err(|e| (ReadSide::Left, e))?;
+        let right_bytes = right_src
+            .read(right_range.start, right_len as usize)
+            .map_err(|e| (ReadSide::Right, e))?;
+        refine::refine(
+            &left_bytes,
+            left_range.start,
+            &right_bytes,
+            right_range.start,
+        )
+    };
+    cache.insert(region_idx, refined);
+    Ok(())
+}
+
 /// Horizontal padding, in points, between each pane's own *text* and the
 /// 1-px separator/the pane's own outer edge (F37.4, ux-review MAJOR, T156
 /// fix round 1) - shrinks the rect [`line_galley`]'s own wrap width and
@@ -641,7 +813,9 @@ const PANE_TEXT_PADDING: f32 = 6.0;
 /// (clippy `too_many_arguments`, T156 fix round 1) - the pane rects, how
 /// much vertical space to reserve at the bottom for `Comparing... <p>%`
 /// while the job is `Running` (`layout_compare_page`'s own doc comment), and
-/// the font/colour/painter every row's galley is laid out and measured with.
+/// the font/colour/painter every row's galley is laid out and measured
+/// with. `diff_char_bg` (T157) is `diff_colors`'s own `char` tint, read only
+/// by [`line_galley_with_highlights`].
 #[derive(Clone, Copy)]
 struct PageLayoutParams<'a> {
     left_rect: egui::Rect,
@@ -649,6 +823,7 @@ struct PageLayoutParams<'a> {
     bottom_reserve: f32,
     font_id: &'a egui::FontId,
     text_color: egui::Color32,
+    diff_char_bg: egui::Color32,
     painter: &'a egui::Painter,
 }
 
@@ -687,6 +862,7 @@ fn layout_compare_page(
         font_id,
         text_color,
         painter,
+        ..
     } = *params;
     let left_text_rect = left_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
     let right_text_rect = right_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
@@ -729,38 +905,97 @@ fn layout_compare_page(
             Some(r) if matches!(r.kind, crate::compare::diff::RegionKind::Diff { .. })
         );
 
-        let left_galley = match left_line {
-            Some(line) => match line_galley(
+        // F37.7/T157: a `Diff` row's own character-level highlighting -
+        // that region's changed byte ranges on each side, fetched (or
+        // computed and cached) once per region rather than once per row.
+        // Borrowed, not cloned (code review MINOR, T157 fix round 1):
+        // `compare.text.refine_cache` and `compare.left`/`compare.right` are
+        // disjoint fields of `Compare`, so the borrow checker lets this
+        // slice - tied to `compare.text.refine_cache`'s own borrow - stay
+        // alive across the `&mut compare.left`/`&mut compare.right` calls
+        // below that actually use it.
+        let (left_changed, right_changed): (&[Range<u64>], &[Range<u64>]) = if is_diff {
+            let (left_range, right_range) = {
+                let region = &compare.text.alignment.regions()[pos.region];
+                (region.left.clone(), region.right.clone())
+            };
+            if let Err(e) = ensure_region_refined(
                 &mut compare.left,
-                line,
-                font_id,
-                text_color,
-                left_text_rect.width(),
-                painter,
+                &mut compare.right,
+                pos.region,
+                left_range,
+                right_range,
+                &mut compare.text.refine_cache,
             ) {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    read_error = Some((ReadSide::Left, e));
-                    break;
+                read_error = Some(e);
+                break;
+            }
+            match compare.text.refine_cache.get(pos.region) {
+                Some(Some((l, r))) => (l.as_slice(), r.as_slice()),
+                _ => (&[], &[]),
+            }
+        } else {
+            (&[], &[])
+        };
+
+        let left_galley = match left_line {
+            Some(line) => {
+                let result = if is_diff {
+                    line_galley_with_highlights(
+                        &mut compare.left,
+                        line,
+                        params,
+                        left_text_rect.width(),
+                        left_changed,
+                    )
+                } else {
+                    line_galley(
+                        &mut compare.left,
+                        line,
+                        font_id,
+                        text_color,
+                        left_text_rect.width(),
+                        painter,
+                    )
+                };
+                match result {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        read_error = Some((ReadSide::Left, e));
+                        break;
+                    }
                 }
-            },
+            }
             None => None,
         };
         let right_galley = match right_line {
-            Some(line) => match line_galley(
-                &mut compare.right,
-                line,
-                font_id,
-                text_color,
-                right_text_rect.width(),
-                painter,
-            ) {
-                Ok(g) => Some(g),
-                Err(e) => {
-                    read_error = Some((ReadSide::Right, e));
-                    break;
+            Some(line) => {
+                let result = if is_diff {
+                    line_galley_with_highlights(
+                        &mut compare.right,
+                        line,
+                        params,
+                        right_text_rect.width(),
+                        right_changed,
+                    )
+                } else {
+                    line_galley(
+                        &mut compare.right,
+                        line,
+                        font_id,
+                        text_color,
+                        right_text_rect.width(),
+                        painter,
+                    )
+                };
+                match result {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        read_error = Some((ReadSide::Right, e));
+                        break;
+                    }
                 }
-            },
+            }
             None => None,
         };
 
@@ -869,6 +1104,7 @@ fn show_text_body(
         bottom_reserve,
         font_id: &font_id,
         text_color,
+        diff_char_bg: colors.char,
         painter: &painter,
     };
 
@@ -1598,6 +1834,116 @@ mod tests {
             right_render,
             ModeState::test_only(alignment, status),
         )
+    }
+
+    /// The x-extent (`min, max`) of every mesh vertex painted in `color`
+    /// across `shape`'s own rows - mirrors `dialogs.rs`'s own
+    /// selection-colour test, reading `TextFormat::background`'s baked-in
+    /// row mesh directly (`epaint::text::text_layout::add_row_backgrounds`
+    /// bakes a section's own background straight into the row mesh at
+    /// layout time) rather than any separate `Shape::Rect` of this module's
+    /// own painting - `None` when no vertex has that colour at all.
+    fn highlighted_x_range(
+        shape: &egui::epaint::TextShape,
+        color: egui::Color32,
+    ) -> Option<(f32, f32)> {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut any = false;
+        for placed_row in &shape.galley.rows {
+            for vertex in &placed_row.row.visuals.mesh.vertices {
+                if vertex.color == color {
+                    any = true;
+                    min_x = min_x.min(vertex.pos.x);
+                    max_x = max_x.max(vertex.pos.x);
+                }
+            }
+        }
+        any.then_some((min_x, max_x))
+    }
+
+    /// T157 headless UI (F37.6/F37.7): F37.5's own worked example, `abbb`
+    /// (left) vs `bbb` (right) - the left row paints exactly one `diff_char`
+    /// run, covering roughly the leading `a` and nothing past it, and the
+    /// right row (`bbb`) has no character highlighted at all.
+    #[test]
+    fn abbb_vs_bbb_highlights_only_the_leading_a_on_the_left() {
+        let mut compare = compare_with_alignment(20, b"abbb".to_vec(), b"bbb".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let colors = diff_colors(&palette);
+        let out = render_text_body(&mut compare, &palette);
+        let shapes = collect_text_shapes(&out.shapes);
+
+        let left_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text == "abbb")
+            .expect("the left row \"abbb\" must be painted");
+        let right_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text == "bbb")
+            .expect("the right row \"bbb\" must be painted");
+
+        let (min_x, max_x) = highlighted_x_range(left_shape, colors.char)
+            .expect("expected a diff_char background behind the left row's leading 'a'");
+        let full_width = left_shape.galley.rect.width();
+        assert!(
+            max_x - min_x < full_width / 2.0,
+            "the diff_char highlight must cover roughly one character, not the whole row \
+             (highlight width {}, full row width {full_width})",
+            max_x - min_x
+        );
+        assert!(
+            min_x < full_width / 4.0,
+            // ux-review MINOR (T157 fix round 1): `min_x`/`max_x` are
+            // galley-relative mesh coordinates (the glyph/background mesh
+            // is built relative to the galley's own origin, not the
+            // screen), so this must compare against a galley-relative
+            // bound - comparing against `left_shape.pos.x` (an absolute
+            // screen position) made the old version of this assertion
+            // compare a small, often-negative number against something
+            // much larger and always pass, regardless of where the
+            // highlight actually sat.
+            "the highlight must sit at the very start of the row, behind the leading 'a', \
+             got min_x={min_x} (galley-relative), full row width={full_width}"
+        );
+
+        assert!(
+            highlighted_x_range(right_shape, colors.char).is_none(),
+            "the right row 'bbb' must have no character highlighted at all"
+        );
+    }
+
+    /// T157 headless UI (F37.6/F37.7): `a\r\n` (left) vs `a\n` (right) is
+    /// one difference whose changed terminator token shows as `¶` after
+    /// the line's own text, highlighted, on both sides.
+    #[test]
+    fn crlf_vs_lf_shows_a_highlighted_pilcrow_on_both_sides() {
+        let mut compare = compare_with_alignment(21, b"a\r\n".to_vec(), b"a\n".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let colors = diff_colors(&palette);
+        let out = render_text_body(&mut compare, &palette);
+        let shapes = collect_text_shapes(&out.shapes);
+
+        let expected = "a\u{B6}"; // "a¶"
+        let matches: Vec<_> = shapes
+            .iter()
+            .filter(|s| s.galley.job.text == expected)
+            .collect();
+        assert_eq!(
+            matches.len(),
+            2,
+            "expected \"a¶\" painted once per pane, got {:?}",
+            shapes
+                .iter()
+                .map(|s| s.galley.job.text.clone())
+                .collect::<Vec<_>>()
+        );
+        for shape in matches {
+            assert!(
+                highlighted_x_range(shape, colors.char).is_some(),
+                "expected the trailing ¶ to carry a diff_char background"
+            );
+        }
     }
 
     /// Renders `show_text_body` alone, straight on a `CentralPanel`, no

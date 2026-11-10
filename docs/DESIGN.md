@@ -12323,15 +12323,18 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   else. Tester's mutation pass re-confirmed the F37.4 synced-scrolling guarantee, the checkpoint
   bound, and the `weight_of`/`pos_at_weight` round-trip are all genuinely enforced by the test
   suite, not just by construction.)*
-- [ ] T157 (F37): Character-level highlighting in Text mode (F37.6, F37.7).
+- [x] T157 (F37): Character-level highlighting in Text mode (F37.6, F37.7).
   - New egui-free `src/compare/refine.rs`:
     - `pub enum TokenKind { Char, InvalidByte, Eol }`.
     - `tokenize(bytes, base: u64) -> Vec<(Range<u64>, TokenKind)>`. Tokens are compared by their
       bytes.
     - `pub fn refine(left: &[u8], left_base: u64, right: &[u8], right_base: u64) -> Option<(Vec<Range<u64>>, Vec<Range<u64>>)>`.
-      It runs Myers on the token slices with a 20 ms deadline, and returns the merged changed
-      byte ranges on each side. It returns `None` when either side is over `REFINE_MAX_BYTES`
-      (64 KiB), or when the deadline was hit.
+      It runs `Algorithm::RawMyers` (not plain `Algorithm::Myers` - see Q181's correction) on the
+      token slices with a 20 ms deadline, and returns the changed byte ranges on each side, one
+      per non-`Equal` edit op (correction, review round 1: *not* merged - two touching ranges
+      from separate ops are kept as two entries; nothing downstream needs them merged). It
+      returns `None` when either side is over `REFINE_MAX_BYTES` (64 KiB), or when the deadline
+      was hit.
     - When one side is empty, the other side is changed in full, without running a diff.
   - `Compare` keeps an LRU of 64 refined regions, keyed by region index. It is filled when a
     region is first drawn, and dropped on mode switch.
@@ -12353,6 +12356,16 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
       In the `a\r\n` pair, `¶` appears on both sides.
 
   Deps: T156.
+  *(Done - a fast, clean round by this feature's standards: both reviews APPROVE on the first
+  pass, with only MINOR findings (an `expand_bg`-caused 1px highlight overflow bleeding into
+  adjacent rows; a test assertion that mixed galley-relative and absolute coordinates and could
+  never fail; unnecessary per-frame cloning/linear-scan in the render path, replaced with borrows
+  plus a binary search since `refine`'s ranges are sorted and non-overlapping; the "merged ranges"
+  doc-comment correction folded into this entry above). Tester's mutation pass caught one real,
+  T153-class gap before signing off: none of the handwritten worked examples (all 3-6 bytes per
+  side) were large enough to actually exercise the difference between `Algorithm::RawMyers` and
+  plain `Algorithm::Myers` - added a 1000-byte-scale minimality-property test (24 seeds) that
+  reliably catches the regression a smaller example can't.)*
 - [ ] T158 (F37): Hex mode, sideways scrolling, and keeping the place when switching (F37.12).
   - New egui-free `src/compare/hex_rows.rs`:
     - `pub struct Cell { pub left: Option<u64>, pub right: Option<u64>, pub changed: bool }`.
