@@ -28,6 +28,30 @@ use crate::viewer::ViewMode;
 use diff::{Alignment, DiffEvent, Region, RegionKind};
 use worker::{Job, JobMsg};
 
+/// The keyboard actions a compare window understands (F37.10), mapped from a
+/// key event by `ui/keys.rs::map_compare_key` - `Compare`'s own counterpart
+/// to `viewer::ViewerAction` (T131), extended with `NextDiff`/`PrevDiff`
+/// (F37.13, Q186) and `ScrollLeft`/`ScrollRight` (F37.10's Hex-only sideways
+/// scroll). `Close` is applied by the caller (`ui/compare_view.rs`), not by
+/// any method on `Compare` - closing a compare window means dropping its
+/// `Compare` (and so its two render `FileSource`s and any still-running
+/// `Job`), which `AppState::close_compare` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareAction {
+    ToggleMode,
+    Close,
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    NextDiff,
+    PrevDiff,
+    ScrollLeft,
+    ScrollRight,
+}
+
 /// One compare window's state (F37.1/F37.3): both sides' render
 /// [`FileSource`]s (F37.9 - distinct from the worker's own, opened again
 /// inside its own thread, F37.9's "the worker opens its own `FileSource`
@@ -541,6 +565,104 @@ mod tests {
                 "worker thread did not stop within 2s of the Compare being dropped"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// F37.3/Q174/T155 (code review MINOR, round 2): the design's own
+    /// "closing the main window ... closes every compare window" is not a
+    /// separate line of code anywhere - `AppState::on_close_requested`
+    /// deliberately never touches `compares` (mirroring the same, already-
+    /// settled behaviour for `viewers`, Q174: "nothing in them can be
+    /// lost"). The real teardown path is just `AppState::compares: Vec
+    /// <Compare>` itself being dropped when the whole `AppState` (and so
+    /// the real app's process) goes away - each `Compare`'s own `Drop`
+    /// (through `ModeState` to `Job`) is what actually stops a still-running
+    /// background comparison, exactly as the single-`Compare` test just
+    /// above already proves for one compare window. This test instead
+    /// proves it for the *collection* a real `AppState` holds: two
+    /// `Compare`s, each with its own real background job over large,
+    /// always-differing files, dropped together in one `Vec<Compare>` -
+    /// standing in for the whole main window's state going away at once -
+    /// both worker threads must still stop within 2s.
+    #[test]
+    fn dropping_the_whole_compares_vec_at_once_cancels_every_jobs_thread() {
+        const LEN: u64 = 1024 * 1024 * 1024;
+        const PAGE: u64 = crate::viewer::source::PAGE_SIZE as u64;
+
+        fn big_diffing_job() -> Job {
+            let mut edits = Vec::new();
+            let mut offset = 0u64;
+            while offset < LEN {
+                edits.push((offset, Edit::Replace(b'!')));
+                offset += PAGE;
+            }
+            Job::spawn_with(
+                move || {
+                    let left_source =
+                        FileSource::new(Box::new(EditedSource::new(LEN, Vec::new())), LEN);
+                    let right_source =
+                        FileSource::new(Box::new(EditedSource::new(LEN, edits)), LEN);
+                    Ok((left_source, right_source))
+                },
+                ViewMode::Hex,
+                counting_repaint(),
+            )
+        }
+
+        fn compare_with_job(id: u64, job: Job) -> Compare {
+            Compare {
+                id,
+                left_path: PathBuf::from("left"),
+                right_path: PathBuf::from("right"),
+                mode: ViewMode::Text,
+                left: FileSource::new(Box::new(Cursor::new(Vec::<u8>::new())), 0),
+                right: FileSource::new(Box::new(Cursor::new(Vec::<u8>::new())), 0),
+                text: ModeState::running(job),
+                hex: None,
+                focus_pending: true,
+                same_file: false,
+            }
+        }
+
+        let mut compares = vec![
+            compare_with_job(1, big_diffing_job()),
+            compare_with_job(2, big_diffing_job()),
+        ];
+        std::thread::sleep(Duration::from_millis(20));
+
+        let handles: Vec<_> = compares
+            .iter_mut()
+            .map(|compare| {
+                compare
+                    .text
+                    .job
+                    .as_mut()
+                    .expect("job still running")
+                    .handle
+                    .take()
+                    .expect("test handle")
+            })
+            .collect();
+
+        // Stands in for the whole main window's state (`AppState::compares`)
+        // going away at once - F37.3's own "closes every compare window
+        // without asking" - rather than each `Compare` being dropped one at
+        // a time.
+        drop(compares);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for handle in handles {
+            loop {
+                if handle.is_finished() {
+                    handle.join().expect("worker thread panicked");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "a worker thread did not stop within 2s of the whole compares Vec being dropped"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }

@@ -191,4 +191,14 @@ pub enum Command {
     /// `enter_row` uses to enter a share), and every other case goes through
     /// `open_server`, mirroring the source's own share-list state on `dest`.
     SyncPanelPath(Side),
+    /// F37.1: Shift+F2 (exact Shift) opens a new compare window (F37) on the
+    /// left panel's cursor file and the right panel's cursor file - the left
+    /// panel's file always in the left pane, whichever panel is active
+    /// (Q180). Marks are ignored, like `View`/`Edit`. `ui/keys.rs::map_key`
+    /// maps Shift+F2 to this from T155 onward; `map_command_line_key` does
+    /// not map it (Q179), so the command line keeps the key while it has
+    /// focus. Not added to `is_blocked_in_share_list` - `AppState::
+    /// open_compare` has its own F37.2 share-list check, covering *both*
+    /// panels rather than only the active one (Q180).
+    Compare,
 }

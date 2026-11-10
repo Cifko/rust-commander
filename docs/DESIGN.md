@@ -12167,7 +12167,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   state those structs need across frames/calls - confirmed as reasonable gaps in the design text
   rather than scope creep. `compare` module: 74 tests. `cargo build`/`test`/`clippy --all-targets
   -D warnings`/`fmt --check` all clean.)*
-- [ ] T155 (F37): Shift+F2, the `AppState` plumbing, and the window shell. The content area
+- [x] T155 (F37): Shift+F2, the `AppState` plumbing, and the window shell. The content area
   stays a placeholder until T156.
   - **Command:**
     - `Command::Compare`. In `map_key`'s exact-Shift branch, `Key::F2 => Some(Command::Compare)`.
@@ -12233,6 +12233,23 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
     window's state too. No real OS window is opened for this.
 
   Deps: T154.
+  *(Done - first task in this feature to touch `src/ui/**`, so it needed both code review and
+  ux-review. One fix round addressed 2 real bugs both reviewers converged on or independently
+  found: pane headers wrapped a long path across multiple lines instead of truncating it
+  (measured growing the header strip from 19px to 72px at the 640px minimum width, per F37.11),
+  and a long status-bar state text (e.g. a read-error message) could overflow the window and
+  push the key hints off-screen entirely, losing the only "how do I close this" hint. Both fixed
+  with a `right_to_left` layout reserving the fixed-width parts (size label; hints) first and
+  truncating the variable-length part (path; state text) into what's left - the same pattern
+  `ops_strip.rs` already uses - and confirmed via headless-rendered screenshots at both the
+  minimum (640px) and default (1200px) sizes, plus tests checking the painted `Galley`'s
+  `elided` flag (egui's actual truncation signal, not just "fewer rows than expected"). Tester's
+  mutation pass found one real, narrow gap: the F37.2 order of checking left-exists-before-
+  right-exists was untested (every existing test only deleted one side at a time, so either
+  order gave the same result) - closed with a dedicated both-sides-deleted test. One cosmetic,
+  explicitly non-blocking MINOR carried forward: the left pane's size label visually groups with
+  the right pane's path due to spacing (no separator between header columns yet) - worth a look
+  when T156 adds the real pane divider, not required before then.)*
 - [ ] T156 (F37): Text mode, the rows, synced scrolling, the scroll bar and the wheel.
   - New egui-free `src/compare/text_rows.rs`:
     - `pub struct TextPos { pub region: usize, pub at: u64 }`. In an `Equal` region, `at` is a

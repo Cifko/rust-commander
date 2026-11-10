@@ -15210,3 +15210,425 @@ fn enter_on_an_error_dialog_with_no_live_text_field_resolves_in_the_same_frame()
         "closing an Error dialog's OK must not also close the main window"
     );
 }
+
+// F37 (T155): `Command::Compare` (Shift+F2) and `AppState::open_compare`/
+// `close_compare`.
+
+/// Two distinct temp directories, each with two files, left cursor on
+/// `a.txt` and right cursor on `x.txt` - the ordinary "both cursors on a
+/// file" case `open_compare`'s F37.2 checks all pass for.
+fn compare_state() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("sub")).expect("create sub");
+    for name in ["a.txt", "b.txt"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    for name in ["x.txt", "y.txt"] {
+        File::create(right_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.left.focus_name("a.txt");
+    state.right.focus_name("x.txt");
+    (left_dir, right_dir, state)
+}
+
+/// F37.1: Shift+F2 opens one compare window, with the left panel's cursor
+/// file in the left pane and the right panel's in the right pane, starting
+/// in `Text` mode.
+#[test]
+fn compare_opens_a_window_on_both_panels_cursor_files() {
+    let (left_dir, right_dir, mut state) = compare_state();
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+    assert_eq!(state.compares[0].mode, ViewMode::Text);
+}
+
+/// F37.1/Q180: "The left panel's file is always in the left pane, whichever
+/// panel is active" - with the right panel active, Shift+F2 still puts the
+/// left panel's file in `left_path`.
+#[test]
+fn compare_puts_the_left_panels_file_in_the_left_pane_even_when_the_right_panel_is_active() {
+    let (left_dir, right_dir, mut state) = compare_state();
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "sanity: the right panel is active"
+    );
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+}
+
+/// F37.1: "Any number of compare windows can be open at once ... Shift+F2
+/// twice gives two windows" - each with its own never-reused id.
+#[test]
+fn compare_twice_gives_two_compares_with_distinct_ids() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+
+    state.dispatch(Command::Compare);
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 2);
+    assert_ne!(state.compares[0].id, state.compares[1].id);
+}
+
+/// `AppState::close_compare` removes the `Compare` whose `id` matches,
+/// wherever it sits in `compares`, not whichever one happens to be at some
+/// fixed position - mirrors `close_viewer_removes_the_matching_id_not_a_
+/// fixed_position`.
+#[test]
+fn closing_the_middle_compare_of_three_removes_only_it() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+    state.dispatch(Command::Compare);
+    state.dispatch(Command::Compare);
+    state.dispatch(Command::Compare);
+    assert_eq!(state.compares.len(), 3, "sanity: three compares are open");
+    let first_id = state.compares[0].id;
+    let middle_id = state.compares[1].id;
+    let third_id = state.compares[2].id;
+
+    state.close_compare(middle_id);
+
+    assert_eq!(
+        state.compares.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![first_id, third_id],
+        "the first and third compares must survive, in their original order"
+    );
+}
+
+/// 5.8 "Dispatch"'s top-of-`dispatch` dialog guard applies to `Command::
+/// Compare` like any other command: with a dialog already open, it does
+/// nothing at all.
+#[test]
+fn compare_while_a_dialog_is_open_does_nothing() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+    state.dialog = Some(Dialog::Error {
+        message: "boom".to_string(),
+    });
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "boom".to_string(),
+        })
+    );
+}
+
+/// F37.2: the cursor message when the left panel's cursor is on `[..]` -
+/// checked before any file-system check, so a valid file on the right does
+/// not matter.
+#[test]
+fn compare_with_left_cursor_on_parent_shows_the_cursor_message() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+    state.left.cursor = 0;
+    assert_eq!(
+        state.left.entries[0].kind,
+        EntryKind::Parent,
+        "sanity: row 0 is `[..]`"
+    );
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.2: the cursor message when the right panel's cursor is on a
+/// directory.
+#[test]
+fn compare_with_right_cursor_on_a_directory_shows_the_cursor_message() {
+    let (_left_dir, right_dir, mut state) = compare_state();
+    std::fs::create_dir(right_dir.path().join("sub")).expect("create sub");
+    state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+    state.right.focus_name("sub");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.2: an empty panel (no entries at all, not even `[..]`) on either
+/// side gives the same cursor message.
+#[test]
+fn compare_with_an_empty_right_panel_shows_the_cursor_message() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+    state.right.entries.clear();
+    state.right.cursor = 0;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.2's own worked example: "Left on `a.txt` (deleted outside the app)
+/// and right on a directory also gives the first message, because the
+/// right panel's kind check comes before any file-system check." - proves
+/// the check order is kinds-then-existence, not interleaved per side.
+#[test]
+fn compare_example_left_deleted_and_right_a_directory_gives_the_cursor_message() {
+    let (left_dir, right_dir, mut state) = compare_state();
+    std::fs::remove_file(left_dir.path().join("a.txt")).expect("delete a.txt");
+    std::fs::create_dir(right_dir.path().join("sub")).expect("create sub");
+    state.right = PanelState::open(right_dir.path().to_path_buf()).expect("reopen right");
+    state.right.focus_name("sub");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.2: a left cursor file deleted outside the app gives F22.6's "does not
+/// exist" message naming the left path, once both panels' kinds already
+/// pass.
+#[test]
+fn compare_with_a_deleted_left_file_shows_does_not_exist_for_the_left_path() {
+    let (left_dir, _right_dir, mut state) = compare_state();
+    std::fs::remove_file(left_dir.path().join("a.txt")).expect("delete a.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                left_dir.path().join("a.txt").display()
+            ),
+        })
+    );
+}
+
+/// F37.2's own ordering rule ("Order of checks: first both panels' kinds,
+/// then left exists, right exists, ..."): with *both* cursor files deleted
+/// outside the app, the left path's "does not exist" message wins - proving
+/// the left-exists check genuinely runs (and reports) before the
+/// right-exists check, not just that each is individually reachable when
+/// the other side is untouched (which `compare_with_a_deleted_left_file_
+/// shows_does_not_exist_for_the_left_path` and `compare_with_a_deleted_
+/// right_file_shows_does_not_exist_for_the_right_path` each only show on
+/// their own).
+#[test]
+fn compare_with_both_files_deleted_shows_does_not_exist_for_the_left_path() {
+    let (left_dir, right_dir, mut state) = compare_state();
+    std::fs::remove_file(left_dir.path().join("a.txt")).expect("delete a.txt");
+    std::fs::remove_file(right_dir.path().join("x.txt")).expect("delete x.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                left_dir.path().join("a.txt").display()
+            ),
+        }),
+        "the left path's message must win when both files are missing"
+    );
+}
+
+/// F37.2: the right path's own "does not exist" message, checked only once
+/// the left path is confirmed to exist.
+#[test]
+fn compare_with_a_deleted_right_file_shows_does_not_exist_for_the_right_path() {
+    let (_left_dir, right_dir, mut state) = compare_state();
+    std::fs::remove_file(right_dir.path().join("x.txt")).expect("delete x.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                right_dir.path().join("x.txt").display()
+            ),
+        })
+    );
+}
+
+/// F37.2/F36.3: a left file that exists but can't be opened for reading
+/// (held open elsewhere with no shared read access) gives `Cannot open
+/// "<path>": <reason>`, and opens no compare window.
+#[cfg(windows)]
+#[test]
+fn compare_with_a_left_file_locked_against_reading_shows_the_cannot_open_error() {
+    let (left_dir, _right_dir, mut state) = compare_state();
+    let path = left_dir.path().join("a.txt");
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock the file with no shared access");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with(&format!("Cannot open \"{}\": ", path.display())),
+                "got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F37.2/F36.3: the same, for the right path - checked (and so opened, by
+/// `Compare::open`) only after the left path has already opened fine.
+#[cfg(windows)]
+#[test]
+fn compare_with_a_right_file_locked_against_reading_shows_the_cannot_open_error() {
+    let (_left_dir, right_dir, mut state) = compare_state();
+    let path = right_dir.path().join("x.txt");
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("lock the file with no shared access");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with(&format!("Cannot open \"{}\": ", path.display())),
+                "got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F37.2: "either panel shows a server's share list (F23.14)" gives the
+/// cursor message - checked on the left panel here, with a normal file
+/// cursor on the right.
+#[test]
+fn compare_with_a_share_list_on_the_left_panel_shows_the_cursor_message() {
+    let mut net = net_rig(None, false);
+    net.state.right.focus_name("b.txt");
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert!(
+        !net.state.left.entries.is_empty(),
+        "sanity: the share list has at least one row"
+    );
+
+    net.state.dispatch(Command::Compare);
+
+    assert!(net.state.compares.is_empty());
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.2: the same, with the share list on the right panel instead - proves
+/// the check is not only ever applied to the active panel (Q180).
+#[test]
+fn compare_with_a_share_list_on_the_right_panel_shows_the_cursor_message() {
+    let mut net = net_rig(None, false);
+    net.state.left.focus_name("b.txt");
+    net.state.dispatch(Command::SwitchPanel);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line();
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.active,
+        Side::Right,
+        "sanity: the right panel is active"
+    );
+
+    net.state.dispatch(Command::Compare);
+
+    assert!(net.state.compares.is_empty());
+    assert_eq!(
+        net.state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F37.3 "Closing the main window (after F17, which counts neither viewers
+/// nor compare windows) closes every compare window without asking":
+/// mirrors `open_viewer_does_not_block_or_count_as_work_in_progress_on_
+/// close` exactly - an open compare window must not make `AppState::
+/// has_work_in_progress` true, so it never blocks `on_close_requested` from
+/// closing at once, and `on_close_requested` itself does not touch the
+/// `compares` list (closing each compare window, like each viewer window, is
+/// the real OS window's own teardown when the main window - and so the
+/// whole process - actually goes away, Q174's own "nothing in them can be
+/// lost"; there is nothing for `AppState` itself to clear).
+#[test]
+fn open_compare_does_not_block_or_count_as_work_in_progress_on_close() {
+    let (_left_dir, _right_dir, mut state) = compare_state();
+    state.dispatch(Command::Compare);
+    assert_eq!(state.compares.len(), 1, "sanity: one compare is open");
+    state.settings.general.confirm_exit = false;
+
+    assert!(
+        !state.has_work_in_progress(),
+        "an open compare window must not count as work in progress"
+    );
+    assert_eq!(
+        state.on_close_requested(),
+        CloseDecision::Close,
+        "an open compare window must not block closing the main window"
+    );
+    assert_eq!(
+        state.dialog, None,
+        "no F17.2/F17.3 dialog should appear because of the open compare window"
+    );
+    assert_eq!(
+        state.compares.len(),
+        1,
+        "on_close_requested itself does not touch the compares list"
+    );
+}

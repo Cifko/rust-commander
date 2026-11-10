@@ -4,6 +4,7 @@
 //! [`crate::app::AppState`] every frame (T7).
 
 pub mod command_line;
+pub mod compare_view;
 pub mod dialogs;
 pub mod icons;
 pub mod keys;
@@ -1755,7 +1756,7 @@ impl CommanderApp {
         viewer_view::install_viewer_fonts(
             &ctx,
             &mut self.viewer_fonts_installed,
-            !self.state.viewers.is_empty(),
+            !self.state.viewers.is_empty() || !self.state.compares.is_empty(),
         );
 
         // F36/T131: every open viewer window (F3's built-in viewer), each
@@ -1766,6 +1767,11 @@ impl CommanderApp {
         // no single flag to gate it on); not showing a given id's viewport
         // on a frame is what closes that one native window.
         viewer_view::show_windows(&ctx, &mut self.state, &mut self.theme_sync);
+
+        // F37/T155: every open compare window (Shift+F2), the same shape as
+        // the viewer windows just above - see `ui/compare_view.rs::
+        // show_windows`'s own doc comment.
+        compare_view::show_windows(&ctx, &mut self.state, &mut self.theme_sync);
 
         // DESIGN.md section 5.4 "Theme sync (F13)": the last statement of
         // the pass, after everything above (including the dialog and the

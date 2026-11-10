@@ -10,6 +10,7 @@ use egui::{Key, Modifiers};
 
 use crate::app::Side;
 use crate::command::Command;
+use crate::compare::CompareAction;
 use crate::fs::SortColumn;
 use crate::viewer::ViewerAction;
 
@@ -26,10 +27,11 @@ use crate::viewer::ViewerAction;
 /// (F28.2, T98); **Ctrl (only) + Up/Down** opens the history popup (F30.3,
 /// T101); **Ctrl (only) + Left/Right** syncs one panel's path to the other
 /// (F35, T127); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
-/// PageDown marks and moves (F7, T24); plain F3/F4 view and edit the
-/// cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the active
-/// panel's cursor entry's full path to the clipboard (F34, T126); every
-/// other modifier combination (Shift+Alt, Ctrl+Alt,
+/// PageDown marks and moves (F7, T24), and with F2 opens a compare window
+/// on the two panels' cursor files (F37.1, T155); plain F3/F4 view and edit
+/// the cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the
+/// active panel's cursor entry's full path to the clipboard (F34, T126);
+/// every other modifier combination (Shift+Alt, Ctrl+Alt,
 /// Ctrl+Shift-with-anything-else, Ctrl+anything-else,
 /// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
 /// quick search's own key handling (F8) lives in `map_search_key`/
@@ -93,13 +95,17 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     }
 
     // Shift (only): F7's Select* commands (Shift+Home/End and Shift+click
-    // are deliberately not mapped anywhere, F7.7/Q24).
+    // are deliberately not mapped anywhere, F7.7/Q24), plus F37.1's
+    // Shift+F2 (T155, Q179) - checked against this same branch at HEAD per
+    // Q179's own note: only ArrowUp/ArrowDown/PageUp/PageDown were mapped
+    // here before, so F2 was genuinely free.
     if mods.matches_exact(Modifiers::SHIFT) {
         return match key {
             Key::ArrowUp => Some(Command::SelectUp),
             Key::ArrowDown => Some(Command::SelectDown),
             Key::PageUp => Some(Command::SelectPageUp),
             Key::PageDown => Some(Command::SelectPageDown),
+            Key::F2 => Some(Command::Compare),
             _ => None,
         };
     }
@@ -160,7 +166,11 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// (e.g. `map_key(Key::Enter, Modifiers::NONE)` is `Some(Command::Enter)`,
 /// but Enter while the field has focus must instead run the command line
 /// (F12.5) - `ui/mod.rs::handle_command_line_keyboard` handles Enter and Esc
-/// itself, not through this function).
+/// itself, not through this function). F37.1/Q179 (T155): Shift+F2 is
+/// deliberately *not* among the keys mapped here, like F3/F4 (F22.1) -
+/// `map_key`'s own exact-Shift branch maps it to `Command::Compare`, but
+/// this function leaves it for the field, so Shift+F2 types nothing (Shift
+/// alone does not produce a character) and keeps the field's focus.
 pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::NONE) && key == Key::Tab {
         return Some(Command::SwitchPanel);
@@ -361,6 +371,52 @@ pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
         Key::PageDown => Some(ViewerAction::PageDown),
         Key::Home => Some(ViewerAction::Top),
         Key::End => Some(ViewerAction::Bottom),
+        _ => None,
+    }
+}
+
+/// Maps one key press to a [`CompareAction`] inside a compare window (F37.10,
+/// T155), read from that window's own input exactly as [`map_viewer_key`] is
+/// (a compare window takes every key for itself too, F37.3: "Keys pressed in
+/// a compare window never reach the main window", so there is no further
+/// fall-through for `None` here either). Plain F2, Esc, Up, Down, PageUp,
+/// PageDown, Home and End map exactly as [`map_viewer_key`] maps them to the
+/// equivalent [`ViewerAction`] (F37.10 reuses the viewer's own movement keys,
+/// Q186); Ctrl+Home and Ctrl+End additionally map to `Top`/`Bottom` (F37.10:
+/// "Home or Ctrl+Home", "End or Ctrl+End", the same two keys `map_viewer_key`
+/// maps under both `Modifiers::NONE` and exact Ctrl); plain N and P map to
+/// `NextDiff`/`PrevDiff` (F37.13, Q186); plain Left and Right map to
+/// `ScrollLeft`/`ScrollRight` (F37.10's Hex-only sideways scroll - a compare
+/// window in Text mode simply never acts on the two actions this maps them
+/// to, the same "plain letters, because the window takes every key itself"
+/// reasoning Q186 gives). Every other key, including F3/F4/Tab/Shift+F2 (so
+/// neither opens a second viewer or compare window from inside one, F37.3)
+/// and Enter/Space, gives `None` ("Tab and every other key do nothing",
+/// F37.10).
+pub fn map_compare_key(key: Key, mods: Modifiers) -> Option<CompareAction> {
+    if mods.matches_exact(Modifiers::CTRL) {
+        return match key {
+            Key::Home => Some(CompareAction::Top),
+            Key::End => Some(CompareAction::Bottom),
+            _ => None,
+        };
+    }
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::F2 => Some(CompareAction::ToggleMode),
+        Key::Escape => Some(CompareAction::Close),
+        Key::ArrowUp => Some(CompareAction::LineUp),
+        Key::ArrowDown => Some(CompareAction::LineDown),
+        Key::PageUp => Some(CompareAction::PageUp),
+        Key::PageDown => Some(CompareAction::PageDown),
+        Key::Home => Some(CompareAction::Top),
+        Key::End => Some(CompareAction::Bottom),
+        Key::N => Some(CompareAction::NextDiff),
+        Key::P => Some(CompareAction::PrevDiff),
+        Key::ArrowLeft => Some(CompareAction::ScrollLeft),
+        Key::ArrowRight => Some(CompareAction::ScrollRight),
         _ => None,
     }
 }
@@ -1300,5 +1356,85 @@ mod tests {
             Some(Command::BookmarkMoveUp)
         );
         assert_eq!(map_search_key(Key::ArrowUp, Modifiers::CTRL), None);
+    }
+
+    /// F37.1/Q179 (T155): Shift (only) + F2 opens a compare window, and
+    /// `map_command_line_key` does not map it (the field keeps the key
+    /// while it has focus, like F3/F4, F22.1).
+    #[test]
+    fn shift_f2_opens_a_compare_window() {
+        assert_eq!(map_key(Key::F2, Modifiers::SHIFT), Some(Command::Compare));
+        assert_eq!(map_command_line_key(Key::F2, Modifiers::SHIFT), None);
+    }
+
+    /// F37.1: Shift+F2 is still unmapped with any other modifier combination
+    /// added on top (Shift+Alt, Ctrl+Shift, Ctrl+Alt/AltGr) - only the exact
+    /// Shift (only) combination opens a compare window.
+    #[test]
+    fn f2_without_exact_shift_gives_none_in_map_key() {
+        assert_eq!(map_key(Key::F2, Modifiers::NONE), None);
+        assert_eq!(map_key(Key::F2, Modifiers::SHIFT | Modifiers::ALT), None);
+        assert_eq!(map_key(Key::F2, Modifiers::SHIFT | Modifiers::CTRL), None);
+        assert_eq!(map_key(Key::F2, Modifiers::CTRL | Modifiers::ALT), None);
+    }
+
+    /// F37.10/T155: the full `map_compare_key` table - plain F2/Esc/arrows/
+    /// PageUp/PageDown/N/P/Left/Right, and Home/End both plain and
+    /// Ctrl-only.
+    #[test]
+    fn map_compare_key_table() {
+        let none = Modifiers::NONE;
+        let ctrl = Modifiers::CTRL;
+        assert_eq!(
+            map_compare_key(Key::F2, none),
+            Some(CompareAction::ToggleMode)
+        );
+        assert_eq!(
+            map_compare_key(Key::Escape, none),
+            Some(CompareAction::Close)
+        );
+        assert_eq!(
+            map_compare_key(Key::ArrowUp, none),
+            Some(CompareAction::LineUp)
+        );
+        assert_eq!(
+            map_compare_key(Key::ArrowDown, none),
+            Some(CompareAction::LineDown)
+        );
+        assert_eq!(
+            map_compare_key(Key::PageUp, none),
+            Some(CompareAction::PageUp)
+        );
+        assert_eq!(
+            map_compare_key(Key::PageDown, none),
+            Some(CompareAction::PageDown)
+        );
+        assert_eq!(map_compare_key(Key::Home, none), Some(CompareAction::Top));
+        assert_eq!(map_compare_key(Key::End, none), Some(CompareAction::Bottom));
+        assert_eq!(map_compare_key(Key::Home, ctrl), Some(CompareAction::Top));
+        assert_eq!(map_compare_key(Key::End, ctrl), Some(CompareAction::Bottom));
+        assert_eq!(map_compare_key(Key::N, none), Some(CompareAction::NextDiff));
+        assert_eq!(map_compare_key(Key::P, none), Some(CompareAction::PrevDiff));
+        assert_eq!(
+            map_compare_key(Key::ArrowLeft, none),
+            Some(CompareAction::ScrollLeft)
+        );
+        assert_eq!(
+            map_compare_key(Key::ArrowRight, none),
+            Some(CompareAction::ScrollRight)
+        );
+    }
+
+    /// F37.10: "Tab and every other key do nothing" - F3/F4/Tab/Shift+F2 (so
+    /// a compare window can never open another viewer or compare window
+    /// from inside itself), Enter and Space all give `None`.
+    #[test]
+    fn map_compare_key_gives_none_for_everything_else() {
+        assert_eq!(map_compare_key(Key::F3, Modifiers::NONE), None);
+        assert_eq!(map_compare_key(Key::F4, Modifiers::NONE), None);
+        assert_eq!(map_compare_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_compare_key(Key::F2, Modifiers::SHIFT), None);
+        assert_eq!(map_compare_key(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(map_compare_key(Key::Space, Modifiers::NONE), None);
     }
 }

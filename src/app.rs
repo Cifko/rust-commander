@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
+use crate::compare::Compare;
 use crate::fs::volume::{LabelLookup, VolumeLabels};
 use crate::fs::{is_root, list_drives, read_dir, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
@@ -667,6 +668,18 @@ pub struct AppState {
     /// confused with a later one's. `AppState::new`/`new_with_repaint` start
     /// this at 1.
     next_viewer_id: u64,
+    /// F37 (T155): every currently open compare window, each a separate OS
+    /// window (`ui/compare_view.rs::show_windows`), mirroring `viewers`
+    /// above - any number can be open at once, several on the same pair of
+    /// files included (F37.1: "Shift+F2 twice gives two windows").
+    /// `open_compare` is the only place that pushes one; [`AppState::
+    /// close_compare`] is the only place that removes one. `AppState::new`/
+    /// `new_with_repaint` leave this empty.
+    pub compares: Vec<Compare>,
+    /// The id the next compare window gets (`open_compare`), never reused -
+    /// `next_viewer_id`'s own shape. `AppState::new`/`new_with_repaint`
+    /// start this at 1.
+    next_compare_id: u64,
     /// F17: `true` once the app's exit has actually been approved - by
     /// `Dialog::ConfirmExit`'s Yes (`confirm_dialog`) or by
     /// `on_close_requested` finding nothing to ask about at all (F17.4).
@@ -1206,6 +1219,11 @@ impl Trasher for NoTrasher {
 /// (T7) measures the real visible row count from the panel's height.
 const DEFAULT_PAGE_ROWS: usize = 20;
 
+/// F37.2's message when either panel is not showing a single file to
+/// compare - a share list, a directory, `[..]`, or an empty panel, on
+/// either side.
+const COMPARE_CURSOR_ERROR: &str = "To compare, put the cursor on a file in both panels.";
+
 impl AppState {
     /// Builds the initial app state from two already-opened panels (F1.1):
     /// left active, no dialog open, no jobs. `jobs` is built with a no-op
@@ -1265,6 +1283,8 @@ impl AppState {
             queue_focus_request: false,
             viewers: Vec::new(),
             next_viewer_id: 1,
+            compares: Vec::new(),
+            next_compare_id: 1,
             exit_approved: false,
             command_line: String::new(),
             command_line_pending_enter: false,
@@ -1302,6 +1322,16 @@ impl AppState {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
         }
+    }
+
+    /// A clone of the repaint callback (T155) - `ui/compare_view.rs` needs
+    /// one to pass to `Compare::ensure_hex` when F2 first switches a compare
+    /// window to Hex mode (F37.12's lazy build), the same callback
+    /// `open_compare` already passes to `Compare::open`. `self.repaint`
+    /// itself stays private, mirroring `current_theme`'s own "a small
+    /// accessor for the `ui` layer, rather than a public field" shape.
+    pub fn repaint(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.repaint.clone()
     }
 
     /// The theme colours the app should be showing *this frame* (T29,
@@ -1915,6 +1945,10 @@ impl AppState {
                     self.show_error(message);
                 }
             }
+            // F37.1 (T155): not guarded by `is_blocked_in_share_list` above -
+            // `open_compare`'s own F37.2 checks cover both panels directly
+            // (Q180), rather than only the active one that guard reads.
+            Command::Compare => self.open_compare(),
         }
     }
 
@@ -3968,6 +4002,84 @@ impl AppState {
             Ok(viewer) => self.viewers.push(viewer),
             Err(e) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
         }
+    }
+
+    /// F37.3 (T155): closes exactly one compare window - `ui/compare_view.rs::
+    /// show_windows` calls this, outside its own per-compare closure, for
+    /// Esc, the native close button or Alt+F4 on that window. Removes only
+    /// the `Compare` with this `id`; every other open compare window
+    /// (including another one on the same pair of files, F37.1) is
+    /// untouched. Dropping the `Compare` drops its two render `FileSource`s
+    /// and, if still running, its `Job`(s) - whose own `Drop` sets the
+    /// cancel flag (Q187) - so there is nothing else to clean up, mirroring
+    /// `close_viewer`.
+    pub fn close_compare(&mut self, id: u64) {
+        self.compares.retain(|compare| compare.id != id);
+    }
+
+    /// F37.1/F37.2 (T155): `Command::Compare`'s dispatch arm. Compares the
+    /// left panel's cursor file with the right panel's (always in that
+    /// order, whichever panel is active, Q180) and opens a new compare
+    /// window on success. Applies F37.2's checks in its exact order: both
+    /// panels' kinds (`compare_cursor_path`, left then right), then left
+    /// exists, then right exists, then `Compare::open` (which opens left
+    /// then right) - the first failure wins, and no compare window opens for
+    /// any of them.
+    fn open_compare(&mut self) {
+        let left_path = match self.compare_cursor_path(Side::Left) {
+            Ok(path) => path,
+            Err(()) => {
+                self.show_error(COMPARE_CURSOR_ERROR.to_string());
+                return;
+            }
+        };
+        let right_path = match self.compare_cursor_path(Side::Right) {
+            Ok(path) => path,
+            Err(()) => {
+                self.show_error(COMPARE_CURSOR_ERROR.to_string());
+                return;
+            }
+        };
+        if !left_path.is_file() {
+            self.show_error(format!(
+                "The file \"{}\" does not exist.",
+                left_path.display()
+            ));
+            return;
+        }
+        if !right_path.is_file() {
+            self.show_error(format!(
+                "The file \"{}\" does not exist.",
+                right_path.display()
+            ));
+            return;
+        }
+
+        let id = self.next_compare_id;
+        self.next_compare_id += 1;
+        match Compare::open(id, left_path, right_path, self.repaint.clone()) {
+            Ok(compare) => self.compares.push(compare),
+            Err((path, e)) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
+        }
+    }
+
+    /// F37.2's first check, for one side: `side`'s panel shows a server's
+    /// share list (F23.14), or its cursor entry is missing (an empty panel)
+    /// or is not `EntryKind::File` (a directory or `[..]`). Marks are
+    /// ignored (Q180), like `open_cursor_file`'s own cursor-only read. `Err`
+    /// carries nothing - both failures share one message (F37.2) - `Ok`
+    /// carries the cursor file's full path, not yet checked for existence or
+    /// openability (`open_compare`'s own later steps).
+    fn compare_cursor_path(&self, side: Side) -> Result<PathBuf, ()> {
+        if self.share_list_server(side).is_some() {
+            return Err(());
+        }
+        let panel = self.side_panel(side);
+        let entry = panel.entries.get(panel.cursor).ok_or(())?;
+        if entry.kind != EntryKind::File {
+            return Err(());
+        }
+        Ok(panel.path.join(&entry.name))
     }
 
     /// F17.1: whether an **operation is in progress** - a job is running
