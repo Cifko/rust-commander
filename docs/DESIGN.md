@@ -4768,22 +4768,51 @@ Acceptance criteria:
 
     So two files that differ in a few nearby places, such as a log with lines appended or a
     patched binary, cost about one sequential read of each file, whatever their size.
-  - *Windows.* The region between is diffed in windows, with Myers:
+  - *Windows.* The region between is diffed in windows, with `Algorithm::RawMyers` (not
+    `Algorithm::Myers` - see Q181's correction):
     - a window is 65,536 display lines (Text) or 256 KiB (Hex) per side;
-    - after each window, everything up to the window's last equal run is kept, and the trailing
-      difference is diffed again together with the next window. A difference that crosses a
-      window boundary is therefore still aligned.
+    - **commit rule (corrected, T153 code review round 1):** keep the ops up to and including the
+      window's last `Equal` op, as long as *the committed prefix this produces* - the position
+      the kept ops actually advance each side's cursor to, not the last `Equal` op's own length -
+      moves at least one side forward by `window / 4` or more from the window's start. A window
+      with several small scattered edits and no single large equal run must still commit via this
+      rule, as long as the edits together leave enough total equal ground covered; only a window
+      with no committable progress at all falls through to resync. The trailing, not-yet-committed
+      tail is diffed again together with the next window, so a difference that crosses a window
+      boundary is still aligned.
 
-    A window that comes out as one single difference, with no equal run at all, triggers a
-    *resync*:
-    - the 4 lines (Text) or 64 bytes (Hex) that follow one side's window are searched for in the
-      other side, up to 1,000,000 lines (Text) or 64 MiB (Hex) ahead, in both directions;
-    - the nearer match re-aligns the files, and the content skipped on the other side becomes one
-      difference;
+    A window with no committable progress (by the rule just above) triggers a *resync*:
+    - the 4 lines (Text) or 64 bytes (Hex) that follow one side's *current window position*
+      (not after it) are searched for in the other side, up to 1,000,000 lines (Text) or 64 MiB
+      (Hex) ahead, in both directions (T153 round 1: confirmed against the worked resync example
+      below, which only resolves to `Diff{300..300, 300..400}` when the anchor starts at the
+      window's own position);
+    - the search never crosses into the already-found identical suffix on either side, same as
+      the prefix/suffix scan itself - an in-range match that would do so is treated as no match;
+    - the search reads the candidate side page by page (one `FileSource` page, not the whole
+      `resync_*` range at once), with the usual overlap for a match straddling a page boundary,
+      and checks the cancel flag at least once per page;
+    - a match at distance 0 (the window's own current position already matches - nothing to
+      skip) does not count as a resync match for alignment purposes, since skipping nothing would
+      re-diff the same window forever; **(T153 round 2 clarification)** this means searching past
+      it for the *next* occurrence before giving up, not stopping at the first (distance-0) hit
+      and treating the whole search as failed - a distance-0 hit only rules out that one
+      occurrence, not every later one in range;
+    - the nearer real match re-aligns the files, and the content skipped on the other side becomes
+      one difference;
     - with no match in range, the two windows are kept as one difference, and both sides move on.
-  - Each window's Myers run has a 250 ms deadline. After a window that hit its deadline, the next
-    window gets 25 ms, and the deadline goes back to 250 ms after a window that finishes in time.
-    Past its deadline a window still gives a valid alignment, just not a minimal one.
+    - **Backoff (T153 code review round 1):** a resync that finds no match, or whose only match is
+      the distance-0 case above, counts as a *failed* resync. After 3 consecutive failed resyncs,
+      resync is skipped for subsequent windows - each is simply committed as one `Diff` directly -
+      until a window's own `RawMyers` result contains at least one `Equal` op again (which resets
+      the count to 0). Without this, two files with no near match anywhere would re-run a full
+      `resync_*`-sized search on every single window, which costs roughly
+      `2 * resync_bytes / hex_window_bytes` as many bytes read as the file itself (around 500x at
+      the default limits) - clearly outside Q182's "about one read of each file" budget for the
+      totally-different case.
+  - Each window's `RawMyers` run has a 250 ms deadline. After a window that hit its deadline, the
+    next window gets 25 ms, and the deadline goes back to 250 ms after a window that finishes in
+    time. Past its deadline a window still gives a valid alignment, just not a minimal one.
   - Whenever a deadline was hit or a resync ran, the status adds ` (approximate)`.
   - After 100,000 differences, the comparison stops. The view ends at that point, and the status
     shows `Stopped: more than 100,000 differences`.
@@ -4931,7 +4960,8 @@ assumption, not a confirmed answer):
   in one panel; a file-picker dialog for the second file (ruled out by the user).
 - **Q181 - The diff algorithm.** *Assumption:* Myers' O((N+M)·D) diff, in its linear-space form
   (divide and conquer on the "middle snake"), from the `similar` crate
-  (`capture_diff_slices_deadline` with `Algorithm::Myers`), applied twice: to display lines, then
+  (`capture_diff_slices_deadline` with **`Algorithm::RawMyers`, not `Algorithm::Myers`** - see the
+  correction below), applied twice: to display lines, then
   to characters (Text), or once to bytes (Hex).
   - Myers finds a *shortest edit script*: the fewest inserted plus deleted units, which is
     `n + m - 2 * LCS`. That is exactly SPEC's "minimize the number of changed characters/bytes",
@@ -4944,6 +4974,15 @@ assumption, not a confirmed answer):
   - `similar` is well maintained and generic over any `Hash + Eq` slice, so lines (as `u64`
     hashes), tokens and bytes all go through one implementation. Its deadline gives a valid,
     non-minimal result instead of running without bound.
+  - **Correction (T153, code review round 1):** the crate is pinned to `similar` 3.x
+    (`3.2.1` at the time of T153), not "latest 2.x" as first assumed - 2.7.0 has a real bug where
+    `Compact` can emit a `Delete`/`Insert` op with a stale cursor position, breaking tiling
+    (fixed in the 3.1.0/3.1.1 changelogs). But 3.2.0 also changed what plain `Algorithm::Myers`
+    does: it now takes "Git-style bounded, non-minimal splits on expensive searches" instead of
+    always finding the shortest edit script, and added `Algorithm::RawMyers` for the old,
+    always-minimal behavior. Every call site must use `Algorithm::RawMyers`, never
+    `Algorithm::Myers`, or SPEC's minimality rule silently stops holding on exactly the inputs
+    (large, mostly-dissimilar windows) where it matters most and a short test wouldn't notice.
 
   *Alternatives:* our own Myers implementation, with no new crate (about 200 lines plus tests);
   `imara-diff`.
@@ -5028,7 +5067,10 @@ assumption, not a confirmed answer):
     wakes the UI with `AppState`'s existing `repaint` callback, at most every 50 ms.
   - Closing the window sets a cancel flag. The worker checks it before every 64 KiB read and
     every window, so it ends within about one window's deadline. A `similar` run cannot be
-    stopped part way.
+    stopped part way. This applies to every read loop, not just the main prefix/suffix/window
+    scan: a resync search and a one-sided Text line count (F37.14) are also unbounded in the
+    worst case and must check cancel at least once per page/per N lines too (T153 code review
+    round 1 - found as a real, reproducible non-cancelling loop, not a hypothetical).
   - The worker is not joined. Results are shown as they arrive.
   - There is no reload or re-compare key, so the result is a snapshot (F37.9).
   - Unlike the viewer's synchronous reads (Q173), a slow SMB share stalls only the worker. The
@@ -11838,7 +11880,9 @@ largest single `read` buffer it was asked to fill.
 
 Eight tasks, in order.
 
-They add one crate, `similar` (latest 2.x, for Myers' diff with a deadline, Q181). Everything else
+They add one crate, `similar` (3.x - pinned to `3.2.1` at the time of writing, using
+`Algorithm::RawMyers`, not plain `Algorithm::Myers` - see Q181's correction - for Myers' diff with
+a deadline). Everything else
 is `std`, the pinned egui/eframe 0.36.2, and what F36 already built:
 - `viewer::source::FileSource` and its `SyntheticSource` test helper;
 - `viewer::text::{line_at, prev_line_start, line_start_containing, MAX_LINE_BYTES}`;
@@ -11912,7 +11956,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
     confirm the viewer's scroll bar and wheel paint and behave exactly as before the move.
 
   Deps: none.
-- [ ] T153 (F37): The diff core. Add `similar` to `[dependencies]`. New egui-free module
+- [x] T153 (F37): The diff core. Add `similar` to `[dependencies]`. New egui-free module
   `src/compare/mod.rs` (add `pub mod compare;` in `lib.rs`; its module doc points at F37), with
   `src/compare/diff.rs`.
   - **Types:**
@@ -11927,6 +11971,16 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
     - `pub struct Alignment`:
       - `push(&mut self, region)` merges into the last region when both are `Equal`, or both are
         `Diff` (counts are added and marks re-based);
+      - **Correction (T153 code review round 1):** `run` itself must never *emit* two adjacent
+        `Diff` regions in the first place - it keeps one pending `Diff` open (across a window
+        boundary, a resync, and the one-sided "middle used up" case alike) and only closes it
+        when it can emit an `Equal` op, computing that pending `Diff`'s marks correctly placed
+        from the unit offsets it already has as it goes. `push`'s own Diff+Diff merge stays only
+        as a defensive fallback, and must never silently drop marks to avoid mis-indexing them -
+        every 64th line's offset must still be in `*_marks`, or a later lookup (T156) could need
+        an unbounded number of `line_at` steps instead of at most 63. This also fixes
+        `max_differences` (F37.8) double-counting what a human would see as one difference
+        region, if `run` had been emitting it as two adjacent `Diff`s;
       - it keeps `regions`, each region's cumulative *weight* start (weight =
         `max(left.len(), right.len())`, F37.10) and each region's cumulative Hex cell start
         (the same number);
@@ -11958,7 +12012,9 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
          - otherwise, with no usable `Equal` op, **resync**: look for the `anchor_*` units that
            follow the left window inside the right side, up to `resync_*` ahead, with a rolling
            hash in Hex or a sequence of line hashes in Text, and the same with the sides swapped.
-           Skip anchors of a single repeated byte value, moving forward at most 16 times. On a
+           Skip a degenerate anchor - a single repeated byte value in Hex, or (T153 round 1
+           clarification) a run of `anchor_lines` display lines whose hashes are all equal in
+           Text (e.g. several identical blank lines) - moving forward at most 16 times. On a
            match, commit the skipped span as one `Diff` and continue aligned. On no match, commit
            both windows as one `Diff`. Either way, emit `Approximate`.
        - When one side's middle is used up, the other side's rest is one `Diff`. Hex mode does
@@ -12000,6 +12056,65 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
       per side.
 
   Deps: none.
+  *(Done - by far the hardest-won task so far: 6 full review/fix rounds (round 1 implementation,
+  then 6 rounds of CHANGES_REQUESTED -> fix, before the 7th review finally came back APPROVE),
+  because the one area nobody had designed for in detail - a source file changing size *during*
+  the comparison - turned out to need real care, not because the core diff algorithm itself was
+  ever in serious doubt after round 1's fixes landed. History, compressed:
+  - **Round 1 implementation:** picked `similar` 2.x per the original design text, but found (and
+    fixed by upgrading to) `similar` 3.2.1 instead - 2.7.0 has a real tiling bug in `Compact`
+    (fixed upstream in 3.1.0/3.1.1).
+  - **Review round 1 (3 BLOCKER, 2 MAJOR, 1 MINOR):** `similar` 3.2.0 *also* quietly changed what
+    plain `Algorithm::Myers` does (non-minimal "Git-style bounded splits" now) - fixed by using
+    `Algorithm::RawMyers` everywhere instead, which is the actual correction now in Q181 above.
+    Plus: a real livelock (a distance-0 resync "match" re-diffing the same window forever - fixed
+    with a distance-0 exclusion and a resync backoff, both now in F37.8 above); Hex resync reading
+    past the already-found suffix boundary; missing cancel checks in long search loops; `Alignment`
+    silently dropping line-position marks on a merge.
+  - **Review round 2 (1 BLOCKER, 1 MAJOR, 3 MINOR):** Text mode's commit path double-counted an
+    uncommitted tail, corrupting tiling (Hex's equivalent function was fine); a file shrinking
+    mid-compare could hang forever, violating F37.9's own "treated as ending at its new end"
+    promise; plus 3 smaller gaps.
+  - **Review round 3 (2 MAJOR, 2 MINOR):** the round-2 shrink fix was incomplete - Text's own
+    line-counting helpers didn't re-clamp on a shrink (still hung), and a shrink found during the
+    *suffix* scan specifically could emit a mismatched-length `Equal` region.
+  - **Review round 4 (2 MAJOR, 3 MINOR):** still more shrink edge cases, including one that could
+    **panic** (integer overflow in `Alignment::push` from a cursor moved backwards past an
+    already-emitted region) - at this point the pattern across 3 straight rounds was clearly one
+    root cause wearing different clothes, not an endless series of unrelated bugs.
+  - **Round 5 fix:** a real architectural fix instead of a 5th patch - every one of these bugs
+    came from different functions taking their own, differently-timed snapshot of a shrinking
+    `FileSource::len()` and later combining values computed under different snapshots without
+    reconciling them. Fixed by making actual read results (not reactive `.len()` queries) the only
+    source of truth for where a side ends, with debug-assert guards against a cursor ever moving
+    backwards.
+  - **Review round 5 (1 MAJOR):** the round-5 fix's own new restart-on-shrink loop could itself
+    busy-loop forever if a short read didn't actually lower the reported length (stale size info,
+    e.g. on a network share) - fixed by only restarting on a genuine length decrease, with a hard
+    restart cap as a backstop (now in F37.8's resync-adjacent correction above).
+  - **Review round 6:** found the round-5/6 fixes correct, confirmed via an independently-recovered
+    seed audit that an incidental `sed` mishap during stress-testing never weakened any test, ran
+    100k+ fuzz cases across several harness variants finding nothing further, and explicitly
+    recommended shipping with 3 non-blocking MINORs accepted rather than chasing a 7th round.
+  - **Tester:** confirmed PASS, and closed one genuine coverage gap of its own (the commit rule's
+    exact `window / 4` threshold wasn't actually pinned by any existing fixture).
+
+  Accepted, non-blocking limitations (by design, not oversight - see F37.9's "a file that changes
+  during the comparison is a best-effort snapshot" allowance):
+  - A hang-watchdog test's failure message says "a hang has regressed" even when the real cause
+    was a worker panic (the panic's own message still reaches stderr independently).
+  - The permanent fuzz harness varies shrink *timing*/*side* but not file-length combinations or
+    both sides shrinking in the same randomized case (a dedicated, non-fuzzed test covers the
+    both-sides-shrink scenario separately). A stricter, wider harness exists only in a reviewer's
+    own scratch copy - porting it is a reasonable future follow-up, not required for this task.
+  - `max_differences` could in theory be exceeded by exactly one if a shrink-driven mismatch is
+    discovered while emitting the final suffix region specifically (every other path checks the
+    cap after every flush; this one last-step path doesn't). Bounded at "off by at most one," not
+    unbounded.
+
+  `similar` is pinned to 3.2.1 (not "latest 2.x" as originally planned - see Q181's correction).
+  `compare::diff` has 60 tests. Confirmed via `cargo build`/`test`/`clippy --all-targets -D
+  warnings`/`fmt --check`, all clean.)*
 - [ ] T154 (F37): The background worker and the `Compare` model, still with no UI.
   - **`src/compare/worker.rs`:**
     - `pub struct Job`, holding the cancel `Arc<AtomicBool>`, a `Receiver<DiffEvent or error>`
