@@ -12115,7 +12115,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   `similar` is pinned to 3.2.1 (not "latest 2.x" as originally planned - see Q181's correction).
   `compare::diff` has 60 tests. Confirmed via `cargo build`/`test`/`clippy --all-targets -D
   warnings`/`fmt --check`, all clean.)*
-- [ ] T154 (F37): The background worker and the `Compare` model, still with no UI.
+- [x] T154 (F37): The background worker and the `Compare` model, still with no UI.
   - **`src/compare/worker.rs`:**
     - `pub struct Job`, holding the cancel `Arc<AtomicBool>`, a `Receiver<DiffEvent or error>`
       and, under `cfg(test)`, its `JoinHandle`.
@@ -12155,6 +12155,18 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
     - `repaint` is called at least once and at most 1 + elapsed / 50 ms times.
 
   Deps: T153.
+  *(Done - straightforward by comparison with T153: one review round found 4 MINORs (a worker
+  panic left `CompareStatus` stuck at `Running` forever instead of surfacing as `Failed`; the
+  repaint throttle could delay the very first event up to 50ms; two tests claimed to exercise the
+  `TaggedReader` error-formatting wrapper but actually used a reader whose error text was already
+  pre-formatted, so the wrapper itself was never exercised; the repaint-cadence test's bound was
+  too weak to tell "throttled" apart from "repaints on every event"), all fixed and each
+  independently confirmed via mutation testing (temporarily reverting each fix and confirming the
+  dedicated test actually catches it). Two private fields not in the design's own literal struct
+  listing (`ModeState::approximate`, `Compare::same_file`) were added as the only way to persist
+  state those structs need across frames/calls - confirmed as reasonable gaps in the design text
+  rather than scope creep. `compare` module: 74 tests. `cargo build`/`test`/`clippy --all-targets
+  -D warnings`/`fmt --check` all clean.)*
 - [ ] T155 (F37): Shift+F2, the `AppState` plumbing, and the window shell. The content area
   stays a placeholder until T156.
   - **Command:**
