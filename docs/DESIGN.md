@@ -12250,7 +12250,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   explicitly non-blocking MINOR carried forward: the left pane's size label visually groups with
   the right pane's path due to spacing (no separator between header columns yet) - worth a look
   when T156 adds the real pane divider, not required before then.)*
-- [ ] T156 (F37): Text mode, the rows, synced scrolling, the scroll bar and the wheel.
+- [x] T156 (F37): Text mode, the rows, synced scrolling, the scroll bar and the wheel.
   - New egui-free `src/compare/text_rows.rs`:
     - `pub struct TextPos { pub region: usize, pub at: u64 }`. In an `Equal` region, `at` is a
       left-side display-line start inside it. In a `Diff`, `at` is a row index below
@@ -12305,6 +12305,24 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
       End followed by rendering hands out less than 2 MiB from the *render* sources.
 
   Deps: T152, T155.
+  *(Done - the content-rendering core of the whole feature, so it got heavy scrutiny: 3 fix
+  rounds across both code review and ux-review, converging from real correctness bugs down to
+  pixel-positioning details. Round 1 found a right-side read error misattributed to the left
+  file's path, and - closing exactly the class of gap that made T153 so hard - a checkpoint-lookup
+  test that asserted `Some`/`None` but never actually checked its own "at most 63 `line_at` calls"
+  bound or the returned line's content; fixed with an extracted, directly-testable
+  `checkpoint_plan` helper plus a permanent `debug_assert!` on the real `line_in_diff` call path.
+  Round 1 (ux) found two real rendering bugs via rendered screenshots: text from the two panes
+  ran together across the 1px separator (no inset padding), and the "Comparing... <p>%" progress
+  message was clipped/misplaced. Rounds 2-3 chased the progress-message and padding fixes through
+  several positioning refinements (the message ended up correctly hidden but at the wrong Y
+  position; the header row's own text wasn't inset the same way the body text was, reintroducing
+  the same collision one level up) before both reviewers converged on APPROVE. `Alignment` gained
+  one small, purely-additive `weight_start` accessor in `src/compare/diff.rs` (T153's trusted,
+  heavily-reviewed file) - confirmed via `git diff` to be a clean 14-line addition and nothing
+  else. Tester's mutation pass re-confirmed the F37.4 synced-scrolling guarantee, the checkpoint
+  bound, and the `weight_of`/`pos_at_weight` round-trip are all genuinely enforced by the test
+  suite, not just by construction.)*
 - [ ] T157 (F37): Character-level highlighting in Text mode (F37.6, F37.7).
   - New egui-free `src/compare/refine.rs`:
     - `pub enum TokenKind { Char, InvalidByte, Eol }`.

@@ -16,6 +16,7 @@
 //! onward adds the window shell and the rest of the UI on top of this.
 
 pub mod diff;
+pub mod text_rows;
 pub mod worker;
 
 use std::io;
@@ -23,9 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::viewer::source::FileSource;
+use crate::viewer::text;
 use crate::viewer::ViewMode;
 
 use diff::{Alignment, DiffEvent, Region, RegionKind};
+use text_rows::TextPos;
 use worker::{Job, JobMsg};
 
 /// The keyboard actions a compare window understands (F37.10), mapped from a
@@ -81,6 +84,13 @@ pub struct Compare {
 /// One mode's (Text or Hex) own comparison progress (F37.5/F37.8): the
 /// alignment built so far, the status it implies, and the background
 /// [`Job`] computing it, if one is still running.
+///
+/// T156 (F37.4/F37.10) adds the Text-mode scroll/view state: `top`, `layout`,
+/// `error`, `action_error_pending` and `wheel_remainder`, following
+/// `viewer::Viewer`'s own T132 fields and rules exactly (see each field's own
+/// doc comment for the mapping). These same fields exist on a Hex `ModeState`
+/// too (`ModeState` is one type for both modes), but stay at their defaults,
+/// unused, until T158 gives Hex mode its own movement/rendering.
 pub struct ModeState {
     pub alignment: Alignment,
     pub status: CompareStatus,
@@ -92,6 +102,57 @@ pub struct ModeState {
     /// normally.
     approximate: bool,
     job: Option<Job>,
+    /// The top row shown (F37.4), mirroring `Viewer::top`'s own "always a
+    /// display-line start" invariant - here, always a valid [`TextPos`] into
+    /// `alignment` (or `TextPos::default()`, region 0 row 0, before anything
+    /// has been laid out or for an empty alignment).
+    pub top: TextPos,
+    /// What the renderer last measured about the page it drew from `top`
+    /// (`Viewer::layout`'s own doc comment, T132) - set through
+    /// [`ModeState::note_layout`].
+    pub layout: TextLayout,
+    /// Mirrors `Viewer::error` (F37.9): set when a read made while moving
+    /// `top` or rendering the current page fails. A later successful move or
+    /// render clears it.
+    pub error: Option<String>,
+    /// Mirrors `Viewer::action_error_pending` (T132 fix round 3/4's rule,
+    /// F37.9): `true` on a fresh *movement*-origin error, so that same
+    /// frame's own trivial render of the still-unchanged `top` cannot
+    /// clobber it before the next movement that actually succeeds.
+    pub action_error_pending: bool,
+    /// Mirrors `Viewer::wheel_remainder` (F36.5/T132): the leftover fraction
+    /// of a `Point`-unit wheel delta, carried to the next event.
+    pub wheel_remainder: f32,
+}
+
+/// [`ModeState::layout`]'s own type (T156): the Text-mode counterpart of
+/// `viewer::PageLayout` (T132), with [`TextPos`] in place of a plain byte
+/// offset for `page_end`, since a compare row's own "next" position can only
+/// be expressed through [`text_rows::next_row`], not arithmetic alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextLayout {
+    /// The fully shown rows on the last rendered page - at least 1 (F37.6's
+    /// own "a first line taller than the area is still drawn, clipped, and
+    /// counts as 1", mirroring F36.6).
+    pub page_rows: usize,
+    /// The row right after the last fully shown one - where `PageDown` moves
+    /// `top` to.
+    pub page_end: TextPos,
+    /// Whether the last rendered page's last row reached the end of what has
+    /// been compared so far (F37.10: "Scrolling down stops once the end of
+    /// the compared part is fully visible") - not necessarily the real end
+    /// of the file while the comparison is still running.
+    pub end_visible: bool,
+}
+
+impl Default for TextLayout {
+    fn default() -> Self {
+        Self {
+            page_rows: 1,
+            page_end: TextPos::default(),
+            end_visible: false,
+        }
+    }
 }
 
 /// A mode's comparison status (F37.5/F37.8/F37.9), shown in the status bar
@@ -124,6 +185,11 @@ impl ModeState {
             status: CompareStatus::Identical,
             approximate: false,
             job: None,
+            top: TextPos::default(),
+            layout: TextLayout::default(),
+            error: None,
+            action_error_pending: false,
+            wheel_remainder: 0.0,
         }
     }
 
@@ -134,7 +200,23 @@ impl ModeState {
             status: CompareStatus::Running { done: 0 },
             approximate: false,
             job: Some(job),
+            top: TextPos::default(),
+            layout: TextLayout::default(),
+            error: None,
+            action_error_pending: false,
+            wheel_remainder: 0.0,
         }
+    }
+
+    /// Records what the renderer just measured about the page it drew from
+    /// `top` (mirrors `Viewer::note_layout`, T132) - read back by
+    /// `Compare`'s own `PageUp`/`PageDown`/`Bottom` and the status bar's `%`.
+    pub fn note_layout(&mut self, page_rows: usize, page_end: TextPos, end_visible: bool) {
+        self.layout = TextLayout {
+            page_rows: page_rows.max(1),
+            page_end,
+            end_visible,
+        };
     }
 
     /// Drains `job`'s channel into `alignment`/`status`/`approximate`
@@ -272,6 +354,249 @@ impl Compare {
         };
         self.hex = Some(state);
     }
+
+    /// Applies one [`CompareAction`] (T156). `ToggleMode` flips `mode` and,
+    /// landing on `Hex`, starts the Hex comparison the first time
+    /// ([`Compare::ensure_hex`], F37.12's lazy build) - moved here from
+    /// `ui/compare_view.rs`'s own former `apply_compare_action` (T155),
+    /// unchanged, now alongside the movement actions this task adds, the
+    /// same single-`apply`-method shape `viewer::Viewer::apply` already
+    /// has. `Close` is handled by the caller (`ui/compare_view.rs`), not
+    /// here, mirroring `Viewer::apply`'s own doc comment on why. The six
+    /// movement actions move `text.top` only in [`ViewMode::Text`]
+    /// (`Compare::apply_text_movement`); Hex's own arithmetic is T158's.
+    /// `NextDiff`/`PrevDiff` (T159) and `ScrollLeft`/`ScrollRight` (T158) are
+    /// no-ops for now, exactly as `ui/compare_view.rs`'s own former stub left
+    /// them.
+    pub fn apply(&mut self, action: CompareAction, repaint: Arc<dyn Fn() + Send + Sync>) {
+        match action {
+            CompareAction::ToggleMode => {
+                self.mode = match self.mode {
+                    ViewMode::Text => ViewMode::Hex,
+                    ViewMode::Hex => ViewMode::Text,
+                };
+                if self.mode == ViewMode::Hex {
+                    self.ensure_hex(repaint);
+                }
+            }
+            CompareAction::Close => {}
+            CompareAction::LineUp
+            | CompareAction::LineDown
+            | CompareAction::PageUp
+            | CompareAction::PageDown
+            | CompareAction::Top
+            | CompareAction::Bottom => {
+                if self.mode == ViewMode::Text {
+                    // `TextMovement::from_action` can only return `None` for
+                    // the other six `CompareAction` variants, all already
+                    // handled by this match's other arms - never reachable
+                    // here, but expressed this way (mirroring
+                    // `viewer::TextMovement::from_action`'s own doc comment)
+                    // so the compiler, not a runtime catch-all, is what
+                    // checks that.
+                    if let Some(movement) = TextMovement::from_action(action) {
+                        self.apply_text_movement(movement);
+                    }
+                }
+                // ViewMode::Hex: T158's own arithmetic.
+            }
+            CompareAction::NextDiff | CompareAction::PrevDiff => {} // T159.
+            CompareAction::ScrollLeft | CompareAction::ScrollRight => {} // T158.
+        }
+    }
+
+    /// The six movement actions' Text-mode rules (F37.10), mirroring
+    /// `viewer::Viewer::apply_text_movement`'s own shape with
+    /// [`text_rows::next_row`]/[`text_rows::prev_row`] in place of
+    /// `text::line_at`/`text::prev_line_start` directly: `LineDown`/
+    /// `PageDown` do nothing once `text.layout.end_visible` (F37.10:
+    /// "Scrolling down stops once the end of the compared part is fully
+    /// visible"); `LineUp`/`PageUp` walk back with `prev_row` (`PageUp`
+    /// `layout.page_rows` times); `Top` is region 0's own first row; `Bottom`
+    /// is [`Compare::text_bottom_target`]. `next_row`/`prev_row` returning
+    /// `None` (already at the respective bound) leaves `top` unchanged,
+    /// which is not itself an error - mirrors `Viewer`'s own "hitting a
+    /// bound is a successful no-op, not a failure" rule (e.g.
+    /// `prev_line_start`'s 0-stays-0 case).
+    fn apply_text_movement(&mut self, movement: TextMovement) {
+        let top = self.text.top;
+        let result: io::Result<Option<TextPos>> = match movement {
+            TextMovement::LineDown => {
+                if self.text.layout.end_visible {
+                    Ok(None)
+                } else {
+                    text_rows::next_row(top, &self.text.alignment, &mut self.left)
+                }
+            }
+            TextMovement::LineUp => text_rows::prev_row(top, &self.text.alignment, &mut self.left),
+            TextMovement::PageDown => {
+                if self.text.layout.end_visible {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.text.layout.page_end))
+                }
+            }
+            TextMovement::PageUp => {
+                let page_rows = self.text.layout.page_rows.max(1);
+                let mut pos = top;
+                let mut moved = false;
+                let mut err = None;
+                for _ in 0..page_rows {
+                    match text_rows::prev_row(pos, &self.text.alignment, &mut self.left) {
+                        Ok(Some(p)) => {
+                            pos = p;
+                            moved = true;
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(moved.then_some(pos)),
+                }
+            }
+            TextMovement::Top => Ok(Some(TextPos { region: 0, at: 0 })),
+            TextMovement::Bottom => self.text_bottom_target().map(Some),
+        };
+        self.finish_text_move(result);
+    }
+
+    /// `Bottom`'s target (F37.10's End/Ctrl+End: "the last window-full of
+    /// what has been compared so far") - the alignment's very last row,
+    /// stepped back `layout.page_rows - 1` more times with
+    /// [`text_rows::prev_row`] so the whole last window-full ends up on
+    /// screen, mirroring `Viewer::bottom_target`. `TextPos::default()` (region
+    /// 0, row/offset 0) for an empty alignment (F37.14: two empty files).
+    fn text_bottom_target(&mut self) -> io::Result<TextPos> {
+        let regions = self.text.alignment.regions();
+        if regions.is_empty() {
+            return Ok(TextPos::default());
+        }
+        let last_idx = regions.len() - 1;
+        let last_region = &regions[last_idx];
+        let mut pos = match &last_region.kind {
+            RegionKind::Equal => {
+                let left_end = last_region.left.end;
+                let left_start = last_region.left.start;
+                let at = text::prev_line_start(&mut self.left, left_end)?;
+                TextPos {
+                    region: last_idx,
+                    at: at.max(left_start),
+                }
+            }
+            RegionKind::Diff {
+                left_lines,
+                right_lines,
+                ..
+            } => TextPos {
+                region: last_idx,
+                at: (*left_lines).max(*right_lines).max(1) - 1,
+            },
+        };
+        let page_rows = self.text.layout.page_rows.max(1);
+        for _ in 0..page_rows.saturating_sub(1) {
+            match text_rows::prev_row(pos, &self.text.alignment, &mut self.left)? {
+                Some(p) => pos = p,
+                None => break,
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Jumps to the [`TextPos`] at fraction `f` (0.0-1.0) of F37.10's own
+    /// scroll measure (T156) - the compare window's own counterpart to
+    /// `Viewer::scroll_to_fraction` (T132), for `ui/compare_view.rs`'s
+    /// scroll-bar drag. `f >= 1.0` is [`Compare::text_bottom_target`]'s own
+    /// target, exactly like `Viewer::scroll_to_fraction`'s `f >= 1.0` case;
+    /// otherwise [`text_rows::pos_at_weight`] on `floor(f * total_weight)`,
+    /// clamped below `total_weight` (0 for an empty alignment, so this never
+    /// divides by, or indexes, nothing). Uses [`Compare::finish_text_move`]
+    /// for the same error-handling rule every other Text movement has.
+    pub fn scroll_to_weight_fraction(&mut self, f: f64) {
+        let result = if f >= 1.0 {
+            self.text_bottom_target().map(Some)
+        } else {
+            let total = self.text.alignment.total_weight();
+            if total == 0 {
+                Ok(Some(TextPos::default()))
+            } else {
+                let w = (f.max(0.0) * total as f64).floor() as u64;
+                text_rows::pos_at_weight(w.min(total - 1), &self.text.alignment, &mut self.left)
+            }
+        };
+        self.finish_text_move(result);
+    }
+
+    /// Records a move's outcome (shared by [`Compare::apply_text_movement`]):
+    /// `Ok(Some(pos))` moves `text.top` there and clears `text.error`;
+    /// `Ok(None)` (already at the bound `next_row`/`prev_row` hit) leaves
+    /// `top` unchanged but is still a success, clearing `error` the same
+    /// way; `Err` sets `text.error` to F37.9's message and leaves `top`
+    /// unchanged. Also maintains `action_error_pending` in step with `error`
+    /// itself, mirroring `Viewer::finish_move` (T132 fix round 3's rule).
+    fn finish_text_move(&mut self, result: io::Result<Option<TextPos>>) {
+        match result {
+            Ok(pos) => {
+                if let Some(pos) = pos {
+                    self.text.top = pos;
+                }
+                self.text.error = None;
+                self.text.action_error_pending = false;
+            }
+            Err(e) => {
+                self.text.error = Some(self.read_error_message(&e));
+                self.text.action_error_pending = true;
+            }
+        }
+    }
+
+    /// F37.9's error message for a Text-mode movement failure - always
+    /// attributed to `left_path`, since every [`text_rows::next_row`]/
+    /// [`text_rows::prev_row`]/[`Compare::text_bottom_target`] read is a read
+    /// of `self.left` (a position's own place is always defined in left-side
+    /// terms, [`TextPos`]'s own doc comment) - mirrors
+    /// `Viewer::read_error_message`.
+    fn read_error_message(&self, e: &io::Error) -> String {
+        format!("Cannot read \"{}\": {e}", self.left_path.display())
+    }
+}
+
+/// [`CompareAction`] without `ToggleMode`/`Close`/`NextDiff`/`PrevDiff`/
+/// `ScrollLeft`/`ScrollRight` - the six Text-mode movement actions
+/// [`Compare::apply_text_movement`] handles, mirroring
+/// `viewer::TextMovement`'s own shape and reason (a type the compiler can
+/// check is exhaustive, rather than a runtime catch-all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextMovement {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+impl TextMovement {
+    fn from_action(action: CompareAction) -> Option<Self> {
+        match action {
+            CompareAction::LineUp => Some(Self::LineUp),
+            CompareAction::LineDown => Some(Self::LineDown),
+            CompareAction::PageUp => Some(Self::PageUp),
+            CompareAction::PageDown => Some(Self::PageDown),
+            CompareAction::Top => Some(Self::Top),
+            CompareAction::Bottom => Some(Self::Bottom),
+            CompareAction::ToggleMode
+            | CompareAction::Close
+            | CompareAction::NextDiff
+            | CompareAction::PrevDiff
+            | CompareAction::ScrollLeft
+            | CompareAction::ScrollRight => None,
+        }
+    }
 }
 
 /// Q189: two paths count as the same file when `std::fs::canonicalize`
@@ -283,6 +608,59 @@ fn canonicalize_eq(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(l), Ok(r)) => l == r,
         _ => false,
+    }
+}
+
+/// Test-only constructors (T156), `pub(crate)` so `ui/compare_view.rs`'s own
+/// tests can reach them too - unlike this module's own tests, which can
+/// already build a [`Compare`]/[`ModeState`] struct literal directly (being
+/// in the same module as their private fields, e.g. `same_file`/`job`), a
+/// test in a different module needs a real constructor. These let a test
+/// build a [`Compare`] over already-open render [`FileSource`]s (e.g. a
+/// synthetic or `#[cfg(test)]` [`diff::EditedSource`] pair, with no real
+/// file and no background job) and a [`ModeState`] whose `alignment`/
+/// `status` it controls directly - the same "test seam" shape
+/// `worker::Job::spawn_with` and `viewer::Viewer::from_source` already use
+/// for their own real counterparts.
+#[cfg(test)]
+impl ModeState {
+    pub(crate) fn test_only(alignment: Alignment, status: CompareStatus) -> Self {
+        ModeState {
+            alignment,
+            status,
+            approximate: false,
+            job: None,
+            top: TextPos::default(),
+            layout: TextLayout::default(),
+            error: None,
+            action_error_pending: false,
+            wheel_remainder: 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Compare {
+    pub(crate) fn test_only(
+        id: u64,
+        left_path: PathBuf,
+        right_path: PathBuf,
+        left: FileSource,
+        right: FileSource,
+        text: ModeState,
+    ) -> Self {
+        Compare {
+            id,
+            left_path,
+            right_path,
+            mode: ViewMode::Text,
+            left,
+            right,
+            text,
+            hex: None,
+            focus_pending: false,
+            same_file: false,
+        }
     }
 }
 
@@ -371,6 +749,38 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// T156 (F37.10): `CompareAction::Top` always gives `TextPos { region:
+    /// 0, at: 0 }`, and `CompareAction::Bottom` (with `layout.page_rows`
+    /// left at its default of 1, since nothing has rendered yet) gives the
+    /// alignment's own last line's start.
+    #[test]
+    fn top_and_bottom_move_to_the_alignment_s_own_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        let content = b"line0\nline1\nline2\nline3\n";
+        std::fs::write(&left_path, content).expect("write left");
+        std::fs::write(&right_path, content).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+        assert_eq!(compare.text.status, CompareStatus::Identical);
+
+        compare.text.top = TextPos { region: 0, at: 12 };
+        compare.apply(CompareAction::Top, counting_repaint());
+        assert_eq!(compare.text.top, TextPos { region: 0, at: 0 });
+        assert!(compare.text.error.is_none());
+
+        compare.apply(CompareAction::Bottom, counting_repaint());
+        assert_eq!(
+            compare.text.top,
+            TextPos { region: 0, at: 18 },
+            "the last line (\"line3\\n\") starts at byte 18"
+        );
+        assert!(compare.text.error.is_none());
     }
 
     /// Two distinct temp files with identical bytes reach `Identical`

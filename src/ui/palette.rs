@@ -331,6 +331,36 @@ pub(crate) fn progress_bar_fill(palette: &Palette) -> egui::Color32 {
     )
 }
 
+/// F37.15's three file-compare tints, derived from the active theme's own
+/// palette (T156) - no new theme roles, so every built-in and custom theme
+/// gets them for free and they change live with the theme, same as every
+/// other [`Palette`] field. `line`/`filler` are used from T156 on; `char` is
+/// unused until T157 adds character-level highlighting, but is included now
+/// since F37.15 defines the whole trio together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DiffColors {
+    /// A difference row's own background, behind the side(s) that have a
+    /// line there (F37.6).
+    pub(crate) line: egui::Color32,
+    /// An inserted/deleted character's own background, painted over `line`
+    /// (F37.6/F37.7). Unused before T157.
+    pub(crate) char: egui::Color32,
+    /// A filler row's background - the side with fewer lines in a
+    /// difference, below its own last line (F37.6).
+    pub(crate) filler: egui::Color32,
+}
+
+/// F37.15's exact formulas: `diff_line = blend_towards(list_background,
+/// accent, 0.18)`, `diff_char = blend_towards(list_background, accent,
+/// 0.45)`, `diff_filler = blend_towards(list_background, muted_text, 0.12)`.
+pub(crate) fn diff_colors(palette: &Palette) -> DiffColors {
+    DiffColors {
+        line: blend_towards(palette.list_background, palette.accent, 0.18),
+        char: blend_towards(palette.list_background, palette.accent, 0.45),
+        filler: blend_towards(palette.list_background, palette.muted_text, 0.12),
+    }
+}
+
 /// `theme.rs`'s `egui`-free mirror of `egui::Context::system_theme()`'s
 /// result (F9.2): `Some(Dark)` -> `OsTheme::Dark`, `Some(Light)` ->
 /// `OsTheme::Light`, `None` (no OS preference known yet, e.g. before the
@@ -704,6 +734,28 @@ mod tests {
             blend_towards(black, white, 0.5),
             egui::Color32::from_rgb(128, 128, 128)
         );
+    }
+
+    /// F37.15/T156: `diff_colors`' three tints match its own exact formulas,
+    /// for every built-in theme.
+    #[test]
+    fn diff_colors_matches_f37_15_formulas() {
+        for theme in [&LIGHT, &DARK, &WARM_PAPER] {
+            let palette = Palette::from(theme);
+            let colors = diff_colors(&palette);
+            assert_eq!(
+                colors.line,
+                blend_towards(palette.list_background, palette.accent, 0.18)
+            );
+            assert_eq!(
+                colors.char,
+                blend_towards(palette.list_background, palette.accent, 0.45)
+            );
+            assert_eq!(
+                colors.filler,
+                blend_towards(palette.list_background, palette.muted_text, 0.12)
+            );
+        }
     }
 
     /// T55/F19 Finding 8: `progress_bar_fill`'s blended colour reads clearly

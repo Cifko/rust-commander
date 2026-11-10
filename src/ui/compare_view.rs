@@ -18,36 +18,49 @@
 //! the whole call on (F37.1: "Any number of compare windows can be open at
 //! once").
 //!
-//! The content area is a placeholder until T156-T159 give it real rows: this
-//! task only builds the F37.11 chrome around it - the two pane headers
-//! (full path, then `<size> bytes`, in muted text) and the bottom status bar
-//! (mode, the comparison's current state text, and the key hints) - plus a
-//! central area that shows that same state text, in muted text, in place of
-//! real rows. [`state_text`] computes that shared state text from
+//! T155 built the F37.11 chrome around the content area - the two pane
+//! headers (full path, then `<size> bytes`, in muted text) and the bottom
+//! status bar (mode, the comparison's current state text, and the key
+//! hints) - with the content area itself a placeholder showing that same
+//! state text. [`state_text`] computes that shared state text from
 //! [`crate::compare::CompareStatus`] (F37.11): `Comparing... <p>%` while
 //! running, `Identical`, `<n> difference(s)` (with ` (approximate)` appended
 //! per F37.8) once done, the F37.8 stop message, or the F37.9 read error.
-//! F37.11's own third status-bar field - the scroll bar's own position
-//! percent (F36.11's rule) - needs the scroll/view model T156 adds, so it is
-//! deliberately left out of the status bar built here, same as the rest of
-//! the content.
 //!
-//! [`CompareAction`] movement/navigation actions (`LineUp`/`PageDown`/
-//! `NextDiff`/`ScrollLeft`/...) are collected and consumed here (so a later
-//! task's own key handling never double-reads the same event), but every
-//! one of them besides `ToggleMode` and `Close` is still a no-op - `Compare`
-//! has no scroll position yet for any of them to move (T156 adds it).
+//! T156 (F37.4/F37.6/F37.10) replaces that placeholder with real Text-mode
+//! rows: [`show_text_body`] splits the content area into the two panes plus
+//! T152's shared scroll-bar strip, lays out paired rows from
+//! `Compare::text.top` through [`crate::compare::text_rows`], paints the
+//! F37.15 `diff_line`/`diff_filler` tints behind a difference's rows, and
+//! shows `Comparing... <p>%` below the last computed row while the Text job
+//! is still running. [`apply_compare_wheel`] and [`show_text_scrollbar`]
+//! reuse T152's `ui/scroll.rs` helpers, mirroring `viewer_view.rs`'s own
+//! wheel/scroll-bar wrappers. F37.11's third status-bar field, `<p>%`
+//! ([`scroll_percent`]), is added now too, since it needs this same scroll
+//! model. Hex mode (`ViewMode::Hex`) keeps T155's placeholder until T158.
+//!
+//! [`CompareAction`] movement/navigation actions are collected and consumed
+//! here (so a later task's own key handling never double-reads the same
+//! event) and applied through [`Compare::apply`] (moved here from this
+//! module's own former `apply_compare_action`, T155) - `NextDiff`/`PrevDiff`
+//! (T159) and `ScrollLeft`/`ScrollRight` (T158's Hex sideways scroll) are
+//! still no-ops.
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui;
 
 use crate::app::AppState;
+use crate::compare::text_rows::{self, TextPos};
 use crate::compare::{Compare, CompareAction, CompareStatus, ModeState};
 use crate::format::format_size;
 use crate::ui::keys::map_compare_key;
-use crate::ui::palette::{Palette, ThemeSync};
+use crate::ui::palette::{diff_colors, Palette, ThemeSync};
+use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
+use crate::viewer::source::FileSource;
+use crate::viewer::text::{self, DisplayLine};
 use crate::viewer::ViewMode;
 
 /// DESIGN.md section 5.4 "Windows": shows one viewport per currently open
@@ -130,8 +143,13 @@ fn show_one(
                 key_requests_close = true;
                 break;
             }
-            apply_compare_action(compare, action, repaint.clone());
+            compare.apply(action, repaint.clone());
         }
+
+        // F37.10's mouse wheel (T156) - see `apply_compare_wheel`'s own doc
+        // comment for the per-unit rule and the pass-0 guard (shared with
+        // the viewer's own `apply_viewer_wheel`, via `ui/scroll.rs`).
+        apply_compare_wheel(&child_ctx, ui, compare, repaint.clone());
 
         // See `viewer_view::show_one`'s doc comment for exactly why this is
         // only read on `Immediate`/`Deferred`, never on the `EmbeddedWindow`
@@ -147,11 +165,12 @@ fn show_one(
         if class == egui::ViewportClass::EmbeddedWindow {
             show_pane_headers(ui, id, compare, &palette);
             show_status_bar(ui, id, compare, &palette);
-            show_body(ui, compare, &palette);
+            show_body(ui, compare, &palette, repaint.clone());
         } else {
             show_pane_headers(ui, id, compare, &palette);
             show_status_bar(ui, id, compare, &palette);
-            egui::CentralPanel::default().show(ui, |ui| show_body(ui, compare, &palette));
+            egui::CentralPanel::default()
+                .show(ui, |ui| show_body(ui, compare, &palette, repaint.clone()));
         }
 
         // Only while the window is still open - see `viewer_view::
@@ -208,37 +227,68 @@ fn compare_key_actions(ctx: &egui::Context) -> Vec<CompareAction> {
     })
 }
 
-/// Applies one [`CompareAction`] other than `Close` (handled by the caller,
-/// [`show_one`]). Only `ToggleMode` does anything in this task: it flips
-/// `compare.mode` and, when that lands on `Hex`, starts the Hex comparison
-/// the first time (`Compare::ensure_hex`, F37.12's lazy build - the Text
-/// comparison is already running from `Compare::open`). Every movement/
-/// navigation action (`LineUp`, `PageDown`, `NextDiff`, `ScrollLeft`, ...)
-/// is a no-op until its own task (T156-T159) gives `Compare` a scroll
-/// position to move. F37.12's place-preserving rule (keeping the same byte
-/// in view across a mode switch) is also one of those later tasks' own
-/// work - this just flips the mode.
-fn apply_compare_action(
+/// Reads this viewport's own `Event::MouseWheel` events (F37.10) and applies
+/// each straight to `compare`, mirroring `viewer_view::apply_viewer_wheel`'s
+/// own shape (and its own doc comment's reasoning) exactly - `CompareAction`
+/// in place of `ViewerAction`, `compare.text.wheel_remainder` in place of
+/// `Viewer::wheel_remainder`, and `Compare::apply` in place of
+/// `Viewer::apply`. `scroll::wheel_moves` is called (and so every
+/// `MouseWheel` event consumed) regardless of mode, so a wheel event
+/// scrolled over a Hex-mode window is never left for anything else to react
+/// to; only `ViewMode::Text` actually turns the result into movement for
+/// now (Hex's own wheel handling, F37.10's sideways Shift+wheel included, is
+/// T158's).
+fn apply_compare_wheel(
+    ctx: &egui::Context,
+    ui: &egui::Ui,
     compare: &mut Compare,
-    action: CompareAction,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
-    if action == CompareAction::ToggleMode {
-        compare.mode = match compare.mode {
-            ViewMode::Text => ViewMode::Hex,
-            ViewMode::Hex => ViewMode::Text,
-        };
-        if compare.mode == ViewMode::Hex {
-            compare.ensure_hex(repaint);
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let moves = scroll::wheel_moves(ctx, row_height, &mut compare.text.wheel_remainder, false);
+    if compare.mode != ViewMode::Text {
+        return;
+    }
+    for mv in moves {
+        match mv {
+            WheelMove::Lines(steps) => apply_compare_wheel_steps(
+                compare,
+                steps,
+                CompareAction::LineUp,
+                CompareAction::LineDown,
+                repaint.clone(),
+            ),
+            WheelMove::Pages(steps) => apply_compare_wheel_steps(
+                compare,
+                steps,
+                CompareAction::PageUp,
+                CompareAction::PageDown,
+                repaint.clone(),
+            ),
         }
+    }
+}
+
+/// Applies `up` (`steps > 0`) or `down` that many times, mirroring
+/// `viewer_view::apply_wheel_steps`.
+fn apply_compare_wheel_steps(
+    compare: &mut Compare,
+    steps: i64,
+    up: CompareAction,
+    down: CompareAction,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let action = if steps > 0 { up } else { down };
+    for _ in 0..steps.unsigned_abs() {
+        compare.apply(action, repaint.clone());
     }
 }
 
 /// The `ModeState` of `compare`'s *currently shown* mode - `None` only for
 /// the pathological case of `compare.mode == ViewMode::Hex` with
-/// `compare.hex` still `None`, which [`apply_compare_action`]'s own
-/// `ToggleMode` handling never leaves behind (it always calls `ensure_hex`
-/// in the same step that switches to `Hex`).
+/// `compare.hex` still `None`, which `Compare::apply`'s own `ToggleMode`
+/// handling never leaves behind (it always calls `ensure_hex` in the same
+/// step that switches to `Hex`).
 fn current_mode_state(compare: &Compare) -> Option<&ModeState> {
     match compare.mode {
         ViewMode::Text => Some(&compare.text),
@@ -308,22 +358,58 @@ fn compare_percent(compare: &Compare, done: u64) -> u64 {
 /// muted text colour. `id` keys the panel's own `egui::Id`, mirroring
 /// `viewer_view::show_status_bar`'s own reasoning (two compare windows open
 /// at once must never share one).
+///
+/// *Changed (ux-review MINOR, T156 fix round 1):* the two headers now share
+/// [`split_compare_rects`]'s own pane rects - the exact same ones
+/// [`show_text_body`]'s content area uses - via `ui.scope_builder` with each
+/// one's `max_rect` set directly, rather than `ui.columns(2, ..)`. `columns`
+/// splits the panel's *own* full width (which also still has to make room
+/// for the scroll-bar strip, plus `columns`' own inter-column spacing) on
+/// its own terms, so it drifted from the content area's real pane
+/// boundaries by a few px either way (measured: the left header's size label
+/// crossing the separator by 1.5px, the right header's content starting
+/// 7.5-10px right of the real right pane) - sharing one function for both
+/// removes the drift by construction instead of needing the two to agree by
+/// coincidence.
+///
+/// *Changed by T156 fix round 2 (ux-review MAJOR - the same "two panes read
+/// as one run" bug as fix round 1's item 3, just relocated to the header
+/// row):* each header's own `max_rect` is now `left_rect`/`right_rect`
+/// shrunk by [`PANE_TEXT_PADDING`], the same inset the body's own text gets,
+/// instead of the raw pane rects - without it the left header's size label
+/// ended at the pane boundary (x=594.5) with the right header's path
+/// starting right next to it (x=595.5), a 1px gap reading as one
+/// continuous string (`"3,903 bytesC:\Users\...\right.txt"` in the
+/// ux-reviewer's own screenshot). The header's path text itself was about
+/// 2px to the *right* of where the body's own text column starts, not to
+/// the left as an earlier version of this comment claimed - the header's
+/// own nested-layout item-spacing gap (8px) happened to exceed the
+/// still-missing padding by only 2px at the time - still far too close
+/// given the visuals above; with the padding now applied to both, the two
+/// line up properly (the pane-header text's own test has the exact,
+/// now-tightened bound). Also adds the same 1-px separator the body has at
+/// the pane boundary - the header row had no visual break there at all
+/// before this fix.
 fn show_pane_headers(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Palette) {
     egui::Panel::top(egui::Id::new(("compare_pane_headers", id))).show(ui, |ui| {
-        ui.columns(2, |columns| {
-            show_pane_header(
-                &mut columns[0],
-                &compare.left_path,
-                compare.left.len(),
-                palette,
-            );
-            show_pane_header(
-                &mut columns[1],
-                &compare.right_path,
-                compare.right.len(),
-                palette,
-            );
+        let (left_rect, right_rect, _bar_rect) = split_compare_rects(ui);
+        let left_text_rect = left_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+        let right_text_rect = right_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left_text_rect), |ui| {
+            show_pane_header(ui, &compare.left_path, compare.left.len(), palette);
         });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_text_rect), |ui| {
+            show_pane_header(ui, &compare.right_path, compare.right.len(), palette);
+        });
+        let sep_x = left_rect.right();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(sep_x, left_rect.top()),
+                egui::pos2(sep_x + 1.0, left_rect.bottom()),
+            ),
+            0.0,
+            palette.border,
+        );
     });
 }
 
@@ -383,6 +469,15 @@ fn show_pane_header(ui: &mut egui::Ui, path: &Path, len: u64, palette: &Palette)
 /// egui's own hover tooltip for the full text for free whenever it is
 /// actually elided, the same free behaviour [`show_pane_header`]'s own doc
 /// comment describes.
+///
+/// T156 adds F37.11's third field, `<p>%` ([`scroll_percent`]), between the
+/// state text and the hints - left out of T155's own placeholder version
+/// since it needed the scroll/view model this task adds. Drawn in
+/// `palette.muted_text`, like the hints right after it (ux-review, T156 fix
+/// round 1, optional): visually separates the scroll-bar's own position
+/// percent from the comparison progress percent inside [`state_text`]'s own
+/// `Comparing... <p>%`, so the two don't read as a confusing, unlabelled
+/// pair of numbers in the same colour.
 fn show_status_bar(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Palette) {
     egui::Panel::bottom(egui::Id::new(("compare_status_bar", id))).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -401,6 +496,7 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Pale
                         ViewMode::Hex => "F2 Text",
                     },
                 );
+                ui.colored_label(palette.muted_text, format!("{}%", scroll_percent(compare)));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(state_text(compare)).truncate());
                 });
@@ -409,18 +505,569 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Pale
     });
 }
 
-/// The compare window's content area (placeholder until T156-T159): just
-/// [`state_text`], centred, in the muted text colour, in place of the real
-/// aligned rows a later task adds.
-fn show_body(ui: &mut egui::Ui, compare: &Compare, palette: &Palette) {
-    ui.centered_and_justified(|ui| {
-        ui.colored_label(palette.muted_text, state_text(compare));
-    });
+/// F37.11's `<p>%`: "F36.11's position rule applied to the scroll bar's
+/// measure in F37.10" - `weight_of(layout.page_end) * 100 / total_weight`,
+/// rounded down (an integer division), or 100 once `layout.end_visible` or
+/// the alignment is empty (F36.11's own rule, mirroring
+/// `viewer_view::status_percent`). `0` for `ViewMode::Hex` until T158 gives
+/// it its own scroll model.
+fn scroll_percent(compare: &Compare) -> u64 {
+    if compare.mode != ViewMode::Text {
+        return 0;
+    }
+    let total = compare.text.alignment.total_weight();
+    if total == 0 || compare.text.layout.end_visible {
+        return 100;
+    }
+    let page_end_weight =
+        text_rows::weight_of(compare.text.layout.page_end, &compare.text.alignment);
+    (page_end_weight.saturating_mul(100) / total).min(100)
+}
+
+/// The compare window's content area: real Text-mode rows ([`show_text_body`],
+/// T156) once `compare.mode` is [`ViewMode::Text`]; otherwise (Hex, T158's
+/// own job) [`state_text`], centred, exactly as T155's own placeholder had
+/// for both modes.
+fn show_body(
+    ui: &mut egui::Ui,
+    compare: &mut Compare,
+    palette: &Palette,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    match compare.mode {
+        ViewMode::Text => show_text_body(ui, compare, palette, repaint),
+        ViewMode::Hex => {
+            ui.centered_and_justified(|ui| {
+                ui.colored_label(palette.muted_text, state_text(compare));
+            });
+        }
+    }
+}
+
+/// Splits the content area into the two panes (F37.4: "each half of the
+/// width, separated by a 1-px vertical line"), with [`crate::ui::scroll`]'s
+/// shared scroll-bar strip reserved on the right - mirrors
+/// `viewer_view::split_content_and_scrollbar`, doubled.
+fn split_compare_rects(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let full_rect = ui.available_rect_before_wrap();
+    let bar_width = ui.spacing().scroll.bar_width.max(1.0);
+    let content_rect = egui::Rect::from_min_max(
+        full_rect.min,
+        egui::pos2(
+            (full_rect.max.x - bar_width).max(full_rect.min.x),
+            full_rect.max.y,
+        ),
+    );
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(content_rect.right(), full_rect.min.y),
+        full_rect.max,
+    );
+    let half_width = ((content_rect.width() - 1.0) / 2.0).max(0.0);
+    let left_rect = egui::Rect::from_min_size(
+        content_rect.min,
+        egui::vec2(half_width, content_rect.height()),
+    );
+    let right_rect = egui::Rect::from_min_max(
+        egui::pos2(left_rect.right() + 1.0, content_rect.top()),
+        content_rect.max,
+    );
+    (left_rect, right_rect, bar_rect)
+}
+
+/// Which side's own [`FileSource`] a render-time read failed on - needed so
+/// the F37.9 error message names the right path, since a render read (unlike
+/// the worker's own `TaggedReader`, `compare/worker.rs`) has no path of its
+/// own attached to the plain [`io::Error`] it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadSide {
+    Left,
+    Right,
+}
+
+/// One laid-out row: both sides' own painted position and [`egui::Galley`]
+/// (`None` for the filler side of a difference with unequal line counts,
+/// F37.6), whether it is a [`crate::compare::diff::RegionKind::Diff`] row
+/// (for the background tint), and its own height (the taller of its two
+/// sides, F37.6: "A row is as tall as the taller of its two wrapped sides").
+struct PairedRow {
+    y: f32,
+    height: f32,
+    is_diff: bool,
+    left: Option<(egui::Pos2, Arc<egui::Galley>)>,
+    right: Option<(egui::Pos2, Arc<egui::Galley>)>,
+}
+
+/// One [`layout_compare_page`] pass's own result, mirroring
+/// `viewer_view::TextPage`: every row it laid out, `page_end` (the row right
+/// after the last one fully shown - [`ModeState::note_layout`]'s own
+/// `page_end`), `end_visible` (F37.10's "the end of the compared part"), and
+/// `bottom_y` (the backward-correction loop's own signal, same reason as
+/// `viewer_view::TextPage::bottom_y`).
+struct ComparePage {
+    rows: Vec<PairedRow>,
+    page_end: TextPos,
+    end_visible: bool,
+    bottom_y: f32,
+}
+
+/// Reads and decodes one [`DisplayLine`] into a laid-out [`egui::Galley`],
+/// wrapped to `wrap_width` (F37.6: "Lines wrap to the pane's width").
+fn line_galley(
+    src: &mut FileSource,
+    line: DisplayLine,
+    font_id: &egui::FontId,
+    text_color: egui::Color32,
+    wrap_width: f32,
+    painter: &egui::Painter,
+) -> io::Result<Arc<egui::Galley>> {
+    let bytes = src.read(line.start, (line.content_end - line.start) as usize)?;
+    let text = text::decode_line(&bytes, line.start == 0);
+    Ok(painter.layout(text, font_id.clone(), text_color, wrap_width))
+}
+
+/// Horizontal padding, in points, between each pane's own *text* and the
+/// 1-px separator/the pane's own outer edge (F37.4, ux-review MAJOR, T156
+/// fix round 1) - shrinks the rect [`line_galley`]'s own wrap width and
+/// painted position use, but *not* [`show_text_body`]'s own diff-line/
+/// filler background tints or the separator itself, which still span the
+/// full pane rect edge to edge (ux-review's own fix 6: "keep the FULL pane
+/// rect for the tints"). Without this, the left pane's text ran right up
+/// against the 1-px separator (measured ending at x=595.0, with the right
+/// pane's text starting at x=596.5 - a 1.5px gap, next to invisible against
+/// a diff-tinted row), reading as one continuous line across the window.
+const PANE_TEXT_PADDING: f32 = 6.0;
+
+/// [`layout_compare_page`]'s own parameters, bundled into one struct
+/// (clippy `too_many_arguments`, T156 fix round 1) - the pane rects, how
+/// much vertical space to reserve at the bottom for `Comparing... <p>%`
+/// while the job is `Running` (`layout_compare_page`'s own doc comment), and
+/// the font/colour/painter every row's galley is laid out and measured with.
+#[derive(Clone, Copy)]
+struct PageLayoutParams<'a> {
+    left_rect: egui::Rect,
+    right_rect: egui::Rect,
+    bottom_reserve: f32,
+    font_id: &'a egui::FontId,
+    text_color: egui::Color32,
+    painter: &'a egui::Painter,
+}
+
+/// One pass of [`show_text_body`]'s own layout loop, laying out paired rows
+/// from `top` down to `bottom_reserve` above the bottom of `left_rect`/
+/// `right_rect` - mirrors `viewer_view::layout_text_page`, doubled:
+/// [`text_rows::left_line`]/[`text_rows::right_line`] (not the combined
+/// [`text_rows::row_lines`] - code review, T156 fix round 1: calling each
+/// side separately is what lets a read failure be tagged with the *right*
+/// [`ReadSide`], rather than blaming every failure on the left side
+/// regardless of which one actually failed) in place of `text::line_at`
+/// directly, and a row stops the page exactly when *either* side's own
+/// galley would not fully fit (both sides are always laid out together,
+/// F37.4's synced-scrolling guarantee). The very first row is still drawn,
+/// clipped, even if it alone is taller than the area (F37.6, mirroring
+/// F36.6), and counts as 1.
+///
+/// `bottom_reserve` (ux-review + code review MAJOR, T156 fix round 1: both
+/// reviewers converged on the same bug) is extra vertical space the caller
+/// reserves at the very bottom - one full, un-wrapped row height, whenever
+/// the Text job is still `Running` - so `Comparing... <p>%` always has a
+/// full row to render in later, rather than being drawn into whatever
+/// sliver of a partially-used last row happened to be left over (measured:
+/// clipped mid-glyph, 2px short at 1200px width, more at 640px) or, once the
+/// backward-correction loop (`show_text_body`) had already filled the page
+/// completely, not fitting at all.
+fn layout_compare_page(
+    compare: &mut Compare,
+    top: TextPos,
+    params: &PageLayoutParams<'_>,
+) -> (ComparePage, Option<(ReadSide, io::Error)>) {
+    let PageLayoutParams {
+        left_rect,
+        right_rect,
+        bottom_reserve,
+        font_id,
+        text_color,
+        painter,
+    } = *params;
+    let left_text_rect = left_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+    let right_text_rect = right_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+
+    let mut rows: Vec<PairedRow> = Vec::new();
+    let mut y = left_rect.top();
+    let mut pos = top;
+    let mut page_end = top;
+    let mut end_visible = false;
+    let mut read_error: Option<(ReadSide, io::Error)> = None;
+    let bottom_limit = left_rect.bottom().min(right_rect.bottom()) - bottom_reserve;
+
+    loop {
+        let left_line = match text_rows::left_line(pos, &compare.text.alignment, &mut compare.left)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                read_error = Some((ReadSide::Left, e));
+                break;
+            }
+        };
+        let right_line =
+            match text_rows::right_line(pos, &compare.text.alignment, &mut compare.right) {
+                Ok(v) => v,
+                Err(e) => {
+                    read_error = Some((ReadSide::Right, e));
+                    break;
+                }
+            };
+        if left_line.is_none() && right_line.is_none() {
+            // Nothing at all at `pos` - only reachable here on the very
+            // first iteration (an empty alignment, F37.14's two-empty-files
+            // case); `next_row`'s own `None` is what ends every later
+            // iteration instead (below).
+            end_visible = true;
+            break;
+        }
+        let is_diff = matches!(
+            compare.text.alignment.regions().get(pos.region),
+            Some(r) if matches!(r.kind, crate::compare::diff::RegionKind::Diff { .. })
+        );
+
+        let left_galley = match left_line {
+            Some(line) => match line_galley(
+                &mut compare.left,
+                line,
+                font_id,
+                text_color,
+                left_text_rect.width(),
+                painter,
+            ) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    read_error = Some((ReadSide::Left, e));
+                    break;
+                }
+            },
+            None => None,
+        };
+        let right_galley = match right_line {
+            Some(line) => match line_galley(
+                &mut compare.right,
+                line,
+                font_id,
+                text_color,
+                right_text_rect.width(),
+                painter,
+            ) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    read_error = Some((ReadSide::Right, e));
+                    break;
+                }
+            },
+            None => None,
+        };
+
+        let row_height = left_galley
+            .as_ref()
+            .map(|g| g.size().y)
+            .unwrap_or(0.0)
+            .max(right_galley.as_ref().map(|g| g.size().y).unwrap_or(0.0));
+        let fits = y + row_height <= bottom_limit;
+        if !rows.is_empty() && !fits {
+            break;
+        }
+
+        rows.push(PairedRow {
+            y,
+            height: row_height,
+            is_diff,
+            left: left_galley.map(|g| (egui::pos2(left_text_rect.left(), y), g)),
+            right: right_galley.map(|g| (egui::pos2(right_text_rect.left(), y), g)),
+        });
+        y += row_height;
+
+        let next = match text_rows::next_row(pos, &compare.text.alignment, &mut compare.left) {
+            Ok(n) => n,
+            Err(e) => {
+                read_error = Some((ReadSide::Left, e));
+                break;
+            }
+        };
+        match next {
+            Some(n) => {
+                page_end = n;
+                pos = n;
+            }
+            None => {
+                page_end = pos;
+                end_visible = true;
+                break;
+            }
+        }
+        if !fits {
+            break;
+        }
+    }
+
+    (
+        ComparePage {
+            rows,
+            page_end,
+            end_visible,
+            bottom_y: y,
+        },
+        read_error,
+    )
+}
+
+/// Text mode's content (F37.4/F37.6, T156): from `compare.text.top`, lays
+/// out and paints paired rows ([`layout_compare_page`]) into the two panes,
+/// with the F37.4 1-px separator between them and the F37.15 `diff_line`/
+/// `diff_filler` backgrounds behind a difference's rows, then feeds what it
+/// measured back through [`ModeState::note_layout`] and draws the shared
+/// scroll bar ([`show_text_scrollbar`], T152) in the strip on the right -
+/// mirrors `viewer_view::show_text_content`'s own shape, including its T132
+/// fix round 2 backward-correction loop (same reason: a wheel/key burst or a
+/// resize near the end could otherwise leave a short page).
+fn show_text_body(
+    ui: &mut egui::Ui,
+    compare: &mut Compare,
+    palette: &Palette,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let (left_rect, right_rect, bar_rect) = split_compare_rects(ui);
+    let colors = diff_colors(palette);
+
+    // F37.15: "The pane background is `list_background`."
+    ui.painter()
+        .rect_filled(left_rect, 0.0, palette.list_background);
+    ui.painter()
+        .rect_filled(right_rect, 0.0, palette.list_background);
+    // F37.4's 1-px separator, in `palette.border`.
+    let sep_x = left_rect.right();
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(sep_x, left_rect.top()),
+            egui::pos2(sep_x + 1.0, left_rect.bottom()),
+        ),
+        0.0,
+        palette.border,
+    );
+
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+    let painter = ui.painter().clone();
+
+    // ux-review + code review MAJOR (T156 fix round 1): reserve one full,
+    // un-wrapped row height at the bottom whenever the Text job is still
+    // `Running`, so `Comparing... <p>%` (drawn below, only once `page.
+    // end_visible`) always has a full row to render in - never a short,
+    // clipped sliver of whatever space happened to be left over.
+    let running = matches!(compare.text.status, CompareStatus::Running { .. });
+    let single_line_height = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+    let bottom_reserve = if running { single_line_height } else { 0.0 };
+    let params = PageLayoutParams {
+        left_rect,
+        right_rect,
+        bottom_reserve,
+        font_id: &font_id,
+        text_color,
+        painter: &painter,
+    };
+
+    let mut top = compare.text.top;
+    let (mut page, mut read_error) = layout_compare_page(compare, top, &params);
+
+    let bottom_limit = left_rect.bottom().min(right_rect.bottom()) - bottom_reserve;
+    while read_error.is_none()
+        && page.end_visible
+        && top != (TextPos { region: 0, at: 0 })
+        && page.bottom_y < bottom_limit - 0.5
+    {
+        let new_top = match text_rows::prev_row(top, &compare.text.alignment, &mut compare.left) {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(e) => {
+                read_error = Some((ReadSide::Left, e));
+                break;
+            }
+        };
+        if new_top == top {
+            break;
+        }
+        let (new_page, err) = layout_compare_page(compare, new_top, &params);
+        if err.is_some() {
+            read_error = err;
+            break;
+        }
+        if !new_page.end_visible {
+            break;
+        }
+        top = new_top;
+        page = new_page;
+    }
+    compare.text.top = top;
+
+    if let Some((side, e)) = &read_error {
+        let path = match side {
+            ReadSide::Left => &compare.left_path,
+            ReadSide::Right => &compare.right_path,
+        };
+        compare.text.error = Some(format!("Cannot read \"{}\": {e}", path.display()));
+        compare.text.action_error_pending = false;
+    } else if !compare.text.action_error_pending {
+        compare.text.error = None;
+    }
+
+    let previous_layout = compare.text.layout;
+    let page_rows = page.rows.len().max(1);
+    compare
+        .text
+        .note_layout(page_rows, page.page_end, page.end_visible);
+    if compare.text.layout != previous_layout {
+        ui.ctx().request_repaint();
+    }
+
+    if let Some(message) = compare.text.error.clone() {
+        // T156 fix round 2 (code review MINOR): offset by `PANE_TEXT_
+        // PADDING` on the X axis, same as every row's own text, rather than
+        // the pane's raw edge - consistent with where real content starts.
+        ui.painter()
+            .with_clip_rect(left_rect.union(right_rect))
+            .text(
+                egui::pos2(left_rect.left() + PANE_TEXT_PADDING, left_rect.top()),
+                egui::Align2::LEFT_TOP,
+                message,
+                font_id.clone(),
+                palette.error_text,
+            );
+    } else {
+        // Clipped to the two panes together (code review + ux-review MINOR,
+        // T156 fix round 1: the diff-line/filler tints now paint through
+        // this same clipped painter too, not a raw, unclipped
+        // `ui.painter()`, so a row taller than the pane - F37.6's "drawn,
+        // clipped" case - never tints into the margin below the pane while
+        // its own text stays properly clipped).
+        let content_painter = ui.painter().with_clip_rect(left_rect.union(right_rect));
+        for row in &page.rows {
+            if row.is_diff {
+                let row_rect_for = |pane: egui::Rect| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(pane.left(), row.y),
+                        egui::vec2(pane.width(), row.height),
+                    )
+                };
+                let left_color = if row.left.is_some() {
+                    colors.line
+                } else {
+                    colors.filler
+                };
+                let right_color = if row.right.is_some() {
+                    colors.line
+                } else {
+                    colors.filler
+                };
+                content_painter.rect_filled(row_rect_for(left_rect), 0.0, left_color);
+                content_painter.rect_filled(row_rect_for(right_rect), 0.0, right_color);
+            }
+            if let Some((pos, galley)) = &row.left {
+                content_painter.galley(*pos, galley.clone(), text_color);
+            }
+            if let Some((pos, galley)) = &row.right {
+                content_painter.galley(*pos, galley.clone(), text_color);
+            }
+        }
+
+        // ux-review + code review MAJOR (T156 fix round 1): only once the
+        // page actually reaches the end of what has been compared so far -
+        // never merely because the job happens to still be `Running`
+        // (which, on a long file scrolled to the top, used to draw this
+        // right after whatever row the page's own height stopped at,
+        // reading as "the comparison is stuck a few rows in" and
+        // contradicting the scroll bar).
+        //
+        // *Changed by T156 fix round 2 (code review MAJOR):* drawn right
+        // after the actual last rendered row (`page.bottom_y`), not
+        // unconditionally at `bottom_limit` (the pane's own bottom, minus
+        // the reserve) - the two only coincide when the page is full.
+        // Whenever the compared content is shorter than the pane (few rows
+        // so far, or a short file that's already fully compared), `bottom_
+        // limit` could sit hundreds of pixels below the real content,
+        // making the message float disconnected from it. `page.bottom_y`
+        // is already `<= bottom_limit` in the normal case (every row after
+        // the first is only pushed when it fits), so `.min(bottom_limit)`
+        // only ever matters for a single over-tall first row (F37.6's
+        // "drawn, clipped" case) - clamping the message back up to the
+        // reserved strip instead of past it. The X position gets the same
+        // `PANE_TEXT_PADDING` offset every row's own text has (ux-review
+        // MINOR, same fix round).
+        if running && page.end_visible {
+            let message = state_text(compare);
+            content_painter.text(
+                egui::pos2(
+                    left_rect.left() + PANE_TEXT_PADDING,
+                    page.bottom_y.min(bottom_limit),
+                ),
+                egui::Align2::LEFT_TOP,
+                message,
+                font_id,
+                palette.muted_text,
+            );
+        }
+    }
+
+    show_text_scrollbar(ui, compare, bar_rect, palette, repaint);
+}
+
+/// F37.10's scroll bar, reusing T152's [`crate::ui::scroll::byte_scroll_bar`]
+/// (the same track/thumb painting and click/drag logic the viewer's own
+/// `show_text_scrollbar` wraps) over [`text_rows::weight_of`]'s measure in
+/// place of a plain byte offset - mirrors `viewer_view::show_text_scrollbar`.
+fn show_text_scrollbar(
+    ui: &mut egui::Ui,
+    compare: &mut Compare,
+    bar_rect: egui::Rect,
+    palette: &Palette,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let total = compare.text.alignment.total_weight();
+    let id = ui.id().with(("compare_scrollbar", compare.id));
+    let (top_frac, shown_frac) = if total == 0 {
+        (0.0, 1.0)
+    } else {
+        let top_w = text_rows::weight_of(compare.text.top, &compare.text.alignment);
+        let page_end_w =
+            text_rows::weight_of(compare.text.layout.page_end, &compare.text.alignment);
+        (
+            top_w as f64 / total as f64,
+            page_end_w.saturating_sub(top_w) as f64 / total as f64,
+        )
+    };
+    let nothing_to_scroll =
+        compare.text.top == (TextPos { region: 0, at: 0 }) && compare.text.layout.end_visible;
+
+    let action = scroll::byte_scroll_bar(
+        ui,
+        id,
+        bar_rect,
+        top_frac,
+        shown_frac,
+        nothing_to_scroll,
+        palette,
+    );
+    match action {
+        Some(ScrollBarAction::DragTo(f)) => compare.scroll_to_weight_fraction(f),
+        Some(ScrollBarAction::PageUp) => {
+            compare.apply(CompareAction::PageUp, repaint);
+        }
+        Some(ScrollBarAction::PageDown) => {
+            compare.apply(CompareAction::PageDown, repaint);
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compare::diff::{Alignment, Region, RegionKind};
     use crate::panel::PanelState;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -696,6 +1343,71 @@ mod tests {
         );
     }
 
+    /// T156 fix round 1 (ux-review MINOR): the pane headers must sit exactly
+    /// over their own panes - `show_pane_headers` now shares
+    /// [`split_compare_rects`] with the content area, rather than
+    /// `ui.columns(2, ..)` splitting the panel's own full width (scroll-bar
+    /// strip and column spacing included) on its own, different terms.
+    /// Before the fix the ux-reviewer measured the left header's size label
+    /// crossing the separator by 1.5px and the right header's content
+    /// starting 7.5-10px right of the real right pane.
+    #[test]
+    fn pane_headers_use_the_same_pane_boundaries_as_the_content_area() {
+        let (_dir, compare) = compare_over_identical_files(42);
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let ctx = egui::Context::default();
+
+        let mut body_rects = None;
+        let mut out = ctx.run_ui(windowed_input(), |ui| {
+            show_pane_headers(ui, 42, &compare, &palette);
+            egui::CentralPanel::default().show(ui, |ui| {
+                body_rects = Some(split_compare_rects(ui));
+            });
+        });
+        out.textures_delta.clear();
+        let (left_rect, right_rect, _bar_rect) = body_rects.expect("central panel ran");
+
+        let shapes = collect_text_shapes(&out.shapes);
+        let size_label = format!("{} bytes", format_size(compare.left.len()));
+        let mut sizes: Vec<_> = shapes
+            .iter()
+            .filter(|s| s.galley.job.text == size_label)
+            .collect();
+        assert_eq!(
+            sizes.len(),
+            2,
+            "one size label per pane header, got {sizes:?}"
+        );
+        // `TextShape::pos` is an *anchor*, and a right-aligned label's own
+        // `galley.rect` is relative to it with a negative `min.x` (its left
+        // edge) and `max.x == 0.0` (its right edge sits exactly on the
+        // anchor) - so the label's own real right edge is `pos.x +
+        // galley.rect.right()`, not `pos.x + galley.rect.width()` (which
+        // would double-count the leftward offset). Mirrors the existing
+        // `a_long_failed_status_truncates_and_keeps_the_hints_visible`
+        // test's own `max_right` computation just above.
+        sizes.sort_by(|a, b| {
+            (a.pos.x + a.galley.rect.right())
+                .partial_cmp(&(b.pos.x + b.galley.rect.right()))
+                .unwrap()
+        });
+
+        assert!(
+            sizes[0].pos.x + sizes[0].galley.rect.right() <= left_rect.right() + 1.0,
+            "the left header label must not cross into the right pane: label right={}, \
+             left pane right={}",
+            sizes[0].pos.x + sizes[0].galley.rect.right(),
+            left_rect.right()
+        );
+        assert!(
+            sizes[1].pos.x + sizes[1].galley.rect.left() >= right_rect.left() - 1.0,
+            "the right header label must not start left of the right pane: label left={}, \
+             right pane left={}",
+            sizes[1].pos.x + sizes[1].galley.rect.left(),
+            right_rect.left()
+        );
+    }
+
     /// F37.11/F37.4 (code review + ux-review MAJOR fix round 1): a path far
     /// too long to fit a 640px-wide header (F37.3's own minimum window
     /// width) must truncate to one row with an ellipsis, not wrap onto
@@ -809,6 +1521,692 @@ mod tests {
         assert!(
             max_right <= 640.0 + 1.0,
             "every label must stay within the 640px window, got max_right={max_right}"
+        );
+    }
+
+    /// Every `Shape::Rect`'s own rect and fill colour, walking into
+    /// `Shape::Vec` nesting - mirrors `viewer_view.rs`'s/`scroll.rs`'s own
+    /// `collect_rect_fills`/`rect_fills` helpers, used by the diff-colour
+    /// test below.
+    fn collect_rect_fills(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// Builds a `Compare` (via `Compare::test_only`) whose Text `Alignment`
+    /// is computed synchronously, right here (`diff::run`, no background
+    /// thread, no real file), over `left_bytes`/`right_bytes` - the T156
+    /// rendering tests below need a real alignment, not T155's `Running`
+    /// placeholder, but have no reason to wait on an actual worker thread
+    /// for it.
+    fn compare_with_alignment(id: u64, left_bytes: Vec<u8>, right_bytes: Vec<u8>) -> Compare {
+        use crate::compare::diff::{run, Alignment, DiffEvent, Limits};
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let left_len = left_bytes.len() as u64;
+        let right_len = right_bytes.len() as u64;
+
+        let mut left_for_run = FileSource::new(Box::new(Cursor::new(left_bytes.clone())), left_len);
+        let mut right_for_run =
+            FileSource::new(Box::new(Cursor::new(right_bytes.clone())), right_len);
+        let cancel = AtomicBool::new(false);
+        let mut alignment = Alignment::new();
+        run(
+            &mut left_for_run,
+            &mut right_for_run,
+            ViewMode::Text,
+            &Limits::DEFAULT,
+            &cancel,
+            &mut |event| {
+                if let DiffEvent::Regions(regions) = event {
+                    for region in regions {
+                        alignment.push(region);
+                    }
+                }
+            },
+        )
+        .expect("run");
+        let status = if alignment.diff_indices().is_empty() {
+            CompareStatus::Identical
+        } else {
+            CompareStatus::Differences { approximate: false }
+        };
+
+        let left_render = FileSource::new(Box::new(Cursor::new(left_bytes)), left_len);
+        let right_render = FileSource::new(Box::new(Cursor::new(right_bytes)), right_len);
+        Compare::test_only(
+            id,
+            PathBuf::from("left.txt"),
+            PathBuf::from("right.txt"),
+            left_render,
+            right_render,
+            ModeState::test_only(alignment, status),
+        )
+    }
+
+    /// Renders `show_text_body` alone, straight on a `CentralPanel`, no
+    /// window chrome - mirrors the header/status-bar tests above's own
+    /// "call the render function directly" pattern.
+    fn render_text_body(compare: &mut Compare, palette: &Palette) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_text_body(ui, compare, palette, Arc::new(|| {}))
+            });
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    /// T156 headless UI: the first frame shows both panes' first lines.
+    #[test]
+    fn first_frame_shows_both_panes_first_lines() {
+        let mut compare =
+            compare_with_alignment(1, b"line0\nline1\n".to_vec(), b"line0\nline1\n".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_text_body(&mut compare, &palette);
+        let texts = collect_texts(&out.shapes);
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == "line0").count(),
+            2,
+            "expected \"line0\" painted once per pane, got {texts:?}"
+        );
+    }
+
+    /// T156 fix round 1 (ux-review MAJOR): each pane's own text is inset
+    /// from the 1-px separator (and the pane's own outer edge), leaving
+    /// real visual breathing room between the two sides - before the fix,
+    /// the galleys were placed exactly at each pane's own edge, so the left
+    /// text's right edge touched the separator with only 1px between the
+    /// two sides' text (measured: 595.0 to 596.5), reading as one
+    /// continuous line across a difference's tinted rows.
+    #[test]
+    fn pane_text_is_inset_leaving_visible_padding_around_the_separator() {
+        let mut compare = compare_with_alignment(9, b"hello\n".to_vec(), b"hello\n".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_text_body(&mut compare, &palette);
+        let shapes = collect_text_shapes(&out.shapes);
+        let mut hello_shapes: Vec<_> = shapes
+            .iter()
+            .filter(|s| s.galley.job.text == "hello")
+            .collect();
+        hello_shapes.sort_by(|a, b| a.pos.x.partial_cmp(&b.pos.x).unwrap());
+        assert_eq!(hello_shapes.len(), 2, "expected one \"hello\" per pane");
+        let left_shape = hello_shapes[0];
+        let right_shape = hello_shapes[1];
+
+        // The left pane's text must not start right at the window's own
+        // left edge.
+        assert!(
+            left_shape.pos.x > 1.0,
+            "the left pane's text must be inset from the window's left edge, got x={}",
+            left_shape.pos.x
+        );
+        // A real, visible gap between the two sides' text around the
+        // separator.
+        let gap = right_shape.pos.x - (left_shape.pos.x + left_shape.galley.rect.width());
+        assert!(
+            gap >= 8.0,
+            "expected at least 8px between the two panes' own text, got {gap}"
+        );
+    }
+
+    /// T156 headless UI: Down changes the top row of *both* panes - since
+    /// there is a single shared `top`, checked directly on `compare.text.top`
+    /// and confirmed by the next line appearing in the very next render,
+    /// once per pane (F37.4's synced-scrolling guarantee).
+    #[test]
+    fn down_changes_the_top_row_of_both_panes() {
+        // 100 lines (8 bytes each, "line 00\n".."line 99\n"), identical both
+        // sides - enough that the window (1200x720) does not show the whole
+        // file at once, so `LineDown` has somewhere to go (unlike a file
+        // short enough to be fully visible already, where F37.10's own "the
+        // end of the compared part is fully visible" correctly stops it).
+        let mut text = String::new();
+        for n in 0..100u32 {
+            text.push_str(&format!("line {n:02}\n"));
+        }
+        let bytes = text.into_bytes();
+        let mut compare = compare_with_alignment(2, bytes.clone(), bytes);
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let _ = render_text_body(&mut compare, &palette); // establishes `layout`.
+        assert!(
+            !compare.text.layout.end_visible,
+            "sanity: the 100-line file must not already show its own end"
+        );
+
+        compare.apply(CompareAction::LineDown, Arc::new(|| {}));
+        assert_eq!(compare.text.top, TextPos { region: 0, at: 8 });
+
+        let out = render_text_body(&mut compare, &palette);
+        let texts = collect_texts(&out.shapes);
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == "line 01").count(),
+            2,
+            "expected \"line 01\" painted once per pane after Down, got {texts:?}"
+        );
+    }
+
+    /// T156 headless UI: a filler row paints `diff_filler`, and a `Diff` row
+    /// paints `diff_line` - F37.5's own worked example (`a\nb\nc\n` vs
+    /// `a\nX\nb\nc\n`), where the inserted `X` row has no left-side line at
+    /// all.
+    #[test]
+    fn filler_and_diff_rows_paint_their_own_backgrounds() {
+        let mut compare =
+            compare_with_alignment(3, b"a\nb\nc\n".to_vec(), b"a\nX\nb\nc\n".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let colors = diff_colors(&palette);
+        let out = render_text_body(&mut compare, &palette);
+        let fills = collect_rect_fills(&out.shapes);
+        assert!(
+            fills.iter().any(|(_, c)| *c == colors.line),
+            "expected a diff_line background painted"
+        );
+        assert!(
+            fills.iter().any(|(_, c)| *c == colors.filler),
+            "expected a diff_filler background painted"
+        );
+    }
+
+    /// T156 fix round 1 (ux-review + code review MAJOR): `Comparing... <p>%`
+    /// must not be drawn while the Text job is `Running` but the page does
+    /// not yet reach the end of the compared part - the bug both reviewers
+    /// converged on, which used to draw it right after whatever row the
+    /// page's own height stopped at, reading as the comparison being stuck
+    /// a few rows in on a long file scrolled to the top.
+    #[test]
+    fn comparing_message_is_hidden_until_the_page_reaches_the_end() {
+        let mut text_content = String::new();
+        for n in 0..100u32 {
+            text_content.push_str(&format!("line {n:02}\n"));
+        }
+        let bytes = text_content.into_bytes();
+        let len = bytes.len() as u64;
+        let mut alignment = Alignment::new();
+        alignment.push(Region {
+            left: 0..len,
+            right: 0..len,
+            kind: RegionKind::Equal,
+        });
+        let text = ModeState::test_only(alignment, CompareStatus::Running { done: 0 });
+        let left_render = FileSource::new(Box::new(std::io::Cursor::new(bytes.clone())), len);
+        let right_render = FileSource::new(Box::new(std::io::Cursor::new(bytes)), len);
+        let mut compare = Compare::test_only(
+            5,
+            PathBuf::from("left.txt"),
+            PathBuf::from("right.txt"),
+            left_render,
+            right_render,
+            text,
+        );
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_text_body(&mut compare, &palette);
+        assert!(
+            !compare.text.layout.end_visible,
+            "sanity: a 100-line file must not already show its own end"
+        );
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Comparing...")),
+            "must not show the comparing message while more compared content exists below \
+             the visible page, got {texts:?}"
+        );
+    }
+
+    /// T156 fix round 1: once the page *does* reach the end of the compared
+    /// part, `Comparing... <p>%` is drawn with a full row's own height
+    /// reserved for it - its own natural bottom edge must stay within the
+    /// window, never past it (the geometric signature of the clipped-sliver
+    /// bug: drawing it at `page.bottom_y` with no reserve could put the
+    /// glyph's own bottom edge below the window, clipped away by the pane's
+    /// own clip rect).
+    #[test]
+    fn comparing_message_is_drawn_unclipped_once_the_page_reaches_the_end() {
+        let bytes = b"line0\nline1\n".to_vec();
+        let len = bytes.len() as u64;
+        let mut alignment = Alignment::new();
+        alignment.push(Region {
+            left: 0..len,
+            right: 0..len,
+            kind: RegionKind::Equal,
+        });
+        let text = ModeState::test_only(alignment, CompareStatus::Running { done: 0 });
+        let left_render = FileSource::new(Box::new(std::io::Cursor::new(bytes.clone())), len);
+        let right_render = FileSource::new(Box::new(std::io::Cursor::new(bytes)), len);
+        let mut compare = Compare::test_only(
+            6,
+            PathBuf::from("left.txt"),
+            PathBuf::from("right.txt"),
+            left_render,
+            right_render,
+            text,
+        );
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_text_body(&mut compare, &palette);
+        assert!(
+            compare.text.layout.end_visible,
+            "sanity: this tiny file must fit entirely in the window"
+        );
+
+        let shapes = collect_text_shapes(&out.shapes);
+        let message_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text.starts_with("Comparing..."))
+            .expect("the comparing message is painted");
+        let bottom_edge = message_shape.pos.y + message_shape.galley.rect.height();
+        assert!(
+            bottom_edge <= 720.0 + 1.0,
+            "the comparing message's own bottom edge must stay inside the 720px-tall \
+             window, got {bottom_edge}"
+        );
+
+        // T156 fix round 2 (code review MAJOR): the message must sit right
+        // after the actual last rendered row (here, row 1 of a 2-row
+        // fixture), not unconditionally at the pane's own bottom - which,
+        // for a file this short in a 720px window, would float hundreds of
+        // pixels below the real content, disconnected from it.
+        let last_row_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text == "line1")
+            .expect("the last real row (\"line1\") is painted");
+        let last_row_bottom = last_row_shape.pos.y + last_row_shape.galley.rect.height();
+        assert!(
+            (message_shape.pos.y - last_row_bottom).abs() <= 1.0,
+            "the comparing message must start right after the last real row: message.y={}, \
+             last row's own bottom={last_row_bottom}",
+            message_shape.pos.y
+        );
+        // Same X position (the padded text column) every row's own text
+        // uses, not the pane's raw, unpadded edge (ux-review MINOR, same
+        // fix round).
+        assert!(
+            (message_shape.pos.x - last_row_shape.pos.x).abs() <= 0.5,
+            "the comparing message must align with the padded text column: message.x={}, \
+             row's own x={}",
+            message_shape.pos.x,
+            last_row_shape.pos.x
+        );
+    }
+
+    /// T156 headless UI: a line longer than a pane wraps inside its own pane
+    /// (F37.6: "Lines wrap to the pane's width, and there is no horizontal
+    /// scrolling"), rather than overflowing it or being truncated.
+    #[test]
+    fn long_lines_wrap_inside_their_own_pane() {
+        let mut content = "a".repeat(1000);
+        content.push('\n');
+        let bytes = content.into_bytes();
+        let mut compare = compare_with_alignment(4, bytes.clone(), bytes);
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_text_body(&mut compare, &palette);
+        let shapes = collect_text_shapes(&out.shapes);
+        let wrapped = shapes
+            .iter()
+            .find(|s| s.galley.job.text.starts_with("aaaa"))
+            .expect("the long line is painted");
+        assert!(
+            wrapped.galley.rows.len() > 1,
+            "expected the long line to wrap onto more than one row"
+        );
+    }
+
+    /// T156 fix round 1 (code review MAJOR): a render-time read failure on
+    /// the *right* render source must name `right_path`, not `left_path`,
+    /// in F37.9's `Cannot read "<path>": <reason>` message - `left_line`/
+    /// `right_line` (split out of the former single `row_lines` call in
+    /// `layout_compare_page`) are what let this be tagged correctly.
+    #[test]
+    fn a_right_side_render_read_failure_names_the_right_path_not_the_left() {
+        use crate::compare::diff::{run, Alignment, DiffEvent, Limits};
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic right-side failure"))
+            }
+        }
+        impl std::io::Seek for FailingReader {
+            fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::other("synthetic right-side failure"))
+            }
+        }
+
+        let content = b"line0\nline1\n".to_vec();
+        let len = content.len() as u64;
+
+        // A real alignment over two (here, identical) sides - only the
+        // *render* right source below is ever made to fail; the content
+        // itself doesn't matter beyond there being at least one row whose
+        // right line is actually read.
+        let mut left_for_run = FileSource::new(Box::new(Cursor::new(content.clone())), len);
+        let mut right_for_run = FileSource::new(Box::new(Cursor::new(content.clone())), len);
+        let cancel = AtomicBool::new(false);
+        let mut alignment = Alignment::new();
+        run(
+            &mut left_for_run,
+            &mut right_for_run,
+            ViewMode::Text,
+            &Limits::DEFAULT,
+            &cancel,
+            &mut |event| {
+                if let DiffEvent::Regions(regions) = event {
+                    for region in regions {
+                        alignment.push(region);
+                    }
+                }
+            },
+        )
+        .expect("run");
+
+        let left_render = FileSource::new(Box::new(Cursor::new(content)), len);
+        let right_render = FileSource::new(Box::new(FailingReader), len);
+        let text = ModeState::test_only(alignment, CompareStatus::Identical);
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.txt"),
+            PathBuf::from("right.txt"),
+            left_render,
+            right_render,
+            text,
+        );
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let _ = render_text_body(&mut compare, &palette);
+
+        let message = compare
+            .text
+            .error
+            .as_deref()
+            .expect("a render-time read error must be set");
+        assert!(
+            message.contains("right.txt"),
+            "expected the right path in the message, got {message:?}"
+        );
+        assert!(
+            !message.contains("left.txt"),
+            "must not blame the left path for a right-side failure, got {message:?}"
+        );
+    }
+
+    /// T156 fix round 2 (ux-review MAJOR): the pane header's own text must
+    /// line up with the body's own padded text column, not the pane's raw
+    /// edge - without `PANE_TEXT_PADDING` on the header rects too, the
+    /// header text started 6px left of where every content row's text
+    /// actually starts, and (the bigger symptom) the left header's size
+    /// label ran right up against the right header's path text across the
+    /// pane boundary.
+    #[test]
+    fn pane_header_text_aligns_with_the_body_text_column() {
+        let mut state = state_with_no_compares();
+        let (_dir, compare) = compare_over_identical_files(50);
+        state.compares.push(compare);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let out = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut out = ctx.run_ui(windowed_input(), |_ui| {
+                    show_windows(&ctx, &mut state, &mut theme_sync);
+                });
+                out.textures_delta.clear();
+                if collect_texts(&out.shapes).iter().any(|t| t == "hello") {
+                    break out;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the Text comparison never finished"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let shapes = collect_text_shapes(&out.shapes);
+        let mut body_rows: Vec<_> = shapes
+            .iter()
+            .filter(|s| s.galley.job.text == "hello")
+            .collect();
+        body_rows.sort_by(|a, b| a.pos.x.partial_cmp(&b.pos.x).unwrap());
+        let left_body_row = body_rows.first().expect("the body's left row is painted");
+
+        let header_path = shapes
+            .iter()
+            .find(|s| s.galley.job.text.ends_with("left.txt"))
+            .expect("the left header's path label is painted");
+
+        // Not exact equality: the path label sits in its own nested
+        // `left_to_right` sub-layout *inside* the header's outer
+        // `right_to_left` one (`show_pane_header`'s own shape, unchanged
+        // since T155), so it picks up one `ui.spacing().item_spacing.x` gap
+        // (egui's own default, 8px) after the size label that comes before
+        // it in that same flow, on top of `PANE_TEXT_PADDING`'s own shrink
+        // of the header's `max_rect` - so with the fix in place, `diff` is
+        // exactly that 8px item-spacing gap (confirmed empirically), not
+        // `PANE_TEXT_PADDING` itself. Narrowed to `7.0..=9.0` (code review,
+        // T156 fix round 3): the previous `0.0..=9.0` was wide enough that
+        // removing the `PANE_TEXT_PADDING` shrink from `show_pane_headers`
+        // entirely (reopening the bug this test guards) still passed, since
+        // the header's own left edge then sits `PANE_TEXT_PADDING` (6px)
+        // *closer* to the body's own, still-padded text column, leaving
+        // `diff` at the item-spacing gap minus that 6px - measured 2px,
+        // comfortably inside `0.0..=9.0` but well outside this tighter
+        // range.
+        let diff = header_path.pos.x - left_body_row.pos.x;
+        assert!(
+            (7.0..=9.0).contains(&diff),
+            "the header's path text must sit at the body's own text column plus the \
+             layout's own item-spacing gap, not drifted back toward the pane's raw edge: \
+             header.x={}, body.x={}, diff={diff}",
+            header_path.pos.x,
+            left_body_row.pos.x
+        );
+    }
+
+    /// T156 fix round 2 (code review MINOR): the F37.9 error message must
+    /// also sit at the padded text column, not the pane's raw edge, for the
+    /// same reason as every row's own text and the comparing message.
+    #[test]
+    fn error_message_aligns_with_the_padded_text_column() {
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("synthetic failure"))
+            }
+        }
+        impl std::io::Seek for FailingReader {
+            fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::other("synthetic failure"))
+            }
+        }
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+
+        // The reference X: a normal render's own row text.
+        let mut good = compare_with_alignment(70, b"hello\n".to_vec(), b"hello\n".to_vec());
+        let good_out = render_text_body(&mut good, &palette);
+        let row_x = collect_text_shapes(&good_out.shapes)
+            .iter()
+            .find(|s| s.galley.job.text == "hello")
+            .expect("the row is painted")
+            .pos
+            .x;
+
+        // A left-side render failure.
+        let mut alignment = Alignment::new();
+        alignment.push(Region {
+            left: 0..6,
+            right: 0..6,
+            kind: RegionKind::Equal,
+        });
+        let text = ModeState::test_only(alignment, CompareStatus::Identical);
+        let left_render = FileSource::new(Box::new(FailingReader), 6);
+        let right_render = FileSource::new(Box::new(std::io::Cursor::new(b"hello\n".to_vec())), 6);
+        let mut bad = Compare::test_only(
+            71,
+            PathBuf::from("left.txt"),
+            PathBuf::from("right.txt"),
+            left_render,
+            right_render,
+            text,
+        );
+        let bad_out = render_text_body(&mut bad, &palette);
+        let message = bad
+            .text
+            .error
+            .clone()
+            .expect("a render-time read error must be set");
+        let error_x = collect_text_shapes(&bad_out.shapes)
+            .iter()
+            .find(|s| s.galley.job.text == message)
+            .expect("the error message is painted")
+            .pos
+            .x;
+
+        assert!(
+            (error_x - row_x).abs() <= 0.5,
+            "the error message must align with the padded text column: error.x={error_x}, \
+             row.x={row_x}"
+        );
+    }
+
+    /// An `EditedSource` pair of 64 MiB with one byte changed in the middle:
+    /// once the (synchronously-computed, for test speed) alignment is in
+    /// hand, `Bottom` (F37.10's End) followed by one render hands out less
+    /// than 2 MiB from the *render* `FileSource`s - counted on a fresh pair,
+    /// separate from the one `diff::run` itself consumed, through a plain
+    /// counting `Read` wrapper.
+    #[test]
+    fn large_edited_source_pair_end_then_render_stays_under_two_mebibytes() {
+        use crate::compare::diff::{run, Alignment, DiffEvent, Edit, EditedSource, Limits};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicBool;
+
+        const LEN: u64 = 64 * 1024 * 1024;
+        const EDIT_AT: u64 = LEN / 2;
+
+        let mut left_for_run = FileSource::new(Box::new(EditedSource::new(LEN, Vec::new())), LEN);
+        let mut right_for_run = FileSource::new(
+            Box::new(EditedSource::new(LEN, vec![(EDIT_AT, Edit::Replace(b'!'))])),
+            LEN,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut alignment = Alignment::new();
+        run(
+            &mut left_for_run,
+            &mut right_for_run,
+            ViewMode::Text,
+            &Limits::DEFAULT,
+            &cancel,
+            &mut |event| {
+                if let DiffEvent::Regions(regions) = event {
+                    for region in regions {
+                        alignment.push(region);
+                    }
+                }
+            },
+        )
+        .expect("run");
+        assert!(
+            !alignment.diff_indices().is_empty(),
+            "sanity: the edit must produce a difference"
+        );
+
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: Rc<Cell<u64>>,
+        }
+        impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.set(self.bytes_read.get() + n as u64);
+                Ok(n)
+            }
+        }
+        impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let left_bytes_read = Rc::new(Cell::new(0u64));
+        let right_bytes_read = Rc::new(Cell::new(0u64));
+        let left_render = FileSource::new(
+            Box::new(CountingReader {
+                inner: EditedSource::new(LEN, Vec::new()),
+                bytes_read: left_bytes_read.clone(),
+            }),
+            LEN,
+        );
+        let right_render = FileSource::new(
+            Box::new(CountingReader {
+                inner: EditedSource::new(LEN, vec![(EDIT_AT, Edit::Replace(b'!'))]),
+                bytes_read: right_bytes_read.clone(),
+            }),
+            LEN,
+        );
+
+        let text =
+            ModeState::test_only(alignment, CompareStatus::Differences { approximate: false });
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            left_render,
+            right_render,
+            text,
+        );
+
+        let last_region_idx = compare.text.alignment.regions().len() - 1;
+
+        compare.apply(CompareAction::Bottom, Arc::new(|| {}));
+        // Code review MINOR (T156 fix round 1): confirm `Bottom` actually
+        // reached the alignment's own last region rather than silently
+        // failing (which would leave `top` at row 0 and `text.error` set -
+        // rendering row 0 would then read only ~64 KiB and pass the bound
+        // below trivially, without ever exercising it).
+        assert!(
+            compare.text.error.is_none(),
+            "Bottom must not fail: {:?}",
+            compare.text.error
+        );
+        assert_eq!(
+            compare.text.top.region, last_region_idx,
+            "Bottom must reach the alignment's own last region"
+        );
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let _ = render_text_body(&mut compare, &palette);
+        assert!(
+            compare.text.layout.end_visible,
+            "the render must reach the end of the compared part from Bottom"
+        );
+
+        let total = left_bytes_read.get() + right_bytes_read.get();
+        assert!(
+            total < 2 * 1024 * 1024,
+            "expected under 2 MiB handed out by the render sources, got {total}"
         );
     }
 }

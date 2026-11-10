@@ -242,6 +242,20 @@ impl Alignment {
             Err(i) => Some(i - 1),
         }
     }
+
+    /// Region `idx`'s own weight-start (F37.10) - the sum of every earlier
+    /// region's own weight, already kept (not recomputed) in
+    /// `weight_starts`, [`Alignment::push`]'s own running tally. `idx` past
+    /// the end gives [`Alignment::total_weight`] (T156, `compare::
+    /// text_rows`'s own callers, review finding: avoids every caller
+    /// re-summing `regions()[..idx]` from scratch, which would otherwise
+    /// cost `O(idx)` on every call, up to `O(max_differences)`).
+    pub fn weight_start(&self, idx: usize) -> u64 {
+        self.weight_starts
+            .get(idx)
+            .copied()
+            .unwrap_or(self.total_weight)
+    }
 }
 
 /// Outcome of the middle phase (T153's internal control flow only, not part
