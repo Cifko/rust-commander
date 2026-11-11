@@ -231,6 +231,123 @@ pub(crate) fn wheel_moves(
     moves
 }
 
+/// F37.10's Hex-mode sideways scroll (the compare window only, T158): the
+/// mirror image of [`wheel_moves`]'s own `skip_shift` - the compare window
+/// has no `ScrollArea` of its own to pick a Shift-held notch (or a native
+/// horizontal delta) up the way the single-file viewer's Hex mode does
+/// (`wheel_moves`'s own doc comment on `skip_shift`), so it needs an actual
+/// column count instead. Collects this pass's `Event::MouseWheel` events
+/// that are either Shift-held *or* already carry a non-zero `delta.x` (a
+/// tilt wheel, a touchpad's own sideways swipe, or macOS, where Shift+wheel
+/// can arrive as `delta.x` directly rather than `delta.y`) - every other
+/// event is left alone, for a sibling `wheel_moves(.., skip_shift = false)`
+/// call right after; since this function has already removed every such
+/// event from `ctx`'s input by the time that runs, `skip_shift` does not
+/// actually need to be `true` there any more, but passing it is harmless.
+///
+/// *Code review MAJOR, round 1:* egui 0.36.2 folds a Shift-held notch into
+/// `delta.x + delta.y`, and its own `ScrollArea` scrolls *right* for a
+/// *negative* combined delta - this function matched neither rule,
+/// scrolling the opposite way from every other Windows app (including this
+/// app's own single-file Hex viewer's `ScrollArea::horizontal()`) and
+/// ignoring a native horizontal delta outright. Fixed: a Shift-held event
+/// reads `-(delta.x + delta.y)`, and a non-Shift event with its own
+/// `delta.x` is no longer dropped by the old Shift-only check.
+///
+/// *Code review MAJOR, round 2:* that first fix combined `delta.x +
+/// delta.y` for *every* event with a nonzero `delta.x`, not just a Shift-
+/// held one, and removed the whole event from `ctx`'s input outright. On
+/// macOS/Linux, a touchpad reports a diagonal swipe as one `Point` event
+/// with both components set (egui's own `wheel_state.rs` only folds them
+/// together when the horizontal-scroll modifier is actually held) - a real
+/// vertical swipe with any sideways drift at all would scroll sideways
+/// instead of down, or not scroll vertically at all, since its own
+/// `delta.y` never reached the sibling `wheel_moves` call below. Windows
+/// users never saw this (`WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` arrive as separate
+/// single-axis events there), but macOS/Linux are explicitly in scope.
+/// Fixed again: only a Shift-held event still combines `delta.x +
+/// delta.y`, fully consumed, exactly as `wheel_moves`'s own `skip_shift`
+/// doc comment describes; a non-Shift event with a nonzero `delta.x` takes
+/// *only* `delta.x` into columns, then has its own `delta.x` zeroed (via
+/// `Vec::retain_mut`, not removed) so the event itself is left in `ctx`'s
+/// input with just its own `delta.y` intact, for the sibling `wheel_moves`
+/// call right after to still turn into vertical movement.
+///
+/// Per-unit rule, mirroring `wheel_moves` itself but read as columns instead
+/// of rows: F37.10's own ±4 (code review MINOR, round 1: matching Left/
+/// Right's own step, not `wheel_moves`'s unrelated 3-lines-per-notch) per
+/// `Line` notch; a 16-column (`hex_rows::BYTES_PER_ROW`) jump per `Page`
+/// notch, mirroring a `Page` notch moving one whole `page_rows` vertically;
+/// `Point` divided by `glyph_width` (code review MINOR, round 1: a column is
+/// one glyph *wide*, not one row *tall* - dividing by `row_height` ran the
+/// touchpad case at roughly half its intended speed), accumulated in its own
+/// `remainder`. Positive scrolls right (`ScrollRight`'s own direction,
+/// `Compare::apply`'s own convention).
+pub(crate) fn shift_wheel_columns(
+    ctx: &egui::Context,
+    glyph_width: f32,
+    remainder: &mut f32,
+) -> i64 {
+    if ctx.current_pass_index() != 0 {
+        return 0;
+    }
+    ctx.input_mut(|input| {
+        let mut total = 0i64;
+        input.events.retain_mut(|event| {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if modifiers.shift {
+                // The standard horizontal-scroll modifier: both axes
+                // combine, and the event is fully consumed (nothing left
+                // for `wheel_moves` to turn into vertical movement).
+                let combined = delta.x + delta.y;
+                total += column_delta(*unit, combined, glyph_width, remainder);
+                false
+            } else if delta.x != 0.0 {
+                // A native horizontal delta with no Shift held (a tilt
+                // wheel, a touchpad's own sideways swipe, possibly
+                // alongside a real vertical swipe's own `delta.y`) - only
+                // its own `delta.x` counts as columns; `delta.y` is left
+                // untouched for `wheel_moves`.
+                total += column_delta(*unit, delta.x, glyph_width, remainder);
+                delta.x = 0.0;
+                true
+            } else {
+                true
+            }
+        });
+        total
+    })
+}
+
+/// [`shift_wheel_columns`]'s own per-unit arithmetic, shared by its Shift-
+/// held (`delta.x + delta.y`) and native-horizontal (`delta.x` alone)
+/// cases.
+fn column_delta(
+    unit: egui::MouseWheelUnit,
+    combined: f32,
+    glyph_width: f32,
+    remainder: &mut f32,
+) -> i64 {
+    match unit {
+        egui::MouseWheelUnit::Line => (-combined * 4.0).round() as i64,
+        egui::MouseWheelUnit::Page => -(combined.round() as i64) * 16,
+        egui::MouseWheelUnit::Point => {
+            let t = -combined / glyph_width.max(1.0) + *remainder;
+            let whole = t.trunc();
+            *remainder = t - whole;
+            whole as i64
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +520,167 @@ mod tests {
         assert!(
             moves.is_empty(),
             "a Shift-modified event must be dropped when skip_shift is set, got {moves:?}"
+        );
+    }
+
+    /// T158 (F37.10): `shift_wheel_columns` turns a Shift-held `Line`-unit
+    /// notch into F37.10's own ±4 columns (code review MINOR, round 1: not
+    /// `wheel_moves`'s unrelated 3-lines-per-notch), and leaves a plain
+    /// (non-Shift, no `delta.x`) event alone for a sibling `wheel_moves`
+    /// call to still turn into vertical movement.
+    #[test]
+    fn shift_wheel_columns_reads_only_shift_or_horizontal_events() {
+        let mut remainder = 0.0f32;
+        let shift_event = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let plain_event = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let mut columns = 0i64;
+        let mut vertical = Vec::new();
+        let mut vertical_remainder = 0.0f32;
+        with_events(vec![shift_event, plain_event], |ctx| {
+            columns = shift_wheel_columns(ctx, 20.0, &mut remainder);
+            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder, false);
+        });
+        assert_eq!(
+            columns, -4,
+            "one Shift-held Line notch (wheel up) is -4 columns"
+        );
+        assert_eq!(
+            vertical,
+            vec![WheelMove::Lines(-3)],
+            "the plain event must still reach wheel_moves untouched"
+        );
+    }
+
+    /// Code review MAJOR, round 1: egui folds a Shift-held notch into
+    /// `delta.x + delta.y`, and its own `ScrollArea` scrolls *right* for a
+    /// *negative* combined delta (`offset[d] -= scroll_delta`,
+    /// `scroll_area.rs`) - matching "every other Windows app", including
+    /// this app's own single-file Hex viewer. "Wheel down" is a negative
+    /// `delta.y` (this codebase's own convention, `wheel_moves`'s doc
+    /// comment: "a negative Y delta reveals content further down"), so a
+    /// Shift-held wheel-down notch must give a *positive* (rightward)
+    /// column count.
+    #[test]
+    fn shift_held_wheel_down_scrolls_right_not_left() {
+        let mut remainder = 0.0f32;
+        let shift_wheel_down = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let mut columns = 0i64;
+        with_events(vec![shift_wheel_down], |ctx| {
+            columns = shift_wheel_columns(ctx, 20.0, &mut remainder);
+        });
+        assert_eq!(
+            columns, 4,
+            "Shift+wheel down must scroll right (a positive column count)"
+        );
+    }
+
+    /// Code review MAJOR, round 1: a native horizontal delta (a tilt wheel,
+    /// a touchpad's own sideways swipe) must move the sideways scroll too,
+    /// with no Shift held at all - the previous version only ever read
+    /// `delta.y`, ignoring `delta.x` outright.
+    #[test]
+    fn a_pure_delta_x_event_with_no_shift_also_scrolls() {
+        let mut remainder = 0.0f32;
+        let tilt_wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(-1.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut columns = 0i64;
+        let mut vertical = Vec::new();
+        let mut vertical_remainder = 0.0f32;
+        with_events(vec![tilt_wheel], |ctx| {
+            columns = shift_wheel_columns(ctx, 20.0, &mut remainder);
+            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder, false);
+        });
+        assert_eq!(
+            columns, 4,
+            "a pure delta.x notch must still move the sideways offset"
+        );
+        // Code review MAJOR, round 2: the event itself is kept (`delta.x`
+        // zeroed in place, not removed), so `wheel_moves` still sees it -
+        // with its own, untouched `delta.y` of 0, that is a real but
+        // no-op `Lines(0)`, not an absent event entirely.
+        assert_eq!(
+            vertical,
+            vec![WheelMove::Lines(0)],
+            "the event must stay in the input, with only delta.x consumed, got {vertical:?}"
+        );
+    }
+
+    /// Code review MAJOR, round 2: a diagonal touchpad swipe (one `Point`
+    /// event with both axes set, as macOS/Linux report it - egui's own
+    /// `wheel_state.rs` only folds `delta.x + delta.y` together when the
+    /// horizontal-scroll modifier, Shift, is actually held) must still
+    /// scroll vertically from its own `delta.y`, not get swallowed
+    /// entirely or turned into sideways-only movement just because it also
+    /// carries some sideways drift.
+    #[test]
+    fn a_diagonal_point_event_with_no_shift_still_scrolls_vertically() {
+        let mut h_remainder = 0.0f32;
+        let mut v_remainder = 0.0f32;
+        let diagonal_swipe = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.5, -40.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut vertical = Vec::new();
+        with_events(vec![diagonal_swipe], |ctx| {
+            let _ = shift_wheel_columns(ctx, 20.0, &mut h_remainder);
+            vertical = wheel_moves(ctx, 20.0, &mut v_remainder, false);
+        });
+        assert_eq!(
+            vertical,
+            vec![WheelMove::Lines(-2)],
+            "a vertical swipe with sideways drift must still scroll down, got {vertical:?}"
+        );
+    }
+
+    /// Code review MINOR, round 1: `Point`-unit sideways scrolling divides
+    /// by the glyph width (one column's own width), not a row's height -
+    /// confirmed here against a glyph width narrower than the row height
+    /// passed in, which the old (wrong) divisor would have made scroll at
+    /// roughly half speed instead.
+    #[test]
+    fn point_unit_sideways_scroll_divides_by_glyph_width_not_row_height() {
+        let glyph_width = 8.0f32;
+        let mut remainder = 0.0f32;
+        let point_event = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 16.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let mut columns = 0i64;
+        with_events(vec![point_event], |ctx| {
+            columns = shift_wheel_columns(ctx, glyph_width, &mut remainder);
+        });
+        // 16px of delta over an 8px-wide glyph is exactly 2 columns (sign
+        // aside - `shift_held_wheel_down_scrolls_right_not_left` already
+        // covers the sign itself); dividing by a (wrong) row height like
+        // 20px instead would have given 0, truncated away entirely.
+        assert_eq!(
+            columns.unsigned_abs(),
+            2,
+            "16px / 8px-wide glyphs must be 2 columns, got {columns}"
         );
     }
 }

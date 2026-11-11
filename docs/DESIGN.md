@@ -4880,8 +4880,15 @@ Acceptance criteria:
     used.
   - Each mode's comparison is computed once per window and then kept. The Hex comparison starts
     the first time Hex is shown.
-  - If the new mode has not compared that far yet, the top is the last row compared so far. The
-    view does not follow later progress.
+  - If the new mode has not compared that far yet, the top is the last row compared so far, UNLESS
+    the new mode's job has made *no* progress at all yet (T158 round 1 correction: the realistic
+    common case on the very first switch to a mode, since `ensure_hex`'s job is only just spawned
+    in the very same frame `ToggleMode` runs) - in that one case, the target byte is kept pending
+    and resolved to a real row the first later frame the alignment actually covers it, rather than
+    settling for row 0 just because nothing had happened yet by the time of the switch. Once
+    resolved it behaves as before: the view does not follow STILL LATER progress, and any user
+    movement (a key, the wheel, the scroll bar) clears a still-pending target instead of resolving
+    it.
   - Example: a pair of files whose first 200 bytes are the same 8-byte lines `line 00`... (each
     ending in LF), which then differ. Text at `line 13` (left offset 104) gives Hex row
     `00000060`, and F2 again gives Text at `line 12`, mirroring F36.8.
@@ -12366,7 +12373,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   side) were large enough to actually exercise the difference between `Algorithm::RawMyers` and
   plain `Algorithm::Myers` - added a 1000-byte-scale minimality-property test (24 seeds) that
   reliably catches the regression a smaller example can't.)*
-- [ ] T158 (F37): Hex mode, sideways scrolling, and keeping the place when switching (F37.12).
+- [x] T158 (F37): Hex mode, sideways scrolling, and keeping the place when switching (F37.12).
   - New egui-free `src/compare/hex_rows.rs`:
     - `pub struct Cell { pub left: Option<u64>, pub right: Option<u64>, pub changed: bool }`.
     - `cells_for_row(alignment, row) -> Vec<Cell>`, with at most 16 cells, through
@@ -12383,9 +12390,42 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   - **Movement** is F36's T133 arithmetic over `total_cells` (the computed alignment's weight
     sum), with `rows = ceil(total_cells / 16)`.
   - **Horizontal scrolling:** a shared horizontal offset in columns. `ScrollLeft` and
-    `ScrollRight` move it by ±4, clamped to the row's width minus the pane's. Shift+wheel uses
-    `wheel_moves(.., skip_shift = true)`'s skipped events, in columns. Both panes draw with the
-    same offset, with no `ScrollArea`.
+    `ScrollRight` move it by ±4, clamped to the row's width minus the pane's. **Correction (T158
+    review):** `wheel_moves(.., skip_shift = true)`'s own "skipped events" mechanism turned out
+    not to apply here - that mechanism relies on the single-file viewer's own
+    `ScrollArea::horizontal()` picking a dropped Shift-held event back up through egui's
+    precomputed `smooth_scroll_delta`, but this window has no `ScrollArea` at all to catch it.
+    Instead, a new sibling function, `scroll::shift_wheel_columns`, collects Shift-held events
+    itself (same per-unit arithmetic as `wheel_moves`, 4 columns per `Line` notch to match
+    `ScrollLeft`/`ScrollRight`) - and, separately, ALSO collects a non-Shift event's own `delta.x`
+    (for a tilt wheel, a touchpad's native horizontal axis, or a macOS trackpad that already
+    reports Shift+wheel as `delta.x`), zeroing just that component in place rather than removing
+    the event, so its `delta.y` still reaches the ordinary vertical `wheel_moves` call right
+    after. Only true Shift-held events combine `delta.x + delta.y` together - a non-Shift
+    diagonal event scrolls both axes independently, matching egui's own `wheel_state.rs` rule.
+    `wheel_moves` itself is unchanged by any of this. Both panes draw with the same offset, with
+    no `ScrollArea`.
+  - **Measuring a row's real width (T158 review correction):** `format_side` always pads the hex
+    column out to a full 16 slots regardless of how many cells a short row actually has (writing
+    blank space for the missing ones) - only the ASCII tail is genuinely shorter for a short row.
+    So a short row's real printed width is the ordinary full-row width minus only the missing
+    ASCII characters (`row_char_width(w) - (16 - cell_count)`), never a width that also shrinks
+    the hex column - the first fix attempt did exactly that and silently made real content
+    (sitting past the wrongly-small width) unreachable with no on-screen hint, for any
+    single-row alignment of 1-15 cells. This matters for both the "does a horizontal position
+    indicator need to show at all" check and the sideways-scroll clamp.
+  - **Keeping the place when switching modes needs a pending-target mechanism, not just a
+    one-shot conversion (T158 review correction, extending F37.12 above):** the obvious
+    implementation - convert the old mode's `top` to a position in the new mode, right when
+    `ToggleMode` runs - breaks on the single most common case: the very first switch to a mode,
+    since that mode's background job has had zero wall-clock time to compare anything yet, so it
+    deterministically looks like "no progress at all," not like some rare race. The real
+    mechanism (now also described in F37.12 itself): the target byte is kept pending until the
+    new mode's alignment actually covers it, is given priority over a stale `top` if the OTHER
+    mode still has its own unresolved pending target when you switch back again before it ever
+    resolved, and falls back to the last row actually compared (not row 0) if the job ends
+    - `Stopped`, `Failed`, or a shrink - without ever reaching it. Cleared immediately by any user
+    movement in the meantime, in either mode.
   - **`ToggleMode`** follows F37.12:
     - Text to Hex: `ensure_hex`, take the top row's left (or right) byte offset, find its region
       with binary search over the left (or right) starts, and turn it into a cell index, then a
@@ -12407,6 +12447,28 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
       followed by rendering hands out less than 2 MiB from the render sources.
 
   Deps: T156.
+  *(Done - the second hardest task after T153, 4 full fix rounds across both code review and
+  ux-review. Round 1 found 5 MAJORs: a real panic risk if a file shrinks mid-view
+  (`format_side` indexing past a short read); a wrong-file read in the Text<->Hex position
+  conversion; Shift+wheel scrolling the opposite direction from the rest of the app and ignoring
+  `delta.x` entirely; the first press of F2 silently falling back to row 0 instead of keeping
+  your place, because the Hex job hasn't had any wall-clock time to compare anything by the time
+  the same-frame conversion runs; and the ASCII column clipped at the default window width with
+  no on-screen hint that content continues. Round 2's fixes for the first two of those held, but
+  round 2 itself found 2 new MAJORs in the "keep your place" pending-target mechanism (losing
+  position on a rapid toggle before resolution; a target that the job never reaches staying
+  pending forever) plus a MAJOR regression the Shift+wheel fix itself introduced (broke plain
+  vertical touchpad scrolling whenever a swipe had any sideways drift). Round 3 fixed the
+  touchpad regression correctly, but its own fix for the short-file width measurement was itself
+  wrong (shrank the hex column along with the ASCII tail, when only the ASCII side is genuinely
+  shorter), caught in round 4. The underlying pattern across every MAJOR: this mechanism touches
+  real I/O (file shrinking), real platform wheel semantics (diagonal input, Shift conventions),
+  and real timing (a job with zero elapsed wall-clock time) - exactly the kind of surface where a
+  "looks right" fix needs an actual trace-through, not just a passing test on the literal
+  worked example. F37.12's design text was corrected twice during this cycle to describe the
+  pending-target mechanism the fix actually needed. Tester's mutation pass re-confirmed the three
+  hardest-won fixes (the pending-target fallback, the width formula against `format_side`'s real
+  output, and the rapid-toggle priority rule) are each caught by their own dedicated test.)*
 - [ ] T159 (F37): Next and previous difference (F37.13).
   - `NextDiff` and `PrevDiff` in both modes use `Alignment::diff_indices()` and each region's
     first row (Text: `TextPos { region, at: 0 }` or `left.start`; Hex: the cell start / 16). The

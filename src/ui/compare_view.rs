@@ -67,13 +67,15 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::app::AppState;
+use crate::compare::hex_rows::{self, Cell as HexCell, Highlight as HexHighlight, Side as HexSide};
 use crate::compare::refine::{self, RefineCache};
 use crate::compare::text_rows::{self, TextPos};
 use crate::compare::{Compare, CompareAction, CompareStatus, ModeState};
 use crate::format::format_size;
 use crate::ui::keys::map_compare_key;
-use crate::ui::palette::{diff_colors, Palette, ThemeSync};
+use crate::ui::palette::{diff_colors, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
+use crate::viewer::hex::{offset_width, BYTES_PER_ROW};
 use crate::viewer::source::FileSource;
 use crate::viewer::text::{self, DisplayLine};
 use crate::viewer::ViewMode;
@@ -245,14 +247,17 @@ fn compare_key_actions(ctx: &egui::Context) -> Vec<CompareAction> {
 /// Reads this viewport's own `Event::MouseWheel` events (F37.10) and applies
 /// each straight to `compare`, mirroring `viewer_view::apply_viewer_wheel`'s
 /// own shape (and its own doc comment's reasoning) exactly - `CompareAction`
-/// in place of `ViewerAction`, `compare.text.wheel_remainder` in place of
-/// `Viewer::wheel_remainder`, and `Compare::apply` in place of
-/// `Viewer::apply`. `scroll::wheel_moves` is called (and so every
-/// `MouseWheel` event consumed) regardless of mode, so a wheel event
-/// scrolled over a Hex-mode window is never left for anything else to react
-/// to; only `ViewMode::Text` actually turns the result into movement for
-/// now (Hex's own wheel handling, F37.10's sideways Shift+wheel included, is
-/// T158's).
+/// in place of `ViewerAction` and `Compare::apply` in place of
+/// `Viewer::apply`. In `ViewMode::Text`, `compare.text.wheel_remainder` is
+/// `Viewer::wheel_remainder`'s own counterpart, unchanged since T156.
+///
+/// In `ViewMode::Hex` (T158), there is no per-pane `ScrollArea` for a
+/// Shift-held notch to fall through to (unlike the single-file viewer's own
+/// Hex mode, `scroll::wheel_moves`'s own doc comment on `skip_shift`), so
+/// [`scroll::shift_wheel_columns`] reads those events itself first, moving
+/// `hex.h_offset` by F37.10's own per-unit rule; every remaining (non-Shift)
+/// event then reaches a second `scroll::wheel_moves` call, moving `hex.top`
+/// vertically exactly like Text mode does.
 fn apply_compare_wheel(
     ctx: &egui::Context,
     ui: &egui::Ui,
@@ -260,27 +265,64 @@ fn apply_compare_wheel(
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-    let moves = scroll::wheel_moves(ctx, row_height, &mut compare.text.wheel_remainder, false);
-    if compare.mode != ViewMode::Text {
-        return;
-    }
-    for mv in moves {
-        match mv {
-            WheelMove::Lines(steps) => apply_compare_wheel_steps(
-                compare,
-                steps,
-                CompareAction::LineUp,
-                CompareAction::LineDown,
-                repaint.clone(),
-            ),
-            WheelMove::Pages(steps) => apply_compare_wheel_steps(
-                compare,
-                steps,
-                CompareAction::PageUp,
-                CompareAction::PageDown,
-                repaint.clone(),
-            ),
+    match compare.mode {
+        ViewMode::Text => {
+            let moves =
+                scroll::wheel_moves(ctx, row_height, &mut compare.text.wheel_remainder, false);
+            for mv in moves {
+                apply_compare_wheel_move(compare, mv, repaint.clone());
+            }
         }
+        ViewMode::Hex => {
+            // Code review MINOR, round 1: a sideways column is one glyph
+            // *wide*, not one row *tall* - `glyph_width`, not `row_height`,
+            // is `shift_wheel_columns`'s own `Point`-unit divisor (mirrors
+            // the same lookup `show_hex_body` makes for its own rendering).
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let glyph_width = ui.fonts_mut(|f| f.glyph_width(&font_id, '0')).max(1.0);
+            let columns = match compare.hex.as_mut() {
+                Some(hex) => {
+                    scroll::shift_wheel_columns(ctx, glyph_width, &mut hex.h_wheel_remainder)
+                }
+                None => 0,
+            };
+            if columns != 0 {
+                compare.apply_hex_scroll_delta(columns);
+            }
+            let moves = match compare.hex.as_mut() {
+                Some(hex) => scroll::wheel_moves(ctx, row_height, &mut hex.wheel_remainder, false),
+                None => Vec::new(),
+            };
+            for mv in moves {
+                apply_compare_wheel_move(compare, mv, repaint.clone());
+            }
+        }
+    }
+}
+
+/// One [`WheelMove`] applied to `compare`, regardless of mode - factored out
+/// of [`apply_compare_wheel`] so both its `ViewMode::Text` and
+/// `ViewMode::Hex` branches share it.
+fn apply_compare_wheel_move(
+    compare: &mut Compare,
+    mv: WheelMove,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    match mv {
+        WheelMove::Lines(steps) => apply_compare_wheel_steps(
+            compare,
+            steps,
+            CompareAction::LineUp,
+            CompareAction::LineDown,
+            repaint,
+        ),
+        WheelMove::Pages(steps) => apply_compare_wheel_steps(
+            compare,
+            steps,
+            CompareAction::PageUp,
+            CompareAction::PageDown,
+            repaint,
+        ),
     }
 }
 
@@ -524,25 +566,36 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Pale
 /// measure in F37.10" - `weight_of(layout.page_end) * 100 / total_weight`,
 /// rounded down (an integer division), or 100 once `layout.end_visible` or
 /// the alignment is empty (F36.11's own rule, mirroring
-/// `viewer_view::status_percent`). `0` for `ViewMode::Hex` until T158 gives
-/// it its own scroll model.
+/// `viewer_view::status_percent`). In `ViewMode::Hex` (T158), the same rule
+/// applied to rows instead: `(top_row + page_rows) * 100 / rows`.
 fn scroll_percent(compare: &Compare) -> u64 {
-    if compare.mode != ViewMode::Text {
-        return 0;
+    match compare.mode {
+        ViewMode::Text => {
+            let total = compare.text.alignment.total_weight();
+            if total == 0 || compare.text.layout.end_visible {
+                return 100;
+            }
+            let page_end_weight =
+                text_rows::weight_of(compare.text.layout.page_end, &compare.text.alignment);
+            (page_end_weight.saturating_mul(100) / total).min(100)
+        }
+        ViewMode::Hex => {
+            let Some(hex) = compare.hex.as_ref() else {
+                return 0;
+            };
+            let total = hex.alignment.total_weight();
+            let rows = hex_rows::row_count(total);
+            if rows == 0 || hex.layout.end_visible {
+                return 100;
+            }
+            let page_end_row = hex.layout.page_end.at / BYTES_PER_ROW;
+            (page_end_row.saturating_mul(100) / rows).min(100)
+        }
     }
-    let total = compare.text.alignment.total_weight();
-    if total == 0 || compare.text.layout.end_visible {
-        return 100;
-    }
-    let page_end_weight =
-        text_rows::weight_of(compare.text.layout.page_end, &compare.text.alignment);
-    (page_end_weight.saturating_mul(100) / total).min(100)
 }
 
-/// The compare window's content area: real Text-mode rows ([`show_text_body`],
-/// T156) once `compare.mode` is [`ViewMode::Text`]; otherwise (Hex, T158's
-/// own job) [`state_text`], centred, exactly as T155's own placeholder had
-/// for both modes.
+/// The compare window's content area: real rows in both modes (T156's
+/// [`show_text_body`], T158's [`show_hex_body`]).
 fn show_body(
     ui: &mut egui::Ui,
     compare: &mut Compare,
@@ -551,11 +604,7 @@ fn show_body(
 ) {
     match compare.mode {
         ViewMode::Text => show_text_body(ui, compare, palette, repaint),
-        ViewMode::Hex => {
-            ui.centered_and_justified(|ui| {
-                ui.colored_label(palette.muted_text, state_text(compare));
-            });
-        }
+        ViewMode::Hex => show_hex_body(ui, compare, palette, repaint),
     }
 }
 
@@ -1290,6 +1339,413 @@ fn show_text_scrollbar(
     );
     match action {
         Some(ScrollBarAction::DragTo(f)) => compare.scroll_to_weight_fraction(f),
+        Some(ScrollBarAction::PageUp) => {
+            compare.apply(CompareAction::PageUp, repaint);
+        }
+        Some(ScrollBarAction::PageDown) => {
+            compare.apply(CompareAction::PageDown, repaint);
+        }
+        None => {}
+    }
+}
+
+/// Turns one side's already-[`hex_rows::format_side`]-formatted row text
+/// into a laid-out [`egui::Galley`], with the F37.15 `Changed`/`Gap`
+/// highlight ranges baked in as `egui::text::LayoutJob` section
+/// backgrounds, the same `TextFormat::background` mechanism
+/// [`line_galley_with_highlights`] (T157) uses for Text mode's own
+/// character highlights - `diff_char_bg` for `Changed`, `diff_filler_bg` for
+/// `Gap` (F37.15: "each gap cell is on `diff_filler`"). `highlights` is
+/// assumed sorted and non-overlapping, which `format_side` always produces
+/// (one range per hex cell or ASCII character, left to right).
+fn hex_row_galley(
+    text: &str,
+    highlights: &[(Range<usize>, HexHighlight)],
+    font_id: &egui::FontId,
+    text_color: egui::Color32,
+    diff_char_bg: egui::Color32,
+    diff_filler_bg: egui::Color32,
+    painter: &egui::Painter,
+) -> Arc<egui::Galley> {
+    let plain_format = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color: text_color,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut pos = 0usize;
+    for (range, kind) in highlights {
+        if range.start > pos {
+            job.append(&text[pos..range.start], 0.0, plain_format.clone());
+        }
+        let background = match kind {
+            HexHighlight::Changed => diff_char_bg,
+            HexHighlight::Gap => diff_filler_bg,
+        };
+        job.append(
+            &text[range.start..range.end],
+            0.0,
+            egui::text::TextFormat {
+                font_id: font_id.clone(),
+                color: text_color,
+                background,
+                expand_bg: 0.0,
+                ..Default::default()
+            },
+        );
+        pos = range.end;
+    }
+    if pos < text.len() {
+        job.append(&text[pos..], 0.0, plain_format.clone());
+    }
+    if job.sections.is_empty() {
+        job.append(text, 0.0, plain_format);
+    }
+    painter.layout_job(job)
+}
+
+/// Hex mode's content (F37.4/F37.6/F37.10, T158): from `compare.hex`'s own
+/// top row, lays out and paints up to `page_rows`'s worth of fixed-width
+/// rows into the two panes ([`hex_rows::cells_for_row`]/
+/// [`hex_rows::format_side`]), sideways-scrolled by `hex.h_offset` columns,
+/// with the F37.4 1-px separator between the panes and the F37.15
+/// `diff_char`/`diff_filler` *cell* highlights (no row tint in Hex mode,
+/// unlike Text's `diff_line` - F37.15's own "rows get no tint"), then feeds
+/// what it measured back through `ModeState::note_layout`/
+/// `set_visible_columns` and draws the shared scroll bar
+/// ([`show_hex_scrollbar`]) - mirrors [`show_text_body`]'s own shape,
+/// simplified by Hex's own fixed row height: `page_rows` is computed
+/// directly from the pane's own height rather than by the trial-render-and-
+/// correct loop Text mode needs for its variable-height wrapped rows (this
+/// module's own task text: "simpler, fixed-width rows, no variable line
+/// lengths").
+fn show_hex_body(
+    ui: &mut egui::Ui,
+    compare: &mut Compare,
+    palette: &Palette,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let (left_rect, right_rect, bar_rect) = split_compare_rects(ui);
+    let colors = diff_colors(palette);
+
+    ui.painter()
+        .rect_filled(left_rect, 0.0, palette.list_background);
+    ui.painter()
+        .rect_filled(right_rect, 0.0, palette.list_background);
+    let sep_x = left_rect.right();
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(sep_x, left_rect.top()),
+            egui::pos2(sep_x + 1.0, left_rect.bottom()),
+        ),
+        0.0,
+        palette.border,
+    );
+
+    if compare.hex.is_none() {
+        // Not built yet - only reachable transiently, since `ToggleMode`
+        // always calls `ensure_hex` in the same step that lands on `Hex`
+        // (`current_mode_state`'s own doc comment).
+        ui.centered_and_justified(|ui| {
+            ui.colored_label(palette.muted_text, state_text(compare));
+        });
+        return;
+    }
+
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let text_color = ui.visuals().text_color();
+    let painter = ui.painter().clone();
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
+    let glyph_width = ui.fonts_mut(|f| f.glyph_width(&font_id, '0')).max(1.0);
+
+    let left_text_rect = left_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+    let right_text_rect = right_rect.shrink2(egui::vec2(PANE_TEXT_PADDING, 0.0));
+    let visible_columns = ((left_text_rect.width() / glyph_width).floor().max(1.0)) as usize;
+
+    let width = offset_width(compare.left.len().max(compare.right.len()));
+
+    // Code review MAJOR, round 1: at the default 1200px window width, a
+    // full 76-column row (~595px) does not fit the ~574.5px pane text area
+    // (~73 columns), clipping the last few ASCII characters with no hint on
+    // screen that Right/Shift+wheel would reveal them - unlike the single-
+    // file viewer's own Hex mode, which shows a horizontal scroll bar in
+    // this situation. `h_indicator_height` reserves a thin strip at the
+    // bottom of the panes for [`paint_h_position_indicator`]'s own visual
+    // (no dragging - "just the visual indicator is required") whenever a
+    // row's own full width does not fit in what was just measured.
+    //
+    // *Corrected (ux-review MINOR, round 2):* measured against
+    // `hex_rows::effective_row_cells`'s own real cell count, not always a
+    // full 16-cell row - a short file (e.g. F37.5's own `abbb`/`bbb`
+    // example, every byte already visible) was otherwise measured as if it
+    // had 12 extra blank filler cells past its own last real byte, both
+    // showing the indicator and letting Shift+wheel/`ScrollLeft`/
+    // `ScrollRight` scroll into that empty space - a false "something is
+    // hidden" signal.
+    let hex_total_cells = compare
+        .hex
+        .as_ref()
+        .expect("checked above")
+        .alignment
+        .total_weight();
+    let h_row_width =
+        hex_rows::row_char_width_for(width, hex_rows::effective_row_cells(hex_total_cells));
+    let needs_h_indicator = h_row_width > visible_columns;
+    let h_indicator_height: f32 = if needs_h_indicator { 6.0 } else { 0.0 };
+
+    let running = matches!(
+        compare.hex.as_ref().expect("checked above").status,
+        CompareStatus::Running { .. }
+    );
+    let bottom_reserve = (if running { row_height } else { 0.0 }) + h_indicator_height;
+    let bottom_limit = left_rect.bottom().min(right_rect.bottom()) - bottom_reserve;
+    let available_height = (bottom_limit - left_rect.top()).max(row_height);
+    let page_rows_capacity = ((available_height / row_height).floor().max(1.0)) as u64;
+
+    // Clamp `top`/`h_offset` against what was just measured, mirroring
+    // `viewer::hex::clamp_top`'s own "stale top after a resize" guard -
+    // never needs the backward-correction loop `show_text_body` has, since
+    // `page_rows_capacity` above is exact, not a trial render's own result.
+    {
+        let hex = compare.hex.as_mut().expect("checked above");
+        let total = hex.alignment.total_weight();
+        let cur_row = hex.top.at / BYTES_PER_ROW;
+        let clamped_row = hex_rows::clamp_top_row(cur_row, total, page_rows_capacity);
+        hex.top = TextPos {
+            region: 0,
+            at: clamped_row * BYTES_PER_ROW,
+        };
+        hex.h_offset = hex_rows::clamp_h_offset_for(hex.h_offset, h_row_width, visible_columns);
+    }
+
+    let (total, start_row, h_offset) = {
+        let hex = compare.hex.as_ref().expect("checked above");
+        (
+            hex.alignment.total_weight(),
+            hex.top.at / BYTES_PER_ROW,
+            hex.h_offset,
+        )
+    };
+    let total_rows = hex_rows::row_count(total);
+    let rows_to_draw = page_rows_capacity.min(total_rows.saturating_sub(start_row));
+
+    let mut y = left_rect.top();
+    let mut read_error: Option<(ReadSide, io::Error)> = None;
+    let mut rows_drawn = 0u64;
+    let left_painter = painter.with_clip_rect(left_text_rect);
+    let right_painter = painter.with_clip_rect(right_text_rect);
+
+    for i in 0..rows_to_draw {
+        let row = start_row + i;
+        let cells =
+            hex_rows::cells_for_row(&compare.hex.as_ref().expect("checked above").alignment, row);
+
+        let left_first = cells.iter().find_map(|c: &HexCell| c.left);
+        let left_count = cells.iter().filter(|c| c.left.is_some()).count();
+        let right_first = cells.iter().find_map(|c: &HexCell| c.right);
+        let right_count = cells.iter().filter(|c| c.right.is_some()).count();
+
+        let left_bytes = match left_first {
+            Some(off) => match compare.left.read(off, left_count) {
+                Ok(b) => b,
+                Err(e) => {
+                    read_error = Some((ReadSide::Left, e));
+                    break;
+                }
+            },
+            None => Vec::new(),
+        };
+        let right_bytes = match right_first {
+            Some(off) => match compare.right.read(off, right_count) {
+                Ok(b) => b,
+                Err(e) => {
+                    read_error = Some((ReadSide::Right, e));
+                    break;
+                }
+            },
+            None => Vec::new(),
+        };
+
+        let (left_text, left_hl) = hex_rows::format_side(&cells, HexSide::Left, &left_bytes, width);
+        let (right_text, right_hl) =
+            hex_rows::format_side(&cells, HexSide::Right, &right_bytes, width);
+
+        let left_galley = hex_row_galley(
+            &left_text,
+            &left_hl,
+            &font_id,
+            text_color,
+            colors.char,
+            colors.filler,
+            &painter,
+        );
+        let right_galley = hex_row_galley(
+            &right_text,
+            &right_hl,
+            &font_id,
+            text_color,
+            colors.char,
+            colors.filler,
+            &painter,
+        );
+
+        let x_shift = h_offset as f32 * glyph_width;
+        left_painter.galley(
+            egui::pos2(left_text_rect.left() - x_shift, y),
+            left_galley,
+            text_color,
+        );
+        right_painter.galley(
+            egui::pos2(right_text_rect.left() - x_shift, y),
+            right_galley,
+            text_color,
+        );
+
+        y += row_height;
+        rows_drawn += 1;
+    }
+
+    let end_visible = read_error.is_none() && start_row + rows_drawn >= total_rows;
+
+    let error_message = read_error.as_ref().map(|(side, e)| {
+        let path = match side {
+            ReadSide::Left => &compare.left_path,
+            ReadSide::Right => &compare.right_path,
+        };
+        format!("Cannot read \"{}\": {e}", path.display())
+    });
+    let hex = compare.hex.as_mut().expect("checked above");
+    if let Some(message) = error_message {
+        hex.error = Some(message);
+        hex.action_error_pending = false;
+    } else if !hex.action_error_pending {
+        hex.error = None;
+    }
+
+    let next_row = (start_row + rows_drawn).min(total_rows);
+    hex.note_layout(
+        rows_drawn.max(1) as usize,
+        TextPos {
+            region: 0,
+            at: next_row * BYTES_PER_ROW,
+        },
+        end_visible,
+    );
+    hex.set_visible_columns(visible_columns);
+
+    if let Some(message) = compare.hex.as_ref().expect("checked above").error.clone() {
+        ui.painter()
+            .with_clip_rect(left_rect.union(right_rect))
+            .text(
+                egui::pos2(left_rect.left() + PANE_TEXT_PADDING, left_rect.top()),
+                egui::Align2::LEFT_TOP,
+                message,
+                font_id,
+                palette.error_text,
+            );
+    } else if running && end_visible {
+        let message = state_text(compare);
+        ui.painter()
+            .with_clip_rect(left_rect.union(right_rect))
+            .text(
+                egui::pos2(left_rect.left() + PANE_TEXT_PADDING, y.min(bottom_limit)),
+                egui::Align2::LEFT_TOP,
+                message,
+                font_id,
+                palette.muted_text,
+            );
+    }
+
+    if needs_h_indicator {
+        let indicator_rect = egui::Rect::from_min_max(
+            egui::pos2(left_rect.left(), left_rect.bottom() - h_indicator_height),
+            egui::pos2(right_rect.right(), left_rect.bottom()),
+        );
+        paint_h_position_indicator(
+            ui,
+            indicator_rect,
+            h_offset,
+            h_row_width,
+            visible_columns,
+            palette,
+        );
+    }
+
+    show_hex_scrollbar(ui, compare, bar_rect, palette, repaint);
+}
+
+/// F37.10's Hex-mode sideways position indicator (code review MAJOR, round
+/// 1): a thin, read-only strip - same visual language as
+/// [`crate::ui::scroll::byte_scroll_bar`]'s own resting thumb (a muted-text
+/// rect over a `palette.background` track), but horizontal, and with no
+/// click/drag handling of its own ("dragging it is optional, just the
+/// visual indicator is required", this task's own text) - shown only while
+/// `show_hex_body` finds the row wider than what is currently visible.
+/// Thumb position is `h_offset / row_width` of the track, thumb width is
+/// `visible_columns / row_width`, with the same 16px floor
+/// `byte_scroll_bar` uses so a very wide row's own thumb never shrinks to
+/// nothing.
+fn paint_h_position_indicator(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    h_offset: u64,
+    row_width: usize,
+    visible_columns: usize,
+    palette: &Palette,
+) {
+    ui.painter().rect_filled(rect, 0.0, palette.background);
+    let row_width = row_width.max(1) as f32;
+    let track_width = rect.width();
+    let thumb_width = (track_width * (visible_columns as f32 / row_width))
+        .max(16.0)
+        .min(track_width);
+    let thumb_left =
+        (rect.left() + track_width * (h_offset as f32 / row_width)).min(rect.right() - thumb_width);
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_left, rect.top()),
+        egui::vec2(thumb_width, rect.height()),
+    );
+    ui.painter()
+        .rect_filled(thumb_rect, CONTROL_RADIUS as f32, palette.muted_text);
+}
+
+/// F37.10's Hex-mode scroll bar: the same [`crate::ui::scroll::byte_scroll_bar`]
+/// track/thumb painting and click/drag logic [`show_text_scrollbar`] wraps,
+/// over rows instead of [`text_rows::weight_of`]'s weight measure (Hex has
+/// no variable-length lines to weigh unevenly, F37.10's own task text).
+fn show_hex_scrollbar(
+    ui: &mut egui::Ui,
+    compare: &mut Compare,
+    bar_rect: egui::Rect,
+    palette: &Palette,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(hex) = compare.hex.as_ref() else {
+        return;
+    };
+    let total = hex.alignment.total_weight();
+    let rows = hex_rows::row_count(total);
+    let id = ui.id().with(("compare_hex_scrollbar", compare.id));
+    let (top_frac, shown_frac) = if rows == 0 {
+        (0.0, 1.0)
+    } else {
+        let top_row = hex.top.at / BYTES_PER_ROW;
+        let page_rows = hex.layout.page_rows.max(1) as u64;
+        (top_row as f64 / rows as f64, page_rows as f64 / rows as f64)
+    };
+    let nothing_to_scroll = hex.top.at == 0 && hex.layout.end_visible;
+
+    let action = scroll::byte_scroll_bar(
+        ui,
+        id,
+        bar_rect,
+        top_frac,
+        shown_frac,
+        nothing_to_scroll,
+        palette,
+    );
+    match action {
+        Some(ScrollBarAction::DragTo(f)) => compare.scroll_to_row_fraction(f),
         Some(ScrollBarAction::PageUp) => {
             compare.apply(CompareAction::PageUp, repaint);
         }
@@ -2546,6 +3002,353 @@ mod tests {
         let _ = render_text_body(&mut compare, &palette);
         assert!(
             compare.text.layout.end_visible,
+            "the render must reach the end of the compared part from Bottom"
+        );
+
+        let total = left_bytes_read.get() + right_bytes_read.get();
+        assert!(
+            total < 2 * 1024 * 1024,
+            "expected under 2 MiB handed out by the render sources, got {total}"
+        );
+    }
+
+    /// Builds a `Compare` already in `ViewMode::Hex`, with its own `hex`
+    /// `Alignment` computed synchronously (`diff::run`, no background
+    /// thread, no real file) over `left_bytes`/`right_bytes` - the T158
+    /// rendering tests below's own counterpart to [`compare_with_alignment`].
+    fn compare_with_hex_alignment(id: u64, left_bytes: Vec<u8>, right_bytes: Vec<u8>) -> Compare {
+        use crate::compare::diff::{run, Alignment, DiffEvent, Limits};
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let left_len = left_bytes.len() as u64;
+        let right_len = right_bytes.len() as u64;
+
+        let mut left_for_run = FileSource::new(Box::new(Cursor::new(left_bytes.clone())), left_len);
+        let mut right_for_run =
+            FileSource::new(Box::new(Cursor::new(right_bytes.clone())), right_len);
+        let cancel = AtomicBool::new(false);
+        let mut alignment = Alignment::new();
+        run(
+            &mut left_for_run,
+            &mut right_for_run,
+            ViewMode::Hex,
+            &Limits::DEFAULT,
+            &cancel,
+            &mut |event| {
+                if let DiffEvent::Regions(regions) = event {
+                    for region in regions {
+                        alignment.push(region);
+                    }
+                }
+            },
+        )
+        .expect("run");
+        let status = if alignment.diff_indices().is_empty() {
+            CompareStatus::Identical
+        } else {
+            CompareStatus::Differences { approximate: false }
+        };
+
+        let left_render = FileSource::new(Box::new(Cursor::new(left_bytes)), left_len);
+        let right_render = FileSource::new(Box::new(Cursor::new(right_bytes)), right_len);
+        let mut compare = Compare::test_only(
+            id,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            left_render,
+            right_render,
+            ModeState::test_only(Alignment::new(), CompareStatus::Identical),
+        );
+        compare.mode = ViewMode::Hex;
+        compare.hex = Some(ModeState::test_only(alignment, status));
+        compare
+    }
+
+    /// Renders `show_hex_body` alone, straight on a `CentralPanel`, no
+    /// window chrome - mirrors [`render_text_body`]'s own "call the render
+    /// function directly" pattern.
+    fn render_hex_body(compare: &mut Compare, palette: &Palette) -> egui::FullOutput {
+        render_hex_body_with_input(compare, palette, windowed_input())
+    }
+
+    /// [`render_hex_body`]'s own parameterized form, for the horizontal
+    /// position indicator's own tests below, which need a window wider
+    /// than the default 1200px to confirm the indicator is hidden once a
+    /// row actually fits.
+    fn render_hex_body_with_input(
+        compare: &mut Compare,
+        palette: &Palette,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show_hex_body(ui, compare, palette, Arc::new(|| {}))
+            });
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    /// T158 headless UI (code review MAJOR, round 1): at the default
+    /// 1200x720 window size, a full 76-column Hex row (`hex_rows::
+    /// row_char_width`) does not fit one pane's own text area - the
+    /// horizontal position indicator (same visual as
+    /// `scroll::byte_scroll_bar`'s own resting thumb: a `palette.
+    /// muted_text` rect) must be painted so there is some on-screen hint
+    /// that Right/Shift+wheel would reveal more.
+    #[test]
+    fn hex_body_shows_a_horizontal_position_indicator_when_a_row_does_not_fit() {
+        let mut compare = compare_with_hex_alignment(32, vec![b'a'; 64], vec![b'b'; 64]);
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_hex_body(&mut compare, &palette);
+        let fills = collect_rect_fills(&out.shapes);
+        assert!(
+            fills.iter().any(|(_, c)| *c == palette.muted_text),
+            "expected the horizontal indicator's own thumb to be painted at 1200px width"
+        );
+    }
+
+    /// The same pair, in a window wide enough for a full row to fit (so
+    /// `needs_h_indicator` is false) - no indicator thumb is painted at
+    /// all.
+    #[test]
+    fn hex_body_hides_the_horizontal_position_indicator_once_a_row_fits() {
+        let mut compare = compare_with_hex_alignment(33, vec![b'a'; 64], vec![b'b'; 64]);
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let wide_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(2400.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = render_hex_body_with_input(&mut compare, &palette, wide_input);
+        let fills = collect_rect_fills(&out.shapes);
+        assert!(
+            !fills.iter().any(|(_, c)| *c == palette.muted_text),
+            "no indicator thumb must be painted once the row actually fits"
+        );
+    }
+
+    /// ux-review MINOR, round 2: a *short* file (F37.5's own `abbb`/`bbb`
+    /// worked example, every byte already visible in 4 cells) must not
+    /// show the horizontal indicator at all, even at the default 1200px
+    /// width - unlike the 64-byte (4-row) pair above, this one real row
+    /// never needs the full 16-cell width `format_side` pads a short row
+    /// out to with blank filler, so there is nothing actually hidden to
+    /// hint at.
+    #[test]
+    fn hex_body_hides_the_indicator_for_a_short_file_even_though_it_would_show_for_a_full_row() {
+        let mut compare = compare_with_hex_alignment(34, b"abbb".to_vec(), b"bbb".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let out = render_hex_body(&mut compare, &palette); // default 1200x720.
+        let fills = collect_rect_fills(&out.shapes);
+        assert!(
+            !fills.iter().any(|(_, c)| *c == palette.muted_text),
+            "a short file's own single, partly-empty row must not show the indicator"
+        );
+    }
+
+    /// T158 headless UI (F37.5/F37.15): F37.5's own `abbb`/`bbb` Hex worked
+    /// example - the left row starts with its own offset and bytes
+    /// (`00000000  61 62 62 62`), the right row starts with the same
+    /// offset, a gap, then the shared `bbb` bytes (`00000000     62 62
+    /// 62`), cell 0 on the left carries a `diff_char` background, and the
+    /// gap cell on the right carries a `diff_filler` one.
+    #[test]
+    fn hex_body_first_row_starts_with_offset_and_gap_cell_paints_diff_filler() {
+        let mut compare = compare_with_hex_alignment(30, b"abbb".to_vec(), b"bbb".to_vec());
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let colors = diff_colors(&palette);
+        let out = render_hex_body(&mut compare, &palette);
+        let shapes = collect_text_shapes(&out.shapes);
+
+        let left_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text.starts_with("00000000  61 62 62 62"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the left row must start with its own offset and bytes, got {:?}",
+                    shapes
+                        .iter()
+                        .map(|s| &s.galley.job.text)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            highlighted_x_range(left_shape, colors.char).is_some(),
+            "cell 0 ('a') must carry a diff_char background"
+        );
+
+        let right_shape = shapes
+            .iter()
+            .find(|s| s.galley.job.text.starts_with("00000000     62 62 62"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the right row must start with its own offset, a gap, then the shared \
+                     bytes, got {:?}",
+                    shapes
+                        .iter()
+                        .map(|s| &s.galley.job.text)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            highlighted_x_range(right_shape, colors.filler).is_some(),
+            "the gap cell must carry a diff_filler background"
+        );
+    }
+
+    /// T158 headless UI (F37.1/F37.12): a real `Compare::open`, F2 pressed
+    /// once - the status bar shows `Hex`, and the first row's own offset
+    /// column (`00000000  `) is painted.
+    #[test]
+    fn f2_shows_hex_and_paints_the_first_row_offset() {
+        let mut state = state_with_no_compares();
+        let (_dir, compare) = compare_over_identical_files(31);
+        state.compares.push(compare);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        // One further render to let the (near-instant) Hex job finish and
+        // the first real row get painted.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+            if texts.iter().any(|t| t.starts_with("00000000  ")) {
+                assert!(texts.iter().any(|t| t == "Hex"), "got {texts:?}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the first Hex row never showed its own offset, got {texts:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// An `EditedSource` pair of 64 MiB with one byte *inserted* in the
+    /// middle (code review MINOR, round 1: an earlier version used
+    /// `Edit::Replace`, which never exercises the gap/offset-drift path a
+    /// real insertion takes - the design's own task text asks for "one
+    /// inserted byte" specifically), in Hex mode: once the (synchronously-
+    /// computed, for test speed) alignment is in hand, `Bottom` (F37.10's
+    /// End) followed by one render hands out less than 2 MiB from the
+    /// *render* `FileSource`s - mirrors
+    /// `large_edited_source_pair_end_then_render_stays_under_two_mebibytes`
+    /// exactly, `ViewMode::Hex`/[`render_hex_body`] in place of
+    /// `ViewMode::Text`/[`render_text_body`].
+    #[test]
+    fn large_edited_source_pair_hex_end_then_render_stays_under_two_mebibytes() {
+        use crate::compare::diff::{run, Alignment, DiffEvent, Edit, EditedSource, Limits};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicBool;
+
+        const LEN: u64 = 64 * 1024 * 1024;
+        const EDIT_AT: u64 = LEN / 2;
+
+        let right_source_for_run =
+            EditedSource::new(LEN, vec![(EDIT_AT, Edit::Insert(vec![b'!']))]);
+        let right_len = right_source_for_run.len();
+        assert_eq!(right_len, LEN + 1, "one inserted byte, one byte longer");
+
+        let mut left_for_run = FileSource::new(Box::new(EditedSource::new(LEN, Vec::new())), LEN);
+        let mut right_for_run = FileSource::new(Box::new(right_source_for_run), right_len);
+        let cancel = AtomicBool::new(false);
+        let mut alignment = Alignment::new();
+        run(
+            &mut left_for_run,
+            &mut right_for_run,
+            ViewMode::Hex,
+            &Limits::DEFAULT,
+            &cancel,
+            &mut |event| {
+                if let DiffEvent::Regions(regions) = event {
+                    for region in regions {
+                        alignment.push(region);
+                    }
+                }
+            },
+        )
+        .expect("run");
+        assert!(
+            !alignment.diff_indices().is_empty(),
+            "sanity: the edit must produce a difference"
+        );
+
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: Rc<Cell<u64>>,
+        }
+        impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.set(self.bytes_read.get() + n as u64);
+                Ok(n)
+            }
+        }
+        impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let left_bytes_read = Rc::new(Cell::new(0u64));
+        let right_bytes_read = Rc::new(Cell::new(0u64));
+        let left_render = FileSource::new(
+            Box::new(CountingReader {
+                inner: EditedSource::new(LEN, Vec::new()),
+                bytes_read: left_bytes_read.clone(),
+            }),
+            LEN,
+        );
+        let right_render = FileSource::new(
+            Box::new(CountingReader {
+                inner: EditedSource::new(LEN, vec![(EDIT_AT, Edit::Insert(vec![b'!']))]),
+                bytes_read: right_bytes_read.clone(),
+            }),
+            right_len,
+        );
+
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            left_render,
+            right_render,
+            ModeState::test_only(Alignment::new(), CompareStatus::Identical),
+        );
+        compare.mode = ViewMode::Hex;
+        let hex_status = CompareStatus::Differences { approximate: false };
+        compare.hex = Some(ModeState::test_only(alignment, hex_status));
+
+        compare.apply(CompareAction::Bottom, Arc::new(|| {}));
+        assert_eq!(
+            compare.hex.as_ref().unwrap().top.region,
+            0,
+            "Hex's own TextPos.region is always 0 (ModeState's own doc comment)"
+        );
+        assert!(
+            compare.hex.as_ref().unwrap().top.at > 0,
+            "Bottom must move away from row 0 for a 64 MiB pair, got {:?}",
+            compare.hex.as_ref().unwrap().top
+        );
+
+        let palette = Palette::from(&crate::theme::LIGHT);
+        let _ = render_hex_body(&mut compare, &palette);
+        assert!(
+            compare.hex.as_ref().unwrap().layout.end_visible,
             "the render must reach the end of the compared part from Bottom"
         );
 

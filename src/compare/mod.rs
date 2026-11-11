@@ -21,6 +21,7 @@
 //! renderer fills lazily, one region at a time, as it draws them.
 
 pub mod diff;
+pub mod hex_rows;
 pub mod refine;
 pub mod text_rows;
 pub mod worker;
@@ -29,6 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::viewer::hex::BYTES_PER_ROW;
 use crate::viewer::source::FileSource;
 use crate::viewer::text;
 use crate::viewer::ViewMode;
@@ -96,8 +98,14 @@ pub struct Compare {
 /// `error`, `action_error_pending` and `wheel_remainder`, following
 /// `viewer::Viewer`'s own T132 fields and rules exactly (see each field's own
 /// doc comment for the mapping). These same fields exist on a Hex `ModeState`
-/// too (`ModeState` is one type for both modes), but stay at their defaults,
-/// unused, until T158 gives Hex mode its own movement/rendering.
+/// too (`ModeState` is one type for both modes); T158 gives them their own
+/// Hex meaning: `top`/`layout.page_end` reuse [`TextPos`] with `region`
+/// always 0 and `at` a weight-cell offset (always a multiple of
+/// [`BYTES_PER_ROW`]) rather than a region-relative row, since Hex has no
+/// per-region addressing to track (`hex_rows::cells_for_row`'s own doc
+/// comment) - simpler, per this task's own text, "fixed-width rows, no
+/// variable line lengths". `h_offset`/`h_wheel_remainder` (T158) are new,
+/// Hex-only fields for F37.10's sideways scroll.
 pub struct ModeState {
     pub alignment: Alignment,
     pub status: CompareStatus,
@@ -130,6 +138,17 @@ pub struct ModeState {
     /// Mirrors `Viewer::wheel_remainder` (F36.5/T132): the leftover fraction
     /// of a `Point`-unit wheel delta, carried to the next event.
     pub wheel_remainder: f32,
+    /// Hex only (T158, F37.10): the shared horizontal scroll offset, in
+    /// character columns - both panes draw with this same offset, since
+    /// there is no per-pane `ScrollArea` (`hex_rows::clamp_h_offset`'s own
+    /// doc comment has the clamp rule). Always 0 in Text mode, where Left/
+    /// Right do nothing (F37.10: "lines wrap").
+    pub h_offset: u64,
+    /// Hex only (T158): the leftover fraction of a `Point`-unit Shift+wheel
+    /// delta, carried to the next event - the horizontal counterpart of
+    /// `wheel_remainder`, kept separate so accumulating one axis's
+    /// fractional scroll never bleeds into the other's.
+    pub h_wheel_remainder: f32,
     /// F37.7's own LRU of already-[`refine::refine`]d `Diff` regions, keyed
     /// by region index (`refine::RefineCache`'s own doc comment) -
     /// `ui/compare_view.rs`'s renderer fills it lazily, the first time a
@@ -137,6 +156,33 @@ pub struct ModeState {
     /// it. Always present, but only ever filled in `ViewMode::Text` - a Hex
     /// `ModeState` (T158 on) simply never draws into it.
     pub refine_cache: RefineCache,
+    /// F37.12's "no progress at all yet" case (code review MAJOR, round 1,
+    /// corrected design text): a target byte position from the *other*
+    /// mode's own top, set by [`Compare::apply`]'s `ToggleMode` handling
+    /// only when this mode's own job had made literally no progress at the
+    /// moment of the switch (`alignment.total_weight() == 0`) - resolving
+    /// to row 0 right then, rather than waiting, would be wrong far more
+    /// often than not, since `ensure_hex`'s job is only ever spawned in
+    /// that very same frame. [`Compare::poll`] resolves it (through
+    /// [`Compare::resolve_pending_targets`]) the first later frame
+    /// [`hex_rows::left_covers`]/[`right_covers`] says this mode's
+    /// alignment actually reaches it; any user-driven movement clears it
+    /// instead (every `apply_*_movement`/`apply_hex_scroll_delta`/
+    /// `scroll_to_*_fraction`), so a later resolution can never yank the
+    /// view out from under somewhere the user has since moved to.
+    pending_target: Option<PendingTarget>,
+}
+
+/// [`ModeState::pending_target`]'s own type: a byte offset on one side (the
+/// side that had a real byte at the old top row - F37.12's own "when the
+/// left side has only filler or gaps in that row, the right side's byte is
+/// used" rule, `Compare::hex_top_from_text`/`Compare::text_top_from_hex`'s
+/// own doc comments), waiting for the *other* mode's alignment to compute
+/// far enough to turn it into a real row.
+#[derive(Debug, Clone, Copy)]
+struct PendingTarget {
+    byte_offset: u64,
+    use_left: bool,
 }
 
 /// [`ModeState::layout`]'s own type (T156): the Text-mode counterpart of
@@ -157,6 +203,17 @@ pub struct TextLayout {
     /// the compared part is fully visible") - not necessarily the real end
     /// of the file while the comparison is still running.
     pub end_visible: bool,
+    /// Hex only (T158): how many character columns of one pane's own F36.7
+    /// row text fit at the last render - [`hex_rows::clamp_h_offset`]'s own
+    /// "the pane's" half of F37.10's sideways-scroll clamp. 0 before Hex
+    /// has ever been rendered - *not* the same as clamping to offset 0
+    /// (code review MINOR, round 1: an earlier version of this comment
+    /// claimed that); `clamp_h_offset(_, width, 0)` only clamps down to
+    /// `row_char_width(width)`, the row's own *full* width, since `0`
+    /// visible columns subtracts nothing from it. Harmless in practice (the
+    /// very next real render re-clamps to the actual, much narrower, pane
+    /// width before anything is painted), but worth being accurate about.
+    pub visible_columns: usize,
 }
 
 impl Default for TextLayout {
@@ -165,6 +222,7 @@ impl Default for TextLayout {
             page_rows: 1,
             page_end: TextPos::default(),
             end_visible: false,
+            visible_columns: 0,
         }
     }
 }
@@ -204,7 +262,10 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            h_offset: 0,
+            h_wheel_remainder: 0.0,
             refine_cache: RefineCache::new(),
+            pending_target: None,
         }
     }
 
@@ -220,19 +281,36 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            h_offset: 0,
+            h_wheel_remainder: 0.0,
             refine_cache: RefineCache::new(),
+            pending_target: None,
         }
     }
 
     /// Records what the renderer just measured about the page it drew from
     /// `top` (mirrors `Viewer::note_layout`, T132) - read back by
     /// `Compare`'s own `PageUp`/`PageDown`/`Bottom` and the status bar's `%`.
+    /// `visible_columns` (T158, Hex only) is left unchanged - a Text render
+    /// never measures it, and a Hex render sets it separately through
+    /// [`ModeState::set_visible_columns`], called once up front rather than
+    /// threaded through every call site of this function (most of which,
+    /// mirroring `viewer::Viewer::note_layout`'s own shape, predate Hex
+    /// having any use for it at all).
     pub fn note_layout(&mut self, page_rows: usize, page_end: TextPos, end_visible: bool) {
         self.layout = TextLayout {
             page_rows: page_rows.max(1),
             page_end,
             end_visible,
+            visible_columns: self.layout.visible_columns,
         };
+    }
+
+    /// Hex only (T158): records how many character columns fit in one pane
+    /// at the last render - [`TextLayout::visible_columns`]'s own doc
+    /// comment.
+    pub fn set_visible_columns(&mut self, visible_columns: usize) {
+        self.layout.visible_columns = visible_columns;
     }
 
     /// Drains `job`'s channel into `alignment`/`status`/`approximate`
@@ -347,6 +425,111 @@ impl Compare {
         if let Some(hex) = &mut self.hex {
             hex.poll();
         }
+        self.resolve_pending_targets();
+    }
+
+    /// Resolves each mode's own [`ModeState::pending_target`], if any, once
+    /// its alignment has computed far enough to actually cover it
+    /// (F37.12's own "no progress at all yet" case, [`ModeState::
+    /// pending_target`]'s own doc comment) - called every frame from
+    /// [`Compare::poll`], right after both modes' jobs have had a chance to
+    /// add whatever regions they just produced. Needs `&mut self.left`/
+    /// `&mut self.right` (the Text side's own [`hex_rows::text_pos_at_byte`]
+    /// reads a real display line to snap to), unlike
+    /// [`ModeState::poll`] itself, which is why this lives on `Compare`
+    /// rather than on `ModeState`.
+    ///
+    /// *Corrected (code review MAJOR, round 2):* a target the job will
+    /// *never* actually reach - `Stopped` (F37.8's 100,000-difference cap),
+    /// `Failed`, or a shrink that moves the alignment's own end short of
+    /// the old offset - used to leave `pending_target` set forever, parking
+    /// the view at row 0 indefinitely instead of ever falling back to
+    /// F37.12's own "the top is the last row compared so far" rule. Now,
+    /// once that mode's own `job` has become `None` (finished, one way or
+    /// another) with the target still not covered, this resolves to the
+    /// last row actually compared ([`Compare::text_last_row`] for Text,
+    /// `row_count(total) - 1` for Hex) and clears `pending_target`, instead
+    /// of waiting on coverage that is never coming.
+    fn resolve_pending_targets(&mut self) {
+        if let Some(pending) = self.text.pending_target {
+            let covered = if pending.use_left {
+                hex_rows::left_covers(&self.text.alignment, pending.byte_offset)
+            } else {
+                hex_rows::right_covers(&self.text.alignment, pending.byte_offset)
+            };
+            if covered {
+                let result = if pending.use_left {
+                    hex_rows::text_pos_at_byte(
+                        &self.text.alignment,
+                        pending.byte_offset,
+                        true,
+                        &mut self.left,
+                    )
+                } else {
+                    hex_rows::text_pos_at_byte(
+                        &self.text.alignment,
+                        pending.byte_offset,
+                        false,
+                        &mut self.right,
+                    )
+                };
+                self.text.pending_target = None;
+                match result {
+                    Ok(Some(pos)) => self.text.top = pos,
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.text.error = Some(self.conversion_error_message(pending.use_left, &e))
+                    }
+                }
+            } else if self.text.job.is_none() {
+                // The job is done (or never ran) and still never reached
+                // it - fall back rather than staying pending forever.
+                match self.text_last_row() {
+                    Ok(pos) => self.text.top = pos,
+                    Err(e) => {
+                        self.text.error = Some(self.conversion_error_message(pending.use_left, &e))
+                    }
+                }
+                self.text.pending_target = None;
+            }
+        }
+        if let Some(hex) = self.hex.as_mut() {
+            if let Some(pending) = hex.pending_target {
+                let covered = if pending.use_left {
+                    hex_rows::left_covers(&hex.alignment, pending.byte_offset)
+                } else {
+                    hex_rows::right_covers(&hex.alignment, pending.byte_offset)
+                };
+                if covered {
+                    let cell = if pending.use_left {
+                        hex_rows::cell_at_left_byte(&hex.alignment, pending.byte_offset)
+                    } else {
+                        hex_rows::cell_at_right_byte(&hex.alignment, pending.byte_offset)
+                    };
+                    if let Some(cell) = cell {
+                        let total = hex.alignment.total_weight();
+                        let rows = hex_rows::row_count(total);
+                        let row = (cell / BYTES_PER_ROW).min(rows.saturating_sub(1));
+                        hex.top = TextPos {
+                            region: 0,
+                            at: row * BYTES_PER_ROW,
+                        };
+                    }
+                    hex.pending_target = None;
+                } else if hex.job.is_none() {
+                    // The job is done (or never ran) and still never
+                    // reached it - fall back rather than staying pending
+                    // forever.
+                    let total = hex.alignment.total_weight();
+                    let rows = hex_rows::row_count(total);
+                    hex.top = TextPos {
+                        region: 0,
+                        at: rows.saturating_sub(1) * BYTES_PER_ROW,
+                    };
+                    hex.pending_target = None;
+                }
+            }
+        }
     }
 
     /// Starts the Hex comparison the first time it is needed (F37.12: Text
@@ -371,28 +554,40 @@ impl Compare {
         self.hex = Some(state);
     }
 
-    /// Applies one [`CompareAction`] (T156). `ToggleMode` flips `mode` and,
-    /// landing on `Hex`, starts the Hex comparison the first time
-    /// ([`Compare::ensure_hex`], F37.12's lazy build) - moved here from
-    /// `ui/compare_view.rs`'s own former `apply_compare_action` (T155),
-    /// unchanged, now alongside the movement actions this task adds, the
-    /// same single-`apply`-method shape `viewer::Viewer::apply` already
+    /// Applies one [`CompareAction`] (T156/T158). `ToggleMode` flips `mode`,
+    /// starts the Hex comparison the first time it lands on `Hex`
+    /// ([`Compare::ensure_hex`], F37.12's lazy build), and then moves the
+    /// *new* mode's own `top` to F37.12's "keep the place" position
+    /// ([`Compare::hex_top_from_text`]/[`Compare::text_top_from_hex`]) -
+    /// moved here from `ui/compare_view.rs`'s own former
+    /// `apply_compare_action` (T155), now alongside the movement actions,
+    /// the same single-`apply`-method shape `viewer::Viewer::apply` already
     /// has. `Close` is handled by the caller (`ui/compare_view.rs`), not
     /// here, mirroring `Viewer::apply`'s own doc comment on why. The six
-    /// movement actions move `text.top` only in [`ViewMode::Text`]
-    /// (`Compare::apply_text_movement`); Hex's own arithmetic is T158's.
-    /// `NextDiff`/`PrevDiff` (T159) and `ScrollLeft`/`ScrollRight` (T158) are
-    /// no-ops for now, exactly as `ui/compare_view.rs`'s own former stub left
-    /// them.
+    /// movement actions move `top` in whichever mode is current
+    /// (`Compare::apply_text_movement`/[`Compare::apply_hex_movement`]).
+    /// `ScrollLeft`/`ScrollRight` (T158) move `hex.h_offset` by F37.10's ±4
+    /// columns, a no-op in Text mode ("lines wrap"). `NextDiff`/`PrevDiff`
+    /// are still T159's.
     pub fn apply(&mut self, action: CompareAction, repaint: Arc<dyn Fn() + Send + Sync>) {
         match action {
             CompareAction::ToggleMode => {
+                let old_mode = self.mode;
                 self.mode = match self.mode {
                     ViewMode::Text => ViewMode::Hex,
                     ViewMode::Hex => ViewMode::Text,
                 };
-                if self.mode == ViewMode::Hex {
-                    self.ensure_hex(repaint);
+                match (old_mode, self.mode) {
+                    (ViewMode::Text, ViewMode::Hex) => {
+                        self.ensure_hex(repaint);
+                        self.hex_top_from_text();
+                    }
+                    (ViewMode::Hex, ViewMode::Text) => {
+                        self.text_top_from_hex();
+                    }
+                    (ViewMode::Text, ViewMode::Text) | (ViewMode::Hex, ViewMode::Hex) => {
+                        unreachable!("ToggleMode always flips mode just above")
+                    }
                 }
                 // F37.7: "dropped on mode switch" - every switch, either
                 // direction, rather than only away from Text, since the
@@ -406,8 +601,8 @@ impl Compare {
             | CompareAction::PageUp
             | CompareAction::PageDown
             | CompareAction::Top
-            | CompareAction::Bottom => {
-                if self.mode == ViewMode::Text {
+            | CompareAction::Bottom => match self.mode {
+                ViewMode::Text => {
                     // `TextMovement::from_action` can only return `None` for
                     // the other six `CompareAction` variants, all already
                     // handled by this match's other arms - never reachable
@@ -419,10 +614,23 @@ impl Compare {
                         self.apply_text_movement(movement);
                     }
                 }
-                // ViewMode::Hex: T158's own arithmetic.
-            }
+                ViewMode::Hex => {
+                    if let Some(movement) = HexMovement::from_action(action) {
+                        self.apply_hex_movement(movement);
+                    }
+                }
+            },
             CompareAction::NextDiff | CompareAction::PrevDiff => {} // T159.
-            CompareAction::ScrollLeft | CompareAction::ScrollRight => {} // T158.
+            CompareAction::ScrollLeft | CompareAction::ScrollRight => {
+                if self.mode == ViewMode::Hex {
+                    let delta: i64 = if action == CompareAction::ScrollRight {
+                        4
+                    } else {
+                        -4
+                    };
+                    self.apply_hex_scroll_delta(delta);
+                }
+            }
         }
     }
 
@@ -486,20 +694,22 @@ impl Compare {
         self.finish_text_move(result);
     }
 
-    /// `Bottom`'s target (F37.10's End/Ctrl+End: "the last window-full of
-    /// what has been compared so far") - the alignment's very last row,
-    /// stepped back `layout.page_rows - 1` more times with
-    /// [`text_rows::prev_row`] so the whole last window-full ends up on
-    /// screen, mirroring `Viewer::bottom_target`. `TextPos::default()` (region
-    /// 0, row/offset 0) for an empty alignment (F37.14: two empty files).
-    fn text_bottom_target(&mut self) -> io::Result<TextPos> {
+    /// The alignment's very last row (region `regions.len() - 1`'s own
+    /// last row) - `TextPos::default()` (region 0, row/offset 0) for an
+    /// empty alignment (F37.14: two empty files). Shared (code review
+    /// MAJOR, round 2) by [`Compare::text_bottom_target`] (which steps
+    /// back `layout.page_rows - 1` further, F37.10's own "whole window-
+    /// full") and [`Compare::resolve_pending_targets`]'s own F37.12 "the
+    /// top is the last row compared so far" fallback for a pending target
+    /// the job will never actually reach.
+    fn text_last_row(&mut self) -> io::Result<TextPos> {
         let regions = self.text.alignment.regions();
         if regions.is_empty() {
             return Ok(TextPos::default());
         }
         let last_idx = regions.len() - 1;
         let last_region = &regions[last_idx];
-        let mut pos = match &last_region.kind {
+        let pos = match &last_region.kind {
             RegionKind::Equal => {
                 let left_end = last_region.left.end;
                 let left_start = last_region.left.start;
@@ -518,6 +728,16 @@ impl Compare {
                 at: (*left_lines).max(*right_lines).max(1) - 1,
             },
         };
+        Ok(pos)
+    }
+
+    /// `Bottom`'s target (F37.10's End/Ctrl+End: "the last window-full of
+    /// what has been compared so far") - [`Compare::text_last_row`],
+    /// stepped back `layout.page_rows - 1` more times with
+    /// [`text_rows::prev_row`] so the whole last window-full ends up on
+    /// screen, mirroring `Viewer::bottom_target`.
+    fn text_bottom_target(&mut self) -> io::Result<TextPos> {
+        let mut pos = self.text_last_row()?;
         let page_rows = self.text.layout.page_rows.max(1);
         for _ in 0..page_rows.saturating_sub(1) {
             match text_rows::prev_row(pos, &self.text.alignment, &mut self.left)? {
@@ -560,6 +780,12 @@ impl Compare {
     /// unchanged. Also maintains `action_error_pending` in step with `error`
     /// itself, mirroring `Viewer::finish_move` (T132 fix round 3's rule).
     fn finish_text_move(&mut self, result: io::Result<Option<TextPos>>) {
+        // F37.12 (code review MAJOR, round 1): any user-driven movement -
+        // even a no-op one, hitting a bound - clears a still-pending
+        // target instead of letting a later `resolve_pending_targets` call
+        // yank the view back to wherever the user has since moved away
+        // from.
+        self.text.pending_target = None;
         match result {
             Ok(pos) => {
                 if let Some(pos) = pos {
@@ -584,6 +810,294 @@ impl Compare {
     fn read_error_message(&self, e: &io::Error) -> String {
         format!("Cannot read \"{}\": {e}", self.left_path.display())
     }
+
+    /// F37.9's error message for a read failure during F37.12's own
+    /// position conversion (code review MINOR, round 1: an earlier version
+    /// of [`Compare::hex_top_from_text`]/[`Compare::text_top_from_hex`]/
+    /// [`Compare::resolve_pending_targets`] silently discarded one via
+    /// `.ok()`) - attributed to whichever side the read that failed was
+    /// actually on.
+    fn conversion_error_message(&self, use_left: bool, e: &io::Error) -> String {
+        let path = if use_left {
+            &self.left_path
+        } else {
+            &self.right_path
+        };
+        format!("Cannot read \"{}\": {e}", path.display())
+    }
+
+    /// The six movement actions' Hex-mode rules (F37.10, T158): F36's own
+    /// T133 arithmetic over `total_cells`/`rows` (`hex_rows::row_count`'s own
+    /// doc comment) - simpler than [`Compare::apply_text_movement`], since
+    /// every row is the same fixed width and there is nothing to read.
+    /// `top`/`layout.page_end` reuse [`TextPos`] with `region` always 0 and
+    /// `at` the top row's own weight-cell offset (`ModeState`'s own doc
+    /// comment). A no-op if `self.hex` is not yet built (`ensure_hex` always
+    /// runs in the same `ToggleMode` step that lands on `Hex`, so this is
+    /// not reachable in practice - mirrors [`current_mode_state`]'s own doc
+    /// comment in `ui/compare_view.rs`).
+    ///
+    /// [`current_mode_state`]: crate::ui::compare_view
+    fn apply_hex_movement(&mut self, movement: HexMovement) {
+        let Some(hex) = self.hex.as_mut() else {
+            return;
+        };
+        let total = hex.alignment.total_weight();
+        let page_rows = hex.layout.page_rows.max(1) as u64;
+        let max_row = hex_rows::max_top_row(total, page_rows);
+        let cur_row = hex.top.at / BYTES_PER_ROW;
+        let new_row = match movement {
+            HexMovement::LineUp => cur_row.saturating_sub(1),
+            HexMovement::LineDown => cur_row.saturating_add(1),
+            HexMovement::PageUp => cur_row.saturating_sub(page_rows),
+            HexMovement::PageDown => cur_row.saturating_add(page_rows),
+            HexMovement::Top => 0,
+            HexMovement::Bottom => max_row,
+        };
+        hex.top = TextPos {
+            region: 0,
+            at: new_row.min(max_row) * BYTES_PER_ROW,
+        };
+        hex.error = None;
+        hex.action_error_pending = false;
+        // F37.12 (code review MAJOR, round 1): see `finish_text_move`'s own
+        // doc comment on clearing a still-pending target on any user move.
+        hex.pending_target = None;
+    }
+
+    /// F37.10's Hex-mode sideways scroll (T158): moves `hex.h_offset` by
+    /// `columns` (positive right, negative left), clamped by
+    /// [`hex_rows::clamp_h_offset_for`] to the last-rendered pane width
+    /// (`layout.visible_columns`) and the alignment's own real row width
+    /// (`hex_rows::effective_row_cells`, ux-review MINOR round 2: a short
+    /// file's single, partly-empty row must not let this scroll into its
+    /// own blank filler) - a no-op if `self.hex` is not yet built (see
+    /// [`Compare::apply_hex_movement`]'s own doc comment for why that is
+    /// not reachable in practice). `pub` so `ui/compare_view.rs`'s own
+    /// Shift+wheel handling (`scroll::shift_wheel_columns`) can apply a raw
+    /// column count straight through, rather than being limited to
+    /// `CompareAction::ScrollLeft`/`ScrollRight`'s own fixed ±4.
+    pub fn apply_hex_scroll_delta(&mut self, columns: i64) {
+        let width = crate::viewer::hex::offset_width(self.left.len().max(self.right.len()));
+        let Some(hex) = self.hex.as_mut() else {
+            return;
+        };
+        let visible = hex.layout.visible_columns;
+        let cell_count = hex_rows::effective_row_cells(hex.alignment.total_weight());
+        let row_width = hex_rows::row_char_width_for(width, cell_count);
+        let new_offset = if columns >= 0 {
+            hex.h_offset.saturating_add(columns as u64)
+        } else {
+            hex.h_offset.saturating_sub(columns.unsigned_abs())
+        };
+        hex.h_offset = hex_rows::clamp_h_offset_for(new_offset, row_width, visible);
+        // F37.12 (code review MAJOR, round 1): sideways scrolling is still
+        // a user move - see `finish_text_move`'s own doc comment.
+        hex.pending_target = None;
+    }
+
+    /// Jumps Hex mode's top to row `floor(f * rows)`, clamped - the Hex
+    /// counterpart of [`Compare::scroll_to_weight_fraction`], for
+    /// `ui/compare_view.rs`'s scroll-bar drag. `f >= 1.0` goes straight to
+    /// `max_top_row` (F37.10's End/Ctrl+End target), mirroring
+    /// [`Compare::apply_hex_movement`]'s own `Bottom` case.
+    pub fn scroll_to_row_fraction(&mut self, f: f64) {
+        let Some(hex) = self.hex.as_mut() else {
+            return;
+        };
+        let total = hex.alignment.total_weight();
+        let page_rows = hex.layout.page_rows.max(1) as u64;
+        let max_row = hex_rows::max_top_row(total, page_rows);
+        let rows = hex_rows::row_count(total);
+        let row = if f >= 1.0 || rows == 0 {
+            max_row
+        } else {
+            ((f.max(0.0) * rows as f64).floor() as u64).min(max_row)
+        };
+        hex.top = TextPos {
+            region: 0,
+            at: row * BYTES_PER_ROW,
+        };
+        // F37.12 (code review MAJOR, round 1): a scroll-bar drag is still a
+        // user move - see `finish_text_move`'s own doc comment.
+        hex.pending_target = None;
+    }
+
+    /// F37.12's Text -> Hex "keep the place": the top row's own left-side
+    /// byte offset (or the right side's, when the left is only filler/gaps
+    /// there - F37.12's own rule) through [`text_rows::left_line`]/
+    /// [`text_rows::right_line`], turned into a Hex row with
+    /// [`hex_rows::cell_at_left_byte`]/[`hex_rows::cell_at_right_byte`] and
+    /// clamped to what Hex has compared so far
+    /// (`hex.alignment.total_weight()`, F37.12: "If the new mode has not
+    /// compared that far yet, the top is the last row compared so far").
+    ///
+    /// *Corrected (code review MAJOR, round 1):* when Hex's own job has
+    /// made *no* progress at all yet (`total_weight() == 0` - the
+    /// deterministic common case on a first switch, since `ensure_hex`'s
+    /// job is only ever spawned this same frame), the target byte is kept
+    /// pending (`ModeState::pending_target`, resolved later by
+    /// [`Compare::resolve_pending_targets`]) rather than settling for row 0
+    /// right away. `hex.top` is left untouched whenever there is nothing to
+    /// translate at all (an empty old-mode row, F37.14's two-empty-files
+    /// case) - still its own default (row 0) for a freshly built `hex`.
+    ///
+    /// A read failure (`text_rows::left_line`/`right_line`, reading
+    /// `self.left`/`self.right` at the *old* top) is surfaced as
+    /// `self.text.error` (code review MINOR, round 1: no longer silently
+    /// discarded via `.ok()`) rather than just falling through to the other
+    /// side - mirrors `Viewer`'s own "a failed read is always reported"
+    /// rule, even though which position this particular read happened to
+    /// be for has already changed by the time it is shown.
+    ///
+    /// *Corrected (code review MAJOR, round 2):* if Text's own
+    /// `pending_target` is still unresolved (an earlier Hex -> Text switch
+    /// landed here before Hex ever covered it, so `text.top` was never
+    /// actually updated to reflect it), that pending byte - not whatever
+    /// stale line `text.top` still happens to point at - is the real
+    /// position to carry forward; reading `text.top` directly in that case
+    /// would silently jump to wherever `top` was last left (often row 0,
+    /// Compare::open's own default), discarding the original position a
+    /// rapid Text -> Hex -> Text toggle was trying to preserve.
+    fn hex_top_from_text(&mut self) {
+        let (byte_offset, use_left) = if let Some(pending) = self.text.pending_target {
+            (pending.byte_offset, pending.use_left)
+        } else {
+            let text_top = self.text.top;
+            let left_result = text_rows::left_line(text_top, &self.text.alignment, &mut self.left);
+            let right_result =
+                text_rows::right_line(text_top, &self.text.alignment, &mut self.right);
+
+            let mut conversion_error = None;
+            let left_line = match left_result {
+                Ok(v) => v,
+                Err(e) => {
+                    conversion_error.get_or_insert(self.conversion_error_message(true, &e));
+                    None
+                }
+            };
+            let right_line = match right_result {
+                Ok(v) => v,
+                Err(e) => {
+                    conversion_error.get_or_insert(self.conversion_error_message(false, &e));
+                    None
+                }
+            };
+            if let Some(message) = conversion_error {
+                self.text.error = Some(message);
+            }
+
+            match (left_line, right_line) {
+                (Some(line), _) => (line.start, true),
+                (None, Some(line)) => (line.start, false),
+                (None, None) => {
+                    // Code review MINOR, round 3: nothing to translate -
+                    // either a genuine F37.14 empty-row case, or both
+                    // reads just failed above - either way, Hex's own
+                    // `pending_target` (if any, left over from an earlier
+                    // toggle) must not silently resolve later against a
+                    // position this attempt never actually confirmed.
+                    if let Some(hex) = self.hex.as_mut() {
+                        hex.pending_target = None;
+                    }
+                    return;
+                }
+            }
+        };
+
+        let Some(hex) = self.hex.as_mut() else {
+            return;
+        };
+
+        let total = hex.alignment.total_weight();
+        if total == 0 {
+            hex.pending_target = Some(PendingTarget {
+                byte_offset,
+                use_left,
+            });
+            return;
+        }
+        hex.pending_target = None;
+
+        let cell = if use_left {
+            hex_rows::cell_at_left_byte(&hex.alignment, byte_offset)
+        } else {
+            hex_rows::cell_at_right_byte(&hex.alignment, byte_offset)
+        };
+        let Some(cell) = cell else {
+            return;
+        };
+        let rows = hex_rows::row_count(total);
+        let row = (cell / BYTES_PER_ROW).min(rows.saturating_sub(1));
+        hex.top = TextPos {
+            region: 0,
+            at: row * BYTES_PER_ROW,
+        };
+    }
+
+    /// F37.12's Hex -> Text "keep the place": the current Hex top row's
+    /// first present left byte (or right, when the row is all gaps/filler
+    /// on the left - F37.12's own rule) through
+    /// [`hex_rows::text_pos_at_byte`] - [`Compare::hex_top_from_text`]'s own
+    /// doc comment has the "no progress at all yet" pending case, the
+    /// read-error handling, and the "an unresolved pending target from the
+    /// old mode wins over its own stale `top`" correction (code review
+    /// MAJOR, round 2), all mirrored here exactly, direction reversed.
+    /// `self.text.top` is left untouched whenever there is nothing to
+    /// translate (Hex not yet built, or the Hex alignment's current top
+    /// row happens to have no bytes at all on either side, which
+    /// `hex_rows::cells_for_row` never actually produces in practice).
+    fn text_top_from_hex(&mut self) {
+        let (byte_offset, use_left) =
+            if let Some(pending) = self.hex.as_ref().and_then(|h| h.pending_target) {
+                (pending.byte_offset, pending.use_left)
+            } else {
+                let Some(hex) = self.hex.as_ref() else {
+                    // Code review MINOR, round 3: mirrors `hex_top_from_
+                    // text`'s own fix - a stale `text.pending_target` from
+                    // an earlier toggle must not survive to resolve later
+                    // against a position this attempt never confirmed.
+                    self.text.pending_target = None;
+                    return;
+                };
+                let row = hex.top.at / BYTES_PER_ROW;
+                let cells = hex_rows::cells_for_row(&hex.alignment, row);
+                let left_byte = cells.iter().find_map(|c| c.left);
+                let right_byte = cells.iter().find_map(|c| c.right);
+
+                match (left_byte, right_byte) {
+                    (Some(b), _) => (b, true),
+                    (None, Some(b)) => (b, false),
+                    (None, None) => {
+                        self.text.pending_target = None;
+                        return;
+                    }
+                }
+            };
+
+        let total = self.text.alignment.total_weight();
+        if total == 0 {
+            self.text.pending_target = Some(PendingTarget {
+                byte_offset,
+                use_left,
+            });
+            return;
+        }
+        self.text.pending_target = None;
+
+        let result = if use_left {
+            hex_rows::text_pos_at_byte(&self.text.alignment, byte_offset, true, &mut self.left)
+        } else {
+            hex_rows::text_pos_at_byte(&self.text.alignment, byte_offset, false, &mut self.right)
+        };
+        match result {
+            Ok(Some(pos)) => self.text.top = pos,
+            Ok(None) => {}
+            Err(e) => {
+                self.text.error = Some(self.conversion_error_message(use_left, &e));
+            }
+        }
+    }
 }
 
 /// [`CompareAction`] without `ToggleMode`/`Close`/`NextDiff`/`PrevDiff`/
@@ -602,6 +1116,40 @@ enum TextMovement {
 }
 
 impl TextMovement {
+    fn from_action(action: CompareAction) -> Option<Self> {
+        match action {
+            CompareAction::LineUp => Some(Self::LineUp),
+            CompareAction::LineDown => Some(Self::LineDown),
+            CompareAction::PageUp => Some(Self::PageUp),
+            CompareAction::PageDown => Some(Self::PageDown),
+            CompareAction::Top => Some(Self::Top),
+            CompareAction::Bottom => Some(Self::Bottom),
+            CompareAction::ToggleMode
+            | CompareAction::Close
+            | CompareAction::NextDiff
+            | CompareAction::PrevDiff
+            | CompareAction::ScrollLeft
+            | CompareAction::ScrollRight => None,
+        }
+    }
+}
+
+/// [`CompareAction`] without `ToggleMode`/`Close`/`NextDiff`/`PrevDiff`/
+/// `ScrollLeft`/`ScrollRight` - the six Hex-mode movement actions
+/// [`Compare::apply_hex_movement`] handles, mirroring [`TextMovement`]'s own
+/// shape (a type the compiler can check is exhaustive, rather than a
+/// runtime catch-all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HexMovement {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+impl HexMovement {
     fn from_action(action: CompareAction) -> Option<Self> {
         match action {
             CompareAction::LineUp => Some(Self::LineUp),
@@ -656,7 +1204,10 @@ impl ModeState {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            h_offset: 0,
+            h_wheel_remainder: 0.0,
             refine_cache: RefineCache::new(),
+            pending_target: None,
         }
     }
 }
@@ -1096,5 +1647,471 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    /// F37.12's own worked example, both ways: a pair of files whose first
+    /// 200 bytes are the same 8-byte lines `line 00`... (each ending in LF),
+    /// which then differ. Text at `line 13` (left offset 104) gives Hex row
+    /// `00000060`, and the reverse gives Text at `line 12` (mirroring
+    /// F36.8: "F2 twice from any Text position lands on a line start, never
+    /// past where it began"). Calls [`Compare::hex_top_from_text`]/
+    /// [`Compare::text_top_from_hex`] directly (both reachable from this
+    /// same module's own test code) rather than through
+    /// `CompareAction::ToggleMode`, so the Hex comparison can be polled to
+    /// completion *first* - through `ToggleMode` itself, the very first
+    /// switch would land on row 0 instead (F37.12's own, separately-tested,
+    /// "has not compared that far yet" rule - not what this test is about).
+    #[test]
+    fn hex_and_text_top_conversions_round_trip_f37_12_line_thirteen_example() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+
+        let mut text = String::new();
+        for n in 0..30u32 {
+            text.push_str(&format!("line {n:02}\n"));
+        }
+        let mut left_bytes = text.into_bytes();
+        left_bytes.truncate(200);
+        let mut right_bytes = left_bytes.clone();
+        right_bytes.push(b'!');
+        std::fs::write(&left_path, &left_bytes).expect("write left");
+        std::fs::write(&right_path, &right_bytes).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+        compare.ensure_hex(counting_repaint());
+        poll_until_done(compare.hex.as_mut().expect("hex"), Duration::from_secs(2));
+
+        compare.text.top = TextPos { region: 0, at: 104 }; // "line 13"'s own start.
+        compare.hex_top_from_text();
+        let hex_top = compare.hex.as_ref().expect("hex").top;
+        assert_eq!(
+            hex_top,
+            TextPos {
+                region: 0,
+                at: 0x60
+            },
+            "104 rounds down to row 0x60 (96), the row holding it"
+        );
+        assert!(
+            compare.hex.as_ref().expect("hex").pending_target.is_none(),
+            "Hex had already finished comparing, so this must resolve right away"
+        );
+
+        compare.text_top_from_hex();
+        let text_top = compare.text.top;
+        assert_eq!(
+            text_top,
+            TextPos { region: 0, at: 96 },
+            "the reverse from row 0x60 lands on \"line 12\" (offset 96), not back on \"line 13\""
+        );
+    }
+
+    /// Code review MAJOR, round 1 (corrected design text): the *first*
+    /// switch to a mode whose own job has made literally no progress yet
+    /// must not settle for row 0 - it must keep the target pending and
+    /// resolve it once the job actually gets there, rather than stranding
+    /// the view at the very top of a large file. Mirrors the real
+    /// `ToggleMode` path through `Compare::apply` (not the direct
+    /// `hex_top_from_text`/`poll_until_done` ordering the test just above
+    /// uses), over a large-ish real file so the Hex job genuinely has not
+    /// produced anything in the same frame `ToggleMode` spawns it.
+    #[test]
+    fn first_switch_with_no_progress_yet_resolves_once_the_job_catches_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+
+        let mut text = String::new();
+        for n in 0..20_000u32 {
+            text.push_str(&format!("line {n:06}\n"));
+        }
+        let left_bytes = text.into_bytes();
+        let mut right_bytes = left_bytes.clone();
+        // A real difference near the very end, so the comparison is not
+        // trivially "identical" (Q189's instant shortcut) and the Hex job
+        // has real work to do.
+        *right_bytes.last_mut().expect("non-empty") = b'!';
+        std::fs::write(&left_path, &left_bytes).expect("write left");
+        std::fs::write(&right_path, &right_bytes).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(5));
+
+        // Scroll down in Text, away from row 0 - `LineDown` rather than
+        // `PageDown` (this module's own task text's literal wording),
+        // since `PageDown`'s own target is `text.layout.page_end`, only
+        // ever set by a real render (`ui/compare_view.rs::show_text_body`'s
+        // own `note_layout` call) that this headless test never runs;
+        // `LineDown` moves `top` through `text_rows::next_row` directly,
+        // with no such dependency, and is exactly as much "scrolled away
+        // from the top" as a `PageDown` would be for this test's own
+        // purpose.
+        for _ in 0..200 {
+            compare.apply(CompareAction::LineDown, counting_repaint());
+        }
+        let text_top_before = compare.text.top;
+        assert_ne!(
+            text_top_before,
+            TextPos { region: 0, at: 0 },
+            "sanity: PageDown must have actually moved the top"
+        );
+        let left_line =
+            text_rows::left_line(text_top_before, &compare.text.alignment, &mut compare.left)
+                .expect("left_line")
+                .expect("a real line");
+        let expected_byte_offset = left_line.start;
+
+        // F2: the Hex job is spawned this very call, so it cannot possibly
+        // have made any progress yet.
+        compare.apply(CompareAction::ToggleMode, counting_repaint());
+        assert_eq!(compare.mode, ViewMode::Hex);
+        assert!(
+            compare.hex.as_ref().expect("hex").pending_target.is_some(),
+            "a brand new job must have made no progress at all yet"
+        );
+        assert_eq!(
+            compare.hex.as_ref().expect("hex").top,
+            TextPos { region: 0, at: 0 },
+            "still showing its own default row until the pending target resolves"
+        );
+
+        // Poll a few frames (mirroring `ui/compare_view.rs::show_one`'s own
+        // per-frame `compare.poll()` call) until the Hex job catches up and
+        // the pending target resolves.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            compare.poll();
+            if compare.hex.as_ref().expect("hex").pending_target.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the pending target never resolved in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let hex = compare.hex.as_ref().expect("hex");
+        let expected_cell =
+            hex_rows::cell_at_left_byte(&hex.alignment, expected_byte_offset).expect("cell");
+        let expected_row = expected_cell / BYTES_PER_ROW;
+        assert_eq!(
+            hex.top,
+            TextPos {
+                region: 0,
+                at: expected_row * BYTES_PER_ROW
+            },
+            "must end up on the row holding the original byte offset, not stuck at row 0"
+        );
+    }
+
+    /// F37.10's Hex-mode sideways scroll, through `Compare::apply`: `Left`
+    /// at offset 0 does nothing, and `Right` stops at the clamp (the row's
+    /// own width minus the last-rendered pane width).
+    #[test]
+    fn hex_scroll_left_at_zero_does_nothing_and_right_stops_at_the_clamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.bin");
+        let right_path = dir.path().join("right.bin");
+        std::fs::write(&left_path, vec![b'a'; 64]).expect("write left");
+        std::fs::write(&right_path, vec![b'b'; 64]).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        compare.apply(CompareAction::ToggleMode, counting_repaint());
+        poll_until_done(compare.hex.as_mut().expect("hex"), Duration::from_secs(2));
+        // A render would normally call `set_visible_columns`; set directly
+        // here so the clamp has a real (narrow) pane width to clamp against.
+        compare.hex.as_mut().expect("hex").set_visible_columns(10);
+
+        compare.apply(CompareAction::ScrollLeft, counting_repaint());
+        assert_eq!(
+            compare.hex.as_ref().expect("hex").h_offset,
+            0,
+            "Left at offset 0 does nothing"
+        );
+
+        for _ in 0..50 {
+            compare.apply(CompareAction::ScrollRight, counting_repaint());
+        }
+        let width = crate::viewer::hex::offset_width(64);
+        let max_offset = hex_rows::row_char_width(width) as u64 - 10;
+        assert_eq!(
+            compare.hex.as_ref().expect("hex").h_offset,
+            max_offset,
+            "Right stops at the clamp"
+        );
+    }
+
+    /// Code review MAJOR, round 3: a *short* file (`abbb`/`bbb`, 4 cells)
+    /// at a pane width in the range the round-2 fix's own buggy formula
+    /// broke (`visible_columns` between the wrong, hex-column-shrunk
+    /// total of 27 and the real one of 64) must still show the indicator
+    /// (`hex_rows::row_char_width_for` over this real width) and let
+    /// `ScrollRight` actually reach the real ASCII tail - not get pinned
+    /// to `h_offset == 0` because the old formula thought the whole row
+    /// already fit.
+    #[test]
+    fn hex_scroll_right_reaches_real_content_for_a_short_file_at_a_narrow_pane_width() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, b"abbb").expect("write left");
+        std::fs::write(&right_path, b"bbb").expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        compare.apply(CompareAction::ToggleMode, counting_repaint());
+        poll_until_done(compare.hex.as_mut().expect("hex"), Duration::from_secs(2));
+
+        let width = crate::viewer::hex::offset_width(4);
+        let real_width = hex_rows::row_char_width_for(width, 4);
+        let visible_columns = 40; // Comfortably inside the 28-62 broken range.
+        assert!(
+            real_width > visible_columns,
+            "sanity: the row must not actually fit in {visible_columns} columns, \
+             real_width={real_width}"
+        );
+        compare
+            .hex
+            .as_mut()
+            .expect("hex")
+            .set_visible_columns(visible_columns);
+
+        for _ in 0..50 {
+            compare.apply(CompareAction::ScrollRight, counting_repaint());
+        }
+        let expected_max = real_width as u64 - visible_columns as u64;
+        assert_eq!(
+            compare.hex.as_ref().expect("hex").h_offset,
+            expected_max,
+            "must be able to scroll into the real ASCII tail, not stay pinned at 0"
+        );
+        assert!(
+            compare.hex.as_ref().expect("hex").h_offset > 0,
+            "must not stay stuck at offset 0"
+        );
+    }
+
+    /// Code review MAJOR, round 2: a pending target the job will *never*
+    /// reach (here, a `Stopped` job - `job: None` - whose alignment only
+    /// covers the first 64 bytes, four rows, while the pending target
+    /// points at byte 1000, well past that) must resolve to the last row
+    /// actually compared (`row_count(64) - 1 == 3`) instead of staying
+    /// pending forever.
+    #[test]
+    fn hex_pending_target_the_job_never_reaches_resolves_to_the_last_compared_row() {
+        let mut alignment = Alignment::new();
+        alignment.push(Region {
+            left: 0..64,
+            right: 0..64,
+            kind: RegionKind::Equal,
+        });
+        let mut hex_state = ModeState::test_only(alignment, CompareStatus::Stopped);
+        hex_state.pending_target = Some(PendingTarget {
+            byte_offset: 1000,
+            use_left: true,
+        });
+
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            FileSource::new(Box::new(Cursor::new(vec![0u8; 2000])), 2000),
+            FileSource::new(Box::new(Cursor::new(vec![0u8; 2000])), 2000),
+            ModeState::test_only(Alignment::new(), CompareStatus::Identical),
+        );
+        compare.hex = Some(hex_state);
+
+        compare.poll();
+
+        let hex = compare.hex.as_ref().expect("hex");
+        assert!(
+            hex.pending_target.is_none(),
+            "a target the job will never reach must not stay pending forever"
+        );
+        assert_eq!(
+            hex.top,
+            TextPos {
+                region: 0,
+                at: 3 * BYTES_PER_ROW
+            },
+            "must fall back to the last row actually compared (row 3 of 4), not stay at row 0"
+        );
+    }
+
+    /// [`hex_pending_target_the_job_never_reaches_resolves_to_the_last_compared_row`]'s
+    /// own Text-mode counterpart: a `Failed` job (`job: None`) whose
+    /// alignment only covers a 9-byte, 3-line file, with the pending
+    /// target pointing at byte 1000 (well past the file) - must resolve to
+    /// the last real line (`"cc\n"`, starting at offset 6) instead of
+    /// staying pending.
+    #[test]
+    fn text_pending_target_the_job_never_reaches_resolves_to_the_last_compared_row() {
+        let left_bytes = b"aa\nbb\ncc\n".to_vec();
+        let mut alignment = Alignment::new();
+        alignment.push(Region {
+            left: 0..9,
+            right: 0..9,
+            kind: RegionKind::Equal,
+        });
+        let mut text_state = ModeState::test_only(alignment, CompareStatus::Failed("x".into()));
+        text_state.pending_target = Some(PendingTarget {
+            byte_offset: 1000,
+            use_left: true,
+        });
+
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            FileSource::new(
+                Box::new(Cursor::new(left_bytes.clone())),
+                left_bytes.len() as u64,
+            ),
+            FileSource::new(
+                Box::new(Cursor::new(left_bytes.clone())),
+                left_bytes.len() as u64,
+            ),
+            text_state,
+        );
+
+        compare.poll();
+
+        assert!(
+            compare.text.pending_target.is_none(),
+            "a target the job will never reach must not stay pending forever"
+        );
+        assert_eq!(
+            compare.text.top,
+            TextPos { region: 0, at: 6 },
+            "must fall back to the last real line (\"cc\\n\", offset 6), not stay at row 0"
+        );
+    }
+
+    /// Code review MAJOR, round 2: a rapid Text -> Hex -> Text toggle,
+    /// where Hex never catches up to the original target in between, must
+    /// not lose the original position. Text starts at a real offset;
+    /// `ToggleMode` to Hex leaves `hex.pending_target` set (Hex has made no
+    /// progress at all yet) and `hex.top` at its own default (row 0);
+    /// `ToggleMode` back to Text must read the *pending* target, not
+    /// `hex.top` (which never moved), and so land back exactly where Text
+    /// started.
+    #[test]
+    fn toggling_back_before_the_pending_target_resolves_keeps_the_original_position() {
+        // `hex.top` is deliberately left at row 0 (as if Hex had made
+        // *some* progress - enough to have a non-empty alignment - but not
+        // yet enough to cover byte 9, the original target) while
+        // `hex.pending_target` still points at byte 9 ("dd\n"'s own
+        // start) - the exact mismatch the bug produced: reading `hex.top`
+        // directly would resolve to whatever row 0 happens to hold (byte
+        // 0, "aa\n"), silently discarding the real target.
+        let left_bytes = b"aa\nbb\ncc\ndd\nee\n".to_vec();
+        let text = ModeState::identical(left_bytes.len() as u64);
+
+        let mut hex_alignment = Alignment::new();
+        hex_alignment.push(Region {
+            left: 0..32,
+            right: 0..32,
+            kind: RegionKind::Equal,
+        });
+        let mut hex_state = ModeState::test_only(hex_alignment, CompareStatus::Running { done: 0 });
+        hex_state.pending_target = Some(PendingTarget {
+            byte_offset: 9,
+            use_left: true,
+        });
+        assert_eq!(
+            hex_state.top,
+            TextPos { region: 0, at: 0 },
+            "sanity: top is still at its own default row"
+        );
+
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            FileSource::new(
+                Box::new(Cursor::new(left_bytes.clone())),
+                left_bytes.len() as u64,
+            ),
+            FileSource::new(
+                Box::new(Cursor::new(left_bytes.clone())),
+                left_bytes.len() as u64,
+            ),
+            text,
+        );
+        compare.hex = Some(hex_state);
+
+        compare.text_top_from_hex();
+
+        assert_eq!(
+            compare.text.top,
+            TextPos { region: 0, at: 9 },
+            "must recover the pending target (\"dd\\n\", byte 9), not jump to row 0's own \
+             byte (\"aa\\n\", byte 0)"
+        );
+    }
+
+    /// Code review MINOR, round 3: `hex_top_from_text`'s own early return
+    /// when both `left_line`/`right_line` reads fail (so there is nothing
+    /// to translate this attempt) must still clear a *stale*
+    /// `hex.pending_target` left over from an earlier toggle - otherwise it
+    /// could later resolve, once Hex's own job happens to catch up, against
+    /// a position this particular attempt never actually confirmed.
+    #[test]
+    fn hex_top_from_text_clears_a_stale_pending_target_on_a_double_read_error() {
+        struct AlwaysFails;
+        impl Read for AlwaysFails {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("boom"))
+            }
+        }
+        impl Seek for AlwaysFails {
+            fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let mut text_alignment = Alignment::new();
+        text_alignment.push(Region {
+            left: 0..10,
+            right: 0..10,
+            kind: RegionKind::Equal,
+        });
+        let text = ModeState::test_only(text_alignment, CompareStatus::Identical);
+
+        let mut hex_alignment = Alignment::new();
+        hex_alignment.push(Region {
+            left: 0..64,
+            right: 0..64,
+            kind: RegionKind::Equal,
+        });
+        let mut hex_state = ModeState::test_only(hex_alignment, CompareStatus::Running { done: 0 });
+        hex_state.pending_target = Some(PendingTarget {
+            byte_offset: 999,
+            use_left: true,
+        });
+
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left.bin"),
+            PathBuf::from("right.bin"),
+            FileSource::new(Box::new(AlwaysFails), 10),
+            FileSource::new(Box::new(AlwaysFails), 10),
+            text,
+        );
+        compare.hex = Some(hex_state);
+
+        compare.hex_top_from_text();
+
+        assert!(
+            compare.hex.as_ref().expect("hex").pending_target.is_none(),
+            "a stale pending target must be cleared after a double read-error attempt, not \
+             left to resolve later against an unconfirmed position"
+        );
     }
 }
