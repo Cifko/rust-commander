@@ -9803,7 +9803,21 @@ mod quick_search_keyboard_tests {
 mod ctrl_navigation_keyboard_tests {
     use super::*;
     use crate::app::{AppState, Dialog, QuickSearch, SearchStatus};
+    use crate::launch::{LaunchRequest, Launcher};
     use crate::panel::PanelState;
+
+    /// A launcher that always succeeds without starting anything - used only
+    /// where a test's cursor lands on a file row and F38 (T160) now opens it
+    /// as a side effect that isn't what the test is about: the default
+    /// `NoLauncher` would refuse and leave an Error dialog open, which would
+    /// then block every later `dispatch` call through the usual
+    /// dialog-is-open guard.
+    struct SilentLauncher;
+    impl Launcher for SilentLauncher {
+        fn launch(&self, _request: &LaunchRequest) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     fn windowed_input() -> egui::RawInput {
         egui::RawInput {
@@ -9921,9 +9935,25 @@ mod ctrl_navigation_keyboard_tests {
         assert!((0..state.left.entries.len()).all(|i| !state.left.is_marked(i)));
     }
 
-    /// F11.5: Ctrl+PageDown on a file row does nothing, the same as Enter.
+    /// F11.5/F38: Ctrl+PageDown on a file row opens it, the same as Enter
+    /// (F38.1) - it goes through the same `enter_row` dispatch as Enter, so
+    /// it now launches the file's Windows file association instead of doing
+    /// nothing.
     #[test]
-    fn ctrl_page_down_on_file_row_does_nothing() {
+    fn ctrl_page_down_on_file_row_opens_it_like_enter() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordingLauncher {
+            requests: Rc<RefCell<Vec<LaunchRequest>>>,
+        }
+        impl Launcher for RecordingLauncher {
+            fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+                self.requests.borrow_mut().push(request.clone());
+                Ok(())
+            }
+        }
+
         let left_dir = tempfile::tempdir().unwrap();
         let right_dir = tempfile::tempdir().unwrap();
         std::fs::File::create(left_dir.path().join("a.txt")).unwrap();
@@ -9932,6 +9962,10 @@ mod ctrl_navigation_keyboard_tests {
         let cursor_before = left.cursor;
         let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
         let mut state = AppState::new(left, right);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
 
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(windowed_input(), |_ui| {});
@@ -9939,8 +9973,16 @@ mod ctrl_navigation_keyboard_tests {
 
         press(&mut state, &ctx, egui::Key::PageDown, ctrl());
 
-        assert_eq!(state.left.path, left_dir.path());
-        assert_eq!(state.left.cursor, cursor_before);
+        assert_eq!(state.left.path, left_dir.path(), "no navigation happens");
+        assert_eq!(state.left.cursor, cursor_before, "no navigation happens");
+        assert_eq!(
+            *requests.borrow(),
+            vec![LaunchRequest::Associated {
+                file: left_dir.path().join("a.txt"),
+                cwd: left_dir.path().to_path_buf(),
+            }],
+            "the file is opened, exactly like Enter"
+        );
     }
 
     /// F11.5: Ctrl+PageDown on `[..]` goes to the parent, the cursor landing
@@ -10053,6 +10095,13 @@ mod ctrl_navigation_keyboard_tests {
         left.toggle_mark_at(1);
         let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
         let mut state = AppState::new(left, right);
+        // F38 (T160): Ctrl+PageDown on a file row now opens it instead of
+        // doing nothing (Q15) - a `SilentLauncher` keeps that side effect
+        // from landing an Error dialog (the default `NoLauncher` would
+        // refuse, and the dialog would then block the second Shift+Down
+        // below), which has nothing to do with the sweep-ending rule this
+        // test checks.
+        state.launcher = Box::new(SilentLauncher);
         assert!(state.left.is_marked(1), "sanity: pre-marked");
 
         let ctx = egui::Context::default();
@@ -10075,9 +10124,9 @@ mod ctrl_navigation_keyboard_tests {
         assert!(!state.left.is_marked(1), "sanity: first sweep unmarked it");
         assert_eq!(state.left.cursor, 2);
 
-        // Ctrl+PageDown on the file row at cursor 2: a no-op for `Enter`
-        // itself (F11.5), but must still end the sweep as an ordinary
-        // command (F11.3).
+        // Ctrl+PageDown on the file row at cursor 2: opens the file (F38)
+        // rather than navigating (F11.5), but must still end the sweep as
+        // an ordinary command (F11.3).
         press(&mut state, &ctx, egui::Key::PageDown, ctrl());
         assert_eq!(state.left.path, left_dir.path(), "no navigation happened");
 

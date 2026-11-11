@@ -171,8 +171,12 @@ fn enter_navigates_into_a_directory_and_go_up_returns() {
     assert_eq!(state.right.cursor, right_cursor_before);
 }
 
+/// F38.1 (T160): Enter on a file now opens it with its Windows file
+/// association instead of doing nothing (Q15) - exactly the
+/// `LaunchRequest::Associated` request for the file's full path and the
+/// panel's folder - and the panel itself does not change (F38.6).
 #[test]
-fn enter_on_a_file_does_nothing() {
+fn enter_on_a_file_opens_it_with_its_file_association() {
     let (left_dir, _right_dir, mut state) = two_panel_state();
     let idx = state
         .left
@@ -181,15 +185,210 @@ fn enter_on_a_file_does_nothing() {
         .position(|e| e.name == "a.txt")
         .expect("a.txt listed");
     state.left.cursor = idx;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
     let right_path_before = state.right.path.clone();
     let right_cursor_before = state.right.cursor;
 
     state.dispatch(Command::Enter);
+
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [LaunchRequest::Associated {
+            file: left_dir.path().join("a.txt"),
+            cwd: left_dir.path().to_path_buf(),
+        }]
+    );
     assert_eq!(state.left.path, left_dir.path());
     assert_eq!(state.left.cursor, idx);
     assert!(state.dialog.is_none());
     assert_eq!(state.right.path, right_path_before);
     assert_eq!(state.right.cursor, right_cursor_before);
+}
+
+/// F38.5 (T160): a cursor file deleted outside the app since the last
+/// refresh gives the same F22.6 wording (`The file "<path>" does not
+/// exist.`), and nothing is started.
+#[test]
+fn enter_on_a_deleted_file_shows_does_not_exist() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    std::fs::remove_file(left_dir.path().join("a.txt")).expect("delete a.txt");
+
+    state.dispatch(Command::Enter);
+
+    assert!(requests.borrow().is_empty(), "nothing is started");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                left_dir.path().join("a.txt").display()
+            ),
+        })
+    );
+    assert_eq!(state.left.cursor, idx, "the panel does not change (F38.6)");
+}
+
+/// F38.2 (T160): Enter on a directory, on `[..]` and on an empty panel is
+/// unchanged by F38 - none of the three is a file, so the launcher is never
+/// asked to run anything.
+#[test]
+fn enter_on_a_directory_parent_or_empty_panel_is_unchanged_by_f38() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    std::fs::create_dir(left_dir.path().join("sub")).expect("mkdir");
+    state.left = PanelState::open(left_dir.path().to_path_buf()).expect("reopen");
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    // A directory: Enter still opens it (F1.10, unchanged).
+    let sub_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "sub")
+        .expect("sub listed");
+    state.left.cursor = sub_idx;
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, left_dir.path().join("sub"));
+
+    // `[..]`: Enter still goes to the parent.
+    let parent_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "..")
+        .expect("`..` row present");
+    state.left.cursor = parent_idx;
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, left_dir.path());
+
+    // An empty panel: nothing happens.
+    state.left.entries.clear();
+    state.left.cursor = 0;
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, left_dir.path());
+
+    assert!(
+        requests.borrow().is_empty(),
+        "none of these three cases is a file, so the launcher must never be \
+         asked to run anything"
+    );
+    assert_eq!(state.dialog, None);
+}
+
+/// F38.5 (T160): a refused start shows the launcher's own message in an
+/// Error dialog, the same F22.6 wording-passthrough as F3/F4's own
+/// `edit_launcher_error_shows_its_message`, and the panel does not change.
+#[test]
+fn enter_on_a_file_launcher_error_shows_its_message() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    state.left.cursor = idx;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Err("boom".to_string()),
+    });
+    let path_before = state.left.path.clone();
+
+    state.dispatch(Command::Enter);
+
+    assert_eq!(requests.borrow().len(), 1, "the launch was attempted once");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "boom".to_string(),
+        })
+    );
+    assert_eq!(state.left.path, path_before);
+    assert_eq!(state.left.cursor, idx);
+}
+
+/// F38.1: unlike F4's F22.3 guard, Enter on a program file (`setup.exe`)
+/// opens it unconditionally - no "is a program" error, exactly one
+/// `Associated` request, and no dialog. This is what distinguishes F38 from
+/// F3/F4 (Q190).
+#[test]
+fn enter_on_a_program_file_opens_it_with_no_f22_3_guard() {
+    let (root, mut state, requests) = view_state(Ok(()));
+    state.left.focus_name("setup.exe");
+
+    state.dispatch(Command::Enter);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: root.path().join("setup.exe"),
+            cwd: root.path().to_path_buf(),
+        }]
+    );
+    assert_eq!(
+        state.dialog, None,
+        "F38 has no F22.3 program-file guard, unlike F4"
+    );
+}
+
+/// F38.2 (T160): Enter always acts on the cursor row, never the marked set -
+/// marking `b.txt` and pressing Enter with the cursor on `a.txt` opens only
+/// `a.txt`.
+#[test]
+fn enter_on_a_file_ignores_marks() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
+    let a_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b_idx = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    state.left.cursor = b_idx;
+    state.left.toggle_mark();
+    assert!(state.left.is_marked(b_idx), "sanity: b.txt is marked");
+    state.left.cursor = a_idx;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    state.dispatch(Command::Enter);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Associated {
+            file: left_dir.path().join("a.txt"),
+            cwd: left_dir.path().to_path_buf(),
+        }],
+        "Enter must act on the cursor row (a.txt), not the marked b.txt"
+    );
 }
 
 #[test]
@@ -612,21 +811,40 @@ fn double_click_on_parent_row_goes_up_like_enter_or_backspace() {
     assert!(state.dialog.is_none());
 }
 
+/// F38.4 (T160): double-click on a file also opens it with its Windows file
+/// association - `double_click_row` calls the same `enter_row` keyboard
+/// Enter does, with no separate code path - while still moving the cursor
+/// and activating the panel like any other click, and leaving the panel's
+/// folder unchanged (F38.6).
 #[test]
-fn double_click_on_a_file_does_nothing_but_still_moves_cursor_and_activates() {
-    let (_left_dir, _right_dir, mut state) = two_panel_state();
+fn double_click_on_a_file_opens_it_with_its_file_association() {
+    let (left_dir, _right_dir, mut state) = two_panel_state();
     let idx = state
         .left
         .entries
         .iter()
         .position(|e| e.name == "a.txt")
         .expect("a.txt listed");
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
 
     let path_before = state.left.path.clone();
     state.double_click_row(Side::Left, idx);
-    assert_eq!(state.left.path, path_before, "Enter on a file is a no-op");
+
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [LaunchRequest::Associated {
+            file: left_dir.path().join("a.txt"),
+            cwd: left_dir.path().to_path_buf(),
+        }]
+    );
+    assert_eq!(state.left.path, path_before, "the folder does not change");
     assert_eq!(state.left.cursor, idx);
     assert_eq!(state.active, Side::Left);
+    assert!(state.dialog.is_none());
 }
 
 #[test]
@@ -6152,15 +6370,23 @@ fn ctrl_click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
 }
 
 /// `double_click_row` (also a mouse action on a panel, F7.4) ends the sweep
-/// too - even though double-clicking a file is otherwise a no-op (F1.10).
+/// too - even though double-clicking a file here only moves the cursor back
+/// to it. A `RecordingLauncher` that always succeeds keeps F38's new
+/// file-opening side effect from landing an Error dialog (the default
+/// `NoLauncher` would refuse, and the dialog would then block the
+/// `SelectDown` below), which is irrelevant to what this test checks.
 #[test]
 fn double_click_row_ends_the_shift_sweep_so_the_next_select_recomputes_s() {
     let (_left, _right, mut state) = f7_example_state();
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::new(RefCell::new(Vec::new())),
+        result: Ok(()),
+    });
     state.left.cursor = 1;
     state.dispatch(Command::SelectDown); // sweep: s = true; marks a, cursor -> 2
     assert!(state.left.is_marked(1));
 
-    state.double_click_row(Side::Left, 1); // a is a file: Enter is a no-op
+    state.double_click_row(Side::Left, 1); // a is a file: cursor moves back to it and F38 opens it (the installed `RecordingLauncher` absorbs that)
     assert_eq!(state.left.cursor, 1);
 
     state.dispatch(Command::SelectDown);
@@ -6539,11 +6765,19 @@ fn f8_10_enter_closes_search_and_opens_a_directory_match() {
     );
 }
 
-/// F8.10: Enter on a file match closes the search but does nothing else
-/// (F1.10's "Enter on a file does nothing").
+/// F8.10: Enter on a file match closes the search first, then still does
+/// not navigate (F38 now opens the file itself, but that is a separate
+/// concern from the search-closing this test is about - a `RecordingLauncher`
+/// that always succeeds keeps that side effect from landing an Error dialog,
+/// which the default `NoLauncher` would do and which is irrelevant to what
+/// this test checks).
 #[test]
-fn f8_10_enter_on_a_file_match_closes_search_but_does_nothing_else() {
+fn f8_10_enter_on_a_file_match_closes_search_but_does_not_navigate() {
     let (_left, _right, mut state) = f8_example_state();
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::new(RefCell::new(Vec::new())),
+        result: Ok(()),
+    });
     let path_before = state.left.path.clone();
     state.dispatch(Command::QuickSearchType('c')); // lands on row 4, CLAUDE.md (a file)
     assert_eq!(state.left.cursor, 4);
@@ -6556,6 +6790,10 @@ fn f8_10_enter_on_a_file_match_closes_search_but_does_nothing_else() {
         "Enter on a file must not navigate"
     );
     assert_eq!(state.left.cursor, 4, "the cursor stays on the file row");
+    assert!(
+        state.dialog.is_none(),
+        "the successful launcher must not leave an Error dialog open"
+    );
 }
 
 /// F8.11: Tab (`SwitchPanel`) closes an open search before running as
@@ -10368,17 +10606,31 @@ fn view_and_edit_are_ignored_while_a_dialog_is_open() {
     );
 }
 
-/// F22.1: Enter and double-click on a file still do nothing.
+/// F38.1/F38.4 (T160): Enter and double-click on a file both now open it
+/// with its Windows file association (Q15) - this supersedes F22.1's old
+/// "Enter and double-click on a file do nothing".
 #[test]
-fn enter_and_double_click_on_a_file_still_start_nothing() {
-    let (_root, mut state, requests) = view_state(Ok(()));
+fn enter_and_double_click_on_a_file_both_open_it() {
+    let (root, mut state, requests) = view_state(Ok(()));
     state.left.focus_name("a.txt");
+    let path = root.path().join("a.txt");
+    let cwd = root.path().to_path_buf();
 
     state.dispatch(Command::Enter);
     let row = left_row(&state, "a.txt");
     state.double_click_row(Side::Left, row);
 
-    assert!(requests.borrow().is_empty());
+    assert_eq!(
+        requests.borrow().as_slice(),
+        [
+            LaunchRequest::Associated {
+                file: path.clone(),
+                cwd: cwd.clone(),
+            },
+            LaunchRequest::Associated { file: path, cwd },
+        ],
+        "Enter and the double-click must each open the file once"
+    );
     assert_eq!(state.dialog, None);
 }
 

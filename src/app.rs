@@ -2538,10 +2538,12 @@ impl AppState {
     /// share), this opens `\\<server>\<share>` exactly as typing that UNC
     /// path would (`open_unc`, the same helper `open_typed_path`'s UNC
     /// `Path` branch already uses) - an `Err` goes to `show_error`, just as
-    /// `navigate_plan`'s own failures do. Otherwise (not a share list, or no
-    /// `Dir` entry under the cursor, which the share list never actually
-    /// shows) this is exactly the old `navigate_plan(side,
-    /// plan_enter())` call, unchanged.
+    /// `navigate_plan`'s own failures do. Otherwise, when the cursor is on an
+    /// `EntryKind::File` (never true in a share list, F38.3 - it never shows
+    /// files), F38 now opens that file via `open_entered_file` instead of
+    /// doing nothing (Q15). Otherwise still (a directory, `[..]`, or an empty
+    /// panel) this is exactly the old `navigate_plan(side, plan_enter())`
+    /// call, unchanged (F38.2).
     fn enter_row(&mut self, side: Side) {
         if let Some(server) = self.share_list_server(side) {
             let panel = self.side_panel(side);
@@ -2561,8 +2563,43 @@ impl AppState {
                 return;
             }
         }
+        let panel = self.side_panel(side);
+        let file_target = panel
+            .entries
+            .get(panel.cursor)
+            .filter(|entry| entry.kind == EntryKind::File)
+            .map(|entry| (panel.path.join(&entry.name), panel.path.clone()));
+        if let Some((path, cwd)) = file_target {
+            self.open_entered_file(path, cwd);
+            return;
+        }
         let plan = self.side_panel(side).plan_enter();
         self.navigate_plan(side, plan);
+    }
+
+    /// F38.1/F38.5 (T160): opens `path` (the cursor row's file, already
+    /// checked by `enter_row`, which also builds `cwd`, the panel's folder)
+    /// with its Windows file association, unconditionally - exactly the
+    /// `LaunchRequest::Associated` request `launch::file_request("", ..)`
+    /// builds, the same request F22.2's own default already builds for F3/F4
+    /// (`open_cursor_file`), just reached from this new call site (Q190).
+    /// Unlike `open_cursor_file`, there is no `Viewer`/`Editor` setting and
+    /// no F22.3 `is_program_file` guard here: a program running is the point
+    /// of Enter on a file (Explorer's own double-click behaviour), not a
+    /// mistake to guard against. A file deleted outside the app since the
+    /// last refresh gives the same F22.6 wording (`The file "<path>" does
+    /// not exist.`); a launcher failure shows its own message - both through
+    /// `show_error`, same as `open_cursor_file`. The panels are not
+    /// refreshed afterwards (F38.6, same reason as F22.5).
+    fn open_entered_file(&mut self, path: PathBuf, cwd: PathBuf) {
+        if !path.is_file() {
+            self.show_error(format!("The file \"{}\" does not exist.", path.display()));
+            return;
+        }
+        let request = launch::file_request("", &path, &cwd);
+        if let Err(message) = self.launcher.launch(&request) {
+            self.show_error(message);
+        }
     }
 
     /// Drive-combo/buttons selection on `side`'s panel (F1.15/F18.3,

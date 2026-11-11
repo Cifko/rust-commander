@@ -115,6 +115,79 @@ fn enter_in_the_focused_field_with_dir_launches_once_and_clears_it() {
     assert!(app.state.dialog.is_none());
 }
 
+/// F38.3 (T160): "ignored while the command line has focus" is not a new
+/// guard added for F38 - it falls straight out of `handle_command_line_
+/// keyboard` (src/ui/mod.rs) resolving a focused Enter itself
+/// (`state.run_command_line()`) and never building a `Command::Enter` for
+/// `dispatch`/`enter_row` to see at all. This is the direct, file-on-the-
+/// cursor version of that claim: unlike `enter_in_the_focused_field_with_
+/// dir_launches_once_and_clears_it` above (whose left panel has no file
+/// under the cursor to begin with, so it couldn't tell F38 apart from this
+/// pre-existing behaviour), the left panel's cursor is parked on a real file
+/// here - if a future change ever let a focused Enter fall through to
+/// `enter_row`, this would see a second, unwanted `Associated` launch for
+/// that file alongside the typed command's own launch.
+#[test]
+fn enter_in_the_focused_field_with_a_file_under_the_cursor_only_runs_the_typed_command() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::File::create(left_dir.path().join("a.txt")).expect("create a.txt");
+    let mut left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let file_idx = left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    left.cursor = file_idx;
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    state.command_line = "dir".to_string();
+    let mut app = CommanderApp::new(state);
+    let ctx = egui::Context::default();
+
+    let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+    out.textures_delta.clear();
+    ctx.memory_mut(|m| m.request_focus(command_line_id()));
+    let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+    out.textures_delta.clear();
+    assert!(
+        ctx.memory(|m| m.has_focus(command_line_id())),
+        "sanity: the command line should hold focus before Enter"
+    );
+    assert_eq!(
+        app.state.left.cursor, file_idx,
+        "sanity: the cursor sits on a.txt before Enter"
+    );
+
+    press_enter(&mut app, &ctx);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir".to_string()),
+            cwd: left_dir.path().to_path_buf(),
+        }],
+        "only the typed command must launch - F38's file-association open \
+         for the cursor's a.txt must not also fire"
+    );
+    assert_eq!(
+        app.state.left.cursor, file_idx,
+        "the panel's cursor is untouched by a focused Enter"
+    );
+    assert_eq!(
+        app.state.left.path,
+        left_dir.path(),
+        "the panel does not navigate"
+    );
+    assert!(app.state.dialog.is_none());
+}
+
 #[test]
 fn enter_with_a_failing_launcher_shows_the_error_and_keeps_the_text() {
     let (_left_dir, _right_dir, mut app, requests, ctx) = focused_app(

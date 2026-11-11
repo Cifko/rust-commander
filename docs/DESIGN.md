@@ -1583,9 +1583,10 @@ Acceptance criteria:
 - F1.10 Enter on a directory row opens that directory (the cursor goes to row 0 and the marks are
   cleared). Enter on `[..]`, or Backspace anywhere, goes to the parent, and the cursor lands on the
   directory you just left (e.g. going up from `D:\x\sub` puts the cursor on `[sub]` in `D:\x`).
-  Enter on a file does nothing (F22: F3/F4 open it). Mouse double-click acts like Enter. A single click moves the cursor
+  Mouse double-click acts like Enter. A single click moves the cursor
   and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent. F23.15:
-  at the root of a network share, Backspace goes to the server's share list instead.)*
+  at the root of a network share, Backspace goes to the server's share list instead. F38: Enter
+  (and so double-click) on a file no longer does nothing - it opens the file, see F38.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
@@ -2788,7 +2789,9 @@ Acceptance criteria:
     *(Changed by F28: Ctrl+F3 and Ctrl+F4 now sort the active panel by Name and by Ext, F28.2.
     Shift and Alt with F3/F4 still do nothing new.)*
   - Pressed in the Settings or Queue window, they do nothing (F10.2).
-  - Enter and double-click on a file still do nothing (F1.10, Q15).
+  - *(Superseded by F38: Enter and double-click on a file used to do nothing (F1.10, Q15); F38
+    now opens the file instead. F3/F4 are unaffected and keep using the `Viewer`/`Editor`
+    settings and the F22.3 program-file guard, neither of which F38 uses.)*
 - F22.2 Default (for F3 the `Viewer` setting, for F4 the `Editor` setting, is empty): the file
   is opened with its Windows file association, exactly as a double-click in Explorer opens it.
   So by default F3 and F4 do the same thing (Q78). For a file type with no association, Windows
@@ -5106,6 +5109,49 @@ assumption, not a confirmed answer):
   detected (they are compared, and come out `Identical` after reading). *Alternatives:* compare
   Windows file IDs (`GetFileInformationByHandle`), which needs a Win32 call and is not worth it
   for this case alone.
+
+### F38 - Enter opens the cursor file (SPEC item 38)
+Enter (and so double-click, F1.10) on a file now opens it, instead of doing nothing (Q15). This
+is new, user-requested behaviour, not part of F22 (F3/F4): there is no setting and no
+program-file guard, because running a program is the point here, not a mistake to guard against.
+
+Acceptance criteria:
+- F38.1 Enter on the active panel's cursor row, when it is a file, opens it with its Windows file
+  association - exactly `LaunchRequest::Associated` (the same request type F22.2's default already
+  uses), unconditionally. This is the one thing Explorer's double-click already does for every
+  file: a program (`.exe`, `.bat`, …) runs, anything else (`.png`, `.pdf`, `.docx`, …) opens in
+  its default application. There is no `Viewer`/`Editor` setting for this and no F22.3
+  program-file check - unlike F3/F4, a program running is the intended outcome, not a mistake.
+- F38.2 Unchanged from F1.10: Enter on a directory still opens it, and on `[..]` still goes to the
+  parent. On an empty panel, nothing happens. Marks are ignored - Enter always acts on the cursor
+  row, never the marked set (as F3/F4 already do, F22.1/Q77).
+- F38.3 Like every other command, Enter already ends a Shift sweep and closes an open quick search
+  first (F8.11, dispatch order), is ignored while a modal dialog is open, and is ignored while the
+  command line has focus (the command line's own Enter handling, F12.5/F21.1, takes priority there
+  - this is what "not editing the command line" in the user's request already means
+  architecturally). In a share list (F23), Enter keeps its existing share-opening behaviour -
+  the share list never shows files, so F38 never applies there.
+- F38.4 Mouse double-click acts like Enter (F1.10, unchanged) - it already calls the same
+  cursor-row handler, so double-click on a file opens it too, with no separate code path.
+- F38.5 Errors, shown in an Error dialog in the main window, the panel unchanged, same wording as
+  F22.6 for the same cases:
+  - the cursor's file no longer exists (deleted outside the app since the last refresh):
+    `The file "<path>" does not exist.`;
+  - the hidden command interpreter cannot be started, or Windows cannot open the file: reported the
+    same way F22.6 reports them.
+- F38.6 The app does not wait for or track the opened program, and does not refresh the panels
+  afterwards - same as F22.5, for the same reason (F22's own launcher request already works this
+  way; F38 only changes when that request is sent, not how).
+- **Q190 - Why reuse `Associated` unconditionally instead of adding a setting or a program-file
+  guard like F22.3's.** *Assumption:* the user's own wording ("it should run (or open default app
+  if it's like png or pdf)") describes exactly what `LaunchRequest::Associated` already does via
+  the hidden `start "" <file>` (5.8 "Launching") - no new launch logic is needed, only a new call
+  site. F22.3's guard exists specifically to stop F3 (a *view* key) from accidentally running a
+  program; Enter running a program is Explorer's own, expected behaviour, so no such guard applies
+  here, and no viewer/editor-style setting is asked for. *Alternatives:* add an `EnterOpen`
+  setting mirroring `Viewer`/`Editor` (over-engineering for a one-line ask with no custom-program
+  requirement); gate program extensions behind a confirmation dialog (not asked for, and
+  inconsistent with how Explorer itself behaves).
 
 ## 5. Architecture
 
@@ -12508,6 +12554,42 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   live-window testing was interfering with the user's own work) caught real visual bugs no
   logic-only test would have.)*
 
+### Enter opens a file (F38)
+- [x] T160 (F38): Enter (and double-click) on the cursor file opens it with its Windows file
+  association (F38.1-F38.6).
+  - `AppState::enter_row` (src/app.rs): before falling through to `plan_enter`/`navigate_plan`,
+    check whether the cursor row (outside a share list) is an `EntryKind::File`; if so, build its
+    full path and the panel's `cwd`, and launch `launch::file_request("", &path, &cwd)` via
+    `self.launcher.launch(...)` - the same `LaunchRequest::Associated` request F22.2's default
+    already builds, just reached from a new call site. No `Viewer`/`Editor` setting, no F22.3
+    `is_program_file` guard.
+  - Missing-file and launch-failure errors reuse F22.6's exact message text
+    (`The file "<path>" does not exist.`, and the launcher's own `Err` message).
+  - Double-click needs no separate change - `double_click_row` already calls `enter_row`.
+  - **Tests:** Enter and double-click on a file each record one `LaunchRequest::Associated`;
+    a deleted file shows F38.5's exact error text; a launcher failure shows its message; a
+    program file (`setup.exe`) opens with no F22.3-style guard; marks are ignored (cursor's file
+    wins over a marked one); directories/`[..]`/an empty panel are unchanged; Ctrl+PageDown (which
+    maps to the same `Command::Enter`, F11.6) opens a file the same way; closing a quick search
+    first still works and leaves no stray dialog; a focused command line with a file under the
+    (background) cursor only runs the typed command, never `enter_row`'s file-open path.
+
+  Deps: none (F1, F22's launcher plumbing already exist).
+  *(Done - implemented essentially as designed: a new `EntryKind::File` branch in `enter_row`
+  (after the existing share-list branch, which only ever lists `Dir` entries so can never reach
+  it) calling a new `open_entered_file` helper, unconditionally building `LaunchRequest::Associated`
+  with no `Viewer`/`Editor` setting and no F22.3 program-file guard, exactly per Q190. Both
+  reviewers approved with only MINOR, test-only findings (a misleadingly-named test, three
+  untested F38 sub-cases, one test ending with an unasserted stray Error dialog, one stale
+  comment) - all fixed in one follow-up round. Tester added one more genuine gap: no existing
+  test had a file under the cursor *and* the command line focused at the same time, so nothing
+  actually proved Enter-in-the-field doesn't leak through to the new file-open code; closed with
+  a full headless `egui::Context::run` test in `tests/command_line_enter.rs`. The ux-reviewer also
+  flagged a pre-existing, unrelated bug in the shared launcher - `start_line`'s `cmd /C start`
+  line still lets cmd expand a `%VAR%`-shaped substring inside a quoted filename, which T160 makes
+  easier to hit since Enter is pressed far more than F3/F4 - spun off as its own follow-up task
+  rather than blocking this one on an unrelated fix.)*
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -12582,8 +12664,8 @@ source material, not a decision.
 - **Q14 - Name/Ext split for directories.** Only dot-leading directory names are observed
   (`.claude`, `.git`). *Assumption:* directories are never split into name/ext.
 - **Q15 - Enter on a file.** Not documented. *Assumption:* no-op (opening files with the
-  associated application is not in the feature list). *(Still true for Enter. F22 opens files
-  with F3/F4 instead.)*
+  associated application is not in the feature list). *(True from F22 on, when F3/F4 took over
+  opening files. Superseded by F38 (SPEC item 38): Enter now opens the file too, like Explorer.)*
 - **Q16 - Auto-refresh.** The reference probably reflects external changes, but this is not
   documented. *Assumption:* panels refresh only on navigation and after our own operations. There
   is no file-system watcher. Ctrl+R is not added unless requested.
