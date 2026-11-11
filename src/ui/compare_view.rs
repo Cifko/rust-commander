@@ -371,27 +371,60 @@ fn state_text(compare: &Compare) -> String {
 /// (approximate)` per F37.8) once done with at least one difference, the
 /// F37.8 stop message, or the F37.9 read error (already fully formatted by
 /// `compare::worker::Job`).
+///
+/// F37.13 (T159): once `N`/`P` has set [`Compare::current_diff`],
+/// `Difference <i> of <n>` takes the place of `1 difference`/`<n>
+/// differences` - including while still `Running` ("Only differences
+/// already found count while the comparison is still running", this task's
+/// own text: `n` is always `state.alignment.diff_indices().len()` as it
+/// stands *this frame*, so it can only grow as more arrive, never shrink
+/// out from under an index `current_diff` already recorded, `Compare::
+/// apply_next_diff`/`apply_prev_diff`'s own doc comments). `Stopped`/
+/// `Failed` still always win outright ("In place of these it shows the
+/// F37.8 stop message or the F37.9 read error", F37.11 - not merely "in
+/// place of the plain count").
 fn mode_state_text(compare: &Compare, state: &ModeState) -> String {
     match &state.status {
-        CompareStatus::Running { done } => {
-            format!("Comparing... {}%", compare_percent(compare, *done))
-        }
+        CompareStatus::Running { done } => match compare.current_diff() {
+            Some(index) => difference_count_text(state, index, false),
+            None => format!("Comparing... {}%", compare_percent(compare, *done)),
+        },
         CompareStatus::Identical => "Identical".to_string(),
-        CompareStatus::Differences { approximate } => {
-            let n = state.alignment.diff_indices().len();
-            let base = if n == 1 {
-                "1 difference".to_string()
-            } else {
-                format!("{n} differences")
-            };
-            if *approximate {
-                format!("{base} (approximate)")
-            } else {
-                base
+        CompareStatus::Differences { approximate } => match compare.current_diff() {
+            Some(index) => difference_count_text(state, index, *approximate),
+            None => {
+                let n = state.alignment.diff_indices().len();
+                let base = if n == 1 {
+                    "1 difference".to_string()
+                } else {
+                    format!("{n} differences")
+                };
+                if *approximate {
+                    format!("{base} (approximate)")
+                } else {
+                    base
+                }
             }
-        }
+        },
         CompareStatus::Stopped => "Stopped: more than 100,000 differences".to_string(),
         CompareStatus::Failed(message) => message.clone(),
+    }
+}
+
+/// F37.13's `Difference <i> of <n>` (1-based `i`), for [`mode_state_text`]'s
+/// `Running`/`Differences` arms - `index` is [`Compare::current_diff`]'s own
+/// 0-based position within `state.alignment.diff_indices()`, kept valid by
+/// `Compare::apply_next_diff`/`apply_prev_diff`/`Compare::apply`'s own
+/// clearing rule (every action other than `N`/`P` clears `current_diff`
+/// before it can go stale against a different mode's, or a since-shrunk,
+/// `Alignment`).
+fn difference_count_text(state: &ModeState, index: usize, approximate: bool) -> String {
+    let n = state.alignment.diff_indices().len();
+    let base = format!("Difference {} of {}", index + 1, n);
+    if approximate {
+        format!("{base} (approximate)")
+    } else {
+        base
     }
 }
 
@@ -2213,6 +2246,88 @@ mod tests {
         assert!(
             max_right <= 640.0 + 1.0,
             "every label must stay within the 640px window, got max_right={max_right}"
+        );
+    }
+
+    /// F37.13 headless UI (T159): after `N`, the status bar shows
+    /// `Difference 1 of 3` in place of the ordinary `3 differences`; after
+    /// `Down` (any other movement), it shows `3 differences` again.
+    #[test]
+    fn next_diff_shows_difference_count_and_other_movement_clears_it() {
+        // Three isolated single-line changes (lines 1, 4 and 6 of 7), each
+        // surrounded by equal lines on both sides, so `diff::run` finds
+        // exactly three separate `Diff` regions.
+        let left = b"a\nb\nc\nd\ne\nf\ng\n".to_vec();
+        let right = b"a\nX\nc\nd\nY\nf\nZ\n".to_vec();
+        let mut compare = compare_with_alignment(30, left, right);
+        assert_eq!(
+            compare.text.alignment.diff_indices().len(),
+            3,
+            "sanity: three separate differences"
+        );
+        let palette = Palette::from(&crate::theme::LIGHT);
+
+        compare.apply(CompareAction::NextDiff, Arc::new(|| {}));
+        assert_eq!(compare.current_diff(), Some(0));
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(narrow_input(), |ui| {
+            show_status_bar(ui, 30, &compare, &palette);
+        });
+        out.textures_delta.clear();
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == "Difference 1 of 3"),
+            "expected \"Difference 1 of 3\", got {texts:?}"
+        );
+
+        // Any other movement clears it (F37.13: "Any other movement brings
+        // back `<n> differences`").
+        compare.apply(CompareAction::LineDown, Arc::new(|| {}));
+        assert_eq!(compare.current_diff(), None);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(narrow_input(), |ui| {
+            show_status_bar(ui, 30, &compare, &palette);
+        });
+        out.textures_delta.clear();
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == "3 differences"),
+            "expected \"3 differences\", got {texts:?}"
+        );
+    }
+
+    /// F37.13 headless UI (code review/ux-review, T159 fix round 1, a real
+    /// MAJOR bug): after `N`, then a Text-mode scroll-bar drag
+    /// (`Compare::scroll_to_weight_fraction`, the exact call
+    /// `show_text_scrollbar`'s own `ScrollBarAction::DragTo` handling
+    /// makes), the status bar must read back `3 differences`, not a stale
+    /// `Difference <i> of <n>` pointing at content the drag scrolled away
+    /// from.
+    #[test]
+    fn scroll_bar_drag_after_next_diff_clears_the_stale_difference_text() {
+        let left = b"a\nb\nc\nd\ne\nf\ng\n".to_vec();
+        let right = b"a\nX\nc\nd\nY\nf\nZ\n".to_vec();
+        let mut compare = compare_with_alignment(31, left, right);
+        assert_eq!(compare.text.alignment.diff_indices().len(), 3);
+        let palette = Palette::from(&crate::theme::LIGHT);
+
+        compare.apply(CompareAction::NextDiff, Arc::new(|| {}));
+        assert_eq!(compare.current_diff(), Some(0));
+
+        compare.scroll_to_weight_fraction(0.5);
+        assert_eq!(compare.current_diff(), None);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(narrow_input(), |ui| {
+            show_status_bar(ui, 31, &compare, &palette);
+        });
+        out.textures_delta.clear();
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == "3 differences"),
+            "expected \"3 differences\" after the drag, not a stale difference index, got {texts:?}"
         );
     }
 

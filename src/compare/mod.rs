@@ -88,6 +88,25 @@ pub struct Compare {
     /// potentially disagreeing with, if the file was renamed in between)
     /// the canonicalize check.
     same_file: bool,
+    /// F37.13's own status-bar state: `Some(i)` is the index (into the
+    /// *current mode's* `Alignment::diff_indices()`, at the moment `N`/`P`
+    /// last moved `top`) the status bar shows as `Difference <i+1> of <n>`
+    /// in place of the ordinary `<n> differences` text
+    /// (`ui/compare_view.rs::mode_state_text`). `None` otherwise. Set by
+    /// [`Compare::apply`]'s `NextDiff`/`PrevDiff` handling whenever either
+    /// actually moves `top` (left unchanged on a no-op, F37.13: "Either does
+    /// nothing when there is no such difference" - "nothing" includes the
+    /// status, not just `top`), and cleared by every other action
+    /// (`Compare::apply`'s own top, before its match) and by the scroll-bar
+    /// drag (`Compare::scroll_to_weight_fraction`/`scroll_to_row_fraction`,
+    /// which `ui/compare_view.rs`'s drag handling calls directly rather than
+    /// through `apply`). This is on `Compare`, not `ModeState`, since F37.13
+    /// gives it one meaning *for the window*, not independently per mode -
+    /// switching Text/Hex (`ToggleMode`, itself one of the "every other
+    /// movement" actions `apply`'s own top clears for) always starts over,
+    /// since the two modes' own `Alignment`s - and so their own
+    /// `diff_indices()` - are entirely independent.
+    current_diff: Option<usize>,
 }
 
 /// One mode's (Text or Hex) own comparison progress (F37.5/F37.8): the
@@ -415,6 +434,7 @@ impl Compare {
             hex: None,
             focus_pending: true,
             same_file,
+            current_diff: None,
         })
     }
 
@@ -554,8 +574,16 @@ impl Compare {
         self.hex = Some(state);
     }
 
-    /// Applies one [`CompareAction`] (T156/T158). `ToggleMode` flips `mode`,
-    /// starts the Hex comparison the first time it lands on `Hex`
+    /// F37.13's own status-bar hook: [`Compare::current_diff`]'s own doc
+    /// comment has the full rule. Read by `ui/compare_view.rs::
+    /// mode_state_text`, which lives in a different module and so cannot
+    /// reach the private field directly.
+    pub fn current_diff(&self) -> Option<usize> {
+        self.current_diff
+    }
+
+    /// Applies one [`CompareAction`] (T156/T158/T159). `ToggleMode` flips
+    /// `mode`, starts the Hex comparison the first time it lands on `Hex`
     /// ([`Compare::ensure_hex`], F37.12's lazy build), and then moves the
     /// *new* mode's own `top` to F37.12's "keep the place" position
     /// ([`Compare::hex_top_from_text`]/[`Compare::text_top_from_hex`]) -
@@ -568,8 +596,24 @@ impl Compare {
     /// (`Compare::apply_text_movement`/[`Compare::apply_hex_movement`]).
     /// `ScrollLeft`/`ScrollRight` (T158) move `hex.h_offset` by F37.10's ±4
     /// columns, a no-op in Text mode ("lines wrap"). `NextDiff`/`PrevDiff`
-    /// are still T159's.
+    /// (F37.13, T159) are [`Compare::apply_next_diff`]/[`Compare::
+    /// apply_prev_diff`].
+    ///
+    /// F37.13: "After N or P, the status shows `Difference <i> of <n>`. Any
+    /// other movement brings back `<n> differences`." - every action other
+    /// than `NextDiff`/`PrevDiff` themselves clears [`Compare::current_diff`]
+    /// here, up front, before the match below even runs (including
+    /// `ToggleMode`: the two modes' own `Alignment`s are independent, so an
+    /// index into one's `diff_indices()` means nothing in the other's). The
+    /// scroll bar's drag (`Compare::scroll_to_weight_fraction`/
+    /// `scroll_to_row_fraction`) and the Hex sideways wheel/`ScrollLeft`/
+    /// `ScrollRight` path (`Compare::apply_hex_scroll_delta`) do not run
+    /// through this method at all (`ui/compare_view.rs` calls them
+    /// directly), so each clears `current_diff` itself too.
     pub fn apply(&mut self, action: CompareAction, repaint: Arc<dyn Fn() + Send + Sync>) {
+        if !matches!(action, CompareAction::NextDiff | CompareAction::PrevDiff) {
+            self.current_diff = None;
+        }
         match action {
             CompareAction::ToggleMode => {
                 let old_mode = self.mode;
@@ -620,7 +664,8 @@ impl Compare {
                     }
                 }
             },
-            CompareAction::NextDiff | CompareAction::PrevDiff => {} // T159.
+            CompareAction::NextDiff => self.apply_next_diff(),
+            CompareAction::PrevDiff => self.apply_prev_diff(),
             CompareAction::ScrollLeft | CompareAction::ScrollRight => {
                 if self.mode == ViewMode::Hex {
                     let delta: i64 = if action == CompareAction::ScrollRight {
@@ -632,6 +677,198 @@ impl Compare {
                 }
             }
         }
+    }
+
+    /// F37.13's `N` (`CompareAction::NextDiff`): [`Compare::
+    /// apply_text_next_diff`] or [`Compare::apply_hex_next_diff`], whichever
+    /// mode is current.
+    fn apply_next_diff(&mut self) {
+        match self.mode {
+            ViewMode::Text => self.apply_text_next_diff(),
+            ViewMode::Hex => self.apply_hex_next_diff(),
+        }
+    }
+
+    /// [`Compare::apply_next_diff`]'s own mirror for `P`
+    /// (`CompareAction::PrevDiff`).
+    fn apply_prev_diff(&mut self) {
+        match self.mode {
+            ViewMode::Text => self.apply_text_prev_diff(),
+            ViewMode::Hex => self.apply_hex_prev_diff(),
+        }
+    }
+
+    /// F37.13's `N` in Text mode: moves `top` to the first row of the first
+    /// difference whose own first row (`Alignment::diff_indices()`'s own
+    /// index, turned into `TextPos { region: idx, at: 0 }` - every such
+    /// index is a `Diff` region, whose own first row this task's own text
+    /// gives as exactly that) is strictly after `top`, comparing
+    /// `(region, at)` pairs - a valid total order matching document order:
+    /// across two different regions it is exactly the regions' own
+    /// sequential order, and within the *same* region (only possible here
+    /// when `top` is already inside the very `Diff` region being tested)
+    /// both `at` values share that one region's own meaning, so comparing
+    /// them directly is still correct.
+    ///
+    /// Clamped to [`Compare::text_bottom_target`] - "the move is clamped by
+    /// whatever `Bottom`'s own target already is" (this task's own text,
+    /// reusing rather than reimplementing it) - matching F37.13's own
+    /// 100-line/20-row-window example's third `N` ("gives 80 (End's
+    /// limit)", not the real difference's own row 90). Does nothing at
+    /// all (no change to `top`, `current_diff`, or anything else) when
+    /// there is no such difference (F37.13: "Either does nothing").
+    fn apply_text_next_diff(&mut self) {
+        let diffs = self.text.alignment.diff_indices();
+        let top_region = self.text.top.region;
+        let Some((index, &region_idx)) =
+            diffs.iter().enumerate().find(|(_, &idx)| idx > top_region)
+        else {
+            return;
+        };
+        self.goto_text_diff(
+            index,
+            TextPos {
+                region: region_idx,
+                at: 0,
+            },
+        );
+    }
+
+    /// F37.13's `P` in Text mode: the mirror of [`Compare::
+    /// apply_text_next_diff`] - the *last* difference whose own first row
+    /// is strictly before `top`. Unlike `N`, this can land on the very
+    /// region `top` is already inside: if `top` is itself partway through a
+    /// `Diff` region (`top.at > 0`), that region's own first row (`at: 0`)
+    /// is still strictly before `top` by F37.13's own literal wording ("the
+    /// last difference that starts above the current top row"), so `P`
+    /// from the middle of a difference jumps to that same difference's own
+    /// start rather than skipping over it to an earlier one.
+    fn apply_text_prev_diff(&mut self) {
+        let diffs = self.text.alignment.diff_indices();
+        let top = self.text.top;
+        let found = diffs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(_, &idx)| idx < top.region || (idx == top.region && top.at > 0));
+        let Some((index, &region_idx)) = found else {
+            return;
+        };
+        self.goto_text_diff(
+            index,
+            TextPos {
+                region: region_idx,
+                at: 0,
+            },
+        );
+    }
+
+    /// Shared by [`Compare::apply_text_next_diff`]/[`Compare::
+    /// apply_text_prev_diff`]: moves `top` to `candidate`, clamped to
+    /// [`Compare::text_bottom_target`], and records `index` (`candidate`'s
+    /// own position within `diff_indices()`) as [`Compare::current_diff`]
+    /// for the status bar - through [`Compare::finish_text_move`] for the
+    /// same pending-target/error handling every other Text movement already
+    /// has. A read error while computing the clamp target is reported the
+    /// same way any other failed Text movement is, and leaves
+    /// `current_diff` untouched (the move itself did not happen).
+    fn goto_text_diff(&mut self, index: usize, candidate: TextPos) {
+        let bottom = match self.text_bottom_target() {
+            Ok(bottom) => bottom,
+            Err(e) => {
+                self.finish_text_move(Err(e));
+                return;
+            }
+        };
+        let new_top = if (candidate.region, candidate.at) > (bottom.region, bottom.at) {
+            bottom
+        } else {
+            candidate
+        };
+        self.finish_text_move(Ok(Some(new_top)));
+        self.current_diff = Some(index);
+    }
+
+    /// F37.13's `N` in Hex mode: the mirror of [`Compare::
+    /// apply_text_next_diff`] over Hex's own row-level granularity - "Hex:
+    /// the cell start / 16" (this task's own text): a difference's own
+    /// first row is `alignment.weight_start(idx) / BYTES_PER_ROW`, compared
+    /// against `top`'s own row (`top.at / BYTES_PER_ROW` - Hex's own
+    /// `TextPos` always has `region: 0`, `ModeState`'s own doc comment). A
+    /// no-op if `self.hex` is not yet built (mirrors [`Compare::
+    /// apply_hex_movement`]'s own doc comment on why that is not reachable
+    /// in practice) or there is no such row.
+    fn apply_hex_next_diff(&mut self) {
+        let Some(hex) = self.hex.as_ref() else {
+            return;
+        };
+        let current_row = hex.top.at / BYTES_PER_ROW;
+        let found = hex
+            .alignment
+            .diff_indices()
+            .iter()
+            .enumerate()
+            .find_map(|(i, &idx)| {
+                let row = hex.alignment.weight_start(idx) / BYTES_PER_ROW;
+                (row > current_row).then_some((i, row))
+            });
+        let Some((index, row)) = found else {
+            return;
+        };
+        self.goto_hex_diff(index, row);
+    }
+
+    /// [`Compare::apply_hex_next_diff`]'s own mirror for `P` - the *last*
+    /// difference whose own first row is strictly before `top`'s row.
+    /// Unlike Text mode's own [`Compare::apply_text_prev_diff`], there is no
+    /// "already inside this very difference, but not at its own first row"
+    /// case to consider here: Hex's own `top` is always a whole row's own
+    /// start, and a difference's own first row either *is* that same row
+    /// (excluded, same as `N`) or a different one - a `Diff` region's own
+    /// cells do not individually carry a row index the way a Text `Diff`
+    /// region's lines do, so there is no analogous "row 0 of this same
+    /// difference" position for `top` to be already past.
+    fn apply_hex_prev_diff(&mut self) {
+        let Some(hex) = self.hex.as_ref() else {
+            return;
+        };
+        let current_row = hex.top.at / BYTES_PER_ROW;
+        let found = hex
+            .alignment
+            .diff_indices()
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &idx)| {
+                let row = hex.alignment.weight_start(idx) / BYTES_PER_ROW;
+                (row < current_row).then_some((i, row))
+            });
+        let Some((index, row)) = found else {
+            return;
+        };
+        self.goto_hex_diff(index, row);
+    }
+
+    /// Shared by [`Compare::apply_hex_next_diff`]/[`Compare::
+    /// apply_hex_prev_diff`]: moves `hex.top` to `row`, clamped to
+    /// [`hex_rows::max_top_row`] - the same bound [`Compare::
+    /// apply_hex_movement`]'s own `Bottom` uses - and records `index` as
+    /// [`Compare::current_diff`].
+    fn goto_hex_diff(&mut self, index: usize, row: u64) {
+        let Some(hex) = self.hex.as_mut() else {
+            return;
+        };
+        let total = hex.alignment.total_weight();
+        let page_rows = hex.layout.page_rows.max(1) as u64;
+        let max_row = hex_rows::max_top_row(total, page_rows);
+        hex.top = TextPos {
+            region: 0,
+            at: row.min(max_row) * BYTES_PER_ROW,
+        };
+        hex.error = None;
+        hex.action_error_pending = false;
+        hex.pending_target = None;
+        self.current_diff = Some(index);
     }
 
     /// The six movement actions' Text-mode rules (F37.10), mirroring
@@ -757,7 +994,22 @@ impl Compare {
     /// clamped below `total_weight` (0 for an empty alignment, so this never
     /// divides by, or indexes, nothing). Uses [`Compare::finish_text_move`]
     /// for the same error-handling rule every other Text movement has.
+    ///
+    /// F37.13 (code review/ux-review, T159 fix round 1, a real MAJOR bug):
+    /// this is called directly from `ui/compare_view.rs`'s own Text-mode
+    /// scroll-bar drag handling, bypassing [`Compare::apply`]'s own
+    /// up-front `current_diff = None` - so, unlike every movement that
+    /// goes through `apply`, a drag used to leave a stale `Difference <i>
+    /// of <n>` on screen, pointing at content the drag had actually
+    /// scrolled away from. Cleared here directly, before either branch
+    /// below, mirroring [`Compare::scroll_to_row_fraction`]'s own Hex
+    /// counterpart (which already did this) - and so that even a drag to
+    /// `f >= 1.0`/an empty alignment (a trivial, no-op-ish move) still
+    /// counts as "any other movement" for F37.13's own purposes, the same
+    /// way `finish_text_move`'s own `pending_target` clearing is
+    /// unconditional regardless of the move's own outcome.
     pub fn scroll_to_weight_fraction(&mut self, f: f64) {
+        self.current_diff = None;
         let result = if f >= 1.0 {
             self.text_bottom_target().map(Some)
         } else {
@@ -894,6 +1146,11 @@ impl Compare {
         // F37.12 (code review MAJOR, round 1): sideways scrolling is still
         // a user move - see `finish_text_move`'s own doc comment.
         hex.pending_target = None;
+        // F37.13: a user move other than N/P clears the status bar's
+        // `Difference <i> of <n>` - `Compare::apply`'s own doc comment on
+        // why this one function clears it itself rather than through
+        // `apply`, since the Shift+wheel path calls it directly.
+        self.current_diff = None;
     }
 
     /// Jumps Hex mode's top to row `floor(f * rows)`, clamped - the Hex
@@ -921,6 +1178,9 @@ impl Compare {
         // F37.12 (code review MAJOR, round 1): a scroll-bar drag is still a
         // user move - see `finish_text_move`'s own doc comment.
         hex.pending_target = None;
+        // F37.13: see `apply_hex_scroll_delta`'s own doc comment on why
+        // this is cleared here directly rather than through `apply`.
+        self.current_diff = None;
     }
 
     /// F37.12's Text -> Hex "keep the place": the top row's own left-side
@@ -1233,6 +1493,7 @@ impl Compare {
             hex: None,
             focus_pending: false,
             same_file: false,
+            current_diff: None,
         }
     }
 }
@@ -1354,6 +1615,296 @@ mod tests {
             "the last line (\"line3\\n\") starts at byte 18"
         );
         assert!(compare.text.error.is_none());
+    }
+
+    /// F37.13's own worked example, stepped through exactly, in Text mode:
+    /// 100-line files ("line 00\n".."line 99\n", 8 bytes each, so a line's
+    /// own byte offset is simply `8 * its own number") that differ only at
+    /// lines 10, 50 and 90, viewed through a 20-row window.
+    #[test]
+    fn next_and_prev_diff_follow_f37_13_s_hundred_line_example() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        let mut left_text = String::new();
+        let mut right_text = String::new();
+        for n in 0..100u32 {
+            left_text.push_str(&format!("line {n:02}\n"));
+            if matches!(n, 10 | 50 | 90) {
+                right_text.push_str(&format!("LINE {n:02}\n"));
+            } else {
+                right_text.push_str(&format!("line {n:02}\n"));
+            }
+        }
+        std::fs::write(&left_path, &left_text).expect("write left");
+        std::fs::write(&right_path, &right_text).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+        assert_eq!(compare.text.alignment.diff_indices().len(), 3);
+
+        // F37.13's own example: "in a window 20 rows high".
+        compare.text.layout.page_rows = 20;
+
+        fn top_byte_offset(compare: &mut Compare) -> u64 {
+            text_rows::left_line(compare.text.top, &compare.text.alignment, &mut compare.left)
+                .expect("read")
+                .expect("a left line at the current top row")
+                .start
+        }
+
+        // "from the top, N gives top row 10 and `Difference 1 of 3`".
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(0));
+        assert_eq!(top_byte_offset(&mut compare), 10 * 8);
+
+        // "N again gives 50 and `Difference 2 of 3`".
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(1));
+        assert_eq!(top_byte_offset(&mut compare), 50 * 8);
+
+        // "N again gives 80 (End's limit) and `Difference 3 of 3`" - not the
+        // real difference's own row 90, since F37.10's own End limit (here,
+        // a 20-row window over a 100-row file) stops it short.
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(2));
+        assert_eq!(
+            top_byte_offset(&mut compare),
+            80 * 8,
+            "clamped by End's own limit, not the real difference's own row 90"
+        );
+
+        // "a fourth N does nothing".
+        let top_after_third = compare.text.top;
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.text.top, top_after_third);
+        assert_eq!(
+            compare.current_diff(),
+            Some(2),
+            "unchanged - a no-op N must not even clear the status text"
+        );
+
+        // "P from 80 gives 50".
+        compare.apply(CompareAction::PrevDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(1));
+        assert_eq!(top_byte_offset(&mut compare), 50 * 8);
+    }
+
+    /// The same pattern as [`next_and_prev_diff_follow_f37_13_s_hundred_line_example`],
+    /// in Hex mode: a 1600-byte pair (100 rows of 16 bytes) with single-byte
+    /// changes at bytes 160, 800 and 1440 - rows 10, 50 and 90 - viewed
+    /// through the same 20-row window, so `N`'s third move is clamped to row
+    /// 80 (`max_top_row(1600, 20) == 100 - 20 == 80`) exactly as Text mode's
+    /// own clamp is.
+    #[test]
+    fn next_and_prev_diff_in_hex_mode_match_the_same_pattern() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.bin");
+        let right_path = dir.path().join("right.bin");
+        // Varied, non-repeating content (not all-zero/uniform filler) -
+        // otherwise Myers finds an *equally* minimal but differently
+        // shaped alignment over the long runs of identical filler bytes
+        // either side of a change (e.g. representing it as a one-byte
+        // insertion plus a one-byte deletion elsewhere, rather than an
+        // in-place substitution), which would shift later bytes' own rows
+        // away from their literal offsets and break this test's exact
+        // "byte 800 is row 50" arithmetic.
+        let left_bytes: Vec<u8> = (0..1600u32).map(|i| (i * 37 + 7) as u8).collect();
+        let mut right_bytes = left_bytes.clone();
+        for &offset in &[160usize, 800, 1440] {
+            right_bytes[offset] ^= 0xFF;
+        }
+        std::fs::write(&left_path, &left_bytes).expect("write left");
+        std::fs::write(&right_path, &right_bytes).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+
+        compare.ensure_hex(counting_repaint());
+        poll_until_done(compare.hex.as_mut().expect("hex"), Duration::from_secs(2));
+        assert_eq!(
+            compare
+                .hex
+                .as_ref()
+                .expect("hex")
+                .alignment
+                .diff_indices()
+                .len(),
+            3
+        );
+
+        compare.mode = ViewMode::Hex;
+        {
+            let hex = compare.hex.as_mut().expect("hex");
+            hex.top = TextPos { region: 0, at: 0 };
+            hex.layout.page_rows = 20;
+        }
+
+        let top_row = |compare: &Compare| compare.hex.as_ref().unwrap().top.at / BYTES_PER_ROW;
+
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(0));
+        assert_eq!(top_row(&compare), 10);
+
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(1));
+        assert_eq!(top_row(&compare), 50);
+
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(2));
+        assert_eq!(
+            top_row(&compare),
+            80,
+            "clamped by End's own limit, not the real difference's own row 90"
+        );
+
+        let top_after_third = compare.hex.as_ref().unwrap().top;
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.hex.as_ref().unwrap().top, top_after_third);
+        assert_eq!(compare.current_diff(), Some(2));
+
+        compare.apply(CompareAction::PrevDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(1));
+        assert_eq!(top_row(&compare), 50);
+    }
+
+    /// Code review/ux-review, T159 fix round 1 (a real MAJOR bug):
+    /// `Compare::scroll_to_weight_fraction` - the scroll-bar-drag entry
+    /// point `ui/compare_view.rs` calls directly, bypassing [`Compare::
+    /// apply`]'s own up-front clearing - must still clear `current_diff`
+    /// itself, exactly like [`Compare::scroll_to_row_fraction`] (Hex's own
+    /// counterpart) already does. Before this fix, `N` followed by a
+    /// Text-mode drag left a stale `Difference <i> of <n>` on screen,
+    /// pointing at content the drag had actually scrolled away from.
+    #[test]
+    fn scroll_to_weight_fraction_clears_current_diff() {
+        let left = b"a\nb\nc\nd\ne\nf\ng\n".to_vec();
+        let right = b"a\nX\nc\nd\nY\nf\nZ\n".to_vec();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, &left).expect("write left");
+        std::fs::write(&right_path, &right).expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+        assert_eq!(compare.text.alignment.diff_indices().len(), 3);
+
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(0));
+
+        compare.scroll_to_weight_fraction(0.5);
+        assert_eq!(
+            compare.current_diff(),
+            None,
+            "a scroll-bar drag must clear a stale difference index"
+        );
+    }
+
+    /// F37.13: "Either does nothing when there is no such difference." - `P`
+    /// from the very first row, which is already the one and only
+    /// difference's own start (F37.5's `abbb`/`bbb` example: the whole file
+    /// differs from the first byte), has no earlier difference to go to.
+    #[test]
+    fn prev_diff_at_the_top_does_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+        std::fs::write(&left_path, b"abbb").expect("write left");
+        std::fs::write(&right_path, b"bbb").expect("write right");
+
+        let mut compare =
+            Compare::open(1, left_path, right_path, counting_repaint()).expect("open");
+        poll_until_done(&mut compare.text, Duration::from_secs(2));
+
+        let top_before = compare.text.top;
+        compare.apply(CompareAction::PrevDiff, counting_repaint());
+        assert_eq!(compare.text.top, top_before);
+        assert_eq!(compare.current_diff(), None);
+    }
+
+    /// F37.13: "Only differences already found count while the comparison
+    /// is still running." - a `ModeState` whose `status` is `Running` and
+    /// whose `alignment` only has its *first* `Diff` region pushed so far
+    /// (standing in for a real background job gated partway through a
+    /// larger file - the same "controlled partial state" test seam
+    /// `ModeState::test_only`/`Compare::test_only` are already used for
+    /// throughout this module and `ui/compare_view.rs`, simpler and far
+    /// more deterministic here than choreographing a real gated `Read`
+    /// against the real worker's exact window/prefix/suffix read pattern
+    /// for a scenario this unit-level): `N` must only ever reach that one
+    /// difference, never a second one the alignment does not know about
+    /// yet - and once that second `Diff` region "arrives" (pushed, exactly
+    /// as `ModeState::poll` would from a real `Job`'s next batch of
+    /// `DiffEvent::Regions`), `N` reaches it too.
+    #[test]
+    fn next_diff_while_running_reaches_only_the_regions_received_so_far() {
+        let mut partial = Alignment::new();
+        partial.push(Region {
+            left: 0..10,
+            right: 0..10,
+            kind: RegionKind::Equal,
+        });
+        partial.push(Region {
+            left: 10..11,
+            right: 10..11,
+            kind: RegionKind::Diff {
+                left_lines: 1,
+                right_lines: 1,
+                left_marks: vec![10],
+                right_marks: vec![10],
+            },
+        });
+        partial.push(Region {
+            left: 11..20,
+            right: 11..20,
+            kind: RegionKind::Equal,
+        });
+        // Nothing past byte 20 yet - no second `Diff` region here at all,
+        // standing in for "not received so far".
+
+        let text = ModeState::test_only(partial, CompareStatus::Running { done: 20 });
+        let mut compare = Compare::test_only(
+            1,
+            PathBuf::from("left"),
+            PathBuf::from("right"),
+            FileSource::new(Box::new(Cursor::new(vec![b'a'; 21])), 21),
+            FileSource::new(Box::new(Cursor::new(vec![b'a'; 21])), 21),
+            text,
+        );
+
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.current_diff(), Some(0));
+
+        // A second N finds nothing more - the real second difference (if
+        // any) simply has not been received yet.
+        let top_after_first = compare.text.top;
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(compare.text.top, top_after_first);
+        assert_eq!(compare.current_diff(), Some(0), "unchanged - nothing moved");
+
+        // Now the rest of the comparison "arrives": a later `Diff` region
+        // past byte 20, exactly as `ModeState::poll` would push it from a
+        // real job's next `DiffEvent::Regions` batch.
+        compare.text.alignment.push(Region {
+            left: 20..21,
+            right: 20..21,
+            kind: RegionKind::Diff {
+                left_lines: 1,
+                right_lines: 1,
+                left_marks: vec![20],
+                right_marks: vec![20],
+            },
+        });
+        compare.apply(CompareAction::NextDiff, counting_repaint());
+        assert_eq!(
+            compare.current_diff(),
+            Some(1),
+            "now reachable, now that it has arrived"
+        );
     }
 
     /// Two distinct temp files with identical bytes reach `Identical`
@@ -1525,6 +2076,7 @@ mod tests {
             hex: None,
             focus_pending: true,
             same_file: false,
+            current_diff: None,
         };
 
         let handle = compare
@@ -1604,6 +2156,7 @@ mod tests {
                 hex: None,
                 focus_pending: true,
                 same_file: false,
+                current_diff: None,
             }
         }
 

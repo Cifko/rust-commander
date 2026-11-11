@@ -12469,7 +12469,7 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   pending-target mechanism the fix actually needed. Tester's mutation pass re-confirmed the three
   hardest-won fixes (the pending-target fallback, the width formula against `format_side`'s real
   output, and the rapid-toggle priority rule) are each caught by their own dedicated test.)*
-- [ ] T159 (F37): Next and previous difference (F37.13).
+- [x] T159 (F37): Next and previous difference (F37.13).
   - `NextDiff` and `PrevDiff` in both modes use `Alignment::diff_indices()` and each region's
     first row (Text: `TextPos { region, at: 0 }` or `left.start`; Hex: the cell start / 16). The
     move is clamped by `Bottom`'s target.
@@ -12486,6 +12486,27 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
       `3 differences`.
 
   Deps: T156, T158.
+  *(Done - and with it, the whole file-compare feature (T152-T159) is complete. T159 itself was
+  quick by this feature's standards: one review round found a single MAJOR (dragging the
+  Text-mode scroll bar after N/P left the status bar showing a stale "Difference i of n" instead
+  of reverting to the normal count - its Hex counterpart already cleared this correctly, so it
+  was a one-line inconsistency, not a design gap), fixed and confirmed clean by both reviewers
+  and the tester in one pass. The "job still running" test deliberately uses a hand-built partial
+  `Alignment` rather than a real gated background `Job`, since this task's own logic only reads
+  `Alignment::diff_indices()` and has no way to know whether a `Job` produced it - engineering a
+  real job to land in exactly the right partial state would exercise T153/T154's own
+  already-trusted plumbing, not anything new here.
+
+  **F37 (Shift+F2 file compare) is now fully built: T152 (shared viewer helpers) - T153 (diff
+  core, by far the hardest task of the whole project so far, 6 review/fix rounds) - T154
+  (background worker) - T155 (window shell) - T156 (Text rendering, 3 rounds) - T157
+  (character-level highlighting) - T158 (Hex mode, 4 rounds) - T159 (next/prev navigation). The
+  pattern across the hard tasks was consistent: real algorithmic/IO edge cases (a shrinking file,
+  platform wheel semantics, a job with zero elapsed time) needed an actual trace-through every
+  time a "looks right" fix was proposed, not just a passing test against the literal worked
+  example - and headless rendering with pixel-level assertions (introduced specifically because
+  live-window testing was interfering with the user's own work) caught real visual bugs no
+  logic-only test would have.)*
 
 ## 7. Open questions (resolved)
 
