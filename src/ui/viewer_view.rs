@@ -14,9 +14,12 @@
 //! (DESIGN.md section 5.4 "Windows") once per currently open viewer id: an
 //! egui immediate viewport (`ctx.show_viewport_immediate`) keyed on
 //! `ViewportId::from_hash_of(("viewer_window", id))`, with the title
-//! `<path> - Viewer`, an initial inner size of 900x640 and a minimum of
-//! 480x320 (F36.4); its own `ThemeSync::begin_pass`/`end_pass` pair around
-//! its content (F10.5/F13, 5.4 "Theme sync"); the native close button read
+//! `<file name> - <parent folder path> - Viewer` ([`viewer_title`]; T135/UX
+//! review Finding 37 - the file name comes first so Windows' own title/
+//! taskbar/Alt+Tab truncation never hides it), an initial inner size of
+//! 900x640 and a minimum of 480x320 (F36.4); its own
+//! `ThemeSync::begin_pass`/`end_pass` pair around its content (F10.5/F13,
+//! 5.4 "Theme sync"); the native close button read
 //! only on `Immediate`/`Deferred` (`settings_view::show_window`'s own doc
 //! comment has why that, and `CentralPanel`, must not run on the
 //! `EmbeddedWindow` fallback). T137 (UX review Finding 39) moved the status
@@ -195,6 +198,32 @@ pub fn show_windows(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut 
     }
 }
 
+/// Builds a viewer window's title (F36.4, Q178; T135/UX review Finding 37):
+/// `<file name> - <parent folder path> - Viewer`, e.g. `a.txt - D:\x\y -
+/// Viewer`. The file name comes first (as Windows' own apps do, e.g.
+/// Notepad's `a.txt - Notepad`) because Windows truncates a title bar,
+/// taskbar button or Alt+Tab entry from the *end*, and the file name - the
+/// only part that tells two viewers apart at a glance - must be the part
+/// that survives, not the leading folder path.
+///
+/// `Path::parent()` already returns the drive or share root itself, with its
+/// own trailing separator, for a file directly inside it (`D:\a.txt` ->
+/// `D:\`, `\\server\share\a.txt` -> `\\server\share\`), so no special-casing
+/// is needed for that case. The `None` case below (the path has no parent at
+/// all - not reachable for a real file, only here as a fallback) falls back
+/// to the full path so the title is still well-formed.
+fn viewer_title(path: &std::path::Path) -> String {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let parent = path
+        .parent()
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    format!("{file_name} - {parent} - Viewer")
+}
+
 /// Shows the one viewer window with this `id`, returning whether it should
 /// now close (Esc/`ViewerAction::Close`, or the native close button on
 /// `Immediate`/`Deferred` - F36.4). [`show_windows`] applies that by calling
@@ -221,7 +250,7 @@ fn show_one(
     let Some(viewer) = state.viewers.iter().find(|viewer| viewer.id == id) else {
         return false;
     };
-    let title = format!("{} - Viewer", viewer.path.display());
+    let title = viewer_title(&viewer.path);
     let viewport_id = egui::ViewportId::from_hash_of(("viewer_window", id));
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
@@ -981,8 +1010,10 @@ fn show_text_scrollbar(
 mod tests {
     use super::*;
     use crate::panel::PanelState;
+    use std::cell::RefCell;
     use std::io::Cursor;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     fn state_with_no_viewers() -> AppState {
         let dir = std::env::temp_dir();
@@ -1178,6 +1209,112 @@ mod tests {
         });
         out.textures_delta.clear();
         collect_texts(&out.shapes)
+    }
+
+    /// T135 (UX review Finding 37): the file name leads the title, so
+    /// Windows' own end-truncation of a long title never hides it.
+    #[cfg(windows)]
+    #[test]
+    fn viewer_title_puts_file_name_before_parent_folder() {
+        assert_eq!(
+            viewer_title(std::path::Path::new(r"D:\x\y\a.txt")),
+            r"a.txt - D:\x\y - Viewer"
+        );
+    }
+
+    /// T135: a file directly at a drive root has that root itself (with its
+    /// own trailing separator) as its "parent folder path".
+    #[cfg(windows)]
+    #[test]
+    fn viewer_title_for_drive_root_file_uses_root_as_parent() {
+        assert_eq!(
+            viewer_title(std::path::Path::new(r"D:\a.txt")),
+            r"a.txt - D:\ - Viewer"
+        );
+    }
+
+    /// T135: a file on a UNC share has the share root itself (with its own
+    /// trailing separator) as its "parent folder path", same as a drive
+    /// root.
+    #[cfg(windows)]
+    #[test]
+    fn viewer_title_for_unc_share_root_file_uses_share_root_as_parent() {
+        assert_eq!(
+            viewer_title(std::path::Path::new(r"\\server\share\a.txt")),
+            r"a.txt - \\server\share\ - Viewer"
+        );
+    }
+
+    /// T135 mutation-testing gap closer: the three `viewer_title` tests
+    /// above only prove the pure function's own output, never that
+    /// [`show_one`] actually hands that string to the real OS window - a
+    /// regression that left `show_one` calling `viewer_title` but ignoring
+    /// its result (e.g. hardcoding the old `<full path> - Viewer`, or
+    /// passing `viewer.path.display()` straight through) would pass every
+    /// other test in this module untouched. This follows `ui/mod.rs`'s own
+    /// `viewport_builder_matches_f10_1_size_title_and_level` pattern for
+    /// Settings: install a real (non-embedded) immediate-viewport renderer,
+    /// run one frame with a viewer already open, and read the title straight
+    /// off `FullOutput::viewport_output`'s per-viewport `builder` field for
+    /// `show_one`'s own `ViewportId::from_hash_of(("viewer_window", id))` -
+    /// under the default `EmbeddedWindow` fallback every other test in this
+    /// file uses, that map would have no such entry at all to inspect.
+    #[test]
+    fn show_one_wires_viewer_title_into_the_real_viewport_builder() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let next_child_events: Rc<RefCell<Vec<egui::Event>>> = Rc::new(RefCell::new(Vec::new()));
+        let renderer_events = Rc::clone(&next_child_events);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 640.0),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .insert(ids.this, egui::ViewportInfo::default());
+            input.events = renderer_events.borrow_mut().drain(..).collect();
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, b"hello"));
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let viewport_id = egui::ViewportId::from_hash_of(("viewer_window", 1u64));
+        let viewport_output = out
+            .viewport_output
+            .get(&viewport_id)
+            .expect("show_one should have shown its own real viewport for this id this frame");
+
+        assert_eq!(
+            viewport_output.builder.title.as_deref(),
+            Some(viewer_title(std::path::Path::new(r"D:\x\a.txt")).as_str()),
+            "T135: show_one must set the real window's title to viewer_title's \
+             own output, not some other or stale format"
+        );
+        assert_eq!(
+            viewport_output.builder.title.as_deref(),
+            Some(r"a.txt - D:\x - Viewer"),
+            "T135: and that output must itself be the new \
+             <file name> - <parent folder path> - Viewer format"
+        );
     }
 
     /// F36.11/T131: one viewer window shows its mode (`Text`, to start,

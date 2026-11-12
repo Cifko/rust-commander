@@ -4424,9 +4424,12 @@ Acceptance criteria:
     that shares no read access) gives `Cannot open "<path>": <reason>`, where `<reason>` is the
     OS error's own text.
 - F36.4 **Windows.**
-  - Each viewer is a separate top-level OS window with the title `<full path> - Viewer`, an
-    initial content size of 900 x 640 and a minimum of 480 x 320. It gets keyboard focus when it
-    opens.
+  - Each viewer is a separate top-level OS window with the title
+    `<file name> - <parent folder path> - Viewer` (T135/UX review Finding 37; for a file at a
+    drive or share root, the parent is that root, e.g. `a.txt - D:\ - Viewer`), an initial content
+    size of 900 x 640 and a minimum of 480 x 320. The file name comes first so Windows' own
+    title-bar/taskbar/Alt+Tab truncation, which cuts a long title off at the end, never hides it.
+    It gets keyboard focus when it opens.
   - Any number of viewers can be open at once, several on the same file included (F3 twice gives
     two windows).
   - Esc, the window's own close button, or Alt+F4 while it has focus closes only that window.
@@ -4605,11 +4608,13 @@ assumption, not a confirmed answer):
   *Alternatives:* load them at startup, and into Proportional too, so CJK/RTL file names in the
   panels render as well (a separate improvement SPEC doesn't ask for); bundle a Noto font; reorder
   RTL runs with the `unicode-bidi` crate before layout.
-- **Q178 - Window chrome.** *Assumption:* the title `<full path> - Viewer`, a 900 x 640 content
-  size, a 480 x 320 minimum, the OS's default placement, and window positions not remembered
-  (F33 covers only the main window). The status bar of F36.11, and no menu or toolbar. There is
-  no search, copy, encoding switch or word-wrap toggle in this pass, since SPEC item 36 asks for
-  none. *Alternatives:* a different title format; remembering the last viewer window's size.
+- **Q178 - Window chrome.** *Assumption:* the title `<file name> - <parent folder path> - Viewer`
+  (T135/UX review Finding 37 - the file name leads so Windows' own title/taskbar/Alt+Tab
+  truncation never hides it; originally `<full path> - Viewer`), a 900 x 640 content size, a
+  480 x 320 minimum, the OS's default placement, and window positions not remembered (F33 covers
+  only the main window). The status bar of F36.11, and no menu or toolbar. There is no search,
+  copy, encoding switch or word-wrap toggle in this pass, since SPEC item 36 asks for none.
+  *Alternatives:* remembering the last viewer window's size.
 
 ### F37 - File compare (Shift+F2)
 Source: SPEC item 37 and the user's three settled decisions only:
@@ -12625,10 +12630,19 @@ earlier one landing differently than planned.
   (`tests/scaffold.rs`), since no existing test exercised `main.rs`'s own wiring of the call.
   Live on-screen rendering was not independently re-verified beyond the ux-reviewer's headless
   render - see its report if that's ever needed.)*
-- [ ] T135 (F36, Finding 37): Change a viewer window's title from `<full path> - Viewer` to
+- [x] T135 (F36, Finding 37): Change a viewer window's title from `<full path> - Viewer` to
   `<file name> - <parent folder path> - Viewer` (drive/share root: that root is the parent, e.g.
   `a.txt - D:\ - Viewer`), so Windows' own title truncation never hides the file name. Update
   F36.4 and Q178. Test: headless title-string check for `D:\x\y\a.txt` and a drive-root file.
+  *(Done - new `viewer_title(path: &Path) -> String` in `src/ui/viewer_view.rs`, used by
+  `show_one`; `Path::parent()` already returns the drive/share root with its trailing separator
+  for a root-level file, so no special-casing was needed. Reviewed (fix round for Windows-only
+  `#[cfg(windows)]` test portability and a UNC/share-root test gap) and ux-reviewed, both APPROVE
+  - the ux-reviewer independently rendered real titles headlessly for deep/drive-root/UNC/verbatim
+  paths and confirmed the file name always leads. Tester closed a mutation-testing gap: no
+  existing test checked the title actually reaching the real `ViewportBuilder` through `show_one`
+  (only `viewer_title` directly) - added `show_one_wires_viewer_title_into_the_real_viewport_
+  builder`, verified it catches a reverted-format mutation.)*
 - [ ] T136 (F36, Finding 38): Change the viewer status bar's hint to the app's own
   `Key: action · Key: action` format (lower-case actions): `F2: Hex · Esc: close` in Text mode,
   `F2: Text · Esc: close` in Hex mode, in `palette.muted_text`. Also give the leading `%` a

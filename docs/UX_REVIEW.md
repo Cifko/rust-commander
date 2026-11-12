@@ -1275,12 +1275,13 @@ is the part that can safely be cut.
 is still there when there is room. Q178 already lists "a different title format" as an
 alternative.
 
-- [ ] T135 (F36): Change a viewer window's title from `<full path> - Viewer` to
+- [x] T135 (F36): Change a viewer window's title from `<full path> - Viewer` to
   `<file name> - <parent folder path> - Viewer` (for a file at a drive or share root, the parent
   is that root, e.g. `a.txt - D:\ - Viewer`), so the file name is never the part Windows cuts off.
   Update F36.4 and Q178. Test: a headless check of the title string for `D:\x\y\a.txt`
   (`a.txt - D:\x\y - Viewer`) and for a drive-root file. Live check: a viewer on a file 5+ folders
   deep shows its file name in the title bar and in the taskbar preview.
+  *(Done - see docs/DESIGN.md's T135 entry for the implementation/review history.)*
 
 ### 38. The viewer's key hint does not follow the app's own hint format (Low, design-level; noticed live during T131's review)
 
