@@ -379,6 +379,367 @@ mod min_inner_size_floor_tests {
     }
 }
 
+/// T129 (UX review Finding 36): installs the system's own fallback fonts as
+/// lowest-priority fallbacks of *both* egui's Proportional and Monospace
+/// families - Proportional for the main window's panel listing and every
+/// other label that shows a file or folder name, Monospace for the F37
+/// compare view's `TextStyle::Monospace` text (`ui/compare_view.rs`) - so
+/// names and file content in scripts egui's bundled fonts lack (CJK,
+/// Hebrew, Arabic, Thai, Devanagari, ...) render instead of boxes.
+///
+/// Installing into Monospace here too (code review round 2 MAJOR, on top of
+/// Finding 36's own text, which already asked for "both the Proportional
+/// and Monospace families") also matters for a second, less obvious reason:
+/// `egui::Context::add_font` silently drops any insert whose font *name* -
+/// here, the bare file name, e.g. `segoeui.ttf` - is already present in
+/// `definitions().font_data`, regardless of which family it names. This
+/// function and `ui/viewer_view.rs::install_viewer_fonts` share several of
+/// those bare file names (`segoeui.ttf`, `msyh.ttc`, `malgun.ttf`,
+/// `Nirmala.ttc`/`.ttf`), and this function always runs first (at startup,
+/// before any viewer window can open). If this function only installed
+/// those names into Proportional, the viewer's later, *separate* insert of
+/// the same names into Monospace would be silently dropped by egui for
+/// every one of those shared names, leaving the viewer's own CJK/Hangul/
+/// Hebrew/Arabic/Devanagari coverage missing even though nothing failed or
+/// logged an error. Installing into Monospace here, up front, means the
+/// viewer's later redundant insert of the same names being dropped doesn't
+/// matter - the font is already in Monospace by then - while the viewer's
+/// own `seguisym.ttf` (not in this function's list) still installs normally
+/// since its name never collides.
+///
+/// The same underlying mechanism as `ui/viewer_view.rs::install_viewer_fonts`
+/// (T134, F36.10, Q177) - same `viewer::fonts::fonts_dir()`, same
+/// `FontInsert`/`Lowest`-priority shape - but installed at startup rather
+/// than lazily: `main.rs`'s creation closure calls this exactly once, right
+/// next to its `selectable_labels` style change, *before* `CommanderApp` is
+/// even constructed. Unlike the viewer (many sessions may never open one,
+/// hence T134's "first frame a viewer is open" lazy install), the main
+/// window's panel listing is this app's primary content and is on screen
+/// essentially all the time, so there is no later "first frame it's needed"
+/// to defer to, and so no `installed`/`*_open` flags are needed either -
+/// a single call, once, is already exactly the right amount of work.
+///
+/// Its own file list, [`crate::viewer::fonts::main_window_fallback_font_files`],
+/// deliberately differs from the viewer's own `fallback_font_files` - see
+/// that function's own doc comment for the full reconciliation between the
+/// two. `#[cfg(windows)]` only; the `#[cfg(not(windows))]` twin right below
+/// is a plain no-op, matching Q177's "nothing is installed on non-Windows
+/// builds" for the viewer's own fonts.
+#[cfg(windows)]
+pub fn install_main_window_fonts(ctx: &egui::Context) {
+    let files =
+        crate::viewer::fonts::main_window_fallback_font_files(&crate::viewer::fonts::fonts_dir());
+    install_main_window_fonts_from(ctx, &files, read_main_window_font_file);
+}
+
+/// [`install_main_window_fonts`]'s own no-op twin on non-Windows builds.
+#[cfg(not(windows))]
+pub fn install_main_window_fonts(_ctx: &egui::Context) {}
+
+/// A thin, non-generic wrapper around `std::fs::read` - needed for the same
+/// reason `ui/viewer_view.rs::read_font_file` is: `std::fs::read` itself is
+/// generic over `impl AsRef<Path>`, and a bare generic function item does
+/// not coerce to the concrete `fn(&Path) -> io::Result<Vec<u8>>` pointer
+/// type [`install_main_window_fonts_from`]'s `load` parameter needs.
+#[cfg(windows)]
+fn read_main_window_font_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+/// [`install_main_window_fonts`]'s own testable half: a seam over the real
+/// file list and loader (mirroring `ui/viewer_view.rs::
+/// install_viewer_fonts_from`'s own shape) so a test can swap in a fixed
+/// file list and a counting fake without touching the real
+/// `%WINDIR%\Fonts`. Installs each file that reads successfully (failures
+/// are skipped silently, same as the viewer's own list) as a
+/// lowest-priority fallback of *both* egui's Proportional and Monospace
+/// families, in one `FontInsert` call per file (two `InsertFontFamily`
+/// entries, not two separate `add_font` calls under the same name - see
+/// [`install_main_window_fonts`]'s own doc comment for why installing into
+/// Monospace here, and in a single call, matters even though the viewer,
+/// not this function, is what actually renders file content). Unlike the
+/// viewer's own `install_viewer_fonts_from`, there is no `installed` flag
+/// to set and no repaint to request: this always runs exactly once, before
+/// `eframe` has painted a single frame, so there is nothing yet on screen
+/// to force a repaint of.
+#[cfg(windows)]
+fn install_main_window_fonts_from(
+    ctx: &egui::Context,
+    files: &[(std::path::PathBuf, u32)],
+    load: fn(&std::path::Path) -> std::io::Result<Vec<u8>>,
+) {
+    for (path, index) in files {
+        let Ok(bytes) = load(path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main-window-fallback-font")
+            .to_string();
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            &name,
+            egui::FontData {
+                font: bytes.into(),
+                index: *index,
+                tweak: Default::default(),
+            },
+            vec![
+                egui::epaint::text::InsertFontFamily {
+                    family: egui::FontFamily::Proportional,
+                    priority: egui::epaint::text::FontPriority::Lowest,
+                },
+                egui::epaint::text::InsertFontFamily {
+                    family: egui::FontFamily::Monospace,
+                    priority: egui::epaint::text::FontPriority::Lowest,
+                },
+            ],
+        ));
+    }
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+mod install_main_window_fonts_tests {
+    use super::*;
+
+    thread_local! {
+        static FONT_LOAD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ATTEMPTED_FONT_PATHS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn counting_font_loader(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        FONT_LOAD_COUNT.with(|count| count.set(count.get() + 1));
+        ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+        Ok(Vec::new())
+    }
+
+    /// Every file in the list is read exactly once (there is no
+    /// `installed` flag here - this is only ever called once by
+    /// construction - so, unlike the viewer's own test, there is nothing
+    /// to prove about a *second* call).
+    #[test]
+    fn install_main_window_fonts_from_reads_every_file_once() {
+        FONT_LOAD_COUNT.with(|count| count.set(0));
+        ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().clear());
+        let ctx = egui::Context::default();
+        let files = vec![
+            (PathBuf::from(r"D:\x\one.ttf"), 0),
+            (PathBuf::from(r"D:\x\two.ttc"), 0),
+        ];
+
+        install_main_window_fonts_from(&ctx, &files, counting_font_loader);
+
+        assert_eq!(FONT_LOAD_COUNT.with(|count| count.get()), 2);
+        let attempted = ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow().clone());
+        assert_eq!(attempted, vec![files[0].0.clone(), files[1].0.clone()]);
+    }
+
+    /// A failing file is skipped, but the loop still reaches, and installs,
+    /// the files after it, same guarantee as the viewer's own
+    /// `install_viewer_fonts_from_skips_a_failing_file_but_still_installs_the_rest`.
+    #[test]
+    fn install_main_window_fonts_from_skips_a_failing_file_but_still_installs_the_rest() {
+        fn loader(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+            if path.file_name().and_then(|n| n.to_str()) == Some("synthetic-missing-font.ttf") {
+                return Err(std::io::Error::other("synthetic failure"));
+            }
+            std::fs::read(path)
+        }
+
+        ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow_mut().clear());
+        let ctx = egui::Context::default();
+        let dir = crate::viewer::fonts::fonts_dir();
+        let files = vec![
+            (dir.join("segoeui.ttf"), 0),
+            (dir.join("synthetic-missing-font.ttf"), 0),
+            (dir.join("malgun.ttf"), 0),
+        ];
+
+        install_main_window_fonts_from(&ctx, &files, loader);
+
+        let attempted = ATTEMPTED_FONT_PATHS.with(|paths| paths.borrow().clone());
+        assert_eq!(
+            attempted,
+            files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+            "every file in the list must be attempted, in order, including \
+             the ones after the failing one"
+        );
+
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        let font_id = egui::FontId::proportional(14.0);
+        let mut checked_any = false;
+        if dir.join("segoeui.ttf").is_file() {
+            checked_any = true;
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, "שלום")),
+                "the file before the failing one in the list must still be installed"
+            );
+        }
+        if dir.join("malgun.ttf").is_file() {
+            checked_any = true;
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, "한국어")),
+                "the file after the failing one in the list must still be installed"
+            );
+        }
+        assert!(
+            checked_any,
+            "neither segoeui.ttf nor malgun.ttf exists under {dir:?} - this \
+             test cannot verify anything on this machine"
+        );
+    }
+
+    /// T129's own "Manual check" payoff: once [`install_main_window_fonts`]
+    /// has read the real system fonts, every script whose font file
+    /// actually exists on this machine gets real glyph coverage in *both*
+    /// the Proportional and Monospace families it was installed into (code
+    /// review round 2 MAJOR: this used to check `FontId::proportional`
+    /// only, which could not have caught that the Monospace install was
+    /// missing entirely) - and, before that install ever ran, egui's own
+    /// bundled fonts (Latin/Greek/Cyrillic/emoji only) do not cover CJK at
+    /// all in either family. Mirrors `ui/viewer_view.rs::
+    /// installing_real_system_fonts_adds_glyph_coverage_for_available_scripts`,
+    /// with Yu Gothic standing in for Japanese rather than Microsoft YaHei.
+    #[test]
+    fn installing_real_system_fonts_adds_glyph_coverage_for_available_scripts() {
+        let ctx = egui::Context::default();
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        let font_ids = [
+            egui::FontId::proportional(14.0),
+            egui::FontId::monospace(14.0),
+        ];
+        for font_id in &font_ids {
+            let before_japanese = ctx.fonts_mut(|f| f.has_glyphs(font_id, "日本語"));
+            assert!(
+                !before_japanese,
+                "egui's own bundled fonts must not cover CJK before this \
+                 task's install runs, for {font_id:?}"
+            );
+        }
+
+        install_main_window_fonts(&ctx);
+
+        let mut after_install = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after_install.textures_delta.clear();
+
+        let dir = crate::viewer::fonts::fonts_dir();
+        let samples: &[(&str, &[&str])] = &[
+            ("שלום", &["segoeui.ttf"]),
+            ("مرحبا", &["segoeui.ttf"]),
+            ("日本語", &["YuGothR.ttc", "msyh.ttc"]),
+            ("한국어", &["malgun.ttf"]),
+            ("हिन्दी", &["Nirmala.ttc", "Nirmala.ttf"]),
+        ];
+        let mut checked_any = false;
+        for font_id in &font_ids {
+            for (sample, candidate_files) in samples {
+                if candidate_files.iter().any(|name| dir.join(name).is_file()) {
+                    checked_any = true;
+                    assert!(
+                        ctx.fonts_mut(|f| f.has_glyphs(font_id, sample)),
+                        "{sample:?} should have glyph coverage in {font_id:?} \
+                         once its own font file ({candidate_files:?}) is installed"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_any,
+            "none of T129's fallback font files exist under {dir:?} - this \
+             test cannot verify anything on this machine"
+        );
+    }
+
+    /// Code review round 2 MAJOR, both findings at once: [`install_main_
+    /// window_fonts`] (T129, this module) always runs once at startup,
+    /// *before* `ui/viewer_view.rs::install_viewer_fonts` (T134) ever gets a
+    /// chance to run lazily on a viewer's first frame - and both install the
+    /// same handful of bare file names (`segoeui.ttf`, `msyh.ttc`,
+    /// `malgun.ttf`, `Nirmala.ttc`/`.ttf`). `egui::Context::add_font` drops
+    /// any insert whose name is already present in `definitions().
+    /// font_data`, so without installing into *both* families up front here,
+    /// the viewer's later Monospace install of those shared names would be
+    /// silently dropped, leaving the built-in viewer's own CJK/Hangul/
+    /// Hebrew/Arabic/Devanagari text uncovered.
+    ///
+    /// This test reproduces the real startup/viewer-open order in one
+    /// `egui::Context`: install T129's fonts and run a frame (as `main.rs`
+    /// does before `CommanderApp` is even constructed), then install T134's
+    /// fonts and run a second frame (as the first frame a viewer is open
+    /// does) - exactly as the reviewer's "both halves" regression test asks
+    /// for, using the crate-visible `viewer_view::install_viewer_fonts`
+    /// (its own inner `install_viewer_fonts_from` seam is private to that
+    /// module) since that already combines the real file list and loader
+    /// the finding names. Every script whose font file actually exists on
+    /// this machine must then have glyph coverage in *both*
+    /// `FontId::monospace` and `FontId::proportional` - proving neither
+    /// finding regresses: T129's own Proportional coverage survives the
+    /// viewer's later install (finding 2), and the viewer's Monospace
+    /// coverage is not silently dropped by it running second (finding 1).
+    #[test]
+    fn main_window_fonts_then_viewer_fonts_both_cover_every_available_script_in_both_families() {
+        let ctx = egui::Context::default();
+
+        install_main_window_fonts(&ctx);
+        let mut after_main_window = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after_main_window.textures_delta.clear();
+
+        let mut viewer_fonts_installed = false;
+        crate::ui::viewer_view::install_viewer_fonts(&ctx, &mut viewer_fonts_installed, true);
+        assert!(
+            viewer_fonts_installed,
+            "the viewer's own lazy install must still run (and mark itself \
+             done) once a viewer is open, even though T129's install has \
+             already run once in this same process"
+        );
+        let mut after_viewer = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after_viewer.textures_delta.clear();
+
+        let dir = crate::viewer::fonts::fonts_dir();
+        let samples: &[(&str, &[&str])] = &[
+            ("שלום", &["segoeui.ttf"]),
+            ("مرحبا", &["segoeui.ttf"]),
+            ("日本語", &["msyh.ttc"]),
+            ("한국어", &["malgun.ttf"]),
+            ("हिन्दी", &["Nirmala.ttc", "Nirmala.ttf"]),
+        ];
+        let font_ids = [
+            egui::FontId::monospace(14.0),
+            egui::FontId::proportional(14.0),
+        ];
+        let mut checked_any = false;
+        for font_id in &font_ids {
+            for (sample, candidate_files) in samples {
+                if candidate_files.iter().any(|name| dir.join(name).is_file()) {
+                    checked_any = true;
+                    assert!(
+                        ctx.fonts_mut(|f| f.has_glyphs(font_id, sample)),
+                        "{sample:?} should have glyph coverage in {font_id:?} \
+                         after both T129's and T134's installs have run in \
+                         this order, once its own font file \
+                         ({candidate_files:?}) is installed - a regression \
+                         here means the viewer's later install of a name \
+                         T129 already installed was silently dropped by \
+                         egui, or that T129 never reached Monospace at all"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_any,
+            "none of these fallback font files exist under {dir:?} - this \
+             test cannot verify anything on this machine"
+        );
+    }
+}
+
 /// T117 MAJOR (review): [`CommanderApp`]'s default `uncloak_window` - just
 /// forwards to the real `window_geometry::set_window_cloaked` with `cloaked
 /// = false`, matching `logic`'s own call before this seam was added.

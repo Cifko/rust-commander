@@ -239,6 +239,47 @@ fn main_rs_chains_first_run_fallbacks_onto_the_saved_placement_ones() {
     );
 }
 
+/// T129 (UX review Finding 36) mutation-testing gap (tester): `ui::
+/// install_main_window_fonts`'s own unit tests (`src/ui/mod.rs`) only ever
+/// call it directly - none of them can see whether `main.rs`'s creation
+/// closure actually calls it at startup. Confirmed live: deleting the
+/// `install_main_window_fonts(&cc.egui_ctx);` line from `main.rs` leaves
+/// `cargo test` fully green with no code change here, the same gap
+/// `main_rs_assigns_startup_size_before_run_native` above closes for
+/// `startup_size`. This textual check additionally requires the call to
+/// come before `CommanderApp::new(state)`, matching both the design note's
+/// "before `CommanderApp`... is even constructed" and this file's own
+/// comment immediately above the call.
+#[test]
+fn main_rs_installs_main_window_fonts_before_constructing_commander_app() {
+    let main_rs = read_main_rs();
+
+    let install_pos = main_rs
+        .find("install_main_window_fonts(&cc.egui_ctx)")
+        .unwrap_or_else(|| {
+            panic!(
+                "src/main.rs should call install_main_window_fonts(&cc.egui_ctx) \
+                 at startup (T129, UX review Finding 36), got:\n{main_rs}"
+            )
+        });
+    let construct_pos = main_rs.find("CommanderApp::new(state)").unwrap_or_else(|| {
+        panic!("src/main.rs should construct CommanderApp::new(state), got:\n{main_rs}")
+    });
+    assert!(
+        install_pos < construct_pos,
+        "src/main.rs should call install_main_window_fonts before constructing \
+         CommanderApp, so even the first real frame has the fallback fonts \
+         installed, got:\n{main_rs}"
+    );
+
+    assert!(
+        main_rs.contains("use commander::ui::{install_main_window_fonts,")
+            || main_rs.contains("use commander::ui::install_main_window_fonts;"),
+        "src/main.rs should import install_main_window_fonts from commander::ui, \
+         got:\n{main_rs}"
+    );
+}
+
 #[test]
 fn main_rs_sets_the_required_window_title() {
     // T1: `main.rs` opens a window titled "Commander" (not the reference

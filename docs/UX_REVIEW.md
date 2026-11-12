@@ -1245,11 +1245,14 @@ Greek, Cyrillic, Hebrew and Arabic), Microsoft YaHei (`msyh.ttc`), Yu Gothic (`Y
 Malgun Gothic (`malgun.ttf`) and Nirmala UI (`Nirmala.ttf`). Skip any that are missing, and do
 not bundle them. Load them lazily or only once, because the CJK files are large.
 
-- [ ] T129 (new): Add the system's fallback fonts (Windows: Segoe UI, Microsoft YaHei, Yu Gothic,
+- [x] T129 (new): Add the system's fallback fonts (Windows: Segoe UI, Microsoft YaHei, Yu Gothic,
   Malgun Gothic, Nirmala UI, read from `%WINDIR%\Fonts`, each optional) after egui's default fonts
   at startup, so file names in non-Latin scripts render. Test: a headless check that the font
   set includes the fallback when the file exists and starts cleanly when it does not. Live check:
   `中文.txt`, `日本語.txt`, `한국어.txt`, `עברית.txt` and `हिन्दी.txt` render with no boxes.
+  *(Done - see docs/DESIGN.md's T129 entry for the full implementation/review history, including
+  a fix round for a Monospace-shadowing bug this review didn't anticipate, and Finding 51/T161
+  filed separately from the live memory check done during ux-review.)*
 
 ### 37. The viewer's title shows the full path first, so the file name is cut off in the title bar, taskbar and Alt+Tab (Medium, design-level; noticed live during T131's review)
 
@@ -1624,3 +1627,48 @@ against the final focus.
 - [ ] T151 (F32): Split a dialog's input batch after a Tab/Shift+Tab/focus-moving arrow whenever
   a later focus-move key or Enter follows it, not only a text edit. Test: Create directory with
   `ab` and the field focused, `[Tab, Tab, Enter]` in one batch, creates nothing (Cancel).
+
+### 51. T129's startup fallback fonts add about 100 MB of private memory, and Yu Gothic (about 28 MB of that) is never used (Low, non-blocking; measured during T129's review)
+
+**What's wrong:** measured headlessly (release build, `CommanderApp::frame` over a folder of
+non-Latin names, process memory read from inside the harness): about 8 MB of private memory
+without `install_main_window_fonts`, about 111 MB with it. There are two causes:
+- **Each font is held twice.** The five files total about 53 MB (msyh.ttc 19.7, YuGothR.ttc 13.8,
+  malgun.ttf 13.5, Nirmala.ttc 5.3, segoeui.ttf 1.0). `install_main_window_fonts_from`
+  (`src/ui/mod.rs`) passes each one to egui as an owned `Vec`. egui then makes a second copy:
+  `epaint-0.36.2/src/text/fonts.rs:392` `blob_from_font_data` does `data.clone().font`, and
+  `FontDefinitions` keeps the original.
+- **Yu Gothic is dead weight.** `msyh.ttc` comes before `YuGothR.ttc` in
+  `main_window_fallback_font_files`, and on its own msyh.ttc already covers Hiragana, Katakana,
+  half-width Katakana and Kanji (`has_glyphs` was true for `ひらがな`, `カタカナ`, `ｶﾀｶﾅ`, `日本語`
+  and `〆ゟヿ` with only msyh installed). So no glyph is ever taken from Yu Gothic. The doc comment
+  in `viewer/fonts.rs` justifies including it because "YaHei is not guaranteed to cover
+  Hiragana/Katakana", and that reason does not hold here. As a side effect, Japanese names are
+  drawn with Chinese (YaHei) forms of shared Han characters.
+
+Startup time is fine: reading the files takes about 16 ms, the first frame after the install takes
+about 9 ms (warm file cache, release build), and a `pixels_per_point` change takes about 0.5 ms.
+A cold-cache start could not be measured here.
+
+**Why it matters:** a file manager stays open all day. Using about 13x its normal private memory
+just to have fallback glyphs ready is very visible in Task Manager, and 28 MB of it does nothing
+at all.
+
+**Proposed fix:**
+- (a) Install each font from a `'static` slice so egui holds only one copy: `Box::leak` the
+  `Vec` once and pass `Cow::Borrowed`. The fonts live for the whole process anyway. Better
+  still, memory-map the file and leak the map, so the bytes are shared with the OS file cache
+  instead of being private.
+- (b) Either drop `YuGothR.ttc` from the main-window list, or put it *before* `msyh.ttc` if
+  Japanese-form Kanji is preferred over Chinese-form Kanji. Either way, update the doc comment's
+  rationale.
+- (c) Apply the same single-copy loading to the viewer's own install (T134,
+  `install_viewer_fonts_from`).
+
+- [ ] T161 (new): Hold each system fallback font in memory once, not twice: install it from a
+  `'static` buffer (a leaked `Vec`, or a leaked memory map), in both
+  `install_main_window_fonts_from` and `install_viewer_fonts_from`. Also remove `YuGothR.ttc`
+  from `main_window_fallback_font_files`, or move it ahead of `msyh.ttc`; it is never used where
+  it is now. Test: the T129 glyph-coverage tests still pass. Measure the process's private memory
+  after startup before and after the change (the target is at most about 55 MB above the
+  no-fallback baseline, and well under that with a memory map).

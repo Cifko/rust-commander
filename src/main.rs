@@ -9,7 +9,7 @@ use commander::settings::{
     default_app_dir, load_from, read_location_file, LoadOutcome, LocationOutcome, Settings,
     SettingsLocation,
 };
-use commander::ui::{min_inner_size_floor, CommanderApp};
+use commander::ui::{install_main_window_fonts, min_inner_size_floor, CommanderApp};
 #[cfg(windows)]
 use commander::window_geometry;
 use std::sync::Arc;
@@ -265,6 +265,24 @@ fn main() -> anyhow::Result<()> {
             // for that first frame.
             cc.egui_ctx
                 .all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+            // T129 (UX review Finding 36): install the system's own
+            // fallback fonts into *both* egui's Proportional and Monospace
+            // families *now*, before `CommanderApp` (and so the first real
+            // frame) exists, so file and folder names - and, through the
+            // Monospace family, the F37 compare view's text - in scripts
+            // egui's bundled fonts lack (CJK, Hebrew, Arabic, Thai,
+            // Devanagari, ...) never render as boxes, not even on frame 1 -
+            // unlike the built-in viewer's own, lazily-installed Monospace
+            // fallbacks (T134), the main window's panel listing is this
+            // app's primary content and is on screen essentially always, so
+            // there is no later "first frame it's needed" to defer this to.
+            // See `ui::install_main_window_fonts`'s own doc comment for how
+            // this reuses, and deliberately departs from, T134's own
+            // mechanism and file list - and for why installing into
+            // Monospace here, too, matters even before any viewer window
+            // exists.
+            install_main_window_fonts(&cc.egui_ctx);
 
             // The `JobQueue`'s worker thread calls this after every event it
             // sends (T12's `jobs.rs`), so an otherwise-idle `egui::Context`

@@ -12590,6 +12590,116 @@ Test helper shared by T153, T156 and T158: a `#[cfg(test)] pub(crate)` `EditedSo
   easier to hit since Enter is pressed far more than F3/F4 - spun off as its own follow-up task
   rather than blocking this one on an unrelated fix.)*
 
+### UX backlog sweep (Findings 35-50, UX_REVIEW.md)
+
+Thirteen candidate tasks proposed by `ux-reviewer` across T126-T160's review passes, merged into
+this list by the orchestrator per CLAUDE.md ("ux-reviewer... never edits docs/DESIGN.md itself").
+Each entry below is a condensed pointer; `docs/UX_REVIEW.md`'s own numbered Finding (cited per
+task) has the full repro, screenshots/measurements and rationale - read it before implementing.
+Order here is the pass order; do them in this order unless a later one turns out to depend on an
+earlier one landing differently than planned.
+
+- [x] T129 (new, Finding 36): Add the system's fallback fonts (Windows: Segoe UI, Microsoft
+  YaHei, Yu Gothic, Malgun Gothic, Nirmala UI, read from `%WINDIR%\Fonts`, each optional) after
+  egui's default fonts at startup, so file names in non-Latin scripts (CJK, Hebrew, Arabic,
+  Devanagari, ...) render instead of showing empty boxes. Test: a headless check that the font set
+  includes the fallback when the file exists and starts cleanly when it does not. Live check (ask
+  the user, or note as unverified if headless-only): `中文.txt`, `日本語.txt`, `한국어.txt`,
+  `עברית.txt`, `हिन्दी.txt` render with no boxes.
+  *(Done - `ui::install_main_window_fonts`/`install_main_window_fonts_from` install each fallback
+  font into both `FontFamily::Proportional` and `FontFamily::Monospace` (`Lowest` priority) in one
+  `FontInsert`/`add_font` call per file, reusing T134's mechanism but applied at main-window
+  startup (`main.rs`'s creation closure, before `CommanderApp` is even constructed) rather than
+  lazily per-viewer-window; `viewer/fonts.rs::main_window_fallback_font_files` has its own,
+  deliberately-different file list (adds Yu Gothic, drops Symbols - see its doc comment). First
+  review round (CHANGES_REQUESTED, MAJOR): a Proportional-only install silently shadowed T134's
+  later Monospace install of the same four file names (egui's `add_font` drops a second insert
+  under a name already present), reintroducing boxes in the built-in viewer, and left the F37
+  compare view's own Monospace text with no fallback at all; fixed by installing into both
+  families in a single call per file, closing both findings at once. Code review (2nd round) and
+  ux-review both APPROVE; ux-reviewer additionally verified live rendering via a headless
+  render-to-PNG harness (not a visible window) and filed a new, separate, non-blocking finding
+  (Finding 51/T161: ~100MB extra memory from each font being held twice plus an ineffective Yu
+  Gothic placement) rather than blocking this task on it. Tester added one mutation-testing gap
+  closer, `main_rs_installs_main_window_fonts_before_constructing_commander_app`
+  (`tests/scaffold.rs`), since no existing test exercised `main.rs`'s own wiring of the call.
+  Live on-screen rendering was not independently re-verified beyond the ux-reviewer's headless
+  render - see its report if that's ever needed.)*
+- [ ] T135 (F36, Finding 37): Change a viewer window's title from `<full path> - Viewer` to
+  `<file name> - <parent folder path> - Viewer` (drive/share root: that root is the parent, e.g.
+  `a.txt - D:\ - Viewer`), so Windows' own title truncation never hides the file name. Update
+  F36.4 and Q178. Test: headless title-string check for `D:\x\y\a.txt` and a drive-root file.
+- [ ] T136 (F36, Finding 38): Change the viewer status bar's hint to the app's own
+  `Key: action · Key: action` format (lower-case actions): `F2: Hex · Esc: close` in Text mode,
+  `F2: Text · Esc: close` in Hex mode, in `palette.muted_text`. Also give the leading `%` a
+  fixed-width slot (e.g. `{:>3}%`) so the hint doesn't visibly shift sideways as it changes while
+  scrolling. Update F36.11's wording and `viewer_view.rs`'s hint-text test.
+- [ ] T141 (F36, Finding 40): Mark a 1024-byte hard split in Text mode with a muted `↩` at the end
+  of the split display line (`palette.muted_text`, not selectable as content), so it reads
+  differently from a real line break. Update Q170's "looks the same as a soft wrap" wording to
+  match. Test: 3,000 `a`s give display lines 1 and 2 ending in the marker, line 3 without it.
+- [ ] T142 (F36, Finding 41): In Hex mode, make sideways scrolling visible and reachable from the
+  keyboard: (a) always show a styled horizontal scroll bar (matching the vertical bar's palette
+  colours/width) when rows are wider than the content area, with its height reserved out of the
+  row-count calculation so it never overlaps a row; (b) map Left/Right to scroll sideways by one
+  character width in Hex mode (Home/End unchanged). Test: at 480x320 logical, enough Right presses
+  show the ASCII column of the top row, and `top` does not change.
+- [ ] T143 (F36, Finding 42): Investigate whether Text mode can leave avoidable blank space at the
+  bottom of the window on a binary/long-line file that is NOT at true end-of-file. Reproduce with
+  a binary file whose lines wrap into several display rows each, at a window size where the next
+  line would almost-but-not-quite fit; confirm whether the gap is unavoidable (correctly deferring
+  a line that doesn't fully fit) or a real gap in the backward-correction loop's conditions, and
+  fix only if it's the latter. May conclude "working as intended" with no code change.
+- [ ] T144 (F36, Finding 43): Baseline-align the viewer's Segoe UI fallbacks by giving
+  `segoeui.ttf` and `seguisym.ttf` a negative `FontTweak::y_offset_factor` (~-0.12 to start) in
+  `install_viewer_fonts_from` (`src/ui/viewer_view.rs`); leave other fallback fonts at the default
+  tweak. Tune by measuring a rendered screenshot, not by eye. Acceptance: in a line mixing Hebrew
+  and Latin text, the bottom of the Hebrew letters is within 1px of the Latin lowercase's bottom,
+  and the U+FFFD glyph no longer drops more than 1px below surrounding brackets.
+- [ ] T146 (F1, Finding 45): In `CommanderApp::logic`'s active-grow check (T118), call
+  `ctx.request_repaint()` when the check is skipped because this frame is the
+  `pixels_per_point`-change frame, so a follow-up frame always retries the grow check rather than
+  waiting for the next user input. Test: a `pixels_per_point` change followed by a frame with no
+  further input still results in the window growing to the new floor.
+- [ ] T147 (F25/F26, Finding 46): Documentation only. Update DESIGN.md section 5.13 (drive icons)
+  to describe the current `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead
+  of the removed `choose_small_icon`/boolean-`use_small` signature T119 already replaced in
+  section 5.12. No code change expected.
+- [ ] T148 (F12, Finding 47): When `handle_panel_keyboard` starts the command line mid-batch
+  (`command_line_started`), defer a same-batch Enter that follows the characters which started it
+  through `command_line_pending_enter` (T123), instead of leaving it for a `TextEdit` that isn't
+  live yet this frame to silently swallow. Test: a panel-focused frame processing `[cd abc, Enter]`
+  in one batch runs `cd abc` (navigates), rather than leaving it typed with nothing run.
+- [ ] T149 (F12, Finding 48): Change `AppState::command_line_pending_enter` from `bool` to
+  `Option<Side>`, recording the active side at the moment the Enter is deferred, and run the
+  deferred command against that recorded side when it resolves - regardless of what `state.active`
+  has become by then (e.g. a same-batch mouse click on the other panel). Test: `[Text, Enter, click
+  on the other panel]` in one batch still runs the deferred command against the originally-active
+  panel's folder.
+- [ ] T150 (F32, Finding 49): Compute Create directory/Copy-Move/Credentials OK-enabled state from
+  the text field's value after it applies the current frame's edits, not before, so a same-batch
+  `[name, Tab, Enter]` lands on OK instead of skipping a stale-disabled OK to Cancel. Test: Create
+  directory from an empty field with `[n, e, w, Tab, Enter]` in one batch creates the folder.
+- [ ] T151 (F32, Finding 50): In `apply_dialog_focus_move_hook`, also split a dialog's input batch
+  after a Tab/Shift+Tab/focus-moving arrow whenever a later focus-move key *or* Enter follows it
+  (not only a text edit), so each focus move gets its own frame. Check the Enter deferral in
+  `handle_keyboard` still resolves against the final focus. Test: Create directory with `ab` typed
+  and the field focused, `[Tab, Tab, Enter]` in one batch creates nothing (lands on Cancel).
+
+- [ ] T161 (new, Finding 51): Hold each system fallback font in memory once, not twice: install
+  it from a `'static` buffer (a leaked `Vec`, or a leaked memory map) in both
+  `install_main_window_fonts_from` and `install_viewer_fonts_from`, instead of handing egui an
+  owned `Vec` it then clones internally. Also remove `YuGothR.ttc` from
+  `main_window_fallback_font_files`, or move it ahead of `msyh.ttc` - on this machine `msyh.ttc`
+  already covers Hiragana/Katakana/Kanji, so Yu Gothic is currently dead weight (~28MB for no
+  glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
+  startup before/after (target: at most ~55MB above the no-fallback baseline).
+
+Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
+Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt
+shipped nothing (see UX_REVIEW.md Finding 44's "Status" note in full before trying again) - pick
+it up only if the user asks for another attempt, with a plan for getting a real repro first.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
