@@ -1425,11 +1425,13 @@ quick, cheap fix since the mechanism (`FontTweak`) already exists for exactly th
 `install_viewer_fonts_from`; leave the other fallback fonts at the default tweak. Tune by
 measuring a screenshot, not by eye.
 
-- [ ] T144 (F36): Baseline-align the viewer's Segoe UI fallbacks by giving `segoeui.ttf` and
+- [x] T144 (F36): Baseline-align the viewer's Segoe UI fallbacks by giving `segoeui.ttf` and
   `seguisym.ttf` a negative `FontTweak::y_offset_factor` (~-0.12 to start) in
   `install_viewer_fonts_from` (`src/ui/viewer_view.rs`). Acceptance: in a line mixing Hebrew and
   Latin text, the bottom of the Hebrew letters is within 1px of the bottom of the Latin
   lowercase, and the U+FFFD glyph no longer drops more than 1px below surrounding brackets.
+  *(Done, with a documented residual on the U+FFFD part only - see docs/DESIGN.md's T144 entry.
+  Follow-up filed as Finding 54/T165.)*
 
 ### 44. Resizing the main window from another process (e.g. a window-snapping tool) crashes the app (High, pre-existing; found live during T118's review)
 
@@ -1757,3 +1759,55 @@ conclusion is correct. The problem is how big that limit is in practice. Text mo
   width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom 36px of
   every such line is clipped and skipped by every line step. Headless test at the new minimum:
   the 1024-byte all-ASCII line's galley bottom is no lower than `content_rect.bottom()`.
+
+### 54. After T144, the U+FFFD replacement glyph in Text mode still sits about 2px below the surrounding brackets at 150% and 200% display scaling (Low, non-blocking; known residual of T144, measured headlessly during T144's UX review)
+
+**Context:** T144 fixed Finding 43's main case. Hebrew and Arabic now sit on the Latin baseline
+at every scale measured. I measured it headlessly (`egui::Context::run`, real
+`install_main_window_fonts` plus the viewer's `seguisym.ttf` insert, software-rasterized to PNG).
+In each cell below, the first number is pre-T144 and the second is with T144. Values are
+physical-pixel differences in the glyphs' bottom edges.
+
+| ppp | Hebrew vs Latin (Body) | Hebrew vs Latin (Monospace) | U+FFFD vs `[` `]` (Monospace) |
+|---|---|---|---|
+| 1.0 | +1.0 -> -0.25 | +1.0 -> -0.25 | +2.0 -> +0.75 |
+| 1.25 | +1.0 -> -0.56 | +1.0 -> -0.56 | +2.0 -> +0.44 |
+| 1.5 | +1.0 -> -0.88 | +2.0 -> +0.12 | +4.0 -> **+2.12** |
+| 2.0 | +2.0 -> -0.50 | +2.0 -> -0.50 | +5.0 -> **+2.50** |
+
+On this machine, U+FFFD comes from `segoeui.ttf`, the same font file as the Hebrew glyphs. That
+font's own glyph is a properly drawn diamond-with-question-mark, not a missing-glyph box. Because
+both come from one file, one `y_offset_factor` moves both by the same amount. At ppp >= 1.5 their
+fixed gap means the diamond still hangs about 2px low. T144's own test covers this residual at
+ppp 1.5 only (`viewer_view.rs`, `hebrew_and_fffd_glyphs_sit_on_the_same_baseline_as_their_latin_neighbours`).
+No test covers ppp 2.0, where the gap is +2.5px.
+
+**Moving `malgun.ttf` ahead of `segoeui.ttf` does not fix this on its own.** This was the idea
+raised in T144's code review. I measured it with Malgun inserted first and no tweak:
+U+FFFD-vs-bracket came out at +2.0 / +2.0 / +4.0 / +5.0 at ppp 1.0 / 1.25 / 1.5 / 2.0. That is
+no better than pre-T144, because Malgun's own diamond also sits low. Moving Malgun first would
+also make it the font for every character it shares with Segoe UI (Greek, Cyrillic, extended
+Latin, punctuation in file names), which is a coverage change to F36/T129.
+
+**Why it matters:** it is cosmetic and only shows on invalid UTF-8 bytes in Text mode, where the
+glyph is a marker, not text. It was already 2-3px worse before T144. It is still a visible offset
+in a row of bytes at the scales most high-DPI laptops use.
+
+**Proposed fix (designer's call between these):**
+1. *Viewer-local (preferred):* when Text mode paints a decoded U+FFFD, draw it in its own
+   `LayoutJob` section with a small negative `TextFormat::valign`/`raised`-style offset. Or draw
+   the marker from the base monospace font instead (for example a dimmed `?` or `.` with the
+   same width). Either way, the fallback-font chain stays as it is. This affects only invalid
+   bytes and leaves T129/T144's shared ordering and factor alone.
+2. *Font-level:* insert `malgun.ttf` ahead of `segoeui.ttf` **and** give it its own tuned
+   `y_offset_factor`. This needs F36/T129 sign-off on the coverage-priority change described
+   above, and a check that file names in Greek, Cyrillic and accented Latin do not change font.
+
+- [ ] T165 (F36): Make Text mode's invalid-byte marker (U+FFFD) sit within 1 physical px of the
+  surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing T129/T144's shared
+  fallback-font order or `segoeui.ttf`'s `y_offset_factor`. Preferably do this viewer-locally:
+  give the U+FFFD runs their own `LayoutJob` section with a vertical offset, or draw them from the
+  base monospace font. If the designer instead chooses to move `malgun.ttf` ahead of
+  `segoeui.ttf`, that also needs Malgun's own tuned tweak and F36/T129 sign-off. Measured: moving
+  Malgun first with no tweak leaves the gap at +4px at ppp 1.5. Headless test: turn T144's pinned
+  ppp-1.5 residual range into the normal `<= 1.0` assertion, and add ppp 2.0 to its loop.

@@ -12735,12 +12735,35 @@ earlier one landing differently than planned.
   additionally measured the bound's real-world size on binary files (up to 19% of the window
   blank at the default size, and unreachable bytes at the minimum size) and filed that as a
   separate, more specific follow-up - Finding 53/T163/T164 - rather than reopening this task.)*
-- [ ] T144 (F36, Finding 43): Baseline-align the viewer's Segoe UI fallbacks by giving
+- [x] T144 (F36, Finding 43): Baseline-align the viewer's Segoe UI fallbacks by giving
   `segoeui.ttf` and `seguisym.ttf` a negative `FontTweak::y_offset_factor` (~-0.12 to start) in
   `install_viewer_fonts_from` (`src/ui/viewer_view.rs`); leave other fallback fonts at the default
   tweak. Tune by measuring a rendered screenshot, not by eye. Acceptance: in a line mixing Hebrew
   and Latin text, the bottom of the Hebrew letters is within 1px of the Latin lowercase's bottom,
   and the U+FFFD glyph no longer drops more than 1px below surrounding brackets.
+  *(Done, with one honestly-documented residual - the full acceptance text above is not quite
+  met. `segoeui.ttf` gets `y_offset_factor: -0.095` via a new shared helper,
+  `baseline_aligned_font_tweak` (`src/ui/mod.rs`), applied in BOTH `install_viewer_fonts_from`
+  and T129's `install_main_window_fonts_from` - not viewer-only as originally scoped, because
+  egui's `add_font` silently drops a second insert under an already-present name, so T129's
+  earlier, untweaked install would otherwise permanently shadow the viewer's tweaked one for this
+  file. `seguisym.ttf` was dropped from the tweak entirely: on this machine it has no U+FFFD
+  glyph at all (U+FFFD is actually drawn from `segoeui.ttf`'s own, properly-designed diamond
+  glyph), and a confirmed seguisym-exclusive glyph's bias runs the opposite direction, so the
+  shared factor would make it worse. Hebrew-vs-Latin is comfortably within 1px at every tested
+  scale (ppp 1.0/1.25/1.5), in both the viewer's Monospace and the main window's Proportional
+  text - proven, not just measured, to be achievable, and tested at all three. The U+FFFD
+  criterion, however, is proven UNACHIEVABLE with a single shared factor on `segoeui.ttf` alone:
+  Hebrew and U+FFFD come from the same `FontData` entry with a fixed ~2px gap between them at
+  ppp>=1.5 regardless of the factor chosen (one font, one offset, two different reference-glyph
+  designs). The residual is pinned by a regression-guard test (1.5-2.3px at ppp 1.5, rather than
+  silently claimed as passing) and tracked as its own follow-up, T165/Finding 54, which is
+  explicitly out of this task's scope since closing it needs either a viewer-local rendering
+  change or a reordering of T129's shared fallback-font coverage priority (its own sign-off).
+  Three code-review rounds (two CHANGES_REQUESTED - test only covered ppp=1.0 at first, then the
+  shared tweak's main-window side effect was untested - then APPROVE) and one ux-review round
+  APPROVE, the latter independently re-measuring via a headless render-to-PNG harness and
+  confirming the common Hebrew/Latin case is visibly fixed at every scale, with no clipping.)*
 - [ ] T146 (F1, Finding 45): In `CommanderApp::logic`'s active-grow check (T118), call
   `ctx.request_repaint()` when the check is skipped because this frame is the
   `pixels_per_point`-change frame, so a follow-up frame always retries the grow check rather than
@@ -12780,6 +12803,16 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T165 (F36, Finding 54): Make Text mode's invalid-byte marker (U+FFFD) sit within 1
+  physical px of the surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing
+  T129/T144's shared fallback-font order or `segoeui.ttf`'s `y_offset_factor` (moving `malgun.ttf`
+  ahead of `segoeui.ttf` with no tweak was measured and does NOT fix this - the gap stays at
+  +4px at ppp 1.5 - because Malgun's own U+FFFD glyph also sits low). Preferably viewer-local:
+  give U+FFFD its own `LayoutJob` section with a vertical offset, or draw it from the base
+  monospace font instead. A font-order fix is possible but needs its own F36/T129 sign-off (it
+  changes which font wins coverage for every shared character - Greek, Cyrillic, extended Latin -
+  across the whole app, not just U+FFFD) and its own tuned tweak. Headless test: turn T144's
+  pinned ppp-1.5 residual range into the normal `<= 1.0` assertion, and add ppp 2.0 to its loop.
 - [ ] T163 (F36, Finding 53): In Text mode, after the last fully fitting display line, also
   paint the deferred next display line clipped to the content area (paint only - it does not
   count toward `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer

@@ -379,6 +379,112 @@ mod min_inner_size_floor_tests {
     }
 }
 
+/// T144 (F36, UX review Finding 43): egui mixes a fallback font into a
+/// family by lining up the two fonts' *centres* - half the difference
+/// between their own ascent+descent sums - rather than their baselines
+/// (`epaint`'s `text_layout` module), so a fallback whose ascent/descent is
+/// taller than the base font's ends up with its glyphs sitting visibly below
+/// the surrounding Latin text's baseline. Measured live: `segoeui.ttf`
+/// (Hebrew/Arabic/extended Latin) sits about 2px low at this app's default
+/// sizes; the other fallback fonts (`msyh.ttc`, `YuGothR.ttc`, `malgun.ttf`,
+/// `Nirmala.ttc`/`.ttf`) measured within ~1px and keep the default (zero)
+/// tweak.
+///
+/// *Narrowed by code review round 2 (Finding 43's own follow-up, "Finding
+/// 42" numbering collision aside - see `viewer_view.rs`'s test doc comment
+/// for the full story): `seguisym.ttf` is deliberately **not** matched here
+/// any more.* The U+FFFD replacement-character glyph egui actually paints on
+/// this build of Windows comes from `segoeui.ttf` itself (`egui::Context::
+/// add_font` picks whichever same-priority fallback was inserted first when
+/// more than one covers a character, and `segoeui.ttf` is always inserted
+/// before `seguisym.ttf` - both in [`main_window_fallback_font_files`]'s own
+/// list order and, since this function's startup install already claims the
+/// bare name `segoeui.ttf` first, regardless of what order
+/// `viewer_view.rs::install_viewer_fonts_from` later iterates its own list
+/// in), as a plain "missing glyph" box shape rather than a properly designed
+/// replacement-character symbol - `seguisym.ttf` has no U+FFFD glyph at all
+/// on this machine (confirmed directly with `egui::Fonts::has_glyphs`), so
+/// it was never actually the font a tweak here could fix that through.
+/// Measuring an actually-`seguisym.ttf`-exclusive glyph instead (U+2225,
+/// confirmed present in `seguisym.ttf` and absent from `segoeui.ttf`) showed
+/// its own bias sits *above* its row's baseline, the opposite direction from
+/// Hebrew/U+FFFD's - the same negative factor that pulls those two down
+/// pushes U+2225 further up, so no shared value helps it, and fixing it
+/// would need its own, independently-tuned, positive factor that Finding
+/// 43's acceptance criteria (Hebrew and U+FFFD only) never asked for. Left
+/// at the default (zero) tweak accordingly, same as the other fallback fonts
+/// this function never measured a problem with.
+///
+/// `-0.095` was tuned by a headless pixel measurement
+/// (`viewer_view.rs::tests::hebrew_and_fffd_glyphs_sit_on_the_same_baseline_
+/// as_their_latin_neighbours`), not by eye, and - unlike the first tuning
+/// pass - across `ctx.set_pixels_per_point` of 1.0, 1.25 *and* 1.5 (code
+/// review round 1 MAJOR: a ppp=1.0-only measurement is nearly a no-op for
+/// this particular bias and does not represent the live DPI 144/ppp 1.5
+/// machine Finding 43 was actually filed from), in physical pixels (the
+/// logical-pixel glyph position times `ppp`, matching how the bias is
+/// actually perceived on screen). Hebrew-vs-Latin is provably safe at `-0.1`
+/// and unsafe at `-0.105` or below at this app's Monospace text size (a
+/// *tighter* bound at ppp 1.25 than at 1.0 or 1.5, not simply "bigger ppp is
+/// worse") - `-0.095` keeps a margin on both sides of that boundary.
+/// U+FFFD-vs-brackets cannot be brought within 1px at ppp >= 1.5 by *any*
+/// value of this factor without first breaking the Hebrew bound above it:
+/// both glyphs come from the one `segoeui.ttf` `FontData` entry, so the same
+/// `y_offset_factor` shifts both by the same physical-pixel amount at a
+/// given ppp, and measurement shows their gap is a near-constant ~1px (ppp
+/// 1.0/1.25) or ~2px (ppp 1.5) regardless of the factor's value - at ppp
+/// 1.5 only a single, zero-margin point (Hebrew at exactly -1px, U+FFFD at
+/// exactly +1px) would satisfy both simultaneously, which is not a factor
+/// any real build should rely on. `viewer_view.rs`'s own test documents the
+/// resulting, accepted residual (U+FFFD still measurably over 1px at ppp
+/// 1.5) as a regression-guarded, known limitation rather than silently
+/// passing or silently dropping that scale - a real fix would need U+FFFD to
+/// come from a different, properly-designed glyph than `segoeui.ttf`'s own,
+/// and the only system fallback font confirmed to have one (`malgun.ttf`,
+/// Finding 43's own round 2 review) would have to be reordered ahead of
+/// `segoeui.ttf` in a shared, already-reviewed fallback list
+/// ([`main_window_fallback_font_files`]/`viewer_view.rs::fallback_font_files`,
+/// Finding 36/T129's own territory) to win that lookup, an unreviewed change
+/// to F36's coverage-priority ordering this task was not asked to make -
+/// left for a follow-up rather than done silently here.
+///
+/// `file_name` is matched case-insensitively, since Windows file names are.
+/// Shared by [`install_main_window_fonts_from`] below and
+/// `viewer_view.rs::install_viewer_fonts_from` - *both* need it applied to
+/// `segoeui.ttf`: this function's own install runs first (at startup) and
+/// installs that same bare file name into Monospace too, so without this fix
+/// here as well, the viewer's later, separate insert of `segoeui.ttf` would
+/// be silently dropped by `egui::Context::add_font`'s name-collision check
+/// (the exact mechanism [`install_main_window_fonts`]'s own doc comment
+/// below already describes for *why* it installs into Monospace at all) and
+/// this function's un-tweaked copy would win regardless of what the viewer's
+/// own call asks for.
+///
+/// Because the fix is shared, it also reaches every other Proportional label
+/// in the main window (file/folder names, dialogs) and the F37 compare
+/// view's own Monospace text, not just the viewer (code review round 2
+/// MAJOR) - `viewer_view.rs`'s own test measures Hebrew bias at `TextStyle::
+/// Body`'s 13pt Proportional size too, at the same three ppp values, and
+/// confirms it stays within 1px there as well (comfortably at ppp 1.0/1.25,
+/// with a ~0.1px margin at ppp 1.5, the tightest of the two families'
+/// constraints at that scale - this is in fact what pins `-0.095` rather
+/// than a slightly more negative value that the viewer's own Monospace bound
+/// alone would still tolerate). The F37 compare view's own Monospace text is
+/// covered by the exact same measurement as the viewer's, since both read
+/// from the one shared `FontFamily::Monospace` fallback chain - there is
+/// nothing compare-view-specific left to measure separately.
+#[cfg(windows)]
+pub(crate) fn baseline_aligned_font_tweak(file_name: &str) -> egui::FontTweak {
+    if file_name.eq_ignore_ascii_case("segoeui.ttf") {
+        egui::FontTweak {
+            y_offset_factor: -0.095,
+            ..Default::default()
+        }
+    } else {
+        egui::FontTweak::default()
+    }
+}
+
 /// T129 (UX review Finding 36): installs the system's own fallback fonts as
 /// lowest-priority fallbacks of *both* egui's Proportional and Monospace
 /// families - Proportional for the main window's panel listing and every
@@ -482,7 +588,7 @@ fn install_main_window_fonts_from(
             egui::FontData {
                 font: bytes.into(),
                 index: *index,
-                tweak: Default::default(),
+                tweak: baseline_aligned_font_tweak(&name),
             },
             vec![
                 egui::epaint::text::InsertFontFamily {
