@@ -1300,13 +1300,17 @@ and keeps the app consistent.
 in `palette.muted_text`. Optionally right-align it so it reads as a separate group from the file
 information.
 
-- [ ] T136 (F36): Change the viewer status bar's hint to the app's hint format:
+- [x] T136 (F36): Change the viewer status bar's hint to the app's hint format:
   `F2: Hex · Esc: close` in Text mode, `F2: Text · Esc: close` in Hex mode, in
   `palette.muted_text`, right-aligned in the status bar. Update F36.11's wording and
   `viewer_view.rs`'s hint-text test. Also noticed live during T132's review: right-aligning (or
   giving `%` a fixed-width slot, e.g. `{:>3}%`) additionally fixes the hint visibly shifting
   sideways as the `%` field's width changes while scrolling (measured: `F2 Hex` moved from x=235
   at `1%` to x=257 at `100%`) - cover this in the same change.
+  *(Done - see docs/DESIGN.md's T136 entry for the implementation/review history. Landed as the
+  right-align approach, not the `{:>3}%` one, since the latter doesn't give a pixel-fixed width
+  in a proportional font. compare_view.rs's own old-style hints are a separate follow-up,
+  T162/Finding 52.)*
 
 ### 39. The viewer's status bar is inset inside the window margin and its text sits about 4 px high (Low, non-blocking; found live during T131's review)
 
@@ -1673,3 +1677,26 @@ at all.
   it is now. Test: the T129 glyph-coverage tests still pass. Measure the process's private memory
   after startup before and after the change (the target is at most about 55 MB above the
   no-fallback baseline, and well under that with a memory map).
+
+### 52. The compare window's (F37) key hints still use the old `F2 Hex`/`Esc Close` style T136 just retired elsewhere (Low, non-blocking; noticed during T136's implementation)
+
+**What's wrong:** T136 changed the viewer's (F36) status-bar hint from separate `F2 Hex`/
+`Esc Close` labels to the app's own `Key: action · Key: action` format (`F2: Hex · Esc: close`),
+matching `BOOKMARK_HINT`/`HISTORY_HINT`. `src/ui/compare_view.rs` (the F37 file-compare window)
+still paints its own hints the old way: `"Esc Close"`, `"P Prev"`, `"N Next"`, `"F2 Hex"`/
+`"F2 Text"` (see the doc comment above `show_status_bar` or equivalent, and the hint-painting
+code around line 579).
+
+**Why it matters:** the compare window is the newest window type in the app (F37/T152-T159) and
+now has the one inconsistent hint style left, right after the viewer's matching one was fixed.
+
+**Proposed fix:** same format, same `palette.muted_text` colour: `F2: Hex · Esc: close` (or
+`F2: Text · Esc: close` in Hex mode) plus `P: prev · N: next` (or similar ordering/wording,
+designer's call), replacing the four separate old-style labels. Update the existing tests that
+assert on the literal `"Esc Close"`/`"P Prev"`/`"N Next"`/`"F2 Hex"` strings (e.g. around line
+2219-2220) to match.
+
+- [ ] T162 (F37): Change the compare window's key hints to the app's own `Key: action · Key:
+  action` format (matching T136's viewer fix): `F2: Hex · Esc: close` / `F2: Text · Esc: close`,
+  plus the Prev/Next hints in the same style. Update the hint-painting code and every test that
+  asserts on the old literal hint strings.

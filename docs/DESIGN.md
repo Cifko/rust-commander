@@ -4512,9 +4512,15 @@ Acceptance criteria:
   - `Text` or `Hex`;
   - `<size> bytes`, in F1.5's format, for example `1,234,567 bytes`;
   - `<p>%`, how far through the file the end of the visible part is: rounded down, and 100 when
-    the end of the file is visible or the file is empty;
-  - a hint, `F2 Hex` in Text mode or `F2 Text` in Hex mode, then `Esc Close`, in the muted text
-    colour.
+    the end of the file is visible or the file is empty (plain `{}%`, T136 code review fix round:
+    a space-padded `{:>3}%` doesn't give a *pixel*-fixed width in the status bar's proportional
+    body font, so it can't be what keeps the hint below from shifting - see the next bullet);
+  - a hint, in the app's own `Key: action · Key: action` format (T136, UX review Finding 38):
+    `F2: Hex · Esc: close` in Text mode or `F2: Text · Esc: close` in Hex mode, in the muted text
+    colour, laid out in its own `Layout::right_to_left` child `Ui` pinned to the status bar's
+    right edge (T136 code review fix round) - independent of the `%` label's own width, so it
+    never shifts sideways as the percentage's digit count changes while scrolling, matching
+    `ui/compare_view.rs`'s (F37.11) own fixed-width-hint pattern.
 - F36.12 **Settings.** The grey hint of the `Viewer (F3)` field becomes `Built-in viewer`. The
   `Editor (F4)` field keeps `Default application for the file type`. Storage is unchanged
   (F22.7).
@@ -12643,11 +12649,25 @@ earlier one landing differently than planned.
   existing test checked the title actually reaching the real `ViewportBuilder` through `show_one`
   (only `viewer_title` directly) - added `show_one_wires_viewer_title_into_the_real_viewport_
   builder`, verified it catches a reverted-format mutation.)*
-- [ ] T136 (F36, Finding 38): Change the viewer status bar's hint to the app's own
+- [x] T136 (F36, Finding 38): Change the viewer status bar's hint to the app's own
   `Key: action · Key: action` format (lower-case actions): `F2: Hex · Esc: close` in Text mode,
-  `F2: Text · Esc: close` in Hex mode, in `palette.muted_text`. Also give the leading `%` a
-  fixed-width slot (e.g. `{:>3}%`) so the hint doesn't visibly shift sideways as it changes while
-  scrolling. Update F36.11's wording and `viewer_view.rs`'s hint-text test.
+  `F2: Text · Esc: close` in Hex mode, in `palette.muted_text`. Also make sure the hint doesn't
+  visibly shift sideways as the leading `%` changes while scrolling - lay the hint out in its own
+  `Layout::right_to_left` child `Ui` pinned to the status bar's right edge, independent of the `%`
+  label's own width, rather than trying to give `%` itself a fixed-width slot (a space-padded
+  `{:>3}%` doesn't give a pixel-fixed width in the status bar's proportional body font, so it only
+  shrinks the shift, not stops it - code review MAJOR, fix round). Update F36.11's wording and
+  `viewer_view.rs`'s hint-text test to check the hint's own painted rect, not the `%` string's
+  character count.
+  *(Done - exactly as described above. Two code-review rounds (first CHANGES_REQUESTED on the
+  `{:>3}%` approach and its length-only test, fixed with the right-to-left layout and a geometric
+  pixel-rect test, then APPROVE) and one ux-review APPROVE, the latter independently confirming
+  via a headless render that the hint's x-position is identical at 0%/50%/99% scroll and in both
+  Text/Hex mode, with matching 8px padding on both sides of the status strip. Tester added a
+  colour-assertion test (`palette.muted_text`) the acceptance criteria named but no test checked,
+  and mutation-tested both the layout fix and the new colour check by reverting each one and
+  confirming the corresponding test fails. ux-reviewer separately noted compare_view.rs (F37)
+  still has the old-style hints - tracked as T162/Finding 52, not part of this task.)*
 - [ ] T141 (F36, Finding 40): Mark a 1024-byte hard split in Text mode with a muted `↩` at the end
   of the split display line (`palette.muted_text`, not selectable as content), so it reads
   differently from a real line break. Update Q170's "looks the same as a soft wrap" wording to
@@ -12708,6 +12728,12 @@ earlier one landing differently than planned.
   already covers Hiragana/Katakana/Kanji, so Yu Gothic is currently dead weight (~28MB for no
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
+
+- [ ] T162 (F37, Finding 52): Change the compare window's (`src/ui/compare_view.rs`) key hints
+  from the old separate-label style (`"Esc Close"`, `"P Prev"`, `"N Next"`, `"F2 Hex"`/
+  `"F2 Text"`) to the app's own `Key: action · Key: action` format, matching T136's viewer fix:
+  `F2: Hex · Esc: close` / `F2: Text · Esc: close`, plus the Prev/Next hints in the same style.
+  Update every test asserting on the old literal hint strings.
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt

@@ -425,6 +425,18 @@ fn apply_wheel_steps(viewer: &mut Viewer, steps: i64, up: ViewerAction, down: Vi
 /// once never share one (both windows' content lives under the same
 /// `egui::Context`/`Memory`, under the embedded-viewport fallback - DESIGN.md
 /// section 3).
+///
+/// *Changed by the T136 review's fix round (MAJOR, code review):* `{:>3}%`
+/// only shrank the hint's sideways shift rather than stopping it - the
+/// status bar uses egui's proportional body font, where a space is much
+/// narrower than a digit, so left-padding with spaces doesn't give the `%`
+/// label a constant *pixel* width. The hint is now laid out in its own
+/// `Layout::right_to_left` child `Ui`, pinned to the status bar's right
+/// edge independently of every label to its left - the same pattern
+/// `ui/compare_view.rs` (F37.11/T154) already uses for its own fixed-width
+/// hints - so it no longer depends on the `%` label's width at all. The
+/// `%` label itself no longer needs the padding, since nothing downstream
+/// reads its width anymore; it's now plain `{}%`.
 // `egui::Panel::bottom` is this egui version's bottom-docked panel (the
 // renamed `TopBottomPanel::bottom` of earlier egui versions).
 fn show_status_bar(ui: &mut egui::Ui, id: u64, viewer: &Viewer, palette: &Palette) {
@@ -436,14 +448,15 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, viewer: &Viewer, palette: &Palett
             });
             ui.label(format!("{} bytes", format_size(viewer.source.len())));
             ui.label(format!("{}%", status_percent(viewer)));
-            ui.colored_label(
-                palette.muted_text,
-                match viewer.mode {
-                    ViewMode::Text => "F2 Hex",
-                    ViewMode::Hex => "F2 Text",
-                },
-            );
-            ui.colored_label(palette.muted_text, "Esc Close");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(
+                    palette.muted_text,
+                    match viewer.mode {
+                        ViewMode::Text => "F2: Hex · Esc: close",
+                        ViewMode::Hex => "F2: Text · Esc: close",
+                    },
+                );
+            });
         });
     });
 }
@@ -1117,6 +1130,42 @@ mod tests {
             .collect()
     }
 
+    /// Same painted text as [`collect_texts`], but each one's own absolute
+    /// on-screen rect alongside it, for geometric (pixel-position) checks
+    /// rather than string-content ones - used by the T136 review's fix
+    /// round (MAJOR, code review) status-bar-hint-position test below.
+    /// `galley.rect`'s own doc comment guarantees `top() == 0.0`, and for
+    /// a left-aligned label `left() == 0.0` too, so the shape's `pos`
+    /// plus the galley's own size is that label's real on-screen rect -
+    /// but the status bar's own hint below is right-aligned
+    /// (`show_status_bar`'s `right_to_left` child `Ui`), so its `rect` is
+    /// instead offset by its own width (`left() == -width`,
+    /// `compare_view.rs`'s `collect_text_shapes` callers document the same
+    /// rule). The position test below tolerates this because it only ever
+    /// compares the hint's own rect to itself across two renders, never to
+    /// another label's.
+    fn collect_text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    let rect =
+                        egui::Rect::from_min_size(text_shape.pos, text_shape.galley.rect.size());
+                    out.push((text_shape.galley.job.text.clone(), rect));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
     /// Every `Shape::Rect`'s own rect and fill colour, walking into
     /// `Shape::Vec` nesting (mirrors `collect_texts` above) - used by the
     /// T132 fix round 2 scroll-bar colour/visibility tests (items B/C)
@@ -1167,6 +1216,21 @@ mod tests {
         text.into_bytes()
     }
 
+    /// A 100,000-line file, `line 0\n`, `line 1\n`, ... - a fixture for the
+    /// T136 review's fix round (MAJOR, code review) status-bar-hint-position
+    /// test below, which needs a page_end/len fraction small enough to
+    /// *reliably* land on a single-digit percentage (one 640px-tall window's
+    /// worth of visible bytes is a tiny, roughly constant fraction of a file
+    /// this much bigger than [`thousand_lines_bytes`], unlike that smaller
+    /// fixture, which doesn't by itself rule out landing on two digits).
+    fn hundred_thousand_lines_bytes() -> Vec<u8> {
+        let mut text = String::new();
+        for n in 0..100_000u32 {
+            text.push_str(&format!("line {n}\n"));
+        }
+        text.into_bytes()
+    }
+
     /// A 50-line file, each line `line NN\n` (8 bytes) - a fixture for item
     /// A's scroll-to-fraction-near-the-end correction test below, small
     /// enough that scrolling to near its very end leaves well short of a
@@ -1209,6 +1273,23 @@ mod tests {
         });
         out.textures_delta.clear();
         collect_texts(&out.shapes)
+    }
+
+    /// Same as [`render`], but each painted text's own absolute rect
+    /// alongside it ([`collect_text_rects`]) rather than just its string -
+    /// used by the T136 review's fix round (MAJOR, code review)
+    /// status-bar-hint-position test below.
+    fn render_rects(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut ThemeSync,
+        input: egui::RawInput,
+    ) -> Vec<(String, egui::Rect)> {
+        let mut out = ctx.run_ui(input, |_ui| {
+            show_windows(ctx, state, theme_sync);
+        });
+        out.textures_delta.clear();
+        collect_text_rects(&out.shapes)
     }
 
     /// T135 (UX review Finding 37): the file name leads the title, so
@@ -1450,8 +1531,37 @@ mod tests {
         let mut theme_sync = ThemeSync::new();
 
         let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
-        assert!(texts.iter().any(|t| t == "F2 Hex"), "got {texts:?}");
-        assert!(texts.iter().any(|t| t == "Esc Close"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "F2: Hex · Esc: close"),
+            "got {texts:?}"
+        );
+    }
+
+    /// F36.11/T136: the hint is painted in `palette.muted_text`, not the
+    /// status bar's ordinary body-text colour - checked directly against
+    /// the painted galley's own colour, the same pattern
+    /// `a_read_error_is_shown_in_error_colour_and_sets_viewer_error` above
+    /// uses for the error message's colour.
+    #[test]
+    fn hint_is_painted_in_the_muted_text_colour() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, b"hello"));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let colored = collect_colored_texts(&out.shapes);
+
+        let (_, color) = colored
+            .iter()
+            .find(|(t, _)| t.as_str() == "F2: Hex · Esc: close")
+            .unwrap_or_else(|| panic!("no hint label painted, got {colored:?}"));
+
+        let palette = Palette::from(&state.current_theme());
+        assert_eq!(*color, palette.muted_text);
     }
 
     /// T132/F36.6: the content area shows the first display line from
@@ -1679,6 +1789,72 @@ mod tests {
         assert!(
             empty_texts.iter().any(|t| t == "100%"),
             "got {empty_texts:?}"
+        );
+    }
+
+    /// T136 review's fix round (MAJOR, code review): the hint after the `%`
+    /// label must not visibly shift sideways as the percentage's own digit
+    /// count changes while scrolling. Replaces the old
+    /// `percent_field_has_a_fixed_width_regardless_of_digit_count`, which
+    /// only checked the `%` string's own *character* count - a check that
+    /// kept passing even with the real ~9px pixel shift the proportional
+    /// body font gave the old space-padded `{:>3}%` (a space is much
+    /// narrower than a digit in that font, so same character count doesn't
+    /// mean same pixel width). This checks the actual painted geometry
+    /// instead: the hint label's own rect stays pinned to the same x
+    /// position (`show_status_bar`'s `right_to_left` child `Ui`, independent
+    /// of the `%` label's width) whether the `%` label is a genuine
+    /// single-digit percentage or the three-digit `100%`.
+    #[test]
+    fn status_bar_hint_does_not_shift_with_the_percent_labels_digit_count() {
+        const HINT: &str = "F2: Hex · Esc: close";
+
+        // `hundred_thousand_lines_bytes` (unlike `thousand_lines_bytes`)
+        // reliably lands on a single-digit percentage, not just `< 100`,
+        // which could land on two digits just as easily as one.
+        let mut state = state_with_no_viewers();
+        state
+            .viewers
+            .push(viewer_over(1, &hundred_thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+        let _ = render_rects(&ctx, &mut state, &mut theme_sync, windowed_input());
+        let rects = render_rects(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let len = hundred_thousand_lines_bytes().len() as u64;
+        let layout = state.viewers[0].layout;
+        let expected_percent = (layout.page_end.saturating_mul(100) / len).min(100);
+        assert!(
+            expected_percent < 10,
+            "expected a genuinely single-digit percentage, got {expected_percent}"
+        );
+
+        let (_, narrow_hint_rect) = rects
+            .iter()
+            .find(|(t, _)| t.as_str() == HINT)
+            .unwrap_or_else(|| panic!("no hint label, got {rects:?}"));
+
+        // An empty file is 100% immediately (F36.11), the other end of the
+        // digit-count range.
+        let mut empty_state = state_with_no_viewers();
+        empty_state.viewers.push(viewer_over(2, b""));
+        let empty_ctx = egui::Context::default();
+        let mut empty_theme_sync = ThemeSync::new();
+        let empty_rects = render_rects(
+            &empty_ctx,
+            &mut empty_state,
+            &mut empty_theme_sync,
+            windowed_input(),
+        );
+        let (_, hundred_hint_rect) = empty_rects
+            .iter()
+            .find(|(t, _)| t.as_str() == HINT)
+            .unwrap_or_else(|| panic!("no hint label, got {empty_rects:?}"));
+
+        assert!(
+            (narrow_hint_rect.min.x - hundred_hint_rect.min.x).abs() < 0.5,
+            "the hint must not shift sideways as the % label's digit count \
+             changes: {narrow_hint_rect:?} vs {hundred_hint_rect:?}"
         );
     }
 
@@ -2418,7 +2594,7 @@ mod tests {
     /// F36.5/F36.7/T133 (the task's own required headless UI test): an F2
     /// key event switches a viewer to Hex mode, the content area then shows
     /// the first row's own exact text starting `00000000  `, and the status
-    /// bar shows `Hex` and the mode-specific hint `F2 Text`.
+    /// bar shows `Hex` and the mode-specific hint `F2: Text · Esc: close`.
     #[test]
     fn f2_switches_to_hex_mode_and_shows_the_first_row() {
         let mut state = state_with_no_viewers();
@@ -2436,7 +2612,10 @@ mod tests {
 
         assert_eq!(state.viewers[0].mode, ViewMode::Hex);
         assert!(texts.iter().any(|t| t == "Hex"), "got {texts:?}");
-        assert!(texts.iter().any(|t| t == "F2 Text"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "F2: Text · Esc: close"),
+            "got {texts:?}"
+        );
         assert!(
             texts.iter().any(|t| t.starts_with("00000000  ")),
             "got {texts:?}"
