@@ -12919,7 +12919,7 @@ earlier one landing differently than planned.
   the window growing to the floor with no further input. If either fails, keep requesting a
   bounded repaint while below the floor / a grow is pending, instead of relying on exactly one
   follow-up frame. Any live reproduction needs the user's explicit up-front permission.
-- [ ] T165 (F36, Finding 54): Make Text mode's invalid-byte marker (U+FFFD) sit within 1
+- [x] T165 (F36, Finding 54): Make Text mode's invalid-byte marker (U+FFFD) sit within 1
   physical px of the surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing
   T129/T144's shared fallback-font order or `segoeui.ttf`'s `y_offset_factor` (moving `malgun.ttf`
   ahead of `segoeui.ttf` with no tweak was measured and does NOT fix this - the gap stays at
@@ -12929,6 +12929,38 @@ earlier one landing differently than planned.
   changes which font wins coverage for every shared character - Greek, Cyrillic, extended Latin -
   across the whole app, not just U+FFFD) and its own tuned tweak. Headless test: turn T144's
   pinned ppp-1.5 residual range into the normal `<= 1.0` assertion, and add ppp 2.0 to its loop.
+  *(Done - `src/ui/viewer_view.rs` gained a viewer-local egui font family dedicated to U+FFFD
+  (`fffd_marker_family`), installed alongside `segoeui.ttf` with its own `FontTweak` tuned to
+  `y_offset_factor: -0.25`, used only via a new `text_line_layout_job` helper that splits each
+  displayed line's `LayoutJob` into normal-text sections plus separate U+FFFD-run sections
+  (`fffd_text_format`). The shared `segoeui.ttf` entry, its own tweak, and T129/T144's fallback
+  font order are untouched. Round 1 (a naive version of this - a second font family whose
+  primary font, Segoe UI, was taller than Monospace) made every line containing U+FFFD 2-5
+  physical px taller and shifted the whole line's text down to meet the marker, closing the gap
+  test but creating a worse, uneven-line-spacing regression across the page - caught
+  independently by both the code reviewer and ux-reviewer with matching pixel measurements and
+  the same proposed fix. Fixed by pinning `fffd_text_format`'s `TextFormat.line_height` to the
+  Monospace row height (`painter.fonts_mut(|f| f.row_height(font_id))`) so a U+FFFD section can
+  never grow its row, then re-tuning the offset to `-0.25` against the now-stationary row;
+  measured residual after the fix: -0.25/-0.0625/+0.125/+0.50 physical px at ppp
+  1.0/1.25/1.5/2.0, all within the 1px bound, with row height and bracket position confirmed
+  unchanged by U+FFFD's presence (new test
+  `fffd_row_height_is_unchanged_by_fffd_at_every_tested_ppp`, mutation-tested against both the
+  line-height pin and the tweak value independently). T144's old pinned-residual test
+  (`hebrew_and_fffd_glyphs_sit_on_the_same_baseline_as_their_latin_neighbours`) now asserts the
+  plain `<= 1.0` bound across all four ppp values including the added 2.0, measured through the
+  real production layout path rather than a bypassed single-section layout. Both reviewers
+  independently confirmed via headless pixel rendering (own scratch probes, software-rasterized
+  PNGs, no real window) that multiple-adjacent-U+FFFD, U+FFFD mixed with Hebrew, and both
+  light/dark themes render correctly with even line spacing restored to match T144-era behavior.
+  Known, accepted cost: `segoeui.ttf`'s bytes are now held in memory a third time (main window,
+  viewer's shared Monospace install, and this dedicated marker family) - a one-time ~1MB-ish
+  clone at first viewer open, tracked under the still-open T161/Finding 51, not duplicated here
+  since T165's constraint was about not touching the shared font/tweak, not about memory. Two
+  code-review rounds (round 1 CHANGES_REQUESTED on the row-height regression, round 2 APPROVE)
+  and two ux-review rounds (same pattern) before sign-off; tester added one further integration
+  sanity test confirming U+FFFD renders without panicking and with a real painted glyph (non-empty
+  `uv_rect`) at all four ppp values. RESULT: PASS.)*
 - [ ] T163 (F36, Finding 53): In Text mode, after the last fully fitting display line, also
   paint the deferred next display line clipped to the content area (paint only - it does not
   count toward `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer

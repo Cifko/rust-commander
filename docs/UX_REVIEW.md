@@ -1818,7 +1818,7 @@ in a row of bytes at the scales most high-DPI laptops use.
    `y_offset_factor`. This needs F36/T129 sign-off on the coverage-priority change described
    above, and a check that file names in Greek, Cyrillic and accented Latin do not change font.
 
-- [ ] T165 (F36): Make Text mode's invalid-byte marker (U+FFFD) sit within 1 physical px of the
+- [x] T165 (F36): Make Text mode's invalid-byte marker (U+FFFD) sit within 1 physical px of the
   surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing T129/T144's shared
   fallback-font order or `segoeui.ttf`'s `y_offset_factor`. Preferably do this viewer-locally:
   give the U+FFFD runs their own `LayoutJob` section with a vertical offset, or draw them from the
@@ -1826,6 +1826,8 @@ in a row of bytes at the scales most high-DPI laptops use.
   `segoeui.ttf`, that also needs Malgun's own tuned tweak and F36/T129 sign-off. Measured: moving
   Malgun first with no tweak leaves the gap at +4px at ppp 1.5. Headless test: turn T144's pinned
   ppp-1.5 residual range into the normal `<= 1.0` assertion, and add ppp 2.0 to its loop.
+  *(Done - see docs/DESIGN.md's T165 entry for the full implementation, fix-round, and review
+  history.)*
 
 ### 55. Finding 45's live symptom (window stuck one zoom step below the floor for 5+ seconds) is still unexplained after T146 (Low, intermittent; reopened during T146's UX review)
 

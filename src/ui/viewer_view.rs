@@ -127,6 +127,22 @@ use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 /// function's `seguisym.ttf` insert - the one name in [`fallback_font_files`]
 /// that *isn't* already claimed by the main window - that is the only font
 /// this call ever actually adds to Monospace.
+///
+/// *Changed by T165 (F36, UX review Finding 54):* also installs a second,
+/// wholly independent copy of `segoeui.ttf`'s own bytes, under a different
+/// font *name* ([`FFFD_MARKER_FONT_NAME`]) so it is a separate `FontData`
+/// entry with its own `FontTweak` rather than the shared `segoeui.ttf` entry
+/// Hebrew/Arabic/extended Latin read from, as the sole font of a brand-new,
+/// dedicated family ([`fffd_marker_family`]) nothing else ever reads from.
+/// `layout_text_page`'s own `text_line_layout_job` call (not this function)
+/// is what actually routes a display line's U+FFFD characters to that family
+/// instead of the shared Monospace one; this is just where that family's one
+/// font gets installed. `crate::ui::baseline_aligned_font_tweak`'s own
+/// `-0.095` on the *shared* `segoeui.ttf` entry is deliberately left
+/// untouched (T144/T165's own task text: Hebrew/Arabic/extended Latin still
+/// need exactly that value) - [`fffd_marker_font_tweak`] is this second
+/// entry's own, independently-tuned value, free to differ because U+FFFD and
+/// Hebrew are now two different `FontData` entries instead of one shared one.
 #[cfg(windows)]
 fn install_viewer_fonts_from(
     ctx: &egui::Context,
@@ -148,10 +164,17 @@ fn install_viewer_fonts_from(
             .and_then(|n| n.to_str())
             .unwrap_or("viewer-fallback-font")
             .to_string();
+        let is_segoeui = name.eq_ignore_ascii_case("segoeui.ttf");
+        // T165 (F36, UX review Finding 54): always cloned, not moved, even
+        // though only the `is_segoeui` branch below ever reads `bytes`
+        // again - the borrow checker cannot see that the two `is_segoeui`
+        // checks (this one and the one below) always agree, so a move here
+        // would make the later, real use of `bytes` an error on every
+        // iteration, not just the non-`segoeui.ttf` ones.
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
             egui::FontData {
-                font: bytes.into(),
+                font: bytes.clone().into(),
                 index: *index,
                 tweak: crate::ui::baseline_aligned_font_tweak(&name),
             },
@@ -160,8 +183,99 @@ fn install_viewer_fonts_from(
                 priority: egui::epaint::text::FontPriority::Lowest,
             }],
         ));
+        // T165 (F36, UX review Finding 54): a second, independent copy of
+        // `segoeui.ttf`'s own bytes - only reached when `is_segoeui`, so
+        // `bytes` was deliberately cloned, not moved, by the insert above.
+        // See `fffd_marker_family`'s own doc comment for why this needs to
+        // be a wholly separate `FontData` entry rather than reusing the one
+        // above.
+        if is_segoeui {
+            ctx.add_font(egui::epaint::text::FontInsert::new(
+                FFFD_MARKER_FONT_NAME,
+                egui::FontData {
+                    font: bytes.into(),
+                    index: *index,
+                    tweak: fffd_marker_font_tweak(),
+                },
+                vec![egui::epaint::text::InsertFontFamily {
+                    family: fffd_marker_family(),
+                    priority: egui::epaint::text::FontPriority::Highest,
+                }],
+            ));
+        }
     }
     ctx.request_repaint();
+}
+
+/// T165 (F36, UX review Finding 54): the font name [`install_viewer_fonts_
+/// from`] installs its private copy of `segoeui.ttf`'s bytes under, and the
+/// only member of [`fffd_marker_family`] - never a real Windows font file
+/// name (so it can never collide with one via `egui::Context::add_font`'s
+/// own name-collision check), and never read by anything other than that one
+/// dedicated family.
+#[cfg(windows)]
+const FFFD_MARKER_FONT_NAME: &str = "viewer-fffd-marker";
+
+/// T165 (F36, UX review Finding 54): a brand-new egui font family, used for
+/// nothing except the U+FFFD runs [`text_line_layout_job`] splits out of a
+/// display line's own text - never `egui::FontFamily::Monospace` or
+/// `Proportional`, so nothing here touches T129/T144's shared fallback-font
+/// coverage order for Hebrew, Arabic, Greek, Cyrillic or any other character
+/// those families' fallback chains share (this task's own explicit
+/// constraint). Its only member is [`install_viewer_fonts_from`]'s private
+/// copy of `segoeui.ttf`'s own bytes, installed under [`FFFD_MARKER_FONT_
+/// NAME`] with [`fffd_marker_font_tweak`]'s own, independently-tuned
+/// `FontTweak` - free to differ from the shared `segoeui.ttf` entry's own
+/// Hebrew-tuned `-0.095` (`crate::ui::baseline_aligned_font_tweak`)
+/// precisely because it is a wholly separate `FontData` entry, not the one
+/// Hebrew/Arabic/extended Latin read from.
+///
+/// [`layout_text_page`] only ever builds a `FontId` naming this family after
+/// confirming (`egui::text::FontsView::definitions().families.contains_key`)
+/// that this function's own insert already landed - on a machine with no
+/// `segoeui.ttf` under `fonts_dir()` at all, this family is simply never
+/// registered, and U+FFFD falls back to the same shared Monospace font_id
+/// every other character in the line uses, exactly as it did before this
+/// task (no real glyph for it either way on such a machine, since no
+/// fallback font on this codebase's own list has one but `segoeui.ttf`).
+#[cfg(windows)]
+fn fffd_marker_family() -> egui::FontFamily {
+    egui::FontFamily::Name(FFFD_MARKER_FONT_NAME.into())
+}
+
+/// T165 (F36, UX review Finding 54): `FontTweak` for [`fffd_marker_family`]'s
+/// one font - tuned by a headless pixel measurement (this module's own
+/// `tests::hebrew_and_fffd_glyphs_sit_on_the_same_baseline_as_their_latin_
+/// neighbours`), not by eye, across `ctx.set_pixels_per_point` of 1.0, 1.25,
+/// 1.5 *and* 2.0 (T165's acceptance criteria add 2.0 to T144's three).
+/// Unlike `baseline_aligned_font_tweak`, this value only ever has to satisfy
+/// *one* glyph (U+FFFD) against *one* reference (the surrounding brackets) -
+/// T144's own residual existed because one shared factor had to satisfy
+/// Hebrew-vs-Latin *and* U+FFFD-vs-brackets at once, and those two pairs
+/// needed different corrections (two different glyph designs read from the
+/// same `FontData` entry's one shared offset). Splitting U+FFFD onto its own
+/// `FontData` entry removes that conflict entirely, which is why a single
+/// constant meets the full `<= 1px` bound at every tested scale here, where
+/// T144's shared one could not at ppp >= 1.5.
+///
+/// *T165 fix round 1 (code review/UX review MAJOR, Finding 54):* this value
+/// was `-0.095` - numerically identical to `crate::ui::baseline_aligned_
+/// font_tweak`'s own Hebrew-tuned constant, not actually independently
+/// tuned despite this doc comment's own prior claim. The within-1px
+/// alignment the first version of this fix measured was a byproduct of a
+/// different bug ([`fffd_text_format`]'s own doc comment has the full
+/// story: a whole row grew taller and every glyph on it, not just U+FFFD,
+/// shifted down together) rather than this factor actually moving U+FFFD's
+/// glyph to the right place. Now that [`fffd_text_format`] pins the row's
+/// height so it can no longer grow, this factor alone has to supply the
+/// correction, and `-0.095` was nowhere near enough - re-tuned to `-0.25`,
+/// which the test above confirms lands within 1px at every tested ppp.
+#[cfg(windows)]
+fn fffd_marker_font_tweak() -> egui::FontTweak {
+    egui::FontTweak {
+        y_offset_factor: -0.25,
+        ..Default::default()
+    }
 }
 
 /// T134 (F36.10, Q177): `CommanderApp::frame`'s own call site, once per
@@ -619,6 +733,12 @@ fn layout_text_page(
         .x
         + marker_gap;
 
+    // T165 (F36, UX review Finding 54): computed once per page, not once per
+    // line, same reasoning as `marker_width` above - both only depend on
+    // `font_id`/`text_color`, fixed for the whole page.
+    let normal_format = egui::TextFormat::simple(font_id.clone(), text_color);
+    let fffd_format = fffd_text_format(painter, font_id, text_color);
+
     loop {
         // Re-read the length every iteration, not just once before the
         // loop: a concurrent shrink (F36.9) is only ever discovered by
@@ -656,7 +776,12 @@ fn layout_text_page(
         } else {
             content_rect.width()
         };
-        let galley = painter.layout(text, font_id.clone(), text_color, wrap_width);
+        let galley = painter.layout_job(text_line_layout_job(
+            text,
+            normal_format.clone(),
+            fffd_format.clone(),
+            wrap_width,
+        ));
         let line_height = galley.size().y;
         let fits = y + line_height <= content_rect.bottom();
         if !lines.is_empty() && !fits {
@@ -684,6 +809,140 @@ fn layout_text_page(
         },
         read_error,
     )
+}
+
+/// T165 (F36, UX review Finding 54): the `FontId` [`layout_text_page`] gives
+/// a display line's own U+FFFD runs (see [`text_line_layout_job`]) - names
+/// [`fffd_marker_family`] at `font_id`'s own size when that family's one
+/// font has actually been installed (`egui::text::FontsView::definitions`'s
+/// own `families` map, checked directly rather than assumed, so this can
+/// never panic on egui's own "`FontFamily::{family:?}` is not bound to any
+/// fonts" - `Fonts::font`'s real behaviour for a family with zero members),
+/// or just falls back to `font_id` itself - the exact `FontId` every other
+/// character in the line already uses - when it has not (no `segoeui.ttf`
+/// under `fonts_dir()` on this machine, Q177: "Missing files are skipped
+/// silently"; `install_viewer_fonts_from` never retries, so this can never
+/// start `true` and later turn `false`, only the reverse within one run).
+#[cfg(windows)]
+fn fffd_marker_font_id(painter: &egui::Painter, font_id: &egui::FontId) -> egui::FontId {
+    let family = fffd_marker_family();
+    let registered = painter.fonts(|f| f.definitions().families.contains_key(&family));
+    if registered {
+        egui::FontId::new(font_id.size, family)
+    } else {
+        font_id.clone()
+    }
+}
+
+/// Q177: nothing is installed on non-Windows builds (`install_viewer_fonts`'s
+/// own `#[cfg(not(windows))]` twin), so [`fffd_marker_family`] never exists
+/// there either - this twin always falls back to `font_id` itself.
+#[cfg(not(windows))]
+fn fffd_marker_font_id(_painter: &egui::Painter, font_id: &egui::FontId) -> egui::FontId {
+    font_id.clone()
+}
+
+/// T165 fix round 1 (code review/UX review MAJOR, Finding 54): the
+/// `TextFormat` [`layout_text_page`] gives a display line's own U+FFFD runs
+/// (via [`text_line_layout_job`]) - [`fffd_marker_font_id`]'s `FontId` at
+/// `text_color`, with one addition the first version of this task's fix
+/// lacked: `line_height` pinned to `font_id`'s (Monospace's) own row height,
+/// via `egui::Painter::fonts_mut`/`epaint::text::FontsView::row_height` -
+/// exactly the API the finding that caused this fix round named.
+///
+/// Without this pin, a row containing U+FFFD came out visibly *taller* than
+/// its neighbors, not just U+FFFD moving relative to the brackets: epaint's
+/// row height is the *max* `line_height` of any section on the row, and
+/// `fffd_marker_font_id`'s font (Segoe UI, installed at [`fffd_marker_
+/// family`]'s `Highest` priority) has its own, taller row/line height than
+/// Monospace. Every glyph bottom-aligns within a row by default, so once the
+/// row grew, every *other* glyph on it (brackets, surrounding Latin text) -
+/// not U+FFFD - shifted down to meet the new, taller row. The code review and
+/// UX review both measured this directly (2-5 physical px of row growth
+/// across ppp 1.0/1.25/1.5/2.0) on the first version of this fix, which only
+/// changed [`fffd_marker_font_tweak`]'s `y_offset_factor` and left the row's
+/// height to epaint's own max-of-sections default.
+///
+/// Pinning `line_height` to `font_id`'s row height - not `fffd_marker_font_
+/// id`'s own, taller one - keeps a U+FFFD row's height, and every other
+/// glyph's position on it, identical to a line with no U+FFFD at all;
+/// [`fffd_marker_font_tweak`]'s `y_offset_factor` is what actually moves
+/// U+FFFD's own glyph up within that now-unchanged row. Exercised by this
+/// module's own `tests::fffd_row_height_is_unchanged_by_fffd_at_every_tested_
+/// ppp` (new row-height/no-shift assertions) and `tests::hebrew_and_fffd_
+/// glyphs_sit_on_the_same_baseline_as_their_latin_neighbours` (the pre-
+/// existing bracket-vs-marker gap bound, re-verified with the pin in place).
+fn fffd_text_format(
+    painter: &egui::Painter,
+    font_id: &egui::FontId,
+    text_color: egui::Color32,
+) -> egui::TextFormat {
+    let mut format = egui::TextFormat::simple(fffd_marker_font_id(painter, font_id), text_color);
+    format.line_height = Some(painter.fonts_mut(|f| f.row_height(font_id)));
+    format
+}
+
+/// T165 (F36, UX review Finding 54): builds the `LayoutJob` [`layout_text_
+/// page`] lays each display line out from - a drop-in replacement for the
+/// plain `painter.layout(text, format.font_id, format.color, wrap_width)`
+/// call it replaces (same `wrap.max_width`, same `break_on_newline: true`,
+/// both `LayoutJob::simple`'s own defaults), except a line's own U+FFFD
+/// characters get their own section under `fffd_format` instead of folding
+/// into the rest of the line's one `format` section - see
+/// [`fffd_marker_font_id`]'s own doc comment for why U+FFFD needs a
+/// separate `FontId` at all. Consecutive same-kind characters share one
+/// section (`LayoutJob::append`'s own adjacent-same-format merge keeps this
+/// cheap for the overwhelmingly common all-`format` line), so two adjacent,
+/// separately-invalid bytes (`decode_line`'s own doc comment: `0xFF 0xFE`
+/// decodes to *two* U+FFFD, not one) still end up as a single two-character
+/// `fffd_format` section, not two.
+fn text_line_layout_job(
+    text: String,
+    format: egui::TextFormat,
+    fffd_format: egui::TextFormat,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width,
+            ..Default::default()
+        },
+        break_on_newline: true,
+        ..Default::default()
+    };
+    if text.is_empty() {
+        // `LayoutJob::debug_sanity_check`'s own invariant ("the first section
+        // starts at byte 0 ... and the last section ends at `text.len()`")
+        // still needs one section even for an empty line - `LayoutJob::
+        // simple` gets this for free from `ByteRange::full(&text)`; this
+        // function builds it explicitly since the loop below never runs.
+        job.append("", 0.0, format);
+        return job;
+    }
+    let mut chunk_start = 0usize;
+    let mut chunk_is_fffd = text.starts_with('\u{FFFD}');
+    for (idx, ch) in text.char_indices() {
+        let is_fffd = ch == '\u{FFFD}';
+        if idx > 0 && is_fffd != chunk_is_fffd {
+            job.append(
+                &text[chunk_start..idx],
+                0.0,
+                if chunk_is_fffd {
+                    fffd_format.clone()
+                } else {
+                    format.clone()
+                },
+            );
+            chunk_start = idx;
+            chunk_is_fffd = is_fffd;
+        }
+    }
+    job.append(
+        &text[chunk_start..],
+        0.0,
+        if chunk_is_fffd { fffd_format } else { format },
+    );
+    job
 }
 
 /// The marker [`show_text_content`]'s own final paint pass draws right after
@@ -1914,6 +2173,102 @@ mod tests {
             "line 1 starts right after line 0's own 7 bytes (\"line 0\\n\")"
         );
         assert!(texts.iter().any(|t| t == "line 1"), "got {texts:?}");
+    }
+
+    /// T165 (F36, UX review Finding 54): end-to-end smoke test for
+    /// [`layout_text_page`]'s own `text_line_layout_job`/[`fffd_marker_font_
+    /// id`] call through the real [`show_windows`] entry point (not a
+    /// bypassed helper) - a line with an invalid UTF-8 byte sequence still
+    /// paints its decoded U+FFFD marker and does not panic, both before
+    /// [`install_viewer_fonts`] has ever run (`show_windows` alone never
+    /// calls it - that is `ui/mod.rs::CommanderApp::frame`'s own job - so
+    /// [`fffd_marker_font_id`] must take its safe, `font_id`-fallback branch
+    /// here) and after it has (so U+FFFD is actually routed to [`fffd_
+    /// marker_family`] for this render instead).
+    #[cfg(windows)]
+    #[test]
+    fn a_line_with_invalid_utf8_still_paints_its_fffd_marker_with_or_without_the_marker_font_installed(
+    ) {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, b"ok \xFF\xFE end\nmore"));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            texts.iter().any(|t| t == "ok \u{FFFD}\u{FFFD} end"),
+            "got {texts:?}"
+        );
+
+        let mut viewer_fonts_installed = false;
+        install_viewer_fonts(&ctx, &mut viewer_fonts_installed, true);
+        let texts = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(
+            texts.iter().any(|t| t == "ok \u{FFFD}\u{FFFD} end"),
+            "got {texts:?}"
+        );
+    }
+
+    /// T165 (F36, UX review Finding 54) tester spot-check: an
+    /// integration-level sibling of [`a_line_with_invalid_utf8_still_paints_
+    /// its_fffd_marker_with_or_without_the_marker_font_installed`] above,
+    /// through the exact same real [`show_windows`] entry point, but now
+    /// also varying `pixels_per_point` the way a real monitor's DPI setting
+    /// would (this task's own acceptance criteria is specifically about ppp
+    /// 1.0/1.25/1.5/2.0) and confirming the U+FFFD glyph is not just present
+    /// in the logical text (as the sibling test already checks) but actually
+    /// *painted*: the galley's own row has a glyph for it with a non-empty
+    /// `uv_rect`, i.e. a real texture-backed glyph, not a zero-size/invisible
+    /// one. Covers the same no-panic path at each ppp, which is what a DPI
+    /// change could plausibly break if `fffd_marker_font_id`/`fffd_text_
+    /// format` ever mishandled a family lookup at a non-default scale.
+    #[cfg(windows)]
+    #[test]
+    fn fffd_marker_renders_without_panicking_and_is_visibly_painted_across_tested_ppp_values() {
+        let mut state = state_with_no_viewers();
+        state
+            .viewers
+            .push(viewer_over(1, b"ok [\xFF\xFE] end\nmore"));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut viewer_fonts_installed = false;
+        install_viewer_fonts(&ctx, &mut viewer_fonts_installed, true);
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            let mut out = ctx.run_ui(windowed_input(), |_ui| {
+                show_windows(&ctx, &mut state, &mut theme_sync);
+            });
+            out.textures_delta.clear();
+
+            let texts = collect_texts(&out.shapes);
+            assert!(
+                texts.iter().any(|t| t == "ok [\u{FFFD}\u{FFFD}] end"),
+                "at ppp={ppp}, got {texts:?}"
+            );
+
+            let has_visible_fffd_glyph = out.shapes.iter().any(|clipped| {
+                fn walk(shape: &egui::Shape) -> bool {
+                    match shape {
+                        egui::Shape::Text(text_shape) => text_shape.galley.rows.iter().any(|row| {
+                            row.glyphs
+                                .iter()
+                                .any(|g| g.chr == '\u{FFFD}' && !g.uv_rect.is_nothing())
+                        }),
+                        egui::Shape::Vec(shapes) => shapes.iter().any(walk),
+                        _ => false,
+                    }
+                }
+                walk(&clipped.shape)
+            });
+            assert!(
+                has_visible_fffd_glyph,
+                "at ppp={ppp}, the U+FFFD marker should be painted with a \
+                 real, non-empty glyph texture, not just present in the \
+                 logical text"
+            );
+        }
     }
 
     /// T141 (F36 Finding 40): 3000 `a`s with no LF give three display lines
@@ -4360,6 +4715,143 @@ mod tests {
         );
     }
 
+    /// T165 (F36, UX review Finding 54): [`fffd_marker_family`] only ever
+    /// gets installed alongside `segoeui.ttf` specifically, never for any
+    /// other fallback file - this is what lets [`fffd_marker_font_id`] tell,
+    /// without ever panicking, whether the dedicated U+FFFD family exists
+    /// yet on a given run (see that function's own doc comment).
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_from_installs_the_fffd_marker_family_only_alongside_segoeui() {
+        // Real font bytes, not synthetic ones - `ctx.run_ui` actually parses
+        // whatever was installed (`epaint`'s own font loading hard-panics on
+        // malformed TTF/OTF data, confirmed while writing this test), so
+        // every other test in this module that calls `run_ui` after
+        // installing a font uses a real file for the same reason.
+        let dir = crate::viewer::fonts::fonts_dir();
+        let malgun = dir.join("malgun.ttf");
+        let segoeui = dir.join("segoeui.ttf");
+        if !malgun.is_file() || !segoeui.is_file() {
+            eprintln!(
+                "malgun.ttf or segoeui.ttf does not exist under {dir:?} - \
+                 this test cannot verify anything on this machine"
+            );
+            return;
+        }
+
+        // No `segoeui.ttf` in this list at all - the marker family must not
+        // appear.
+        let ctx_without = egui::Context::default();
+        let mut installed = false;
+        let files = vec![(malgun.clone(), 0)];
+        install_viewer_fonts_from(&ctx_without, &mut installed, true, &files, read_font_file);
+        let mut after = ctx_without.run_ui(egui::RawInput::default(), |_ui| {});
+        after.textures_delta.clear();
+        assert!(
+            !ctx_without
+                .fonts_mut(|f| f.definitions().families.contains_key(&fffd_marker_family())),
+            "fffd_marker_family must not be installed when segoeui.ttf was \
+             never in the list"
+        );
+
+        // `segoeui.ttf` in the list - the marker family must appear, as the
+        // only name under it.
+        let ctx_with = egui::Context::default();
+        let mut installed = false;
+        let files = vec![(segoeui, 0)];
+        install_viewer_fonts_from(&ctx_with, &mut installed, true, &files, read_font_file);
+        let mut after = ctx_with.run_ui(egui::RawInput::default(), |_ui| {});
+        after.textures_delta.clear();
+        ctx_with.fonts_mut(|f| {
+            let names = f
+                .definitions()
+                .families
+                .get(&fffd_marker_family())
+                .unwrap_or_else(|| {
+                    panic!("fffd_marker_family must be installed once segoeui.ttf is")
+                });
+            assert_eq!(
+                names,
+                &vec![FFFD_MARKER_FONT_NAME.to_owned()],
+                "fffd_marker_family must contain exactly its own one font"
+            );
+        });
+    }
+
+    /// T165 (F36, UX review Finding 54): a line with no U+FFFD at all still
+    /// gets exactly one section (so an all-ASCII/all-valid-UTF-8 line - the
+    /// overwhelming common case - is not split up for no reason), and a
+    /// line with one or more U+FFFD runs gets exactly the sections the
+    /// U+FFFD/non-U+FFFD boundaries call for, each tagged with the right
+    /// format - `format` for ordinary text, `fffd_format` for a run of one
+    /// or more U+FFFD characters. Pure - no `egui::Context`/real fonts
+    /// needed, unlike this module's other `text_line_layout_job` coverage
+    /// (the baseline-position tests above), which only exercises this
+    /// indirectly through real glyph measurements.
+    #[test]
+    fn text_line_layout_job_splits_fffd_runs_into_their_own_sections() {
+        use egui::epaint::text::ByteRangeExt as _;
+
+        let format = egui::TextFormat::simple(egui::FontId::monospace(14.0), egui::Color32::WHITE);
+        let fffd_format =
+            egui::TextFormat::simple(egui::FontId::proportional(14.0), egui::Color32::RED);
+
+        let job = text_line_layout_job(
+            "ok".to_owned(),
+            format.clone(),
+            fffd_format.clone(),
+            f32::INFINITY,
+        );
+        assert_eq!(job.text, "ok");
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(job.sections[0].format, format);
+
+        // `0xFF`/`0xFE` are each independently invalid (`decode_line`'s own
+        // doc comment), so `decode_line` itself would give two adjacent
+        // U+FFFD here, exactly like this literal - one `fffd_format` section
+        // covering both, not two.
+        let job = text_line_layout_job(
+            "ab\u{FFFD}\u{FFFD}cd".to_owned(),
+            format.clone(),
+            fffd_format.clone(),
+            f32::INFINITY,
+        );
+        assert_eq!(job.text, "ab\u{FFFD}\u{FFFD}cd");
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(&job.text[job.sections[0].byte_range.as_usize()], "ab");
+        assert_eq!(job.sections[0].format, format);
+        assert_eq!(
+            &job.text[job.sections[1].byte_range.as_usize()],
+            "\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(job.sections[1].format, fffd_format);
+        assert_eq!(&job.text[job.sections[2].byte_range.as_usize()], "cd");
+        assert_eq!(job.sections[2].format, format);
+
+        // Starts and ends with a U+FFFD run, no plain text on either side.
+        let job = text_line_layout_job(
+            "\u{FFFD}ok\u{FFFD}".to_owned(),
+            format.clone(),
+            fffd_format.clone(),
+            f32::INFINITY,
+        );
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(&job.text[job.sections[0].byte_range.as_usize()], "\u{FFFD}");
+        assert_eq!(job.sections[0].format, fffd_format);
+        assert_eq!(&job.text[job.sections[1].byte_range.as_usize()], "ok");
+        assert_eq!(job.sections[1].format, format);
+        assert_eq!(&job.text[job.sections[2].byte_range.as_usize()], "\u{FFFD}");
+        assert_eq!(job.sections[2].format, fffd_format);
+
+        // An empty line still gets exactly one, empty section - `LayoutJob::
+        // debug_sanity_check`'s own invariant (checked on every debug build
+        // the test suite runs in).
+        let job = text_line_layout_job(String::new(), format.clone(), fffd_format, f32::INFINITY);
+        job.debug_sanity_check();
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(job.sections[0].format, format);
+    }
+
     /// T134's own "Manual check" addendum and F36.10/Q177's real-world
     /// payoff: once [`install_viewer_fonts`] has read the real system fonts
     /// under the real `crate::viewer::fonts::fonts_dir()`, every script
@@ -4480,6 +4972,27 @@ mod tests {
     /// cannot make it quietly worse) rather than asserting the unmet <= 1px
     /// bound and either failing honestly or being loosened silently.
     ///
+    /// *Changed by T165 (F36, UX review Finding 54):* the U+FFFD-vs-brackets
+    /// half below no longer measures a bypassed, single-section `LayoutJob::
+    /// simple` (the shape every character in this test shares otherwise) -
+    /// it now goes through the real production path instead ([`layout_text_
+    /// page`]'s own `text_line_layout_job`/`fffd_marker_font_id`, via
+    /// [`fffd_glyph_bottom_via_production_layout`]), since that is where
+    /// this task's actual fix lives: a dedicated `FontData` entry/family for
+    /// U+FFFD ([`fffd_marker_family`], [`fffd_marker_font_tweak`]), not a
+    /// change to `segoeui.ttf`'s own shared tweak (left exactly as T144
+    /// tuned it - the doc comment above and `crate::ui::baseline_aligned_
+    /// font_tweak`'s own both explain why it cannot serve both Hebrew and
+    /// U+FFFD at once). The loop below now also runs at ppp 2.0 (T165's own
+    /// acceptance criteria add it to T144's three), and the U+FFFD
+    /// assertion is the plain `<= 1px` bound every other assertion in this
+    /// test already uses, replacing the previously-pinned, known-over-budget
+    /// `1.5..=2.3` regression guard - this task is what makes that bound
+    /// achievable. The Hebrew-vs-Latin half is untouched (same bypassed
+    /// single-section measurement as before, since that half's own fix is
+    /// still the shared `segoeui.ttf` tweak, which this task does not
+    /// change) and happens to still pass at the newly-added ppp 2.0 too.
+    ///
     /// *Code review round 2 MAJOR, fixed:* `baseline_aligned_font_tweak` is
     /// shared with `ui/mod.rs::install_main_window_fonts_from`, so this same
     /// fix also reaches the main window's own Proportional labels (file and
@@ -4520,6 +5033,13 @@ mod tests {
         install_viewer_fonts(&ctx, &mut viewer_fonts_installed, true);
         let mut after_viewer = ctx.run_ui(egui::RawInput::default(), |_ui| {});
         after_viewer.textures_delta.clear();
+        assert!(
+            ctx.fonts_mut(|f| f.definitions().families.contains_key(&fffd_marker_family())),
+            "install_viewer_fonts should have installed fffd_marker_family's \
+             own font alongside segoeui.ttf"
+        );
+        let painter =
+            egui::Painter::new(ctx.clone(), egui::LayerId::background(), egui::Rect::ZERO);
 
         // One shared line/row (so every glyph below shares the same row's
         // `max_row_height` - `epaint`'s own `galley_from_rows`, line
@@ -4531,7 +5051,7 @@ mod tests {
         // live repro text ("Hebrew word: שלום") plus a bracketed U+FFFD.
         let text = "ab שלום [\u{FFFD}] cd";
 
-        for ppp in [1.0_f32, 1.25, 1.5] {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
             ctx.set_pixels_per_point(ppp);
             let mut after = ctx.run_ui(egui::RawInput::default(), |_ui| {});
             after.textures_delta.clear();
@@ -4551,33 +5071,27 @@ mod tests {
                  got a {mono_hebrew_diff}px difference"
             );
 
-            let bracket_bottom = glyph_bottom(&ctx, &mono_id, text, |c| c == '[' || c == ']')
+            // T165: the production path (`text_line_layout_job`/
+            // `fffd_marker_font_id`), not the bypassed single-section
+            // `glyph_bottom` the Hebrew check above still uses - see this
+            // test's own doc comment for why.
+            let bracket_bottom =
+                fffd_glyph_bottom_via_production_layout(&ctx, &painter, &mono_id, text, |c| {
+                    c == '[' || c == ']'
+                })
                 .expect("the bracket glyphs should be painted");
-            let fffd_bottom = glyph_bottom(&ctx, &mono_id, text, |c| c == '\u{FFFD}')
+            let fffd_bottom =
+                fffd_glyph_bottom_via_production_layout(&ctx, &painter, &mono_id, text, |c| {
+                    c == '\u{FFFD}'
+                })
                 .expect("the U+FFFD glyph should be painted");
             let mono_fffd_diff = (fffd_bottom - bracket_bottom) * ppp;
-            if ppp < 1.5 {
-                assert!(
-                    mono_fffd_diff <= 1.0,
-                    "at ppp={ppp}, the U+FFFD glyph's bottom should not drop \
-                     more than 1 physical pixel below the surrounding \
-                     brackets' bottom, got a {mono_fffd_diff}px difference"
-                );
-            } else {
-                // Known, documented residual - this test's own doc comment
-                // has the full argument for why no shared factor closes this
-                // gap at ppp >= 1.5. Pinned as a regression guard (a future
-                // change must not make this measurably worse) rather than
-                // silently asserting the unmet <= 1px bound.
-                assert!(
-                    (1.5..=2.3).contains(&mono_fffd_diff),
-                    "at ppp={ppp}, the U+FFFD-vs-brackets gap moved outside \
-                     its previously-measured, known-over-budget range \
-                     (1.5 to 2.3px); got {mono_fffd_diff}px - if this got \
-                     smaller, the known limitation this guards may now be \
-                     fixable for real; if larger, something regressed"
-                );
-            }
+            assert!(
+                mono_fffd_diff.abs() <= 1.0,
+                "at ppp={ppp}, the U+FFFD glyph's bottom should be within 1 \
+                 physical pixel of the surrounding brackets' bottom, got a \
+                 {mono_fffd_diff}px difference"
+            );
         }
     }
 
@@ -4654,5 +5168,133 @@ mod tests {
                 .find(|g| predicate(g.chr) && !g.uv_rect.is_nothing())
                 .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
         })
+    }
+
+    /// T165 (F36, UX review Finding 54): the real production-path twin of
+    /// [`glyph_bottom`] above - lays `text` out exactly as [`layout_text_
+    /// page`] actually does (`text_line_layout_job`/[`fffd_text_format`],
+    /// the latter now including fix round 1's `line_height` pin), not a
+    /// single, bypassed `LayoutJob::simple` section. `install_viewer_fonts`
+    /// must have already run on `ctx` (so [`fffd_marker_family`]'s own font
+    /// is installed) for [`fffd_marker_font_id`] to route U+FFFD there
+    /// instead of falling back to `font_id` itself.
+    #[cfg(windows)]
+    fn fffd_production_galley(
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        font_id: &egui::FontId,
+        text: &str,
+    ) -> Arc<egui::Galley> {
+        let normal_format = egui::TextFormat::simple(font_id.clone(), egui::Color32::WHITE);
+        let fffd_format = fffd_text_format(painter, font_id, egui::Color32::WHITE);
+        let job = text_line_layout_job(text.to_string(), normal_format, fffd_format, f32::INFINITY);
+        ctx.fonts_mut(|f| f.layout_job(job))
+    }
+
+    /// Row-relative bottom edge of the first glyph in `text` (laid out via
+    /// [`fffd_production_galley`]) whose character matches `predicate`.
+    #[cfg(windows)]
+    fn fffd_glyph_bottom_via_production_layout(
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        font_id: &egui::FontId,
+        text: &str,
+        predicate: impl Fn(char) -> bool,
+    ) -> Option<f32> {
+        let galley = fffd_production_galley(ctx, painter, font_id, text);
+        galley.rows.first().and_then(|row| {
+            row.glyphs
+                .iter()
+                .find(|g| predicate(g.chr) && !g.uv_rect.is_nothing())
+                .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
+        })
+    }
+
+    /// T165 fix round 1 (code review/UX review MAJOR, Finding 54): the
+    /// regression this fix round exists for - a line containing U+FFFD must
+    /// come out exactly as tall as, and must not shift any of its other
+    /// glyphs relative to, the same line with an ordinary character in
+    /// U+FFFD's place. [`hebrew_and_fffd_glyphs_sit_on_the_same_baseline_as_
+    /// their_latin_neighbours`] alone could not catch this - it only ever
+    /// compared the bracket and the marker *within the same (potentially
+    /// already-stretched) row*, so a bug that stretches a whole row
+    /// uniformly (what [`fffd_text_format`]'s own doc comment describes)
+    /// would still pass that test's `<= 1px` gap check even though every
+    /// glyph on the row had silently shifted down together. This test
+    /// instead compares a U+FFFD line against an otherwise-identical line
+    /// that has no U+FFFD at all.
+    #[cfg(windows)]
+    #[test]
+    fn fffd_row_height_is_unchanged_by_fffd_at_every_tested_ppp() {
+        let dir = crate::viewer::fonts::fonts_dir();
+        assert!(
+            dir.join("segoeui.ttf").is_file(),
+            "segoeui.ttf does not exist under {dir:?} - this test cannot \
+             verify anything on this machine"
+        );
+
+        let ctx = egui::Context::default();
+        let mut viewer_fonts_installed = false;
+        install_viewer_fonts(&ctx, &mut viewer_fonts_installed, true);
+        let mut after = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after.textures_delta.clear();
+        assert!(
+            ctx.fonts_mut(|f| f.definitions().families.contains_key(&fffd_marker_family())),
+            "install_viewer_fonts should have installed fffd_marker_family's \
+             own font alongside segoeui.ttf"
+        );
+        let painter =
+            egui::Painter::new(ctx.clone(), egui::LayerId::background(), egui::Rect::ZERO);
+
+        let fffd_text = "ab [\u{FFFD}] cd";
+        let plain_text = "ab [x] cd";
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            ctx.set_pixels_per_point(ppp);
+            let mut after = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+            after.textures_delta.clear();
+
+            let mono_id = egui::TextStyle::Monospace.resolve(&egui::Style::default());
+            let fffd_galley = fffd_production_galley(&ctx, &painter, &mono_id, fffd_text);
+            let plain_galley = fffd_production_galley(&ctx, &painter, &mono_id, plain_text);
+
+            let height_diff = (fffd_galley.size().y - plain_galley.size().y).abs() * ppp;
+            assert!(
+                height_diff <= 0.01,
+                "at ppp={ppp}, a line with U+FFFD should have the exact same \
+                 galley height as the same line with an ordinary character \
+                 in its place, got a {height_diff}px difference ({} vs {})",
+                fffd_galley.size().y,
+                plain_galley.size().y
+            );
+
+            let fffd_bracket_bottom = fffd_galley
+                .rows
+                .first()
+                .and_then(|row| {
+                    row.glyphs
+                        .iter()
+                        .find(|g| g.chr == '[' && !g.uv_rect.is_nothing())
+                        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
+                })
+                .expect("the bracket glyph should be painted on the U+FFFD line");
+            let plain_bracket_bottom = plain_galley
+                .rows
+                .first()
+                .and_then(|row| {
+                    row.glyphs
+                        .iter()
+                        .find(|g| g.chr == '[' && !g.uv_rect.is_nothing())
+                        .map(|g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y)
+                })
+                .expect("the bracket glyph should be painted on the plain line");
+            let bracket_shift = (fffd_bracket_bottom - plain_bracket_bottom).abs() * ppp;
+            assert!(
+                bracket_shift <= 0.01,
+                "at ppp={ppp}, the bracket's bottom position should be \
+                 unaffected by whether the line also contains U+FFFD, got a \
+                 {bracket_shift}px shift"
+            );
+        }
     }
 }
