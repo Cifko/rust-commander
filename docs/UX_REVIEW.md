@@ -1508,11 +1508,20 @@ happen to touch the window.
 `pixels_per_point`-change frame, call `ctx.request_repaint()` so a further frame is guaranteed to
 run and retry the check with the now-settled size.
 
-- [ ] T146 (F1): In `CommanderApp::logic`'s active-grow check (T118), call `ctx.request_repaint()`
+- [x] T146 (F1): In `CommanderApp::logic`'s active-grow check (T118), call `ctx.request_repaint()`
   when the check is skipped because this frame is the `pixels_per_point`-change frame, so a
   follow-up frame always retries the grow check rather than waiting for the next user input.
   Test: a `pixels_per_point` change followed by a frame with no further input still results in
   the window growing to the new floor (a repaint was requested and a second `logic` pass ran).
+  *(Done, but does not fix this finding's live symptom - see the "Status after T146" note above
+  and docs/DESIGN.md's T146 entry. Reopened as Finding 55/T166.)*
+
+**Status after T146 (still open - see Finding 55):** T146 shipped the repaint above, but its code
+review showed that the repaint was already guaranteed before T146: the `MinInnerSize` resend on the
+same frame requests one internally, and the two ppp trackers always change together. So the
+"no follow-up frame" explanation above was wrong, and T146 is a harmless safety net, not a fix.
+The live symptom (window one zoom step too small for over 5 seconds) is still unexplained. The
+follow-up investigation is Finding 55 / T166.
 
 ### 46. docs/DESIGN.md section 5.13 (F26, drive icons) still describes the removed `choose_small_icon`/boolean `shell_flags` signature (Low, non-blocking, documentation only; found during T119's fix round)
 
@@ -1811,3 +1820,61 @@ in a row of bytes at the scales most high-DPI laptops use.
   `segoeui.ttf`, that also needs Malgun's own tuned tweak and F36/T129 sign-off. Measured: moving
   Malgun first with no tweak leaves the gap at +4px at ppp 1.5. Headless test: turn T144's pinned
   ppp-1.5 residual range into the normal `<= 1.0` assertion, and add ppp 2.0 to its loop.
+
+### 55. Finding 45's live symptom (window stuck one zoom step below the floor for 5+ seconds) is still unexplained after T146 (Low, intermittent; reopened during T146's UX review)
+
+**What's wrong:** Finding 45 said the stuck window happened because no follow-up frame ran after
+the skipped ppp-change frame. T146's code review showed that a follow-up repaint was already
+guaranteed (the `MinInnerSize` resend in the same pass-0 block of `CommanderApp::logic`,
+`src/ui/mod.rs` around line 2386, requests one internally, in lockstep with `prev_frame_ppp`). So
+the frame I saw stuck live came from something else. T146's added `ctx.request_repaint()` stays
+as a defensive safety net, but it does not explain or fix the symptom.
+
+Also, the original observation does not prove the grow "never ran". A later zoom press snapping to
+the correct size fits two cases equally well: the grow check never fired, or it fired and
+`InnerSize` was dropped or overridden. The investigation should tell these apart before choosing
+a fix.
+
+**Hypotheses to check, cheapest first:**
+1. *`inner_rect` lags more than one frame.* On the retry frame, `ViewportInfo.inner_rect` may still
+   report the pre-zoom size, so `below_floor` is false. Nothing then schedules another frame, and
+   the check is never retried until the next input. The headless tests model exactly one frame of
+   lag, so they cannot catch this.
+2. *The OS/winit applies the size change asynchronously.* `InnerSize` was sent, but the
+   `WM_SIZE`/`Resized` event arrives after the retry frame, or a later `Resized` event (for example
+   from the `MinInnerSize` change in the same batch) overwrites it with the stale size.
+3. *Interaction with a discard-and-repeat pass.* The whole block is gated to
+   `ctx.current_pass_index() == 0`. If the ppp-change frame also triggers a `request_discard` (for
+   example from layout changes after the zoom), the zero-delay repaint may be used up by the repeat
+   pass (pass 1, which skips this block) instead of producing a fresh pass-0 frame.
+4. *Command ordering.* `MinInnerSize(new)` and `InnerSize(grown)` sent on consecutive frames, or the
+   OS clamping `InnerSize` against a min size winit has not applied yet.
+
+**Why it matters:** same user impact as Finding 45: the window can sit below the floor and show
+Finding 27's overflow (clipped Date column, scrollbar pushed out) until the user touches it.
+Without this follow-up, the backlog would show Finding 45 as fixed when it is not.
+
+**Proposed approach:** add cheap, opt-in tracing first, then fix based on what it shows. Do not
+guess a third mechanism. Behind an env var (for example `COMMANDER_TRACE_GROW=1`, off by default,
+no new dependency), log one line per `logic` call: timestamp, pass index, `ctx.pixels_per_point()`,
+`ViewportInfo.inner_rect`, `ppp_changed_this_frame`, `below_floor`, and every
+`MinInnerSize`/`InnerSize` command sent. Also log each `Resized`/`ScaleFactorChanged` event if
+eframe exposes it. A stuck case then shows which hypothesis holds. Two parts can be done headlessly
+right away, without a live window: hypothesis 3 (a ppp-change pass 0 followed by a forced
+`request_discard`, then check that a fresh pass-0 frame is still requested), and hypothesis 1 (feed
+two lagging `inner_rect` frames and check that the check is still retried). If either shows a
+gap, the robust fix is to keep requesting repaints (bounded, for example up to ~10 frames or
+~250 ms) while the window is below the floor or a grow is pending, until `inner_rect` reports the
+floor. Do not depend on exactly one follow-up frame. A live reproduction with tracing on is a
+real-window investigation, so it needs the user's explicit permission per CLAUDE.md.
+
+- [ ] T166 (F1): Investigate Finding 45's still-unexplained live symptom (window left one zoom
+  step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did not fix
+  (that repaint was already guaranteed). Add opt-in, env-var-gated per-frame tracing in
+  `CommanderApp::logic`'s grow check (pass index, ppp, `inner_rect`, `ppp_changed_this_frame`,
+  `below_floor`, `MinInnerSize`/`InnerSize` sent). Headlessly test (a) a ppp-change pass 0
+  followed by a `request_discard` repeat pass still yields a fresh pass-0 retry frame, and
+  (b) `inner_rect` lagging two frames still leads to the window growing to the floor with no
+  further input. If either fails, keep requesting a bounded repaint while below the floor / a
+  grow is pending, instead of relying on exactly one follow-up frame. Any live reproduction needs
+  the user's explicit up-front permission.

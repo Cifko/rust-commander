@@ -2471,6 +2471,28 @@ impl eframe::App for CommanderApp {
             //    "forever still below it".
             let ppp_changed_this_frame = self.prev_frame_ppp != Some(ppp);
             self.prev_frame_ppp = Some(ppp);
+            // T146 (F1, Finding 45 - ux-reviewer, found live during T118's
+            // final review): skipping the whole check on the `pixels_per_
+            // point`-change frame (just above) is correct, but relies on a
+            // further frame actually running to retry it, by which point
+            // `inner_rect` has caught up (per the lag explained above) and
+            // the grow check can run instead of skipping again. Today that
+            // further frame is already guaranteed: on this same frame, the
+            // `MinInnerSize` resend a few lines above (keyed off `last_sent_
+            // min_size_ppp`, which tracks the identical `ppp` reading used
+            // here) triggers its own zero-delay repaint internally, and the
+            // two trackers always change in lockstep, so this call is
+            // currently fully redundant with that side effect. It is kept as
+            // an explicit, defensive repaint request - unlike the delayed
+            // retry a few lines below for the uncloak failure path, this one
+            // needs to run as soon as possible, not after a bounded delay,
+            // since until it does the window can be left visibly one zoom
+            // step below the floor - so the retry guarantee does not
+            // silently depend on the `MinInnerSize` resend's side effect if
+            // that resend is ever moved, made conditional, or removed.
+            if ppp_changed_this_frame {
+                ctx.request_repaint();
+            }
             let info = ctx.input(|i| i.viewport().clone());
             let special_cased_state = info.maximized == Some(true)
                 || info.fullscreen == Some(true)
@@ -27738,6 +27760,111 @@ mod window_geometry_wiring_tests {
             "a normal frame (pixels_per_point unchanged, genuinely \
              undersized) must still grow the window with \
              InnerSize({floor:?}), got {normal_frame:?}"
+        );
+    }
+
+    // ---- T146 (F1, Finding 45 - ux-reviewer, found live during T118's final
+    // review): a guaranteed follow-up frame after the ppp-change skip frame,
+    // not just an eventual, arbitrary one -----------------------------------
+
+    /// The skip-on-change-frame behaviour above (`logic_skips_the_grow_
+    /// check_only_on_the_exact_ppp_change_frame`) is correct but, on its own,
+    /// would leave retrying the grow check to whatever later frame eframe
+    /// happens to schedule for some *other* reason - with no further user
+    /// input (and so no other pending repaint), that could be an arbitrary,
+    /// possibly indefinite, wait, during which the window sits one zoom step
+    /// below its floor. This test guards that *some* immediate repaint is
+    /// requested on exactly that skip frame - today, satisfied either by
+    /// T146's own defensive `ctx.request_repaint()` or by the pre-existing,
+    /// currently-redundant zero-delay repaint the `MinInnerSize` resend a
+    /// few lines above already triggers internally (see the doc comment on
+    /// T146's `ctx.request_repaint()` call for why the two are currently
+    /// always in lockstep) - and that a further frame with no other input
+    /// then actually grows the window. It does **not** isolate T146's line
+    /// from the `MinInnerSize` resend's side effect: deleting T146's line
+    /// alone would still pass this test today, since the resend's own
+    /// repaint already satisfies the assertions below. Verified here via
+    /// `ctx.set_request_repaint_callback` (the mechanism eframe's real
+    /// wgpu/winit integration actually acts on - see `cloak_state_frame_
+    /// requests_a_repaint_once_the_pending_fix_finally_fires`'s own doc
+    /// comment for why this crate's tests prefer it over the `FullOutput`-
+    /// level `repaint_delay` field eframe ignores), then by simulating that
+    /// guaranteed repaint firing - a further `logic` pass with no other
+    /// input at all, just the now-settled `inner_rect` reading - and
+    /// confirming the grow check actually runs on it and grows the window.
+    ///
+    /// Same 5-pass warm-up idiom as `eframe_logic_and_frame_together_do_not_
+    /// busy_loop_a_failed_uncloak`: drains the context's own built-in first-
+    /// pass zero-delay quirk, `logic`'s own first-call `MinInnerSize` zero-
+    /// delay send, and `frame`'s own `startup_frames` (3 unconditional zero-
+    /// delay requests, needing one further pass to drain the last one's
+    /// leftover `outstanding` credit) - so the callback, installed only
+    /// afterward, captures nothing but what the ppp-change frame below
+    /// actually requests. Each warm-up pass reports the window already at
+    /// the floor, so none of them has anything to grow either.
+    #[test]
+    fn logic_requests_a_repaint_on_the_ppp_change_skip_frame_so_the_retry_is_not_left_to_chance() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        for _ in 0..5 {
+            let _ = commands_from_a_real_pass_with_info(
+                &ctx,
+                &mut app,
+                Some(info_with_inner_size(floor)),
+            );
+        }
+
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        // Zoom in: the window's physical size doesn't move, so `inner_rect`
+        // still lags one frame behind and reports the old (still-
+        // sufficient) size - the grow check must skip this exact frame, the
+        // same as `logic_skips_the_grow_check_only_on_the_exact_ppp_change_
+        // frame` above, but this frame must also guarantee a further frame
+        // via some immediate repaint request.
+        ctx.set_zoom_factor(1.1);
+        let change_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+        assert!(
+            !change_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "sanity: the grow check must still skip this exact ppp-change \
+             frame, got {change_frame:?}"
+        );
+        let delay = *requested_delay.lock().unwrap();
+        assert_eq!(
+            delay,
+            Some(Duration::ZERO),
+            "T146: skipping the grow check on the pixels_per_point-change \
+             frame must request an immediate repaint via ctx.set_request_\
+             repaint_callback, so a further frame is guaranteed to retry it \
+             rather than waiting on the next arbitrary user input, got \
+             {delay:?}"
+        );
+
+        // Simulate that guaranteed repaint firing, with no further input of
+        // any kind - pixels_per_point unchanged, and the only change is
+        // `inner_rect` finally catching up to the real, already-shrunk size
+        // (the same lag `logic_grows_a_window_one_pass_after_pixels_per_
+        // point_changes` above exercises directly). The grow check must now
+        // actually run and grow the window to the new floor.
+        let shrunk = floor / 1.1;
+        let retry_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(shrunk)));
+        assert!(
+            retry_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "expected the guaranteed follow-up frame to grow the window \
+             with InnerSize({floor:?}) with no further input needed, got \
+             {retry_frame:?}"
         );
     }
 }

@@ -12764,11 +12764,26 @@ earlier one landing differently than planned.
   shared tweak's main-window side effect was untested - then APPROVE) and one ux-review round
   APPROVE, the latter independently re-measuring via a headless render-to-PNG harness and
   confirming the common Hebrew/Latin case is visibly fixed at every scale, with no clipping.)*
-- [ ] T146 (F1, Finding 45): In `CommanderApp::logic`'s active-grow check (T118), call
+- [x] T146 (F1, Finding 45): In `CommanderApp::logic`'s active-grow check (T118), call
   `ctx.request_repaint()` when the check is skipped because this frame is the
   `pixels_per_point`-change frame, so a follow-up frame always retries the grow check rather than
   waiting for the next user input. Test: a `pixels_per_point` change followed by a frame with no
   further input still results in the window growing to the new floor.
+  *(Done as designed, but - important - does NOT fix Finding 45's original live symptom. Code
+  review found the new `ctx.request_repaint()` is 100% redundant with a repaint
+  `ctx.send_viewport_cmd(MinInnerSize(...))` already triggers internally on the very same frame
+  (confirmed against egui 0.36.2's source; the two "did ppp change" trackers are structurally
+  always in lockstep, no code path lets them diverge) - so a missing follow-up frame was never
+  the actual cause of the window staying stuck below its floor. Kept anyway as cheap, harmless
+  defensive code (a safety net if the `MinInnerSize` resend is ever moved/made conditional/
+  removed), with both the code comment and the regression test's doc comment rewritten across
+  two review rounds to honestly say so rather than claim to be "the fix" - the test explicitly
+  states it would still pass with this task's own line deleted. Two code-review rounds
+  (CHANGES_REQUESTED on the false "this was missing" framing, then APPROVE) and one ux-review
+  round (APPROVE, conditional on reopening the real symptom rather than closing it as fixed).
+  Finding 45's actual live symptom stays open and unexplained - tracked as its own follow-up,
+  T166/Finding 55, with concrete hypotheses (inner_rect lag, async OS/winit resize, a
+  discard-and-repeat pass consuming the repaint) and a headless-first investigation plan.)*
 - [ ] T147 (F25/F26, Finding 46): Documentation only. Update DESIGN.md section 5.13 (drive icons)
   to describe the current `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead
   of the removed `choose_small_icon`/boolean-`use_small` signature T119 already replaced in
@@ -12803,6 +12818,16 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T166 (F1, Finding 55): Investigate Finding 45's still-unexplained live symptom (window left
+  one zoom step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did NOT
+  fix (that repaint was already guaranteed by an existing `MinInnerSize` resend - see T146's own
+  entry). Add opt-in, env-var-gated per-frame tracing in `CommanderApp::logic`'s grow check (pass
+  index, ppp, `inner_rect`, `ppp_changed_this_frame`, `below_floor`, `MinInnerSize`/`InnerSize`
+  sent). Headlessly test (a) a ppp-change pass 0 followed by a `request_discard` repeat pass
+  still yields a fresh pass-0 retry frame, and (b) `inner_rect` lagging two frames still leads to
+  the window growing to the floor with no further input. If either fails, keep requesting a
+  bounded repaint while below the floor / a grow is pending, instead of relying on exactly one
+  follow-up frame. Any live reproduction needs the user's explicit up-front permission.
 - [ ] T165 (F36, Finding 54): Make Text mode's invalid-byte marker (U+FFFD) sit within 1
   physical px of the surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing
   T129/T144's shared fallback-font order or `segoeui.ttf`'s `y_offset_factor` (moving `malgun.ttf`
