@@ -4542,10 +4542,12 @@ assumption, not a confirmed answer):
 - **Q170 - Text layout.** *Assumption:* wrap to the window width, hard-split at 1024 bytes, and
   treat LF/CRLF as line ends. Wrapping removes horizontal scrolling. The split bounds how much one
   display line can cost to read and lay out (a minified or binary file can have no LF for
-  megabytes). With wrapping on, a hard split looks the same as a soft wrap. A line over 1024 bytes
-  can split at slightly different points when reached from above than from below (Q171). Lone-CR
-  (classic Mac) files show as one long line. *Alternatives:* no wrapping plus a horizontal scroll
-  bar; CR as a third line end.
+  megabytes). A hard split is marked with a small muted `↩` (`palette.muted_text`) at the end of
+  the split display line, not part of the copyable content, so it reads differently from a real
+  line break or a soft wrap (T141, F36 Finding 40 - a live repro during T132's review found that,
+  unmarked, it did not). A line over 1024 bytes can split at slightly different points when
+  reached from above than from below (Q171). Lone-CR (classic Mac) files show as one long line.
+  *Alternatives:* no wrapping plus a horizontal scroll bar; CR as a third line end.
 - **Q171 - Scrolling model.** *Assumption:* the view's position is a byte offset, not a line
   number. Nothing ever scans the whole file: going down reads forward from the top, and going up
   searches back up to 3 + `MAX_LINE_BYTES` bytes (1027, widened from an original 1025 during
@@ -12668,10 +12670,18 @@ earlier one landing differently than planned.
   and mutation-tested both the layout fix and the new colour check by reverting each one and
   confirming the corresponding test fails. ux-reviewer separately noted compare_view.rs (F37)
   still has the old-style hints - tracked as T162/Finding 52, not part of this task.)*
-- [ ] T141 (F36, Finding 40): Mark a 1024-byte hard split in Text mode with a muted `↩` at the end
+- [x] T141 (F36, Finding 40): Mark a 1024-byte hard split in Text mode with a muted `↩` at the end
   of the split display line (`palette.muted_text`, not selectable as content), so it reads
   differently from a real line break. Update Q170's "looks the same as a soft wrap" wording to
   match. Test: 3,000 `a`s give display lines 1 and 2 ending in the marker, line 3 without it.
+  *(Done - `text::is_hard_split` (true iff `content_end == next && next < len`) plus a separate
+  `Painter::text` call in `viewer_view.rs` positioned after the line's last visual row with a
+  small gap (0.25x font size, added after ux-review found the marker glued to the last glyph with
+  no gap), never appended to the line's own decoded/copyable text. A hard-split line's wrap width
+  is reduced by the marker's own measured width so it's never clipped at the content area's right
+  edge. Two code-review rounds (MINOR: clipping risk, missing soft-wrap/narrow-window test
+  coverage - both fixed) and one ux-review round (MINOR: 0px gap to the last glyph - fixed,
+  re-verified via headless render), all ending APPROVE.)*
 - [ ] T142 (F36, Finding 41): In Hex mode, make sideways scrolling visible and reachable from the
   keyboard: (a) always show a styled horizontal scroll bar (matching the vertical bar's palette
   colours/width) when rows are wider than the content area, with its height reserved out of the

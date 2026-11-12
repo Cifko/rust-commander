@@ -1351,10 +1351,11 @@ copyable text) at the end of a display line that ended by a hard split rather th
 (`content_end == next`, `next < len`, and the byte at `next - 1` isn't LF) - or, if the designer
 prefers today's plain wrap, correct Q170's wording instead of the rendering.
 
-- [ ] T141 (F36): Mark 1024-byte hard splits in Text mode with a muted `↩` at the end of the split
+- [x] T141 (F36): Mark 1024-byte hard splits in Text mode with a muted `↩` at the end of the split
   display line (in `palette.muted_text`, not selectable as content), and update Q170's "looks the
   same as a soft wrap" wording to match. Test: 3,000 `a`s give display lines 1 and 2 ending in the
   marker and line 3 without it.
+  *(Done - see docs/DESIGN.md's T141 entry for the implementation/review history.)*
 
 ### 41. In a narrow window, Hex mode's sideways scrolling can't be found and can't be done from the keyboard (Low-Medium, non-blocking; found live during T133's review)
 

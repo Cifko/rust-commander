@@ -516,8 +516,13 @@ fn split_content_and_scrollbar(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 /// loop, fix round 2's item A, reads to decide whether `top` needs walking
 /// back). Factored out of [`show_text_content`] so that loop can run this
 /// more than once in the same frame without duplicating it.
+///
+/// Each line's `bool` is [`text::is_hard_split`] (T141, F36 Finding 40):
+/// whether that display line ended at a 1024-byte hard split rather than a
+/// real LF or EOF, so [`show_text_content`]'s own final paint pass knows
+/// which lines need the muted `↩` marker drawn after them.
 struct TextPage {
-    lines: Vec<(egui::Pos2, Arc<egui::Galley>)>,
+    lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)>,
     page_end: u64,
     eof_visible: bool,
     bottom_y: f32,
@@ -531,11 +536,37 @@ fn layout_text_page(
     text_color: egui::Color32,
     painter: &egui::Painter,
 ) -> (TextPage, Option<io::Error>) {
-    let mut lines: Vec<(egui::Pos2, Arc<egui::Galley>)> = Vec::new();
+    let mut lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)> = Vec::new();
     let mut y = content_rect.top();
     let mut cursor = top;
     let mut page_end = top;
     let mut read_error: Option<io::Error> = None;
+
+    // T141 fix (code review MINOR, Finding 40): a hard-split line's own
+    // marker (`paint_hard_split_marker`) is painted right after its last
+    // visual row, clipped to `content_rect` - so it needs that row's own
+    // wrap width narrowed by the marker's width, or a line whose last row
+    // would otherwise come out exactly full (e.g. all-ASCII content where
+    // `MAX_LINE_BYTES` is an exact multiple of the column count) leaves the
+    // marker partly or fully clipped away. Measured once per call, not once
+    // per line, since it only depends on `font_id`, which is fixed for the
+    // whole page.
+    //
+    // T141 fix round 2 (UX review MINOR, Finding 40): the marker used to sit
+    // glued to the last glyph of the line with 0px of gap, reading like one
+    // more character of the file rather than a separate annotation (only
+    // its muted color kept it visually distinct). `marker_gap` reserves a
+    // small gap (`0.25 * font_id.size`, about 3px at the default UI font
+    // size) before the marker, added here on top of the marker's own width
+    // so this wrap-width reservation still accounts for it - see
+    // `paint_hard_split_marker` for where that same gap shifts the marker's
+    // painted position.
+    let marker_gap = 0.25 * font_id.size;
+    let marker_width = painter
+        .layout_no_wrap("\u{21A9}".to_owned(), font_id.clone(), text_color)
+        .size()
+        .x
+        + marker_gap;
 
     loop {
         // Re-read the length every iteration, not just once before the
@@ -568,13 +599,19 @@ fn layout_text_page(
             }
         };
         let text = text::decode_line(&bytes, display_line.start == 0);
-        let galley = painter.layout(text, font_id.clone(), text_color, content_rect.width());
+        let hard_split = text::is_hard_split(&display_line, len);
+        let wrap_width = if hard_split {
+            (content_rect.width() - marker_width).max(0.0)
+        } else {
+            content_rect.width()
+        };
+        let galley = painter.layout(text, font_id.clone(), text_color, wrap_width);
         let line_height = galley.size().y;
         let fits = y + line_height <= content_rect.bottom();
         if !lines.is_empty() && !fits {
             break;
         }
-        lines.push((egui::pos2(content_rect.left(), y), galley));
+        lines.push((egui::pos2(content_rect.left(), y), galley, hard_split));
         y += line_height;
         page_end = display_line.next;
         cursor = display_line.next;
@@ -596,6 +633,48 @@ fn layout_text_page(
         },
         read_error,
     )
+}
+
+/// The marker [`show_text_content`]'s own final paint pass draws right after
+/// a display line that ended at a 1024-byte hard split (T141, F36 Finding
+/// 40, Q170) - `\u{21A9}` (`↩`), in `palette.muted_text`, so a long run with
+/// no LF (e.g. a minified file) doesn't read like it has a real line break
+/// there. Painted as its own, separate galley positioned right after the
+/// line's own last visual row (`galley.rows.last()`'s own `rect().
+/// right_top()`, in the line's galley-local coordinates, shifted by
+/// `line_pos` - the same place that row's own text ends) rather than
+/// appended to the line's own decoded text, so it is never part of what a
+/// future copy/search feature would see as the file's own content. A line
+/// with no rows at all (not reachable for a hard split, which always has at
+/// least [`text::MAX_LINE_BYTES`] bytes of content, but guarded against
+/// regardless) draws nothing.
+///
+/// *Changed by T141 fix round 2 (UX review MINOR, Finding 40):* shifted
+/// right by `0.25 * font_id.size` (the same `marker_gap` [`layout_text_page`]
+/// reserves in its own wrap-width narrowing) so the marker no longer sits
+/// glued to the last glyph with 0px of gap - a rendered screenshot showed it
+/// touching the line's last character with none of the ~1px gap normal
+/// between adjacent glyphs, reading like one more character of the file
+/// rather than a separate, muted annotation.
+fn paint_hard_split_marker(
+    painter: &egui::Painter,
+    line_pos: egui::Pos2,
+    galley: &egui::Galley,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) {
+    let Some(last_row) = galley.rows.last() else {
+        return;
+    };
+    let marker_gap = 0.25 * font_id.size;
+    let marker_pos = line_pos + last_row.rect().right_top().to_vec2() + egui::vec2(marker_gap, 0.0);
+    painter.text(
+        marker_pos,
+        egui::Align2::LEFT_TOP,
+        "\u{21A9}",
+        font_id,
+        color,
+    );
 }
 
 /// Text mode's content (F36.6, T132): from `viewer.top`, lays out and paints
@@ -805,7 +884,16 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         );
     } else {
         let content_painter = ui.painter().with_clip_rect(content_rect);
-        for (pos, galley) in page.lines {
+        for (pos, galley, hard_split) in page.lines {
+            if hard_split {
+                paint_hard_split_marker(
+                    &content_painter,
+                    pos,
+                    &galley,
+                    font_id.clone(),
+                    palette.muted_text,
+                );
+            }
             content_painter.galley(pos, galley, text_color);
         }
     }
@@ -1588,6 +1676,278 @@ mod tests {
             "line 1 starts right after line 0's own 7 bytes (\"line 0\\n\")"
         );
         assert!(texts.iter().any(|t| t == "line 1"), "got {texts:?}");
+    }
+
+    /// T141 (F36 Finding 40): 3000 `a`s with no LF give three display lines
+    /// (1024, 1024, 952 bytes) - the first two end at a 1024-byte hard
+    /// split, so each gets a trailing `↩` marker in `palette.muted_text`
+    /// (T141, F36 Finding 40); the third ends at the file's real end, so it
+    /// gets none. A very wide window keeps every display line on exactly
+    /// one visual row, so a `↩` painted right after a line's own text can't
+    /// be confused with egui's own, unrelated soft word-wrap.
+    #[test]
+    fn hard_split_lines_get_a_trailing_marker_and_the_eof_line_does_not() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &vec![b'a'; 3000]));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(20_000.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        input.time = Some(0.0);
+
+        let mut out = ctx.run_ui(input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let colored = collect_colored_texts(&out.shapes);
+
+        let line_1024: Vec<_> = colored
+            .iter()
+            .filter(|(t, _)| t == &"a".repeat(1024))
+            .collect();
+        let line_952: Vec<_> = colored
+            .iter()
+            .filter(|(t, _)| t == &"a".repeat(952))
+            .collect();
+        assert_eq!(
+            line_1024.len(),
+            2,
+            "both 1024-byte hard-split lines must be shown unwrapped, got {colored:?}"
+        );
+        assert_eq!(
+            line_952.len(),
+            1,
+            "the final, shorter line must be shown unwrapped, got {colored:?}"
+        );
+
+        let markers: Vec<_> = colored.iter().filter(|(t, _)| t == "\u{21A9}").collect();
+        assert_eq!(
+            markers.len(),
+            2,
+            "exactly the two hard-split lines must get a marker, got {colored:?}"
+        );
+        let palette = Palette::from(&state.current_theme());
+        for (_, color) in &markers {
+            assert_eq!(*color, palette.muted_text);
+        }
+    }
+
+    /// T141 fix (code review MINOR, Finding 40, item 1): the review's own
+    /// scenario - an all-ASCII, no-LF line whose wrap width happens to pack
+    /// a whole number of columns per row, with `MAX_LINE_BYTES` an exact
+    /// multiple of that column count - is really just one way to land on a
+    /// window width where the hard split's own last row, laid out
+    /// *unreduced* (the pre-fix width), comes out with less than the
+    /// marker's own width of room after it. Rather than compute such a
+    /// width from a guessed column count and this font's own per-character
+    /// width (`egui`'s real wrapper does not pack rows by simple division -
+    /// this test's own first draft found it quietly dropping one character
+    /// from some rows and not others at a supposedly-exact width, almost
+    /// certainly down to sub-pixel rounding in its line-breaking, not
+    /// anything [`layout_text_page`] controls), this searches a wide range
+    /// of widths directly for one where the *unreduced* layout clips, the
+    /// same search a human would do by resizing the window until the bug
+    /// in the review showed up. [`layout_text_page`] (with its fix) must
+    /// then still leave the marker room at that exact width.
+    #[test]
+    fn hard_split_marker_is_not_clipped_when_the_last_row_would_otherwise_be_exactly_full() {
+        let mut viewer = viewer_over(1, &vec![b'a'; 1100]);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let painter = ui.painter().clone();
+
+            // T141 fix round 2 (UX review MINOR, Finding 40): the marker is
+            // now painted `marker_gap` to the right of the last row's own
+            // right edge, not glued right against it, so the room this test
+            // requires - and the room `layout_text_page`'s own
+            // `marker_width` reserves - must include that gap too.
+            let marker_gap = 0.25 * font_id.size;
+            let marker_width = painter
+                .layout_no_wrap("\u{21A9}".to_owned(), font_id.clone(), text_color)
+                .size()
+                .x
+                + marker_gap;
+
+            // Search for a width where laying the hard split's own 1024
+            // `a`s out *unreduced* (`content_rect.width()` itself as the
+            // wrap width, the pre-fix behaviour) packs its last row with
+            // less than `marker_width` of room left before `content_rect`'s
+            // own right edge.
+            let mut found_width = None;
+            let mut w = 100.0f32;
+            while w < 900.0 {
+                let unreduced = painter.layout("a".repeat(1024), font_id.clone(), text_color, w);
+                if let Some(last_row) = unreduced.rows.last() {
+                    if last_row.rect().right() + marker_width > w {
+                        found_width = Some(w);
+                        break;
+                    }
+                }
+                w += 0.25;
+            }
+            let width = found_width.expect(
+                "this font must have at least one width in 100..900 where an \
+                 unreduced hard-split row leaves no room for the marker - \
+                 the exact scenario this test exists to cover",
+            );
+            let content_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2000.0));
+
+            let (page, err) =
+                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            assert!(err.is_none(), "{err:?}");
+            let (pos, galley, hard_split) =
+                page.lines.first().expect("the page must have a first line");
+            assert!(
+                *hard_split,
+                "the first 1024 bytes of an all-`a` run with no LF must be \
+                 a hard split"
+            );
+            let last_row = galley
+                .rows
+                .last()
+                .expect("a hard split always has at least one row");
+            let marker_right = pos.x + last_row.rect().right() + marker_width;
+            assert!(
+                marker_right <= content_rect.right() + 0.01,
+                "the marker must still fit inside content_rect at width \
+                 {width}: last row right edge {} + marker width \
+                 {marker_width} = {marker_right}, content_rect right edge {}",
+                last_row.rect().right(),
+                content_rect.right()
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// T141 fix round 2 (code review MINOR, Finding 40, item 2): the test
+    /// above (`hard_split_lines_get_a_trailing_marker_and_the_eof_line_
+    /// does_not`) uses a 20000px-wide window, so nothing actually wraps -
+    /// it cannot tell a soft-wrapped line from a hard-split one, nor confirm
+    /// the marker lands on a hard-split line's own *last* visual row rather
+    /// than its first. This renders two hard splits (2049 `a`s, no LF - the
+    /// shortest run that still hard-splits twice: `0..1024` and
+    /// `1024..2048`, with a 1-byte, real-LF-terminated remainder) plus one
+    /// ordinary, never-hard-split 900-`a` line (also terminated by a real
+    /// LF) in an 800px-wide window, narrower than the viewer window's own
+    /// 900px default - narrow enough that every line above wraps across
+    /// several rows, but (see this test's own assertions on `row_height`
+    /// below) still the narrowest that leaves room for every one of those
+    /// lines inside the fixed ~640px-tall window `show_one` always opens
+    /// with (`egui`'s `EmbeddedWindow` fallback this test suite runs under
+    /// never grows a window taller than its own initial/default size, no
+    /// matter how much taller the host screen is - unlike width, which it
+    /// *will* shrink to fit a narrower host screen, the asymmetry this test
+    /// relies on to get a reliably narrow, still fully-visible page).
+    #[test]
+    fn hard_split_marker_sits_on_the_last_visual_row_in_a_narrow_window() {
+        let row_height = {
+            let measuring_ctx = egui::Context::default();
+            let mut height = 0.0;
+            let mut out = measuring_ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.text_style_height(&egui::TextStyle::Monospace);
+            });
+            out.textures_delta.clear();
+            height
+        };
+
+        let mut bytes = vec![b'a'; 2049];
+        bytes.push(b'\n');
+        bytes.extend(std::iter::repeat_n(b'a', 900));
+        bytes.push(b'\n');
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        input.time = Some(0.0);
+
+        let mut out = ctx.run_ui(input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let rects = collect_text_rects(&out.shapes);
+
+        let hard_split_rects: Vec<_> = rects
+            .iter()
+            .filter(|(t, _)| t == &"a".repeat(1024))
+            .collect();
+        assert_eq!(
+            hard_split_rects.len(),
+            2,
+            "both 1024-byte hard splits must still show their full, \
+             unwrapped 1024-`a` text as one job even though they now wrap \
+             across several rows, got {rects:?}"
+        );
+
+        let marker_ys: Vec<f32> = rects
+            .iter()
+            .filter(|(t, _)| t == "\u{21A9}")
+            .map(|(_, r)| r.top())
+            .collect();
+        assert_eq!(
+            marker_ys.len(),
+            2,
+            "exactly the two hard-split lines must get a marker, got {rects:?}"
+        );
+
+        for (text, rect) in &hard_split_rects {
+            assert!(
+                rect.height() > 1.5 * row_height,
+                "line {text:?} must actually wrap across more than one row \
+                 in this narrow window for this test to mean anything, got \
+                 rect {rect:?} with row height {row_height}"
+            );
+            let last_row_top = rect.top() + rect.height() - row_height;
+            assert!(
+                marker_ys.iter().any(|y| (*y - last_row_top).abs() < 0.5),
+                "marker for line {text:?} (own rect {rect:?}) must sit on \
+                 its last visual row (expected y {last_row_top}), got \
+                 marker ys {marker_ys:?}"
+            );
+            assert!(
+                !marker_ys.iter().any(|y| (*y - rect.top()).abs() < 0.5),
+                "marker for line {text:?} must not sit on its first visual \
+                 row (y {}), got marker ys {marker_ys:?}",
+                rect.top()
+            );
+        }
+
+        let lf_terminated_900: Vec<_> = rects
+            .iter()
+            .filter(|(t, _)| t == &"a".repeat(900))
+            .collect();
+        assert_eq!(lf_terminated_900.len(), 1, "got {rects:?}");
+        let (_, wrapped_rect) = lf_terminated_900[0];
+        assert!(
+            wrapped_rect.height() > 1.5 * row_height,
+            "the 900-byte LF-terminated line must actually soft-wrap in \
+             this narrow window, got rect {wrapped_rect:?}"
+        );
+        assert!(
+            !marker_ys
+                .iter()
+                .any(|y| *y >= wrapped_rect.top() - 0.5 && *y <= wrapped_rect.bottom() + 0.5),
+            "the LF-terminated, never-hard-split 900-`a` line must get no \
+             marker at all, got marker ys {marker_ys:?} for its rect \
+             {wrapped_rect:?}"
+        );
     }
 
     /// F36.5/T132: a `Line`-unit mouse wheel notch moves 3 lines, in the

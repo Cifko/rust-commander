@@ -16,9 +16,12 @@
 //! model (Q171) move by: it ends at an LF (CRLF's CR is dropped, F36.6), at
 //! EOF, or - for a run of [`MAX_LINE_BYTES`] bytes with no LF - at a hard
 //! split (Q170), never inside a UTF-8 character ([`line_at`]'s own doc
-//! comment has the exact rule). [`decode_line`] turns one display line's raw
-//! bytes into what F36.6 says it shows: lossy UTF-8, a hidden leading BOM,
-//! expanded TABs and `·` for the other control characters.
+//! comment has the exact rule). [`is_hard_split`] tells that last case apart
+//! from the other two so `ui/viewer_view.rs`'s renderer can mark it with a
+//! muted `↩` (T141, F36 Finding 40) rather than let it read as a real line
+//! break. [`decode_line`] turns one display line's raw bytes into what
+//! F36.6 says it shows: lossy UTF-8, a hidden leading BOM, expanded TABs and
+//! `·` for the other control characters.
 
 use std::io;
 use std::ops::Range;
@@ -141,6 +144,20 @@ pub fn line_at(src: &mut FileSource, start: u64) -> io::Result<DisplayLine> {
         content_end: end,
         next: end,
     })
+}
+
+/// Whether the display line `line` ended at a 1024-byte hard split rather
+/// than a real LF or EOF (T141, F36 Finding 40, Q170) - the mark
+/// `ui/viewer_view.rs`'s renderer draws a muted `↩` for, so a long run with
+/// no LF (e.g. a minified file) doesn't read like it has real line breaks.
+/// `content_end == next` is true of both a hard split and EOF-with-no-
+/// trailing-LF (`line_at`'s own doc comment has why - neither has a
+/// terminator of its own to skip over); `next < len` tells them apart, since
+/// only a hard split still has more file past it. `len` is the file's
+/// length at the time `line` was built (not re-read here), the same value
+/// the caller's own `line_at` call already had in hand.
+pub fn is_hard_split(line: &DisplayLine, len: u64) -> bool {
+    line.content_end == line.next && line.next < len
 }
 
 /// The start of the display line right before the one that starts at
@@ -476,16 +493,19 @@ mod tests {
     #[test]
     fn line_at_splits_on_lf_and_drops_a_crlf_cr() {
         let mut source = source_of(b"a\r\nb\nc");
+        let len = source.len();
+        let first = line_at(&mut source, 0).expect("line_at");
         assert_eq!(
-            line_at(&mut source, 0).expect("line_at"),
+            first,
             DisplayLine {
                 start: 0,
                 content_end: 1,
                 next: 3
             }
         );
+        let second = line_at(&mut source, 3).expect("line_at");
         assert_eq!(
-            line_at(&mut source, 3).expect("line_at"),
+            second,
             DisplayLine {
                 start: 3,
                 content_end: 4,
@@ -500,6 +520,13 @@ mod tests {
                 next: 6
             }
         );
+        // T141 (F36 Finding 40): neither an ordinary CRLF line (`first`,
+        // dropped CR included) nor an ordinary bare-LF line (`second`) is a
+        // hard split - both end at a real line terminator with plenty of
+        // file left after them, the opposite of what `is_hard_split` must
+        // tell apart from a 1024-byte hard split.
+        assert!(!is_hard_split(&first, len), "{first:?}");
+        assert!(!is_hard_split(&second, len), "{second:?}");
     }
 
     /// `prev_line_start` of 5 is 3, of 3 is 0, of 0 is 0.
@@ -697,6 +724,29 @@ mod tests {
         );
     }
 
+    /// T141 (F36 Finding 40): of the same 3000-`a` file's three lines, the
+    /// first two (hard-split at 1024 and 2048, with more file past each) are
+    /// hard splits; the third (ending at 3000, the file's real end) is not -
+    /// even though its own `content_end == next` just the same as a hard
+    /// split's, since there, unlike a hard split, nothing is left past it.
+    #[test]
+    fn is_hard_split_tells_a_hard_split_apart_from_eof() {
+        let bytes = vec![b'a'; 3000];
+        let mut source = source_of(&bytes);
+        let len = source.len();
+
+        let first = line_at(&mut source, 0).expect("line_at");
+        let second = line_at(&mut source, first.next).expect("line_at");
+        let third = line_at(&mut source, second.next).expect("line_at");
+
+        assert!(is_hard_split(&first, len), "{first:?}");
+        assert!(is_hard_split(&second, len), "{second:?}");
+        assert!(
+            !is_hard_split(&third, len),
+            "the last, EOF-ended line must not count as a hard split: {third:?}"
+        );
+    }
+
     /// With `€` (3 bytes, `E2 82 AC`) at 1022..1025, the first line ends at
     /// 1022 - the hard split backs off over the two continuation bytes
     /// rather than cutting `€` in half.
@@ -778,6 +828,7 @@ mod tests {
         bytes.extend_from_slice(b"\r\n");
         bytes.extend(std::iter::repeat_n(b'b', 50));
         let mut source = source_of(&bytes);
+        let len = source.len();
         let line = line_at(&mut source, 0).expect("line_at");
         assert_eq!(
             line,
@@ -789,6 +840,11 @@ mod tests {
             "the CR at index 1024 must be dropped and the LF just past the \
              1025-byte read found, not hard-split"
         );
+        // T141 (F36 Finding 40): despite `content_end` landing right on the
+        // `MAX_LINE_BYTES` boundary - the same byte offset a real hard split
+        // would end at - this line ended at a real CRLF, with plenty of
+        // file left after it, so it must not read as one.
+        assert!(!is_hard_split(&line, len), "{line:?}");
         let next_line = line_at(&mut source, line.next).expect("line_at");
         assert_eq!(next_line.start, 1026);
         assert!(
