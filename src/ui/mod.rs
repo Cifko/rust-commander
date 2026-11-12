@@ -3578,9 +3578,30 @@ fn apply_pending_clipboard_text(ctx: &egui::Context, state: &mut AppState) {
 /// alone, for the `TextEdit` to pick up once it is actually built later this
 /// same frame (`command_line_started` is what makes the `retain` closure
 /// stop touching anything further, "stop walking the events" per the design
-/// note). A text event that is only spaces (Space's own text) never matches
-/// this new case, so Space still marks (F1.12) instead of starting the
-/// command line.
+/// note) - *except* a same-batch Enter with no modifiers, which T148 (F12,
+/// UX review Finding 47) now intercepts and defers via `AppState::command_
+/// line_pending_enter` instead: that not-yet-built `TextEdit`'s own Enter
+/// handling only surrenders the focus it was just given, never runs
+/// anything, so leaving it there like every other event used to silently
+/// swallow a same-batch `[<command>, Enter]`. A text event that is only
+/// spaces (Space's own text) never matches this new case, so Space still
+/// marks (F1.12) instead of starting the command line.
+///
+/// T148 fix (code review MAJOR, mirroring T123 fix round 3): once that
+/// Enter has been deferred, every event still left in the same batch is
+/// dropped outright, not left for the field - `after_deferred_enter` tracks
+/// this locally. Without it, `[c, d, Enter, x]` in one batch reached this
+/// frame's newly-built `TextEdit` as `cdx`, so next frame's deferred Enter
+/// ran `cdx` rather than the `cd` actually typed before it; two Enters in
+/// one batch (`[c, d, ' ', a, Enter, l, s, Enter]`) were worse still - both
+/// collapsed into the single pending `bool`, running `cd als` instead of the
+/// command the user actually submitted. Unlike `handle_command_line_
+/// keyboard`'s own `after_deferred_enter`, there is no popup-reachable
+/// exemption to carry over here (`is_command_line_post_deferred_enter_
+/// exempt`'s own): the drive menu/bookmark popup/history popup checks below
+/// all run *before* `command_line_started` can ever become `true`, never
+/// after, so dropping everything once it is set is correct, not just
+/// simplest.
 fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
     // ends whatever sweep is in progress, even on a frame that dispatches
@@ -3605,6 +3626,19 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // so the rest of this frame's typing reaches the field instead of
     // `map_key`/quick search.
     let mut command_line_started = false;
+    // T148 (F12, UX review Finding 47, code review MAJOR fix): set once a
+    // same-batch Enter following the command line's starting character has
+    // been deferred (see the `command_line_started` branch below) - mirrors
+    // `handle_command_line_keyboard`'s own `after_deferred_enter` (T123 fix
+    // round 3). From then on every later event in this same batch is
+    // dropped outright, never left for this frame's not-yet-built
+    // `TextEdit`: unlike that function, nothing reachable once `command_
+    // line_started` is `true` is ever routed to a popup (the drive menu/
+    // bookmark popup/history popup checks above all run *before* this
+    // branch, never after), so there is no exemption to carry over from
+    // `is_command_line_post_deferred_enter_exempt` - dropping everything is
+    // both simplest and correct here.
+    let mut after_deferred_enter = false;
     // 5.17 "Keyboard (F30)" step 7/Finding 18 (T104): set by `history_menu_
     // event` (see its own doc comment for why it's an out-param rather than
     // an immediate `ctx.memory_mut` call from inside this closure) and
@@ -3613,8 +3647,43 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
 
     ctx.input_mut(|input| {
         input.events.retain(|event| {
+            if after_deferred_enter {
+                return false;
+            }
             if command_line_started {
-                return true;
+                // T148 (F12, Finding 47): the command line's own `TextEdit`
+                // doesn't exist yet this frame - it's only built once this
+                // call returns, when `ui/command_line.rs::show` runs later
+                // in the very same pass - so a same-batch Enter that follows
+                // the character which just started the command line must
+                // not be left here for that not-yet-live widget to pick up:
+                // once built and focused, its own Enter handling only
+                // surrenders the focus it was just given, never runs
+                // anything. Deferred instead through the same `AppState::
+                // command_line_pending_enter` mechanism T123 built for
+                // `handle_command_line_keyboard`'s own identical race - see
+                // that flag's own doc comment - so `handle_keyboard`
+                // resolves it, unconditionally, at the very top of its very
+                // next call, once this frame's remaining typed characters
+                // (left below, unconsumed, exactly as before) have actually
+                // reached the field via its first real build.
+                return if let egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if modifiers.matches_exact(egui::Modifiers::NONE) {
+                        state.command_line_pending_enter = true;
+                        after_deferred_enter = true;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
             }
             // T61 (5.8 "Keyboard (F20-F22)" step 5): a drive menu opened by
             // an earlier event in this same batch takes the rest of it, as
@@ -12405,6 +12474,267 @@ mod command_line_keyboard_tests {
         );
         assert_eq!(state.command_line, "abc", "the field keeps its text");
         assert!(has_command_line_focus(&ctx), "the field keeps its focus");
+    }
+
+    /// T148 (F12, UX review Finding 47), live-reproduced: `[cd abc, Enter]`
+    /// sent as one input batch while a panel (not the command line) has
+    /// keyboard focus used to leave the command line showing `cd abc` with
+    /// no focus and the command never run - `handle_panel_keyboard`'s own
+    /// `command_line_started` path pushed the first character into `state.
+    /// command_line` and left every other event in the batch, including the
+    /// Enter, for the `TextEdit` built later this same frame to consume, but
+    /// that widget's own Enter handling only surrenders the focus it was
+    /// just given. The fix defers the Enter via `AppState::command_line_
+    /// pending_enter`, the same mechanism `handle_command_line_keyboard`
+    /// (T123) already uses for its own version of this race.
+    #[test]
+    fn panel_focused_batch_typing_a_full_command_and_enter_defers_and_runs_it() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let abc = left_dir.path().join("abc");
+        std::fs::create_dir(&abc).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+        assert!(
+            !has_command_line_focus(&ctx),
+            "sanity: the command line does not have focus yet"
+        );
+
+        // Frame 1: "cd abc" and Enter all arrive together while a panel has
+        // focus - the command line does not exist as a widget at all before
+        // this frame.
+        let mut raw_input = windowed_input();
+        for (key, text) in [
+            (egui::Key::C, "c"),
+            (egui::Key::D, "d"),
+            (egui::Key::Space, " "),
+            (egui::Key::A, "a"),
+            (egui::Key::B, "b"),
+            (egui::Key::C, "c"),
+        ] {
+            raw_input.events.push(key_event(key, egui::Modifiers::NONE));
+            raw_input.events.push(egui::Event::Text(text.to_string()));
+        }
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        run(&mut state, &ctx, raw_input);
+
+        assert_eq!(
+            state.command_line, "cd abc",
+            "the first frame's TextEdit should still apply the rest of the \
+             typed text, even though the Enter itself is deferred"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "the field must have gained focus, and kept it, while the \
+             Enter is deferred"
+        );
+        assert_eq!(
+            state.left.path,
+            left_dir.path(),
+            "the command must not have run yet on this same frame"
+        );
+
+        // Frame 2: idle. The deferred Enter resolves here, running the
+        // command against the now-complete text.
+        run(&mut state, &ctx, windowed_input());
+
+        assert_eq!(
+            state.left.path, abc,
+            "the deferred `cd abc` must run on the very next frame, not be \
+             silently lost"
+        );
+        assert_eq!(state.command_line, "");
+        assert!(!has_command_line_focus(&ctx));
+    }
+
+    /// T148 code review (MAJOR, Finding 47 follow-up): once an Enter has
+    /// been deferred by the `command_line_started` branch above, every
+    /// later event in the same batch used to still reach this frame's
+    /// newly-built `TextEdit` anyway - `[c, d, Enter, x]` left the field
+    /// reading `cdx`, so the deferred Enter ran `cdx` next frame rather than
+    /// the `cd` actually typed before it. Worse, two Enters in one batch
+    /// (`[c, d, ' ', a, b, c, Enter, l, s, Enter]` here) collapsed into the
+    /// single `AppState::command_line_pending_enter` bool, so only the
+    /// *second* command's text ever ran next frame - the command the user
+    /// actually submitted (`cd abc`) was silently replaced by a second,
+    /// never-submitted one (`cd abcls`). `after_deferred_enter` now drops
+    /// every event once the first Enter is deferred, so only the first,
+    /// actually-submitted command ever runs.
+    #[test]
+    fn panel_focused_batch_with_a_second_enter_only_runs_the_first_command() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let abc = left_dir.path().join("abc");
+        std::fs::create_dir(&abc).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        // Frame 1: "cd abc", Enter, then more typing and a second Enter, all
+        // in one batch while a panel has focus.
+        let mut raw_input = windowed_input();
+        for (key, text) in [
+            (egui::Key::C, "c"),
+            (egui::Key::D, "d"),
+            (egui::Key::Space, " "),
+            (egui::Key::A, "a"),
+            (egui::Key::B, "b"),
+            (egui::Key::C, "c"),
+        ] {
+            raw_input.events.push(key_event(key, egui::Modifiers::NONE));
+            raw_input.events.push(egui::Event::Text(text.to_string()));
+        }
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        for (key, text) in [(egui::Key::L, "l"), (egui::Key::S, "s")] {
+            raw_input.events.push(key_event(key, egui::Modifiers::NONE));
+            raw_input.events.push(egui::Event::Text(text.to_string()));
+        }
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        run(&mut state, &ctx, raw_input);
+
+        assert_eq!(
+            state.command_line, "cd abc",
+            "every event after the deferred Enter (the second \"ls\" and \
+             its own Enter) must be dropped outright, not applied to this \
+             frame's TextEdit"
+        );
+        assert!(has_command_line_focus(&ctx));
+        assert_eq!(
+            state.left.path,
+            left_dir.path(),
+            "the command must not have run yet on this same frame"
+        );
+
+        // Frame 2: the deferred Enter resolves, running only the first,
+        // actually-submitted command.
+        run(&mut state, &ctx, windowed_input());
+
+        assert_eq!(
+            state.left.path, abc,
+            "the first, actually-submitted \"cd abc\" must be what runs - \
+             not a second, never-submitted command built from leftover text"
+        );
+        assert_eq!(state.command_line, "");
+        assert!(!has_command_line_focus(&ctx));
+    }
+
+    /// T148 code review (MINOR, Finding 47 follow-up (b)): a same-batch
+    /// Enter that carries a modifier (Shift, here) is not the plain,
+    /// unmodified Enter F12.2 defers - the `command_line_started` branch
+    /// only matches `modifiers.matches_exact(Modifiers::NONE)` - so it must
+    /// be left alone for the field exactly like every other modified key,
+    /// never deferred through `AppState::command_line_pending_enter` and
+    /// never run.
+    #[test]
+    fn panel_focused_batch_with_a_modified_enter_is_not_deferred() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text("c".to_string()));
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::SHIFT));
+        run(&mut state, &ctx, raw_input);
+
+        assert!(
+            !state.command_line_pending_enter,
+            "a modified Enter must never be deferred this way"
+        );
+        assert_eq!(
+            state.command_line, "c",
+            "the field's text is untouched - a modified Enter is not a \
+             command submission"
+        );
+        assert_eq!(
+            state.left.path,
+            left_dir.path(),
+            "nothing should have run - a modified Enter is not a command \
+             submission"
+        );
+
+        // Frame 2: idle. Confirms there was really nothing deferred - egui's
+        // own singleline TextEdit surrenders focus on any Enter regardless
+        // of modifiers (it never supports a literal newline), so the field
+        // losing focus above is expected and unrelated to this fix; only
+        // the absence of a deferred/second-frame command matters here.
+        run(&mut state, &ctx, windowed_input());
+        assert_eq!(state.left.path, left_dir.path());
+    }
+
+    /// T148 code review (MINOR, Finding 47 follow-up (c)): an Enter that
+    /// arrives *before* the character that starts the command line
+    /// (`command_line_started` is still `false` when it is seen) must go
+    /// through the ordinary `map_key` path (`Command::Enter`, F1.10/F11.6)
+    /// exactly as it always has - it is never deferred through `AppState::
+    /// command_line_pending_enter`, which only exists for the race the
+    /// `command_line_started` branch itself handles.
+    #[test]
+    fn enter_before_the_command_line_starts_is_not_deferred() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let target = left_dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.left.cursor = 1; // "target", the one real entry after ".."
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        raw_input
+            .events
+            .push(key_event(egui::Key::C, egui::Modifiers::NONE));
+        raw_input.events.push(egui::Event::Text("c".to_string()));
+        run(&mut state, &ctx, raw_input);
+
+        assert!(
+            !state.command_line_pending_enter,
+            "Enter before any character started the command line must go \
+             through the ordinary map_key path, not be deferred"
+        );
+        assert_eq!(
+            state.left.path, target,
+            "map_key's ordinary Command::Enter must have run immediately, \
+             in this same frame, exactly as it always has"
+        );
+        assert_eq!(
+            state.command_line, "c",
+            "the character right after it still starts the command line, \
+             in this same frame"
+        );
+        assert!(has_command_line_focus(&ctx));
     }
 }
 

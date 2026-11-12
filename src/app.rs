@@ -708,6 +708,25 @@ pub struct AppState {
     /// run `run_command_line` against `command_line` as it stood *before*
     /// the edit. The Enter is consumed but not acted on.
     ///
+    /// T148 (F12, UX review Finding 47): also set by `ui/mod.rs::handle_
+    /// panel_keyboard` itself, for a same-batch Enter (no modifiers) that
+    /// follows the very character which just started the command line
+    /// (F12.2) - that frame's own `TextEdit` doesn't exist at all yet (it is
+    /// only built once `handle_panel_keyboard` returns), so its eventual
+    /// Enter handling would otherwise only surrender the focus it was just
+    /// given, never run anything, silently swallowing a scripted/fast-typed
+    /// `[<command>, Enter]` sent while a panel had focus.
+    ///
+    /// T148 fix (code review MAJOR): `handle_panel_keyboard` also drops
+    /// every event still left in the same batch once it sets this, the same
+    /// way `handle_command_line_keyboard`'s own `after_deferred_enter` (T123
+    /// fix round 3) already does - otherwise those later events still
+    /// reached this frame's newly-built `TextEdit` (e.g. `[c, d, Enter, x]`
+    /// left the field reading `cdx`, so the deferred Enter ran `cdx` next
+    /// frame rather than the `cd` actually typed before it; two Enters in
+    /// one batch collapsed into this single `bool` and ran the wrong command
+    /// entirely).
+    ///
     /// Unlike `pending_dialog_enter`, this never needs to defer for a Tab or
     /// other focus move too: Tab has an explicit, self-contained meaning
     /// here (`Command::SwitchPanel`, mapped and dispatched directly by

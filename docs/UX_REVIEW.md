@@ -1567,12 +1567,13 @@ the same batch also contains an Enter after the characters that started the comm
 defer it through the same `command_line_pending_enter` mechanism T123 just built, rather than
 leaving it for a `TextEdit` that isn't live yet this frame.
 
-- [ ] T148 (F12): When `handle_panel_keyboard` starts the command line mid-batch
+- [x] T148 (F12): When `handle_panel_keyboard` starts the command line mid-batch
   (`command_line_started`), defer a same-batch Enter that follows the characters which started it
   through `command_line_pending_enter` (T123), instead of leaving it for the newly-built
   `TextEdit` to silently swallow. Test: a panel-focused frame processing `[cd abc, Enter]` in one
   batch runs `cd abc` (navigates), rather than leaving `cd abc` typed with no focus and nothing
   run.
+  *(Done - see docs/DESIGN.md's T148 entry. Follow-up filed as Finding 56/T168.)*
 
 ### 48. A mouse click on the other panel, in the same input batch as a deferred command-line Enter, can still make the deferred command run against the wrong panel (Low, non-blocking, narrow; found during T123's final review)
 
@@ -1880,3 +1881,43 @@ real-window investigation, so it needs the user's explicit permission per CLAUDE
   further input. If either fails, keep requesting a bounded repaint while below the floor / a
   grow is pending, instead of relying on exactly one follow-up frame. Any live reproduction needs
   the user's explicit up-front permission.
+
+### 56. Keystrokes typed after a deferred command-line Enter in the same input batch are thrown away, so typing two commands quickly loses the second one (Low, by design in T123/T148; found during T148's UX review)
+
+**What's wrong:** When a command-line Enter is deferred (T123 with the field already focused, or
+T148 when the first character of the batch opens the command line from a panel), every later
+event in that batch is dropped. That is what keeps the wrong command from running. But the user
+did type those keys, and they are never applied anywhere. Checked headlessly through the real
+`CommanderApp::frame` on the T148 working tree, panel focused:
+- One batch `[cd abc, Enter, l, s, Enter]`: `cd abc` runs (correct). `ls` and its Enter do not
+  appear anywhere and nothing else runs.
+- One batch `[cd abc, Enter, x, y]`: `cd abc` runs, and the command line is empty and hidden.
+  `xy` is gone.
+At normal typing speed the same keys would be handled. After Enter, focus goes back to the panels,
+`l` opens the command line again, and `ls` + Enter runs in `abc`. So what happens depends on how
+fast the keys arrive (or how slow the frame was), and the user gets no sign that anything was
+dropped.
+
+**Why it matters:** This is the same "typing while the UI hasn't caught up" situation as Findings
+9, 32 and 47, with a milder result: lost input, not a wrong command. Dropping is the safe choice
+compared to what came before. But a user or macro that types `cd x⏎dir⏎` gets only the `cd`. Being
+right only when typing is slow is the kind of inconsistency those findings set out to remove.
+
+**Proposed fix:** Don't drop the events after a deferred Enter. Put them on a queue on
+`AppState`, the same way `deferred_dialog_focus_move_events` already queues the rest of a dialog
+batch after a focus move (T124/`apply_dialog_focus_move_hook`). Feed them back at the front of
+the next frame's `RawInput.events`, after `handle_keyboard`'s top-of-frame block has resolved
+`command_line_pending_enter` (run the command, give up focus), and call `request_repaint()`. The
+replayed keys then go where they would have gone at normal speed: the panels, or a new command
+line. That includes a second deferred Enter, which then gets its own frame. T149
+(`Option<Side>`) still matters for mouse clicks, which this queue does not carry.
+
+- [ ] T168 (F12): Instead of dropping every event that follows a deferred command-line or
+  path-edit Enter in the same batch (`handle_command_line_keyboard`, `handle_path_edit_keyboard`,
+  and T148's `handle_panel_keyboard` `after_deferred_enter`), queue those events on `AppState`
+  and replay them at the front of the next frame's input. They run after the top-of-frame
+  resolution of the pending Enter, with `request_repaint()`, using the same pattern as
+  `deferred_dialog_focus_move_events`. Test: panel focused, one batch `[cd abc, Enter, l, s,
+  Enter]` with `abc` containing nothing. After the frames settle, the left panel is in `abc` and
+  exactly one `/K ls` launch was recorded with cwd `abc`. One batch `[cd abc, Enter, x, y]`
+  leaves the command line reading `xy` and focused, in `abc`.

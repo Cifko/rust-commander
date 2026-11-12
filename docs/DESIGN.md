@@ -12799,11 +12799,20 @@ earlier one landing differently than planned.
   `SHGFI_USEFILEATTRIBUTES`. Code review APPROVE. A separate, still-stale inconsistency was found
   in the F25/F26 crates-overview bullets (not section 5.13, so out of this task's scope) and
   filed as its own follow-up, T167.)*
-- [ ] T148 (F12, Finding 47): When `handle_panel_keyboard` starts the command line mid-batch
+- [x] T148 (F12, Finding 47): When `handle_panel_keyboard` starts the command line mid-batch
   (`command_line_started`), defer a same-batch Enter that follows the characters which started it
   through `command_line_pending_enter` (T123), instead of leaving it for a `TextEdit` that isn't
   live yet this frame to silently swallow. Test: a panel-focused frame processing `[cd abc, Enter]`
   in one batch runs `cd abc` (navigates), rather than leaving it typed with nothing run.
+  *(Done - a local `after_deferred_enter` flag (mirroring T123's) drops every later event in the
+  same batch once the Enter is deferred, since unlike `handle_command_line_keyboard` no popup is
+  reachable once `command_line_started` fires, so no exemption list is needed. Code review (1
+  fix round - initially missing the trailing-event-drop, so `[c, d, Enter, x]` would have run
+  `cdx` instead of `cd`) and ux-review both APPROVE; ux-review independently confirmed via a
+  headless harness that normal typing, launcher commands, modified-Enter non-deferral, and
+  trailing-event-dropping all behave correctly with no confusing flicker, and filed a separate
+  follow-up - T168/Finding 56 - about replaying the dropped events instead of discarding them,
+  not part of this task's scope.)*
 - [ ] T149 (F12, Finding 48): Change `AppState::command_line_pending_enter` from `bool` to
   `Option<Side>`, recording the active side at the moment the Enter is deferred, and run the
   deferred command against that recorded side when it resolves - regardless of what `state.active`
@@ -12829,6 +12838,15 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T168 (F12, Finding 56): Instead of dropping every event that follows a deferred
+  command-line or path-edit Enter in the same batch (`handle_command_line_keyboard`,
+  `handle_path_edit_keyboard`, and T148's `handle_panel_keyboard` `after_deferred_enter`), queue
+  those events on `AppState` and replay them at the front of the next frame's input. They run
+  after the top-of-frame resolution of the pending Enter, with `request_repaint()`, using the
+  same pattern as `deferred_dialog_focus_move_events`. Test: panel focused, one batch `[cd abc,
+  Enter, l, s, Enter]` with `abc` containing nothing - after the frames settle, the left panel is
+  in `abc` and exactly one `/K ls` launch was recorded with cwd `abc`. One batch `[cd abc, Enter,
+  x, y]` leaves the command line reading `xy` and focused, in `abc`.
 - [ ] T167 (F25/F26, Finding 46 follow-up): Documentation only. The F25/F26 crates-overview
   bullets (docs/DESIGN.md around lines 1461-1462 and 1478-1482, "what crates/APIs this feature
   adds" summaries) still describe the pre-T119 fixed `SHGFI_ICON | SHGFI_SMALLICON |
