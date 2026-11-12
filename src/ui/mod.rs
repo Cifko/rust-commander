@@ -2839,9 +2839,15 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // keyboard`), and is always resolved within exactly one frame of being
     // set, by construction, so a stale value can never survive to be read
     // here a second time.
-    if state.command_line_pending_enter {
-        state.command_line_pending_enter = false;
-        state.run_command_line();
+    if let Some(side) = state.command_line_pending_enter.take() {
+        // T149 (F12, UX review Finding 48): run against the side that was
+        // active when the Enter was deferred, not `state.active` as it
+        // reads now - a same-batch mouse click on the other panel (not one
+        // of the events T123/T148's own same-batch dropping can catch,
+        // since egui builds `input.pointer`'s clicked-this-frame state
+        // separately from `input.events`) could otherwise have switched it
+        // by now.
+        state.run_command_line(side);
         // F12.5: Enter always surrenders focus, whether or not the command
         // actually succeeded - the same unconditional rule `handle_command_
         // line_keyboard`'s own immediate (non-deferred) Enter arm follows.
@@ -3675,7 +3681,10 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                 } = event
                 {
                     if modifiers.matches_exact(egui::Modifiers::NONE) {
-                        state.command_line_pending_enter = true;
+                        // T149 (F12, Finding 48): record which side was
+                        // active at defer time (see `AppState::command_
+                        // line_pending_enter`'s own doc comment).
+                        state.command_line_pending_enter = Some(state.active);
                         after_deferred_enter = true;
                         false
                     } else {
@@ -4127,11 +4136,13 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
                             if seen_text_edit {
                                 // T123: this frame's `TextEdit` has not
                                 // applied the preceding edit yet - defer.
-                                state.command_line_pending_enter = true;
+                                // T149 (Finding 48): record which side was
+                                // active at defer time.
+                                state.command_line_pending_enter = Some(state.active);
                                 after_deferred_enter = true;
                                 defer_repaint = true;
                             } else {
-                                state.run_command_line();
+                                state.run_command_line(state.active);
                                 surrender_focus = true;
                             }
                             false
@@ -12663,7 +12674,7 @@ mod command_line_keyboard_tests {
         run(&mut state, &ctx, raw_input);
 
         assert!(
-            !state.command_line_pending_enter,
+            state.command_line_pending_enter.is_none(),
             "a modified Enter must never be deferred this way"
         );
         assert_eq!(
@@ -12720,7 +12731,7 @@ mod command_line_keyboard_tests {
         run(&mut state, &ctx, raw_input);
 
         assert!(
-            !state.command_line_pending_enter,
+            state.command_line_pending_enter.is_none(),
             "Enter before any character started the command line must go \
              through the ordinary map_key path, not be deferred"
         );
@@ -13351,6 +13362,89 @@ mod command_line_visibility_tests {
             "the row stays shown since the text is not empty"
         );
         assert!(!has_command_line_focus(&ctx), "but without focus");
+    }
+
+    /// T149 (F12, UX review Finding 48), live-reproduced: `[Text, Enter,
+    /// click on the other panel]` in one input batch. `b`/`Text("b")`
+    /// (finishing "cd sub") arrives before Enter, so `handle_command_line_
+    /// keyboard` defers the Enter exactly as `cd_sub_enter_navigates_and_
+    /// hides_the_row` above's own solo Enter does *not* need to - but a
+    /// click on the right panel's own row, later in the very same batch, is
+    /// not one of the keyboard events T123/T148's same-batch dropping can
+    /// catch (egui computes `input.pointer`'s clicked-this-frame state
+    /// separately, in its own `begin_pass`, before any of this file's own
+    /// code ever runs), so it still switches `state.active` to `Right` this
+    /// very frame - before the deferred `cd sub` ever runs, next frame. Only
+    /// recording which side was active at defer time (not just that
+    /// *something* was deferred) keeps the command running against `Left`,
+    /// regardless.
+    #[test]
+    fn deferred_command_line_enter_runs_against_the_originally_active_side_despite_a_same_batch_click_on_the_other_panel(
+    ) {
+        let left_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("sub")).unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(right_dir.path().join("rtarget")).unwrap();
+        let mut app = app_in(left_dir.path(), right_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        // See `typing_dir_then_clicking_a_panel_row_keeps_the_row_shown_
+        // without_focus`'s own comment on why this is needed to click a
+        // row's own text through a bare headless `Context`.
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        app.state.command_line = "cd su".to_string();
+        focus_command_line(&ctx);
+        let settled = settle(&ctx, &mut app, SIZE, 1);
+        assert_eq!(app.state.active, Side::Left, "sanity: left starts active");
+
+        let row_rect = text_rect(&settled.shapes, "[rtarget]")
+            .expect("the right panel's rtarget row should be painted");
+
+        let mut events = vec![
+            key_press(egui::Key::B, egui::Modifiers::NONE),
+            egui::Event::Text("b".to_string()),
+            key_press(egui::Key::Enter, egui::Modifiers::NONE),
+        ];
+        events.extend(click_events(row_rect.center()));
+        let _ = frame(&ctx, &mut app, events, SIZE);
+
+        assert_eq!(
+            app.state.command_line, "cd sub",
+            "the full command must have been typed - only its Enter is \
+             deferred"
+        );
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path(),
+            "the deferred command must not have run yet, this same frame"
+        );
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "sanity: the same-batch click on the right panel's row still \
+             switches the active side this very frame"
+        );
+
+        // Frame 2: idle. The deferred Enter resolves here.
+        let _ = frame(&ctx, &mut app, Vec::new(), SIZE);
+
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path().join("sub"),
+            "the deferred command must run against the side that was active \
+             when its Enter was deferred (left), not against `state.active` \
+             as it reads now (right, switched by the same-batch click)"
+        );
+        assert_eq!(
+            app.state.right.path,
+            right_dir.path(),
+            "the right panel's own folder must be untouched"
+        );
+        assert_eq!(app.state.command_line, "");
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "resolving the deferred command must not itself touch state.active"
+        );
     }
 
     /// F29.3/F29.6: Esc in a focused field with text clears it and gives

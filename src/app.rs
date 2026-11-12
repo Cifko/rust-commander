@@ -724,15 +724,39 @@ pub struct AppState {
     /// reached this frame's newly-built `TextEdit` (e.g. `[c, d, Enter, x]`
     /// left the field reading `cdx`, so the deferred Enter ran `cdx` next
     /// frame rather than the `cd` actually typed before it; two Enters in
-    /// one batch collapsed into this single `bool` and ran the wrong command
+    /// one batch collapsed into this single flag and ran the wrong command
     /// entirely).
     ///
     /// Unlike `pending_dialog_enter`, this never needs to defer for a Tab or
     /// other focus move too: Tab has an explicit, self-contained meaning
     /// here (`Command::SwitchPanel`, mapped and dispatched directly by
     /// `handle_command_line_keyboard` itself, not routed through egui's own
-    /// focus-move bookkeeping), so a plain `bool` - always exactly one frame
-    /// - is enough; there is no wrap-around case to give a second frame to.
+    /// focus-move bookkeeping), so a value that only ever needs to live for
+    /// exactly one frame is enough; there is no wrap-around case to give a
+    /// second frame to.
+    ///
+    /// T149 (F12, UX review Finding 48): `bool` until here, now
+    /// `Option<Side>` - both setters (`handle_command_line_keyboard`'s Enter
+    /// arm and `handle_panel_keyboard`'s `command_line_started` arm above)
+    /// record `Some(state.active)` at the moment the Enter is deferred,
+    /// instead of just `true`. T123 dropped every later *keyboard* event once
+    /// an Enter is deferred specifically so none of them could switch
+    /// `state.active` (or the active panel's folder) before the deferred
+    /// command runs next frame, against whatever `state.active` reads
+    /// *then*. A mouse click, though, isn't one of the dropped `input.
+    /// events`: egui builds `input.pointer`'s clicked-this-frame state
+    /// separately, in its own `begin_pass`, so a click on the other panel
+    /// later in the very same batch as `[Text, Enter, click on the other
+    /// panel]` still switches `state.active` this frame, after the Enter
+    /// above has already deferred, and the old plain `true` remembered
+    /// nothing about which side that was. Recording the side right here
+    /// instead, at defer time (before `ui/panel_view.rs`'s click handling
+    /// runs later this same frame), and resolving the deferred command
+    /// against that recorded side (`ui/mod.rs::handle_keyboard`'s own
+    /// resolution, `run_command_line` taking that side as a parameter rather
+    /// than reading `self.active`) closes this last route (keyboard or
+    /// mouse) at once, rather than trying to extend the same
+    /// drop-every-later-event approach to cover pointer input too.
     ///
     /// T123 fix round 2 (UX review Finding 32 follow-up, live-confirmed): a
     /// first version of this resolved the deferred Enter only from inside
@@ -759,8 +783,8 @@ pub struct AppState {
     /// keyboard` is ever called again - so resolving it here can never run
     /// against text edited any later than the keystroke that deferred it,
     /// and no separate defensive clearing is needed any more. `AppState::
-    /// new`/`new_with_repaint` leave this `false`.
-    pub command_line_pending_enter: bool,
+    /// new`/`new_with_repaint` leave this `None`.
+    pub command_line_pending_enter: Option<Side>,
     /// F30.3/F30.7: set by `HistoryMenu` opening the popup and by
     /// `choose_history`, asking the UI to focus the command line, show it
     /// (F29.2) and move its text cursor to the end - `ui/mod.rs` (T102) is
@@ -1306,7 +1330,7 @@ impl AppState {
             next_compare_id: 1,
             exit_approved: false,
             command_line: String::new(),
-            command_line_pending_enter: false,
+            command_line_pending_enter: None,
             command_line_focus_request: false,
             pending_dialog_enter: false,
             dialog_enter_focus_grace_used: false,
@@ -2481,6 +2505,17 @@ impl AppState {
         }
     }
 
+    /// A panel `side`'s `PanelState`, regardless of which one is currently
+    /// active (T149: `run_command_line` needs `side`'s own folder/share
+    /// state when `side` isn't `self.active`, the same reason `panel_mut`
+    /// below exists).
+    fn panel(&self, side: Side) -> &PanelState {
+        match side {
+            Side::Left => &self.left,
+            Side::Right => &self.right,
+        }
+    }
+
     /// A panel `side`'s `PanelState`, mutably, regardless of which one is
     /// currently active (used by the mouse handlers below, which can act on
     /// either panel, not just the active one).
@@ -3391,6 +3426,16 @@ impl AppState {
     /// to the panels afterwards is that caller's job, done unconditionally on
     /// Enter regardless of what this method did.
     ///
+    /// `side` is the panel the command runs against - `self.active_panel()`
+    /// until T149 (F12, UX review Finding 48), now a parameter instead: an
+    /// immediate (non-deferred) Enter still passes `self.active`, unchanged,
+    /// but a *deferred* one (`AppState::command_line_pending_enter`) must run
+    /// against the side that was active when the Enter was deferred, not
+    /// whatever `self.active` has become one or more frames later (e.g. from
+    /// a same-batch mouse click on the other panel, which isn't one of the
+    /// `input.events` T123/T148's own same-batch event-dropping can catch) -
+    /// see that field's own doc comment.
+    ///
     /// - empty/whitespace-only text (`CommandLine::Empty`) does nothing at
     ///   all, not even clearing the field (F12.4's "Enter on an empty or
     ///   whitespace-only field ... does nothing else");
@@ -3398,11 +3443,11 @@ impl AppState {
     ///   nothing else (F12.5's "`cd` alone: does nothing, and the field is
     ///   cleared" - deliberately different from the `Empty` case above);
     /// - any other text (`CommandLine::Run`) is started in a new terminal
-    ///   window in the active panel's folder, or the Windows folder when
-    ///   that panel shows a share list (F21.2-F21.4, F23.14, through
-    ///   `AppState::launcher`). Success clears the field and ends a Shift
-    ///   sweep and an open search, as F12.7 does for `cd` (F21.5). A launcher
-    ///   error opens an `Error` dialog and keeps the text (F21.6);
+    ///   window in `side`'s folder, or the Windows folder when that panel
+    ///   shows a share list (F21.2-F21.4, F23.14, through `AppState::
+    ///   launcher`). Success clears the field and ends a Shift sweep and an
+    ///   open search, as F12.7 does for `cd` (F21.5). A launcher error opens
+    ///   an `Error` dialog and keeps the text (F21.6);
     /// - `CommandLine::Cd(Some(arg))` goes to `open_typed_path`: `Ok(())`
     ///   (including an async start for a network target, F23.3/F23.9) clears
     ///   the field and ends the sweep/an open search (F12.7); `Err(message)`
@@ -3413,7 +3458,7 @@ impl AppState {
     /// reachable through the keyboard, since the command line can't have
     /// focus then (F12.10), but kept as a defensive guard for direct callers
     /// (tests) the same way `select_drive` guards itself.
-    pub fn run_command_line(&mut self) {
+    pub fn run_command_line(&mut self, side: Side) {
         if self.dialog.is_some() {
             return;
         }
@@ -3439,13 +3484,13 @@ impl AppState {
             CommandLine::Cd(Some(arg)) => arg,
             CommandLine::Run(command) => {
                 // F21.2-F21.6: the command runs in a new terminal window in
-                // the active panel's folder, or the Windows folder when that
-                // panel shows a share list (`\\srv` is not a real folder,
-                // F23.14, T81). Only a successful start clears the field, as
-                // F12.7 does for `cd` (F21.5).
-                let cwd = match self.share_list_server(self.active) {
+                // `side`'s folder, or the Windows folder when that panel
+                // shows a share list (`\\srv` is not a real folder, F23.14,
+                // T81). Only a successful start clears the field, as F12.7
+                // does for `cd` (F21.5).
+                let cwd = match self.share_list_server(side) {
                     Some(_) => windows_folder(),
-                    None => self.active_panel().path.clone(),
+                    None => self.panel(side).path.clone(),
                 };
                 let request = launch::terminal_request(
                     &self.settings.programs,
@@ -3470,7 +3515,6 @@ impl AppState {
         // it navigated synchronously or just started a background read)
         // clears the field and ends the sweep/search exactly as a successful
         // `cd` always has (F12.7).
-        let side = self.active;
         match self.open_typed_path(side, &arg) {
             Ok(()) => {
                 self.end_shift_sweep();

@@ -1595,12 +1595,13 @@ is the same data-safety concern T123's own MAJOR fix was for.
 against that recorded side regardless of what `state.active` has become by the time it resolves -
 closing every remaining route (keyboard or mouse) at once, rather than relying on dropping events.
 
-- [ ] T149 (F12): Change `AppState::command_line_pending_enter` from `bool` to `Option<Side>`,
+- [x] T149 (F12): Change `AppState::command_line_pending_enter` from `bool` to `Option<Side>`,
   recording the active side at the moment the Enter is deferred, and run the deferred command
   against that recorded side when it resolves - regardless of what `state.active` has become by
   then (e.g. from a same-batch mouse click on the other panel). Test: `[Text, Enter, click on the
   other panel]` in one batch still runs the deferred command against the originally-active
   panel's folder, not the one the click switched to.
+  *(Done - see docs/DESIGN.md's T149 entry.)*
 
 ### 49. A same-batch [name, Tab, Enter] on an empty-field dialog skips the (stale-disabled) OK button and lands on Cancel instead, silently discarding the typed name (Low, pre-existing; found live during T124's review)
 

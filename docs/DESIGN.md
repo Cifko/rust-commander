@@ -12813,12 +12813,22 @@ earlier one landing differently than planned.
   trailing-event-dropping all behave correctly with no confusing flicker, and filed a separate
   follow-up - T168/Finding 56 - about replaying the dropped events instead of discarding them,
   not part of this task's scope.)*
-- [ ] T149 (F12, Finding 48): Change `AppState::command_line_pending_enter` from `bool` to
+- [x] T149 (F12, Finding 48): Change `AppState::command_line_pending_enter` from `bool` to
   `Option<Side>`, recording the active side at the moment the Enter is deferred, and run the
   deferred command against that recorded side when it resolves - regardless of what `state.active`
   has become by then (e.g. a same-batch mouse click on the other panel). Test: `[Text, Enter, click
   on the other panel]` in one batch still runs the deferred command against the originally-active
   panel's folder.
+  *(Done - `run_command_line` now takes `side: Side` instead of reading `self.active`; both
+  defer sites (T123's `handle_command_line_keyboard` and T148's `handle_panel_keyboard`) record
+  `Some(state.active)` at the moment of defer; resolution runs against the recorded side and the
+  immediate (non-deferred) path passes `state.active` explicitly, unchanged. ~109 existing test
+  call sites in `tests/app.rs` mechanically updated, spot-checked to confirm each passes the
+  correct matching side. Code review (1 fix round closing a test-coverage gap for the Run/
+  terminal-launch branch with `side != state.active`) and ux-review both APPROVE; ux-review
+  independently confirmed via a headless harness that both the cd and Run/terminal-launch cases
+  run against the originally-active side while the click still switches the active panel
+  normally, with no glitch.)*
 - [ ] T150 (F32, Finding 49): Compute Create directory/Copy-Move/Credentials OK-enabled state from
   the text field's value after it applies the current frame's edits, not before, so a same-batch
   `[name, Tab, Enter]` lands on OK instead of skipping a stale-disabled OK to Cancel. Test: Create

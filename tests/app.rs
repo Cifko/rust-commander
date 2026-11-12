@@ -4171,7 +4171,7 @@ fn opening_the_popup_highlights_a_bookmark_regardless_of_letter_case() {
     let l_a = l_dir.path().join("a");
     state.command_line = format!("cd {}", l_a.display().to_string().to_uppercase());
 
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert!(
         same_folder(&state.left.path, &l_a),
         "sanity: the cd succeeded"
@@ -4195,7 +4195,7 @@ fn jump_to_a_bookmark_whose_folder_was_deleted_shows_the_error_and_keeps_the_boo
     let l_b = l_dir.path().join("b");
 
     state.command_line = "cd b".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(state.left.path, l_b, "sanity: now in L\\b");
 
     state.dispatch(Command::BookmarkMenu);
@@ -4207,7 +4207,7 @@ fn jump_to_a_bookmark_whose_folder_was_deleted_shows_the_error_and_keeps_the_boo
     state.dispatch(Command::BookmarkClose);
 
     state.command_line = "cd ..".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(state.left.path, l_dir.path(), "sanity: back in L");
 
     std::fs::remove_dir(&l_b).expect("remove L\\b outside the app");
@@ -7900,7 +7900,7 @@ fn run_command_line_cd_relative_path_navigates_and_clears_the_field() {
     let proj = root.path().join("proj");
     state.command_line = "cd src".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, proj.join("src"));
     assert_eq!(state.left.cursor, 0);
@@ -7917,7 +7917,7 @@ fn run_command_line_cd_dotdot_lands_cursor_on_the_directory_just_left() {
     let (root, _right_dir, mut state) = f12_state();
     state.command_line = "CD ..".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, root.path());
     let cursor_name = &state.left.entries[state.left.cursor].name;
@@ -7927,7 +7927,7 @@ fn run_command_line_cd_dotdot_lands_cursor_on_the_directory_just_left() {
     // `cd..` (no space) must behave exactly the same way.
     let (root2, _right_dir2, mut state2) = f12_state();
     state2.command_line = "cd..".to_string();
-    state2.run_command_line();
+    state2.run_command_line(state2.active);
     assert_eq!(state2.left.path, root2.path());
     assert_eq!(state2.left.entries[state2.left.cursor].name, "proj");
 }
@@ -7943,7 +7943,7 @@ fn run_command_line_cd_missing_target_shows_does_not_exist_error() {
     let cursor_before = state.left.cursor;
     state.command_line = "cd nosuch".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.left.cursor, cursor_before);
@@ -7963,7 +7963,7 @@ fn run_command_line_cd_onto_a_file_shows_not_a_directory_error() {
     let path_before = state.left.path.clone();
     state.command_line = "cd a.txt".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.command_line, "cd a.txt");
@@ -8022,7 +8022,7 @@ fn run_command_line_run_starts_one_terminal_request_and_clears_the_field() {
     let right_cursor = state.right.cursor;
     state.command_line = "dir /b".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         *requests.borrow(),
@@ -8042,6 +8042,38 @@ fn run_command_line_run_starts_one_terminal_request_and_clears_the_field() {
     assert!(state.search.is_none());
 }
 
+/// T149 (UX review Finding 48): `run_command_line` takes `side` as a
+/// parameter rather than reading `self.active` internally. This drives the
+/// Run branch with `side` set to the panel that is *not* active and checks
+/// the launch request's `cwd` is that other panel's folder, proving the
+/// terminal-launch path genuinely uses the passed `side` rather than
+/// silently falling back to `self.active` somewhere.
+#[test]
+fn run_command_line_run_uses_the_passed_side_not_self_active() {
+    let (_root, right_dir, mut state, requests) = terminal_state(Ok(()));
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+    state.command_line = "dir /b".to_string();
+
+    state.run_command_line(Side::Right);
+
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir /b".to_string()),
+            cwd: right_dir.path().to_path_buf(),
+        }],
+        "the inactive (right) panel's folder must be used, not the active \
+         (left) one"
+    );
+    assert_eq!(state.command_line, "");
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "passing side must not activate it"
+    );
+}
+
 /// F21.9's examples that start a command, each with its exact `Raw` argument
 /// text after `/K`: the field is trimmed (`  git status  `), metacharacters
 /// reach the terminal as typed (`dir & pause`), and `cdx` is not a `cd`.
@@ -8059,7 +8091,7 @@ fn run_command_line_f21_9_examples_give_the_expected_terminal_arguments() {
         let proj = root.path().join("proj");
         state.command_line = typed.to_string();
 
-        state.run_command_line();
+        state.run_command_line(state.active);
 
         assert_eq!(
             *requests.borrow(),
@@ -8085,7 +8117,7 @@ fn run_command_line_custom_terminal_setting_is_used() {
     state.settings.programs.terminal_arguments = "-NoExit -Command {command}".to_string();
     state.command_line = "Get-ChildItem".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         *requests.borrow(),
@@ -8100,7 +8132,7 @@ fn run_command_line_custom_terminal_setting_is_used() {
     state.settings.programs.terminal_arguments = "-e".to_string();
     state.command_line = "dir /b".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         requests.borrow()[1],
@@ -8122,14 +8154,14 @@ fn run_command_line_cd_forms_never_reach_the_launcher() {
         let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
         state.command_line = typed.to_string();
 
-        state.run_command_line();
+        state.run_command_line(state.active);
 
         assert!(requests.borrow().is_empty(), "{typed:?} must not launch");
     }
 
     let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
     state.command_line = "cd nosuch".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert!(requests.borrow().is_empty(), "a failing cd starts nothing");
     assert_eq!(state.command_line, "cd nosuch", "F12.8: the text stays");
     assert!(matches!(state.dialog, Some(Dialog::Error { .. })));
@@ -8142,7 +8174,7 @@ fn run_command_line_empty_line_starts_nothing() {
     let (_root, _right_dir, mut state, requests) = terminal_state(Ok(()));
     state.command_line = "   ".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert!(requests.borrow().is_empty());
     assert_eq!(state.command_line, "   ");
@@ -8157,7 +8189,7 @@ fn run_command_line_launcher_error_shows_dialog_and_keeps_the_text() {
         terminal_state(Err("Cannot start \"cmd.exe\": not found".to_string()));
     state.command_line = "dir /b".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(requests.borrow().len(), 1, "the launch was attempted once");
     assert_eq!(state.command_line, "dir /b");
@@ -8179,7 +8211,7 @@ fn run_command_line_run_success_closes_an_open_search() {
     });
     state.command_line = "dir /b".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert!(state.search.is_none(), "an open search must close");
 }
@@ -8193,7 +8225,7 @@ fn run_command_line_bare_cd_clears_the_field_and_does_nothing_else() {
     let path_before = state.left.path.clone();
     state.command_line = "  cd  ".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.command_line, "");
@@ -8209,7 +8241,7 @@ fn run_command_line_whitespace_only_text_does_nothing_and_keeps_the_text() {
     let path_before = state.left.path.clone();
     state.command_line = "   ".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.command_line, "   ");
@@ -8230,7 +8262,7 @@ fn run_command_line_success_clears_marks_and_closes_an_open_search() {
     });
     state.command_line = "cd src".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert!(
         (0..state.left.entries.len()).all(|i| !state.left.is_marked(i)),
@@ -8259,7 +8291,7 @@ fn run_command_line_cd_into_a_real_access_denied_directory_shows_cannot_open_err
     let _guard = DenyReadGuard::new(&locked);
 
     state.command_line = "cd locked".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, path_before);
     assert_eq!(state.command_line, "cd locked");
@@ -8286,7 +8318,7 @@ fn run_command_line_cd_quoted_absolute_path_with_a_space_navigates() {
     std::fs::create_dir(&target).expect("create Program Files");
     state.command_line = format!("cd \"{}\"", target.display());
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, target);
     assert_eq!(state.left.cursor, 0);
@@ -8305,7 +8337,7 @@ fn run_command_line_cd_absolute_path_with_forward_slashes_navigates() {
     let with_forward_slashes = target.display().to_string().replace('\\', "/");
     state.command_line = format!("cd {with_forward_slashes}");
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, target);
     assert_eq!(state.left.cursor, 0);
@@ -8321,7 +8353,7 @@ fn run_command_line_cd_d_switch_with_absolute_path_navigates() {
     let src = root.path().join("proj").join("src");
     state.command_line = format!("cd /d {}", src.display());
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, src);
     assert_eq!(state.left.cursor, 0);
@@ -8350,7 +8382,7 @@ fn run_command_line_cd_backslash_from_a_direct_child_of_the_drive_root_lands_on_
     let mut state = AppState::new(left, right);
     state.command_line = "cd \\".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, drive_root);
     let expected_name = child_of_root
@@ -8378,7 +8410,7 @@ fn run_command_line_cd_dotdot_past_the_root_lands_on_the_drive_root_without_erro
     let arg = vec![".."; up_levels].join("\\");
     state.command_line = format!("cd {arg}");
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, drive_root);
     assert_eq!(state.command_line, "");
@@ -8406,7 +8438,7 @@ fn run_command_line_cd_to_the_parent_with_different_letter_case_keeps_typed_case
     );
     state.command_line = format!("cd {differently_cased_parent}");
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         state.left.path,
@@ -8445,7 +8477,7 @@ fn run_command_line_cd_dotdot_after_cd_with_different_case_focuses_child_case_in
     let mut state = AppState::new(left, right);
 
     state.command_line = "cd PROJ".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.left.path.file_name().and_then(|n| n.to_str()),
         Some("PROJ"),
@@ -8453,7 +8485,7 @@ fn run_command_line_cd_dotdot_after_cd_with_different_case_focuses_child_case_in
     );
 
     state.command_line = "cd ..".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(state.left.path, root.path());
     let cursor_name = &state.left.entries[state.left.cursor].name;
@@ -8501,7 +8533,7 @@ fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
     let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
 
     state.command_line = "cd src".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.settings.command_history.commands,
         vec!["cd src".to_string()]
@@ -8509,7 +8541,7 @@ fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
     assert_eq!(load_history(&loc), state.settings.command_history.commands);
 
     state.command_line = "cd nosuch".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert!(
         matches!(state.dialog, Some(Dialog::Error { .. })),
         "sanity: F12.8 error"
@@ -8522,7 +8554,7 @@ fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
     state.dialog = None;
 
     state.command_line = "  cd  ".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.settings.command_history.commands,
         vec![
@@ -8540,7 +8572,7 @@ fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
         result: Ok(()),
     });
     state.command_line = "dir /b".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.settings.command_history.commands,
         vec![
@@ -8559,7 +8591,7 @@ fn run_command_line_records_cd_and_terminal_commands_successes_and_failures() {
         result: Err("Cannot start \"cmd.exe\": not found".to_string()),
     });
     state.command_line = "git status".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert!(
         matches!(state.dialog, Some(Dialog::Error { .. })),
         "sanity: F21.6 error"
@@ -8584,7 +8616,7 @@ fn run_command_line_empty_or_whitespace_only_records_nothing_and_writes_no_file(
     let (_root, _right_dir, _settings_dir, loc, mut state) = history_state();
 
     state.command_line = String::new();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.settings.command_history.commands,
         Vec::<String>::new()
@@ -8595,7 +8627,7 @@ fn run_command_line_empty_or_whitespace_only_records_nothing_and_writes_no_file(
     );
 
     state.command_line = "   ".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     assert_eq!(
         state.settings.command_history.commands,
         Vec::<String>::new()
@@ -8620,11 +8652,11 @@ fn run_command_line_resubmitting_a_trimmed_duplicate_moves_it_to_the_newest_posi
     });
 
     state.command_line = "dir /b".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     state.command_line = "git status".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     state.command_line = "  dir /b  ".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         state.settings.command_history.commands,
@@ -8643,7 +8675,7 @@ fn run_command_line_while_a_dialog_is_open_records_nothing() {
     });
     state.command_line = "dir /b".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         state.settings.command_history.commands,
@@ -8665,7 +8697,7 @@ fn run_command_line_with_no_settings_location_records_in_memory_only_and_still_h
     );
     state.command_line = "cd src".to_string();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert_eq!(
         state.settings.command_history.commands,
@@ -8696,7 +8728,7 @@ fn run_command_line_with_a_blocked_settings_folder_records_in_memory_only_and_st
     state.settings_location = Some(loc.clone());
 
     state.command_line = "cd src".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert!(
         blocked_folder.is_file(),
@@ -8731,7 +8763,7 @@ fn settings_ok_keeps_a_command_recorded_through_the_command_line_while_it_was_op
 
     state.dispatch(Command::OpenSettings);
     state.command_line = "cd ..".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     let recorded = state.settings.command_history.commands.clone();
     assert_eq!(recorded, vec!["cd ..".to_string()]);
 
@@ -8754,7 +8786,7 @@ fn settings_ok_with_a_changed_folder_keeps_a_recorded_command_in_the_moved_file(
 
     state.dispatch(Command::OpenSettings);
     state.command_line = "cd ..".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     let recorded = state.settings.command_history.commands.clone();
     assert_eq!(recorded, vec!["cd ..".to_string()]);
 
@@ -8781,7 +8813,7 @@ fn settings_ok_with_a_changed_folder_keeps_a_recorded_command_in_the_moved_file(
 fn cancel_settings_leaves_a_recorded_command_in_the_history_unchanged() {
     let (_left, _right, a, mut state) = f6_16_state();
     state.command_line = "cd ..".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
     let recorded = state.settings.command_history.commands.clone();
     assert_eq!(recorded, vec!["cd ..".to_string()]);
 
@@ -9259,7 +9291,7 @@ fn run_command_line_closes_an_open_history_popup() {
     );
     state.command_line = String::new();
 
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     assert!(state.history_menu.is_none());
 }
@@ -11232,7 +11264,7 @@ fn the_cd_text_is_cleared_when_the_request_starts() {
     await_result(&mut net, 1);
 
     net.state.command_line = "cd docs".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     // Cleared at once, while the read is still pending.
     assert!(net.state.command_line.is_empty());
     assert_eq!(
@@ -11479,7 +11511,7 @@ fn a_local_cd_while_a_network_read_is_pending_drops_the_stale_result() {
     assert!(net.state.pending_status(Side::Left).is_some());
 
     net.state.command_line = format!("cd {}", other.display());
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(net.state.left.path, other);
     assert_eq!(
         net.state.pending_status(Side::Left),
@@ -11599,7 +11631,7 @@ fn cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error() 
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\share".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(
         net.state.command_line, "",
         "F23.3: cleared as the request starts"
@@ -11636,11 +11668,11 @@ fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     let mut net = net_rig(None, false);
     let root = share_root(&net);
     net.state.command_line = r"cd \\srv\share".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     net.state.command_line = "cd docs".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(net.state.left.path, root.join("docs"));
     assert_eq!(names_of(&net.state, Side::Left), ["..", "2026"]);
@@ -11651,7 +11683,7 @@ fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
 
     net.state.command_line = "cd ..".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 4);
     assert_eq!(net.state.left.path, root);
     assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
@@ -11690,7 +11722,7 @@ fn cd_to_an_unsupported_unc_form_never_calls_the_fake() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\?\C:\x".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(
         net.state.dialog,
         Some(Dialog::Error {
@@ -11722,7 +11754,7 @@ fn cd_to_a_bare_server_lists_its_shares() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(
         net.state.pending_status(Side::Left),
         Some(r"Connecting to \\srv...")
@@ -11761,7 +11793,7 @@ fn cd_to_a_bare_server_lists_its_shares() {
     // case, and the trailing `\` is accepted - same three rows.
     net.state.active = Side::Right;
     net.state.command_line = r"cd \\SRV\".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(net.state.right.path, PathBuf::from(r"\\SRV"));
     assert_eq!(
@@ -11779,7 +11811,7 @@ fn locked_server_share_list_asks_for_credentials_and_reuses_them_for_its_shares(
     let mut net = net_rig(None, false);
 
     net.state.command_line = r"cd \\locked".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     let Some(Dialog::Credentials {
@@ -11856,7 +11888,7 @@ fn locked_server_share_list_asks_for_credentials_and_reuses_them_for_its_shares(
     // `\\locked\data` then opens with no dialog at all: the session
     // credentials accepted for the share list are reused (F23.5/F23.10).
     net.state.command_line = r"cd \\locked\data".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 4);
     assert_eq!(
         net.state.dialog, None,
@@ -11883,7 +11915,7 @@ fn share_list_errors_leave_the_panel_unchanged() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\nosrv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(
         net.state.dialog,
@@ -11896,7 +11928,7 @@ fn share_list_errors_leave_the_panel_unchanged() {
 
     net.state.dialog = None;
     net.state.command_line = r"cd \\empty".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(
         net.state.dialog,
@@ -11908,7 +11940,7 @@ fn share_list_errors_leave_the_panel_unchanged() {
 
     net.state.dialog = None;
     net.state.command_line = r"cd \\conflict".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 3);
     assert_eq!(
         net.state.dialog,
@@ -11931,7 +11963,7 @@ fn a_blocked_share_list_keeps_the_panel_usable_then_times_out() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(
         net.state.pending_status(Side::Left),
         Some(r"Connecting to \\srv...")
@@ -11988,7 +12020,7 @@ fn cd_to_a_bare_server_lands_on_the_share_just_left() {
     await_result(&mut net, 1);
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(
         net.state.left.entries[net.state.left.cursor].name, "share",
@@ -12003,7 +12035,7 @@ fn cd_to_a_bare_server_lands_on_the_share_just_left() {
         .navigate(Side::Left, local, Landing::Top)
         .expect("local navigation is synchronous");
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 3);
     assert_eq!(net.state.left.cursor, 0);
 }
@@ -12019,7 +12051,7 @@ fn a_share_lists_session_mount_is_recorded_even_when_the_result_is_stale() {
     let mut net = net_rig(Some(gate_rx), false);
 
     net.state.command_line = r"cd \\locked".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     // Releases exactly the first (unauthenticated) attempt - the gate stays
     // up for the credentialed retry started below.
     gate_tx.send(()).expect("release the first attempt");
@@ -12070,7 +12102,7 @@ fn typing_a_drive_letter_path_in_a_share_list_leaves_it() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
@@ -12103,12 +12135,12 @@ fn typing_a_full_unc_path_in_a_share_list_opens_it_directly() {
     let mut net = net_rig(None, false);
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
 
     net.state.command_line = r"cd \\srv\share".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
 
     assert_eq!(net.state.left.path, share_root(&net));
@@ -12141,7 +12173,7 @@ fn empty_or_whitespace_text_in_a_share_list_does_nothing() {
     let mut net = net_rig(None, false);
 
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
 
@@ -12170,7 +12202,7 @@ fn cd_to_a_share_the_fake_does_not_know_gives_the_share_does_not_exist_error() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\nosuch".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     assert_eq!(
@@ -12194,7 +12226,7 @@ fn cd_to_a_missing_folder_or_a_file_in_an_open_share_gives_the_f23_8_errors() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\share\nosuch".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(
         net.state.dialog,
@@ -12206,7 +12238,7 @@ fn cd_to_a_missing_folder_or_a_file_in_an_open_share_gives_the_f23_8_errors() {
 
     net.state.dialog = None;
     net.state.command_line = r"cd \\srv\share\a.txt".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(
         net.state.dialog,
@@ -12236,7 +12268,7 @@ fn cd_with_doubled_quotes_around_a_unc_path_strips_only_one_pair() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = "cd \"\"\\\\srv\\share\"\"".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
 
     assert!(
         net.calls.lock().expect("lock").is_empty(),
@@ -12273,7 +12305,7 @@ fn cd_with_doubled_quotes_around_a_plain_name_strips_only_one_pair() {
     let expected_prefix = format!("Cannot open \"{}\": ", expected_target.display());
 
     state.command_line = "cd \"\"x\"\"".to_string();
-    state.run_command_line();
+    state.run_command_line(state.active);
 
     match &state.dialog {
         Some(Dialog::Error { message }) => {
@@ -12300,7 +12332,7 @@ fn cd_into_a_share_with_a_blocked_fake_clears_the_field_at_once() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\share".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
 
     assert_eq!(net.state.command_line, "");
     assert_eq!(
@@ -12331,7 +12363,7 @@ fn credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_t
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     let Some(Dialog::Credentials {
@@ -12390,7 +12422,7 @@ fn credentials_dialog_retries_then_succeeds_and_is_reused_for_another_share_on_t
     // `\\srv\other` is on the same server: it opens with the session
     // credentials, without asking again (Q86).
     net.state.command_line = r"cd \\srv\other".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 4);
     assert_eq!(
         net.state.dialog, None,
@@ -12428,7 +12460,7 @@ fn cancel_in_the_credentials_dialog_leaves_the_panel_unchanged_with_no_error() {
     let local = net.local.path().to_path_buf();
 
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert!(matches!(net.state.dialog, Some(Dialog::Credentials { .. })));
 
@@ -12493,7 +12525,7 @@ fn a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_err
     let _guard = DenyReadGuard::new(&locked);
 
     net.state.command_line = r"cd \\srv\share\docs".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     match &net.state.dialog {
@@ -12519,7 +12551,7 @@ fn a_real_access_denied_subfolder_inside_an_open_share_gives_the_cannot_open_err
 fn enter_on_a_share_list_row_opens_that_share() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     net.state.left.cursor = row_named(&net.state, Side::Left, "share");
 
@@ -12546,7 +12578,7 @@ fn enter_on_a_share_list_row_opens_that_share() {
 fn double_click_on_a_share_list_row_opens_that_share() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let row = row_named(&net.state, Side::Left, "share");
 
@@ -12572,7 +12604,7 @@ fn double_click_on_a_share_list_row_opens_that_share() {
 fn enter_on_a_share_list_row_opens_that_share_even_if_the_row_is_marked() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let row = row_named(&net.state, Side::Left, "share");
     net.state.left.cursor = row;
@@ -12606,7 +12638,7 @@ fn enter_on_a_share_list_row_for_an_already_open_share_shows_it_at_once() {
     let mut net = net_rig(None, false);
     mount_share(&mut net);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
     net.state.left.cursor = row_named(&net.state, Side::Left, "share");
@@ -12636,7 +12668,7 @@ fn enter_on_a_share_list_row_for_an_already_open_share_shows_it_at_once() {
 fn commands_that_do_nothing_in_a_share_list() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     let commands = [
@@ -12687,7 +12719,7 @@ fn commands_that_do_nothing_in_a_share_list() {
 fn ctrl_click_on_a_share_list_row_does_nothing() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let row = row_named(&net.state, Side::Left, "private");
 
@@ -12708,7 +12740,7 @@ fn ctrl_click_on_a_share_list_row_does_nothing() {
 fn ctrl_click_on_a_share_list_row_still_activates_the_panel() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     net.state.dispatch(Command::SwitchPanel);
     assert_eq!(net.state.active, Side::Right, "setup: right must be active");
@@ -12745,7 +12777,7 @@ fn ctrl_click_on_a_share_list_row_still_activates_the_panel() {
 fn ctrl_click_on_a_share_list_row_still_closes_an_open_quick_search_first() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let row = row_named(&net.state, Side::Left, "private");
 
@@ -12782,11 +12814,11 @@ fn ctrl_click_on_a_share_list_row_still_closes_an_open_quick_search_first() {
 fn cd_relative_text_in_a_share_list_resolves_against_the_server() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     net.state.command_line = r"cd share\docs".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
 
     assert_eq!(net.state.left.path, share_root(&net).join("docs"));
@@ -12808,7 +12840,7 @@ fn cd_relative_text_in_a_share_list_resolves_against_the_server() {
 fn cd_dotdot_in_a_share_list_does_nothing() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
     let cursor_before = net.state.left.cursor;
@@ -12832,7 +12864,7 @@ fn cd_dotdot_in_a_share_list_does_nothing() {
     assert_eq!(net.state.pending_status(Side::Left), None, "GoRoot");
 
     net.state.command_line = "cd ..".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "cd ..");
     assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")), "cd ..");
     assert_eq!(net.state.command_line, "", "cd ..");
@@ -12841,7 +12873,7 @@ fn cd_dotdot_in_a_share_list_does_nothing() {
     assert_eq!(net.state.left.cursor, cursor_before, "cd ..");
 
     net.state.command_line = "cd .".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"), "cd .");
     assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")), "cd .");
     assert_eq!(net.state.command_line, "", "cd .");
@@ -12863,7 +12895,7 @@ fn cd_dotdot_in_a_share_list_does_nothing() {
 fn quick_search_in_a_share_list_moves_the_cursor_among_share_rows() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(net.state.left.cursor, 0, "starts on row 0 ([Music])");
 
@@ -12884,7 +12916,7 @@ fn copy_and_move_toward_a_share_list_in_the_other_panel_show_the_not_a_folder_er
     let mut net = net_rig(None, false);
     net.state.active = Side::Right;
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     net.state.active = Side::Left;
     net.state.left.cursor = row_named(&net.state, Side::Left, "b.txt");
@@ -12956,11 +12988,11 @@ fn f21_working_folder_is_the_windows_folder_for_a_share_list() {
         result: Ok(()),
     });
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
 
     net.state.command_line = "dir".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
 
     let expected_cwd = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -12987,7 +13019,7 @@ fn f21_working_folder_is_the_windows_folder_for_a_share_list() {
 fn a_share_list_is_never_re_read_after_a_job() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     let share_calls_before = net.share_calls.lock().expect("share_calls").len();
     let names_before = names_of(&net.state, Side::Left);
@@ -13203,7 +13235,7 @@ fn go_root_and_cd_dotdot_at_a_share_root_start_no_list_and_stay_put() {
     assert_eq!(net.state.pending_status(Side::Left), None, "GoRoot");
 
     net.state.command_line = "cd ..".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 2);
     assert_eq!(net.state.left.path, root, "cd ..");
     assert_eq!(net.state.left.floor, Some(root), "cd ..");
@@ -13258,7 +13290,7 @@ fn go_up_and_go_root_in_the_share_list_reached_by_go_up_still_do_nothing() {
 fn go_up_lands_on_the_share_regardless_of_the_servers_letter_case() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\SRV\share".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(net.state.left.path, share_root(&net), "sanity");
 
@@ -13277,7 +13309,7 @@ fn go_up_reuses_session_credentials_after_an_initial_locked_auth() {
     let mut net = net_rig(None, false);
 
     net.state.command_line = r"cd \\locked".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
         *user = "bob".to_string();
@@ -13571,7 +13603,7 @@ fn go_up_then_a_local_navigation_before_the_result_supersedes_it() {
 
     let local = net.local.path().to_path_buf();
     net.state.command_line = format!("cd \"{}\"", local.display());
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     assert_eq!(net.state.left.path, local, "cd <L> is synchronous locally");
     assert_eq!(net.state.pending_status(Side::Left), None);
 
@@ -13654,7 +13686,7 @@ fn go_up_uses_the_current_shares_own_server_even_with_another_servers_credential
     let mut net = net_rig(None, false);
 
     net.state.command_line = r"cd \\locked".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
         *user = "bob".to_string();
@@ -13673,7 +13705,7 @@ fn go_up_uses_the_current_shares_own_server_even_with_another_servers_credential
     // that also needs credentials, storing its own session entry for `srv`.
     net.state.active = Side::Right;
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 4);
     if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
         *user = "bob".to_string();
@@ -14212,7 +14244,7 @@ fn disconnect_all_clears_session_credentials() {
     let mut net = net_rig(None, true);
 
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     match &mut net.state.dialog {
         Some(Dialog::Credentials { user, password, .. }) => {
@@ -14228,7 +14260,7 @@ fn disconnect_all_clears_session_credentials() {
     net.state.disconnect_all(Duration::from_secs(2));
 
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 3);
     match &net.state.dialog {
         Some(Dialog::Credentials {
@@ -14506,7 +14538,7 @@ fn credentials_dialog_defers_enter_in_the_same_batch_as_the_final_password_chara
     // starts in Password (F23.5: "otherwise in Password"), so there is
     // nothing left to set up before typing the real password.
     net.state.command_line = r"cd \\srv\private".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     match &mut net.state.dialog {
         Some(Dialog::Credentials { user, password, .. }) => {
@@ -15169,7 +15201,7 @@ fn sort_by_then_mkdir_lands_the_new_directory_at_its_sorted_row() {
 fn sort_by_reorders_a_share_list_instead_of_being_blocked() {
     let mut net = net_rig(None, false);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(
         names_of(&net.state, Side::Left),
@@ -15803,7 +15835,7 @@ fn compare_with_a_share_list_on_the_left_panel_shows_the_cursor_message() {
     let mut net = net_rig(None, false);
     net.state.right.focus_name("b.txt");
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert!(
         !net.state.left.entries.is_empty(),
@@ -15829,7 +15861,7 @@ fn compare_with_a_share_list_on_the_right_panel_shows_the_cursor_message() {
     net.state.left.focus_name("b.txt");
     net.state.dispatch(Command::SwitchPanel);
     net.state.command_line = r"cd \\srv".to_string();
-    net.state.run_command_line();
+    net.state.run_command_line(net.state.active);
     await_result(&mut net, 1);
     assert_eq!(
         net.state.active,
