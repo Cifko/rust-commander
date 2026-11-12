@@ -2051,6 +2051,94 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// T143 (F36, UX review Finding 42): the ux-reviewer noticed Text mode
+    /// leaving several wrapped rows of blank space at the bottom of the
+    /// window on a binary test file that was *not* at EOF, and flagged it
+    /// as unconfirmed - possibly just [`layout_text_page`]'s own "defer a
+    /// line that doesn't fully fit to the next page" rule (never split one
+    /// display line's rows across a page boundary) leaving a page short of
+    /// a full screen without reaching EOF, which T132's doc comment on
+    /// [`show_text_content`]'s backward-correction loop already says is
+    /// expected (that loop only walks `top` back when `eof_visible` is
+    /// true - pulling `top` back when there is *more* file below to reach
+    /// by scrolling down instead would not fill anything, just scroll the
+    /// window up).
+    ///
+    /// This reproduces the shape of that repro directly against
+    /// [`layout_text_page`] (several real lines that each wrap into many
+    /// display rows, a window tall enough for `n` of them plus a sliver,
+    /// not reaching EOF) and confirms the leftover blank space is bounded:
+    /// it can never reach a whole extra line's own height, because the
+    /// very next line that would not fully fit is exactly what gets
+    /// deferred - so this is working as intended, not a gap in the
+    /// backward-correction loop's conditions, and no code changed for this
+    /// task.
+    #[test]
+    fn a_line_that_does_not_fully_fit_is_deferred_whole_leaving_less_than_its_own_height_blank() {
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let painter = ui.painter().clone();
+
+            // A narrow width and a long, space-free run of `x`s (same shape
+            // as the UX review's binary-file repro, which has nothing
+            // resembling word-wrap-friendly spaces either) so the line
+            // wraps into several display rows rather than one.
+            let width = 200.0;
+            let line_text = "x".repeat(400);
+            let one_line_galley =
+                painter.layout(line_text.clone(), font_id.clone(), text_color, width);
+            let rows_per_line = one_line_galley.rows.len();
+            assert!(
+                rows_per_line >= 3,
+                "need a multi-row line for this repro, got {rows_per_line} \
+                 rows at width {width}"
+            );
+            let line_height = one_line_galley.size().y;
+
+            // Several such lines, real-LF-terminated (not a 1024-byte hard
+            // split - `line_text` is only 400 bytes), followed by one more
+            // so the file clearly continues past whatever page this lays
+            // out.
+            let mut text = String::new();
+            for _ in 0..6 {
+                text.push_str(&line_text);
+                text.push('\n');
+            }
+            text.push_str("tail\n");
+            let mut viewer = viewer_over(1, &text.into_bytes());
+
+            // Tall enough for exactly `n` lines plus a sliver under one
+            // more line's height - not enough for the `n + 1`th line's own
+            // full height, so the forward layout loop must defer it whole.
+            let n = 3usize;
+            let sliver = line_height * 0.4;
+            let content_rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, n as f32 * line_height + sliver),
+            );
+
+            let (page, err) =
+                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(
+                page.lines.len(),
+                n,
+                "only the lines that fully fit are shown"
+            );
+            assert!(!page.eof_visible, "the file must have more content below");
+
+            let leftover = content_rect.bottom() - page.bottom_y;
+            assert!(
+                (0.0..line_height - 0.01).contains(&leftover),
+                "leftover blank space must be strictly less than one \
+                 deferred line's own height ({line_height}px): got \
+                 {leftover}px"
+            );
+        });
+        out.textures_delta.clear();
+    }
+
     /// T141 fix round 2 (code review MINOR, Finding 40, item 2): the test
     /// above (`hard_split_lines_get_a_trailing_marker_and_the_eof_line_
     /// does_not`) uses a 20000px-wide window, so nothing actually wraps -

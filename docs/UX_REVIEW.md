@@ -1400,11 +1400,13 @@ would only partially fit) is expected to leave some trailing space by design.
 partially-fitting next line correctly left for the following page) or a real gap in the
 backward-correction loop's conditions - unconfirmed either way.
 
-- [ ] T143 (F36): Investigate whether Text mode can leave avoidable blank space at the bottom of
+- [x] T143 (F36): Investigate whether Text mode can leave avoidable blank space at the bottom of
   the window on a binary/long-line file that is NOT at the true end of file. Reproduce with a
   binary file whose lines wrap into several display rows each, at a window size where the next
   line would almost-but-not-quite fit; confirm whether the space is unavoidable (correctly
   deferring a line that doesn't fully fit) or a real gap, and fix only if it's the latter.
+  *(Done - see docs/DESIGN.md's T143 entry. Confirmed working as intended; a related but more
+  specific real-world sizing issue was filed separately as Finding 53/T163/T164.)*
 
 ### 43. The viewer's Segoe UI/Segoe UI Symbol fallbacks sit about 2px below the line's text baseline (Low, non-blocking; found live during T134's review)
 
@@ -1702,3 +1704,56 @@ assert on the literal `"Esc Close"`/`"P Prev"`/`"N Next"`/`"F2 Hex"` strings (e.
   action` format (matching T136's viewer fix): `F2: Hex · Esc: close` / `F2: Text · Esc: close`,
   plus the Prev/Next hints in the same style. Update the hint-painting code and every test that
   asserts on the old literal hint strings.
+
+### 53. Text mode's whole-line paging leaves a fixed ~19% blank band on every page of a binary file, and near the minimum window size hides the bottom of every hard-split line outright (Low/Medium; measured headlessly during T143's review - follow-up to Finding 42)
+
+**Context:** T143 confirmed Finding 42's blank space is not a bug in T132's backward-correction
+loop: `layout_text_page` (`src/ui/viewer_view.rs:646-649`) defers any display line that does not
+fully fit, so the leftover space is always less than one display line's height. That
+conclusion is correct. The problem is how big that limit is in practice. Text mode pages in whole
+*display lines*, and on binary or minified files (few or no LFs) almost every display line is a
+1024-byte hard split that wraps to many rows. Measured through the real `show_windows` pipeline
+(headless `ctx.run`, a 40 KB file with no LF, default monospace font, rows 15px):
+
+| Window | Content area | One 1024-byte line | Lines shown | Result |
+|---|---|---|---|---|
+| 900x640 (default) | 559px tall | 10 rows, 150px | 3 | **109px (about 7 rows, 19%) blank at the bottom of every page**, the same after every PageDown, while the file continues |
+| 480x320 (minimum) | 249px tall | 19 rows, 285px | 1, clipped | **the bottom 36px (2-3 rows, about 100+ bytes) of every display line is clipped and cannot be reached**: PageDown/Down jump `top` straight to the next display line (`top` 0 -> 1024) |
+
+**Why it matters:**
+1. *Blank band:* on a binary file this is not an occasional sliver. It is a fixed blank fifth of
+   the window on every page at the default size. A blank strip under the text while more file
+   follows looks like the end of the file or a rendering failure; only the scroll thumb and
+   status `%` say otherwise. Finding 42 was found exactly this way, by eye, during an unrelated
+   review.
+2. *Hidden content (more serious):* when one display line is taller than the content area, F36.6's
+   "drawn, clipped, and counts as 1" rule means every line step skips the clipped rows. Bytes of
+   the file cannot be seen in Text mode at that size by any scroll action, and nothing tells the
+   user. Hex mode or a taller window still shows them, which is why this is not rated higher.
+
+**Proposed fix (designer's call on the policy; two independent parts):**
+1. Fill the band by also painting the deferred next line, clipped to `content_rect`, below the
+   last full line. Paint it only. Do not count it in `page_lines`/`page_end`/`eof_visible`, so
+   paging, `%` and T132's EOF correction stay as they are, and PageDown still starts at that
+   line, now shown in full. This is the usual viewer behavior (a partly visible last line) and a
+   small change to `layout_text_page`/`show_text_content`'s paint pass.
+2. Make sure a hard-split display line always fits at the minimum window size. The cheapest
+   way is to raise the viewer's `with_min_inner_size` height (`src/ui/viewer_view.rs:273`) from
+   320 to about 380: at the 480px minimum width a 1024-byte line needs 285px of content, and the
+   window chrome above and below the content takes about 71px. Add a headless test asserting
+   that a 1024-byte all-ASCII line fits `content_rect` at the minimum size. The alternative,
+   scrolling by visual row inside an over-tall line, is a much bigger change to F36.6's Up/Down
+   model and is probably not worth it.
+
+- [ ] T163 (F36): In Text mode, after the last fully fitting display line, also paint the
+  deferred next display line clipped to the content area (paint only - it does not count toward
+  `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer shows up to one
+  display line's height (about 109px, 19% of the window at the default size) of blank space at the
+  bottom of every page. Headless test: a no-LF file at 900x640 paints text within one row height
+  (15px) of the content bottom, and PageDown still moves `top` to the first line that was only
+  partly visible.
+- [ ] T164 (F36): Raise the viewer window's minimum inner height (`viewer_view.rs:273`, now 320)
+  so a 1024-byte hard-split display line always fits the Text-mode content area at the minimum
+  width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom 36px of
+  every such line is clipped and skipped by every line step. Headless test at the new minimum:
+  the 1024-byte all-ASCII line's galley bottom is no lower than `content_rect.bottom()`.

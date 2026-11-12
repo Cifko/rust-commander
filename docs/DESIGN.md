@@ -12710,12 +12710,31 @@ earlier one landing differently than planned.
   to the same `max_offset`-based scale; (3) APPROVE, confirmed algebraically. ux-review APPROVE,
   independently confirmed via a headless paint-output harness: 1:1 drag tracking, click-on-track
   paging, Left/Right/Home/End, Shift+wheel, and bar visibility/hiding all correct.)*
-- [ ] T143 (F36, Finding 42): Investigate whether Text mode can leave avoidable blank space at the
+- [x] T143 (F36, Finding 42): Investigate whether Text mode can leave avoidable blank space at the
   bottom of the window on a binary/long-line file that is NOT at true end-of-file. Reproduce with
   a binary file whose lines wrap into several display rows each, at a window size where the next
   line would almost-but-not-quite fit; confirm whether the gap is unavoidable (correctly deferring
   a line that doesn't fully fit) or a real gap in the backward-correction loop's conditions, and
   fix only if it's the latter. May conclude "working as intended" with no code change.
+  *(Investigated - working as intended, no code change. Reproduced the shape of Finding 42's live
+  repro directly against `layout_text_page` (several lines that each wrap into many display rows,
+  a window tall enough for `n` of them plus a sliver, not reaching EOF): the leftover blank space
+  is bounded by construction to strictly less than the next, deferred line's own height, because
+  that line is exactly what the "stop once the next line would not fully fit" rule defers whole to
+  the next page - the same rule the T132 entry above already documents ("until the next one would
+  not fully fit"), not a new behavior. T132's own backward-correction loop (`show_text_content`,
+  right after `layout_text_page`) only walks `top` back when `eof_visible` is true, by design: when
+  the page is *not* at EOF, as here, there is more file below reachable by scrolling down, so
+  pulling `top` back would only scroll the window up without filling anything. Finding 42's own
+  numbers (lines wrapping to 5 rows, ~4 rows/~100px left blank) match this exactly - less than one
+  whole deferred line's height. New regression test in `viewer_view.rs`'s test module,
+  `a_line_that_does_not_fully_fit_is_deferred_whole_leaving_less_than_its_own_height_blank`, pins
+  this bound down so a future "fix" here doesn't accidentally split a display line's rows across a
+  page boundary. Q170/T132's wording already covers this; no wording change needed. Code review
+  and ux-review both APPROVE, agreeing the conclusion and test are sound; the ux-reviewer
+  additionally measured the bound's real-world size on binary files (up to 19% of the window
+  blank at the default size, and unreachable bytes at the minimum size) and filed that as a
+  separate, more specific follow-up - Finding 53/T163/T164 - rather than reopening this task.)*
 - [ ] T144 (F36, Finding 43): Baseline-align the viewer's Segoe UI fallbacks by giving
   `segoeui.ttf` and `seguisym.ttf` a negative `FontTweak::y_offset_factor` (~-0.12 to start) in
   `install_viewer_fonts_from` (`src/ui/viewer_view.rs`); leave other fallback fonts at the default
@@ -12761,6 +12780,18 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T163 (F36, Finding 53): In Text mode, after the last fully fitting display line, also
+  paint the deferred next display line clipped to the content area (paint only - it does not
+  count toward `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer
+  shows up to one display line's height (about 109px, 19% of the window at the default size) of
+  blank space at the bottom of every page. Headless test: a no-LF file at 900x640 paints text
+  within one row height (15px) of the content bottom, and PageDown still moves `top` to the line
+  that was only partly visible.
+- [ ] T164 (F36, Finding 53): Raise the viewer window's minimum inner height (`viewer_view.rs:273`,
+  now 320) so a 1024-byte hard-split display line always fits the Text-mode content area at the
+  minimum width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom
+  36px of every such line is clipped and skipped by every line step. Headless test at the new
+  minimum: the 1024-byte all-ASCII line's galley bottom is no lower than `content_rect.bottom()`.
 - [ ] T162 (F37, Finding 52): Change the compare window's (`src/ui/compare_view.rs`) key hints
   from the old separate-label style (`"Esc Close"`, `"P Prev"`, `"N Next"`, `"F2 Hex"`/
   `"F2 Text"`) to the app's own `Key: action · Key: action` format, matching T136's viewer fix:
