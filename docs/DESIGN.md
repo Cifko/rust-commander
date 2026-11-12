@@ -7794,10 +7794,12 @@ pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
 pub fn is_drive_root(text: &str) -> bool;
 /// shell_query gains: Drive(root) -> (root.clone(), 0). The attributes are ignored without
 /// SHGFI_USEFILEATTRIBUTES. Folder, Parent and File are unchanged.
-/// `use_small` (F25.11/T88's `choose_small_icon`) picks which of Windows' two fixed icon sizes to
-/// ask for: Drive(_) -> SHGFI_ICON | (SHGFI_SMALLICON if use_small) (the real root is looked at,
-/// F26.2); every other key additionally ORs in SHGFI_USEFILEATTRIBUTES (F25, unchanged).
-pub fn shell_flags(key: &IconKey, use_small: bool) -> u32;
+/// T119/F25 (Finding 28) made this `IconBucket`-aware, not an F26-only change: `bucket` (the
+/// bucket `choose_icon_bucket`, 5.12, picked) selects the icon-size flag - `Small` ->
+/// SHGFI_ICON | SHGFI_SMALLICON, `Large` -> SHGFI_ICON, `ExtraLarge` -> SHGFI_SYSICONINDEX -
+/// and Drive(_) uses that flag alone (the real root is looked at, F26.2), while every other key
+/// additionally ORs in SHGFI_USEFILEATTRIBUTES (F25, unchanged).
+pub fn shell_flags(key: &IconKey, bucket: IconBucket) -> u32;
 
 // ui/icons.rs
 impl IconCache {
@@ -7929,12 +7931,16 @@ Rules:
 - **Windows provider (F26.2, T93).** `win::lookup_icon(key, px)`:
   1. **New:** for `IconKey::Drive(root)`, if `!is_drive_root(root)`, return `None` before any OS
      call. A drive key can never name a folder, a file or a UNC path.
-  2. Step 3 of 5.12 passes `shell_flags(key, use_small)` instead of the fixed flags, with
-     `use_small` from `choose_small_icon(px, ..)` as in 5.12's own step 2.5. For a drive this is
-     `SHGFI_ICON | (SHGFI_SMALLICON if use_small)` with attributes 0: the shell resolves the real
-     root and asks the drive for its icon. That can read the medium, `autorun.inf` or the
-     network. That is why it only ever runs on a drive thread (F26.4). The `// SAFETY:` comment is
-     updated: the pointer rules are unchanged, and the call may now touch the drive.
+  2. Steps 2.5 and 3 of 5.12 are unchanged by key: `bucket = choose_icon_bucket(px, ..)` picks the
+     same one of Windows' three fixed buckets whether or not `key` is a `Drive`, and step 3 passes
+     `shell_flags(key, bucket)` (T119/F25, Finding 28, replacing the old two-bucket `use_small:
+     bool`). For a drive this gives just that bucket's own icon flag - `SHGFI_ICON |
+     SHGFI_SMALLICON` for `Small`, `SHGFI_ICON` for `Large`, `SHGFI_SYSICONINDEX` (`ExtraLarge`'s
+     own two-call `SHGetImageList`/`ImageList_GetIcon` fetch, unchanged by F26) for `ExtraLarge` -
+     with no `SHGFI_USEFILEATTRIBUTES` and no made-up attributes: the shell resolves the real root
+     and asks the drive for its icon. That can read the medium, `autorun.inf` or the network. That
+     is why it only ever runs on a drive thread (F26.4). The `// SAFETY:` comment is updated: the
+     pointer rules are unchanged, and the call may now touch the drive.
   3. Every other step (COM on first use, `GetIconInfo`, `GetObjectW`, `GetDIBits`, the
      `HandleGuard`) is unchanged. Each drive thread builds its own `SystemIconProvider`, so COM
      is initialised and uninitialised on that thread (5.12 step 1).
@@ -12784,10 +12790,15 @@ earlier one landing differently than planned.
   Finding 45's actual live symptom stays open and unexplained - tracked as its own follow-up,
   T166/Finding 55, with concrete hypotheses (inner_rect lag, async OS/winit resize, a
   discard-and-repeat pass consuming the repaint) and a headless-first investigation plan.)*
-- [ ] T147 (F25/F26, Finding 46): Documentation only. Update DESIGN.md section 5.13 (drive icons)
+- [x] T147 (F25/F26, Finding 46): Documentation only. Update DESIGN.md section 5.13 (drive icons)
   to describe the current `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead
   of the removed `choose_small_icon`/boolean-`use_small` signature T119 already replaced in
   section 5.12. No code change expected.
+  *(Done - verified against the actual code in `src/icons/windows.rs`: drive icons share the
+  exact same functions as file icons, with `IconKey::Drive` simply omitting
+  `SHGFI_USEFILEATTRIBUTES`. Code review APPROVE. A separate, still-stale inconsistency was found
+  in the F25/F26 crates-overview bullets (not section 5.13, so out of this task's scope) and
+  filed as its own follow-up, T167.)*
 - [ ] T148 (F12, Finding 47): When `handle_panel_keyboard` starts the command line mid-batch
   (`command_line_started`), defer a same-batch Enter that follows the characters which started it
   through `command_line_pending_enter` (T123), instead of leaving it for a `TextEdit` that isn't
@@ -12818,6 +12829,14 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T167 (F25/F26, Finding 46 follow-up): Documentation only. The F25/F26 crates-overview
+  bullets (docs/DESIGN.md around lines 1461-1462 and 1478-1482, "what crates/APIs this feature
+  adds" summaries) still describe the pre-T119 fixed `SHGFI_ICON | SHGFI_SMALLICON |
+  SHGFI_USEFILEATTRIBUTES` flag behavior for file and drive icons, left untouched by both T119's
+  own fix (section 5.12) and T147's fix (section 5.13). Update both bullets to mention the
+  bucket-dependent flags (`Small`/`Large`/`ExtraLarge` via `SHGFI_SYSICONINDEX`) and point to
+  5.12/5.13 for the full detail, instead of the removed two-flag description. No code change
+  expected.
 - [ ] T166 (F1, Finding 55): Investigate Finding 45's still-unexplained live symptom (window left
   one zoom step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did NOT
   fix (that repaint was already guaranteed by an existing `MinInnerSize` resend - see T146's own

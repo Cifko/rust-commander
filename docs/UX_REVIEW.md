@@ -1540,10 +1540,12 @@ now go through the same three-bucket/box-filter path as file icons.
 `shell_flags(key, bucket)` API, matching the level of detail T119's own fix brought to section
 5.12.
 
-- [ ] T147 (F25/F26): Update docs/DESIGN.md section 5.13 (drive icons) to describe the current
+- [x] T147 (F25/F26): Update docs/DESIGN.md section 5.13 (drive icons) to describe the current
   `IconBucket`/`choose_icon_bucket`/`shell_flags(key, bucket)` API instead of the removed
   `choose_small_icon`/boolean-`use_small` signature T119 replaced in section 5.12. Documentation
   only, no code change expected.
+  *(Done - see docs/DESIGN.md's T147 entry. A related, still-stale crates-overview inconsistency
+  elsewhere was filed separately as T167.)*
 
 ### 47. Typing a full command and pressing Enter in the same input batch, while a panel (not the command line) has keyboard focus, silently starts the command line without running anything (Medium, pre-existing; found live during T123's review)
 
