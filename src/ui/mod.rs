@@ -2677,16 +2677,30 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
 /// events that `is_dialog_focus_move_key` says will actually move dialog
 /// focus, *and* is followed, somewhere later in the same batch, by a
 /// text-field edit (`is_text_field_edit_event`) that would otherwise
-/// misapply to whichever field is still focused when it is built. If so,
-/// every event after that key (not only the first offending one, so a
-/// *second* focus-move key further along the same batch rides this same
+/// misapply to whichever field is still focused when it is built, *or* by a
+/// second focus-move key - Finding 50/T151: egui's own focus traversal still
+/// only honors one focus-move key per frame no matter how many a single
+/// batch carries, so a later focus-move key left in this same frame's
+/// `raw_input` would be as lost as the text-edit case already was. If either
+/// holds, every event after that key (not only the first offending one, so
+/// a *second* focus-move key further along the same batch rides this same
 /// queue too - see this field's own doc comment for why that is exactly
 /// what fixes egui's own "only the last Tab/Shift+Tab in a batch is
-/// honored" behavior) is split off into the queue for the next call, and a
-/// repaint is requested. Events up to and including the key itself are left
-/// in `raw_input` for this frame's own `begin_pass`/`handle_keyboard`/
-/// `dialogs::show` to see - so text typed *before* it still applies to the
-/// field focused before it, this same frame, exactly as it does today.
+/// honored" behavior, and, as of T151, also what gives each extra
+/// focus-move key its own later frame rather than only the first) is split
+/// off into the queue for the next call, and a repaint is requested. Events
+/// up to and including the key itself are left in `raw_input` for this
+/// frame's own `begin_pass`/`handle_keyboard`/`dialogs::show` to see - so
+/// text typed *before* it still applies to the field focused before it,
+/// this same frame, exactly as it does today.
+///
+/// Deliberately *not* also triggered by a trailing Enter on its own, with no
+/// *later* focus-move key after it - see `apply_dialog_focus_move_hook`'s
+/// own `needs_split` doc comment for why routing that case through this
+/// queue too, instead of leaving it to `handle_keyboard`'s own
+/// `should_defer_enter`/`pending_dialog_enter`/`resolve_dialog_enter_with_
+/// grace` chain, regresses `stale_pending_enter_does_not_leak_into_an_error_
+/// dialog_swapped_in_by_confirm_dialog`'s `[Tab, Enter, Space]` batch.
 fn apply_dialog_focus_move_hook(
     ctx: &egui::Context,
     state: &mut AppState,
@@ -2717,10 +2731,55 @@ fn apply_dialog_focus_move_hook(
         .iter()
         .position(|event| is_dialog_focus_move_key(event, text_field_has_focus))
     {
-        let has_trailing_edit = raw_input.events[move_at + 1..]
+        // Finding 50/T151: a text-field edit is not the only thing after the
+        // key that needs this split - a *later* focus-move key does too:
+        // egui's own traversal only honors one Tab/Shift+Tab/arrow move per
+        // frame no matter how many a single batch carries (the same "last
+        // Tab in a batch wins" limitation this whole hook exists to work
+        // around in the first place), so a second one left in this same
+        // frame's `raw_input` would have its own move silently lost exactly
+        // like the original text-edit case.
+        //
+        // Unlike the leading key's own classification above, this trailing
+        // scan must *not* reuse the `text_field_has_focus` snapshot taken
+        // before the batch's first key ran: by the time a trailing key is
+        // reached, an earlier key in the *same* batch (the `move_at` key
+        // itself, or one before it) may already have moved focus away from
+        // the field, so the stale snapshot can misclassify a trailing arrow
+        // as "field still focused, so just a cursor move" when it is
+        // actually sitting on a button, where an arrow *does* move focus
+        // (Finding 50: `[Tab, ArrowRight, Enter]` from a focused field, with
+        // the stale snapshot, wrongly resolved as OK instead of matching the
+        // one-key-at-a-time field -> OK -> Cancel result). Passing `false`
+        // here instead makes every trailing unmodified arrow count as a
+        // possible focus move regardless of where focus actually is right
+        // now - splitting too eagerly is harmless, since whatever gets held
+        // back is simply replayed next frame and re-checked there against
+        // the *then*-current focus, so an arrow that turns out to just move
+        // a cursor within the field is still handled correctly once it
+        // actually reaches that field's `Ui`.
+        //
+        // Deliberately *not* also triggered by a trailing Enter on its own
+        // (with no later focus-move key): `handle_keyboard`'s own
+        // `should_defer_enter`/`pending_dialog_enter`/`resolve_dialog_enter_
+        // with_grace` chain already defers a lone focus-move-key-then-Enter
+        // pair correctly, by one frame, with its own one-shot grace frame
+        // for a focus move that only settles once the *next* pass's `Ui` is
+        // built (a true wrap-around, F32.8/Finding 23/T114) - splitting it
+        // here too would just reroute it through this function's own,
+        // grace-less immediate resolution instead. `stale_pending_enter_
+        // does_not_leak_into_an_error_dialog_swapped_in_by_confirm_dialog`'s
+        // own `[Tab, Enter, Space]` batch depends on this: deferring the
+        // Enter the `should_defer_enter` way leaves the trailing Space to
+        // apply this same frame (pressing the focused button directly,
+        // confirming before the Enter would even get a chance to), exactly
+        // as before this fix - splitting here on a trailing Enter would
+        // instead hold Space back for a later frame too, confirming (and
+        // swapping in a queued error) a frame later than it must.
+        let needs_split = raw_input.events[move_at + 1..]
             .iter()
-            .any(is_text_field_edit_event);
-        if has_trailing_edit {
+            .any(|event| is_text_field_edit_event(event) || is_dialog_focus_move_key(event, false));
+        if needs_split {
             state.deferred_dialog_focus_move_events = raw_input.events.split_off(move_at + 1);
             ctx.request_repaint();
         }
@@ -6044,6 +6103,201 @@ mod dialog_tab_order_tests {
             dir.path().join("new").is_dir(),
             "the typed name must not be silently discarded by landing on \
              Cancel instead of OK"
+        );
+    }
+
+    /// T151 (F32, Finding 50): live-confirmed repro - `ab` typed and the
+    /// field focused, one batch `[Tab, Tab, Enter]`. Typed one key at a
+    /// time, the same keys move focus field -> OK -> Cancel and Enter
+    /// closes the dialog with nothing created; before this fix, `apply_
+    /// dialog_focus_move_hook` only split a batch after a focus-move key
+    /// when a *text-field edit* followed it later in the batch, so the
+    /// second Tab here (nothing but another Tab/Enter after the first)
+    /// never got split off into its own frame - egui's own focus traversal
+    /// only honors one Tab per frame no matter how many a single batch
+    /// carries, so the second Tab's own move was lost, and the deferred
+    /// Enter resolved against the *first* Tab's stale OK, creating `ab`
+    /// instead of cancelling.
+    #[test]
+    fn same_batch_tab_tab_enter_on_mkdir_dialog_creates_nothing() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should be focused when MkDir opens"
+        );
+
+        // Primes the field with "ab" in its own frame, before the batch
+        // under test - this test is about the two Tabs and the Enter below,
+        // not T150's own same-frame-edit ordering fix.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("a".to_string()),
+                egui::Event::Text("b".to_string()),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "ab"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should still be focused going into the \
+             batch under test"
+        );
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+
+        // The whole batch under test, in one `RawInput`: Tab, Tab, Enter.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "the first Tab should have moved focus to OK, same frame - the \
+             second Tab and the Enter must have been held back for later \
+             frames"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "neither the held-back second Tab nor the held-back Enter \
+             should have resolved yet"
+        );
+        assert!(!dir.path().join("ab").exists());
+
+        // The second Tab's own frame.
+        let _ = idle(&mut app, &ctx);
+        assert_eq!(
+            focused(&ctx),
+            Some(cancel),
+            "the second Tab should now have moved focus to Cancel, in its \
+             own frame"
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "the held-back Enter should not have resolved yet either"
+        );
+        assert!(!dir.path().join("ab").exists());
+
+        // The Enter's own frame, resolved against the by-now-settled
+        // Cancel focus.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have resolved against Cancel and \
+             closed the dialog"
+        );
+        assert!(
+            !dir.path().join("ab").exists(),
+            "Cancel must not create the directory - creating it would mean \
+             the deferred Enter resolved against the first Tab's stale OK \
+             instead of the settled Cancel"
+        );
+    }
+
+    /// T151 review follow-up (Finding 50): the reviewer's own repro for why
+    /// the trailing-key scan in `apply_dialog_focus_move_hook` must not
+    /// reuse the stale, pre-batch `text_field_has_focus` snapshot - `ab`
+    /// typed and the field focused, one batch `[Tab, ArrowRight, Enter]`.
+    /// Typed one key at a time, the same three keys move focus field -> OK
+    /// (Tab) -> Cancel (ArrowRight, since an arrow on a focused *button*
+    /// moves focus, unlike an arrow in the field) and Enter closes the
+    /// dialog with nothing created; before this fix, the trailing scan
+    /// checked the ArrowRight against the snapshot taken before Tab ran -
+    /// "field still focused" - and so treated it as a harmless in-field
+    /// cursor move that did not need its own frame, leaving it in the same
+    /// batch as the Enter. Tab's own move to OK was real, but egui's own
+    /// focus traversal honors only one Tab/arrow move per frame, so the
+    /// ArrowRight's move to Cancel was silently lost and the Enter resolved
+    /// against the stale OK, creating `ab` instead of cancelling.
+    #[test]
+    fn same_batch_tab_arrow_right_enter_on_mkdir_dialog_creates_nothing() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should be focused when MkDir opens"
+        );
+
+        // Primes the field with "ab" in its own frame, before the batch
+        // under test.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("a".to_string()),
+                egui::Event::Text("b".to_string()),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => assert_eq!(text, "ab"),
+            other => panic!("expected the dialog still open as Dialog::MkDir, got {other:?}"),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should still be focused going into the \
+             batch under test"
+        );
+
+        // The whole batch under test, in one `RawInput`: Tab, ArrowRight,
+        // Enter.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::ArrowRight, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.state.dialog.is_some(),
+            "neither the held-back ArrowRight nor the held-back Enter \
+             should have resolved yet"
+        );
+        assert!(!dir.path().join("ab").exists());
+
+        // The ArrowRight's own frame, the Enter's own frame.
+        let _ = idle(&mut app, &ctx);
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter should have resolved against Cancel and \
+             closed the dialog"
+        );
+        assert!(
+            !dir.path().join("ab").exists(),
+            "Cancel must not create the directory - creating it would mean \
+             the deferred Enter resolved against Tab's stale OK instead of \
+             ArrowRight's settled Cancel, matching one-key-at-a-time's \
+             field -> OK -> Cancel"
         );
     }
 

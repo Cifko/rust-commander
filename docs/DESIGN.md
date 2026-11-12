@@ -12849,11 +12849,27 @@ earlier one landing differently than planned.
   round adding Transfer test coverage) and ux-review both APPROVE; ux-review independently
   verified via a headless harness that batched typing creates/copies correctly and the reverse
   (empty-field) case stays safe, for both Create directory and Transfer.)*
-- [ ] T151 (F32, Finding 50): In `apply_dialog_focus_move_hook`, also split a dialog's input batch
+- [x] T151 (F32, Finding 50): In `apply_dialog_focus_move_hook`, also split a dialog's input batch
   after a Tab/Shift+Tab/focus-moving arrow whenever a later focus-move key *or* Enter follows it
   (not only a text edit), so each focus move gets its own frame. Check the Enter deferral in
   `handle_keyboard` still resolves against the final focus. Test: Create directory with `ab` typed
   and the field focused, `[Tab, Tab, Enter]` in one batch creates nothing (lands on Cancel).
+  *(Done, with one deliberate narrowing from the literal text above - renamed the trigger
+  variable `needs_split`, and split on a later focus-move key but NOT on a trailing Enter alone:
+  adding Enter as its own independent trigger regresses an existing test (`[Tab, Enter, Space]`
+  on the Transfer dialog relies on Space landing in the Enter key's own same frame via the
+  existing `should_defer_enter` one-frame grace) - and is unnecessary, since a lone
+  focus-move-then-Enter is already correctly handled by that existing deferred-Enter chain once
+  each focus move gets its own frame. Two code-review rounds: first CHANGES_REQUESTED (the
+  trailing-key check used a stale pre-batch focus snapshot, leaving `[Tab, ArrowRight, Enter]`
+  with a text field initially focused unfixed via a different key combination - fixed by making
+  the trailing check ignore focus state entirely, since over-splitting there is harmless), then
+  APPROVE. ux-review APPROVE after an independent 38-sequence headless comparison (one key per
+  frame vs. the same keys batched) across three dialogs: HEAD had 18 mismatches, T151 fixes 12
+  (every case Finding 50 named) down to 9, with zero added latency for normal one-key-per-frame
+  typing. The remaining 9 (3 newly exposed, 6 pre-existing) share a different root cause -
+  some focus moves land one frame later than the key that caused them - and are tracked
+  separately as Finding 57/T169, not part of this task; all but one already fail safe.)*
 
 - [ ] T161 (new, Finding 51): Hold each system fallback font in memory once, not twice: install
   it from a `'static` buffer (a leaked `Vec`, or a leaked memory map) in both
@@ -12864,6 +12880,18 @@ earlier one landing differently than planned.
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
 
+- [ ] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
+  `deferred_dialog_focus_move_events` on the frame right after a split if the split-off key's
+  focus move hasn't landed yet (egui doesn't always apply a focus move within the frame it
+  arrives - a Shift+Tab back onto a text field, or a Tab that wraps around to the first field,
+  both land one frame late). Keep the focus id seen before that key, and while focus still
+  equals it, hold the queue one more frame (one-shot, with `request_repaint()`), like
+  `resolve_dialog_enter_with_grace` (T114). Tests, each batched result must match the same keys
+  one per frame: Create directory (`ab`, field focused) `[Tab, Shift+Tab, Tab, Enter]` creates
+  `ab`; `[Tab, Tab, Tab, z, Enter]` creates `abz`; Copy `[Tab, Shift+Tab, Tab, Tab, Enter]`
+  starts no transfer (this one is the unsafe-direction case - a transfer currently starts
+  batched even though the same keys one at a time end on Cancel); Credentials (user `bob`,
+  Password focused) `[Shift+Tab, Tab, Tab, Enter]` connects as bob.
 - [ ] T168 (F12, Finding 56): Instead of dropping every event that follows a deferred
   command-line or path-edit Enter in the same batch (`handle_command_line_keyboard`,
   `handle_path_edit_keyboard`, and T148's `handle_panel_keyboard` `after_deferred_enter`), queue

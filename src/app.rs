@@ -959,11 +959,18 @@ pub struct AppState {
     /// move the text cursor exactly as a real egui `TextEdit` would - an
     /// arrow key) that is *also* followed, somewhere later in the same
     /// batch, by an actual text-field edit (`ui/mod.rs::is_text_field_edit_
-    /// event`) - an Enter alone after it, with no text-field edit anywhere
-    /// in between, is not this case at all and is left for `should_defer_
-    /// enter` above to defer the ordinary way. When both conditions hold,
-    /// every event *after* the key is held back, leaving only events up to
-    /// and including the key itself in this frame's own input (so text
+    /// event`) *or* by a second focus-move key (Finding 50/T151: egui's own
+    /// traversal only honors one such key per frame no matter how many a
+    /// batch carries, so a second one left in would be lost the same way an
+    /// un-applied text edit would be misapplied) - an Enter alone after it,
+    /// with no text-field edit and no later focus-move key anywhere in
+    /// between, is not this case at all and is left for `should_defer_
+    /// enter` above to defer the ordinary way (deliberately: see `ui/
+    /// mod.rs::apply_dialog_focus_move_hook`'s own `needs_split` comment
+    /// for the regression that rule exists to avoid). When
+    /// either condition holds, every event *after* the key is held back,
+    /// leaving only events up to and including the key itself in this
+    /// frame's own input (so text
     /// typed *before* it still applies to the field focused before it, this
     /// same frame, exactly as it does today). This both fixes an arrow key
     /// wrongly claimed as a focus mover while a text field has focus

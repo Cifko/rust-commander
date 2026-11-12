@@ -1649,9 +1649,10 @@ focus-move key or an Enter follows it later in the batch (not only a text-field 
 focus move gets its own frame. Check the Enter deferral in `handle_keyboard` still resolves
 against the final focus.
 
-- [ ] T151 (F32): Split a dialog's input batch after a Tab/Shift+Tab/focus-moving arrow whenever
+- [x] T151 (F32): Split a dialog's input batch after a Tab/Shift+Tab/focus-moving arrow whenever
   a later focus-move key or Enter follows it, not only a text edit. Test: Create directory with
   `ab` and the field focused, `[Tab, Tab, Enter]` in one batch, creates nothing (Cancel).
+  *(Done - see docs/DESIGN.md's T151 entry. Follow-up filed as Finding 57/T169.)*
 
 ### 51. T129's startup fallback fonts add about 100 MB of private memory, and Yu Gothic (about 28 MB of that) is never used (Low, non-blocking; measured during T129's review)
 
@@ -1923,3 +1924,63 @@ line. That includes a second deferred Enter, which then gets its own frame. T149
   Enter]` with `abc` containing nothing. After the frames settle, the left panel is in `abc` and
   exactly one `/K ls` launch was recorded with cwd `abc`. One batch `[cd abc, Enter, x, y]`
   leaves the command line reading `xy` and focused, in `abc`.
+
+### 57. A Shift+Tab back onto a text field, or a Tab that wraps around to the first field, lands one frame late, so a focus key queued right behind it in the same batch is applied from the old focus (Low, mostly pre-existing; three sequences newly affected by T151; measured headlessly during T151's UX review)
+
+**What's wrong:** egui does not apply every focus move in the frame its key arrives. A Shift+Tab
+from OK back onto the dialog's text field, a Shift+Tab from Password back to User name, and a Tab
+that wraps from Cancel to the first field all land only on the *next* pass. This was measured
+headlessly in Create directory: after a single-key `Shift+Tab` frame from OK, focus is still OK.
+It only shows on the field after one more idle frame. `apply_dialog_focus_move_hook`
+(`src/ui/mod.rs:2779-2785`) assumes every split-off key settles within its own frame. It replays
+the held-back remainder at the front of the very next frame, which is the frame where the late
+move is still pending. The replayed key then acts on the old focus, and the late move is lost
+(for a following Tab/arrow), or the replayed text goes to no widget (for a typed character).
+
+Headless comparison, one batch against the same keys one per frame, 38 sequences across Create
+directory (`ab` typed), Copy (destination filled in) and Credentials (user `bob`). Run in a
+scratch copy, nothing written to `src/`. HEAD had 18 mismatches and T151 has 9. T151 fixed 12,
+including every case in Finding 50. It newly broke these 3, which only matched before by luck,
+because egui's "last Tab in a batch wins" happened to land on the same button:
+- Create directory `[Tab, Shift+Tab, Tab, Enter]`: one key at a time ends field -> OK -> field ->
+  OK and creates `ab`. Batched it ends on Cancel and creates nothing.
+- Copy `[Tab, Shift+Tab, Tab, Enter]`: one key at a time copies. Batched it cancels.
+- Credentials `[Shift+Tab, Tab, Tab, Enter]`: one key at a time connects as bob. Batched it cancels.
+
+These 6 mismatches exist both before and after T151:
+- Copy `[Tab, Shift+Tab, Tab, Tab, Enter]`: one key at a time ends on Cancel. Batched it **starts
+  the copy**. This is the unsafe direction.
+- Create directory `[Tab, Shift+Tab, Tab, Tab, Enter]`: same pattern. Batched it creates `ab`.
+- Create directory `[Tab, Tab, Tab, z, Enter]` and `[Tab, Tab, Tab, z, Tab, Enter]`: the wrap back
+  to the field is late, so `z` is typed while nothing has focus and is lost. `ab` is created, not
+  `abz`.
+- Credentials `[p, Tab, Tab, Tab, q, Enter]`: the same wrap problem. The `q` meant for User name
+  is lost.
+- Credentials `[Shift+Tab, x, Tab, y, Tab, Enter]`: batched it cancels. One key at a time it
+  connects as `bobx`.
+
+One key per frame, as a person normally types, is not affected: none of the 38 sequences ever held
+an event back, and the outcomes were identical on HEAD and T151.
+
+**Why it matters:** this is the same "fast input is handled differently from slow input" problem
+as Findings 9, 23, 32, 47 and 50. Most of the remaining mismatches fail safe (Cancel instead of
+OK). The Copy `[Tab, Shift+Tab, Tab, Tab, Enter]` case does the opposite of Finding 50's goal:
+the user's keys ended on Cancel, and a transfer starts anyway.
+
+**Proposed fix:** give the held-back queue the same one-shot grace that
+`resolve_dialog_enter_with_grace` already gives a deferred Enter (F32.8/Finding 23/T114). When
+`apply_dialog_focus_move_hook` splits after a key, also record the focus id it saw just before
+that key. On the next call, if focus has not moved from that id yet, keep holding the queue for
+exactly one more frame (with `request_repaint()`) before replaying it. Stop after that one extra
+frame, so a key that really moves nothing (for example a Tab in a dialog with one focusable
+widget) cannot stall input.
+
+- [ ] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
+  `deferred_dialog_focus_move_events` on the frame right after a split if the split-off key's
+  focus move hasn't landed yet. Keep the focus id seen before that key, and while focus still
+  equals it, hold the queue one more frame (one-shot, with `request_repaint()`), like
+  `resolve_dialog_enter_with_grace`. Tests, each batched result must match the same keys one per
+  frame: Create directory (`ab`, field focused) `[Tab, Shift+Tab, Tab, Enter]` creates `ab`;
+  `[Tab, Tab, Tab, z, Enter]` creates `abz`; Copy `[Tab, Shift+Tab, Tab, Tab, Enter]` starts no
+  transfer; Credentials (user `bob`, Password focused) `[Shift+Tab, Tab, Tab, Enter]` connects as
+  bob.
