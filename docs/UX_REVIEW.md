@@ -1376,12 +1376,13 @@ user has no way to reach the ASCII column at all in a narrow window.
 - Extend F36.5 for Hex mode: Left/Right scroll sideways by one character width; Home/End keep
   their current meaning.
 
-- [ ] T142 (F36): In Hex mode, make sideways scrolling visible and reachable from the keyboard:
+- [x] T142 (F36): In Hex mode, make sideways scrolling visible and reachable from the keyboard:
   (a) always show a styled horizontal scroll bar (matching the vertical bar's palette colours and
   width) when rows are wider than the content area, with its height reserved out of the row-count
   calculation so it never overlaps a row; (b) map Left/Right to scroll sideways by one character
   width in Hex mode (Home/End unchanged). Test: at 480x320 logical, enough Right presses show the
   ASCII column of the top row, and `top` does not change.
+  *(Done - see docs/DESIGN.md's T142 entry for the implementation/review history.)*
 
 ### 42. Text mode may leave blank space at the bottom of the window on some binary files, unrelated to the end-of-file case T132 already fixed (Low, unconfirmed; noticed in passing during T133's review)
 

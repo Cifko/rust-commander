@@ -60,7 +60,11 @@ pub enum ViewMode {
 /// means dropping its `Viewer` (and so its `FileSource`'s file handle), which
 /// `AppState::close_viewer` does, not something `apply` can do to `&mut
 /// self`. The six movement actions move `top` in both modes (T132's
-/// `apply_text_movement`, T133's `apply_hex_movement`).
+/// `apply_text_movement`, T133's `apply_hex_movement`). `ScrollLeft`/
+/// `ScrollRight` (T142, F36 Finding 41) move `h_offset` sideways by one
+/// character column in Hex mode, mirroring `compare::CompareAction`'s own
+/// F37.10 pair - a no-op in Text mode, where lines wrap instead of
+/// scrolling sideways.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAction {
     ToggleMode,
@@ -71,6 +75,8 @@ pub enum ViewerAction {
     PageDown,
     Top,
     Bottom,
+    ScrollLeft,
+    ScrollRight,
 }
 
 /// What the renderer last measured about the page it drew (T132), fed back
@@ -91,6 +97,13 @@ pub struct PageLayout {
     /// (or the file is empty) - F36.5's "Scrolling down stops once the end
     /// of the file is fully visible."
     pub eof_visible: bool,
+    /// Hex only (T142, F36 Finding 41): how many character columns of one
+    /// row's own F36.7 text fit at the last render - mirrors
+    /// `compare::ModeState`'s own `TextLayout::visible_columns` (T158). 0
+    /// before Hex mode has ever been rendered; set through
+    /// [`Viewer::set_visible_columns`], left untouched by
+    /// [`Viewer::note_layout`] itself (its own doc comment has why).
+    pub visible_columns: usize,
 }
 
 impl Default for PageLayout {
@@ -99,6 +112,7 @@ impl Default for PageLayout {
             page_lines: 1,
             page_end: 0,
             eof_visible: false,
+            visible_columns: 0,
         }
     }
 }
@@ -166,6 +180,22 @@ pub struct Viewer {
     /// carried over to the next wheel event so small, frequent deltas (a
     /// touchpad, a high-resolution mouse) still eventually scroll.
     pub wheel_remainder: f32,
+    /// Hex only (T142, F36 Finding 41): the sideways scroll offset, in
+    /// character columns - mirrors `compare::ModeState::h_offset` (T158),
+    /// though unlike that type (a separate `ModeState` per mode, so its own
+    /// copy really is always 0 while in Text mode) a single `Viewer` has
+    /// only one `h_offset` shared across both modes, and `toggle_mode` never
+    /// resets it. Unused while `mode` is `Text`, where Left/Right do nothing
+    /// because lines wrap instead - but *preserved*, not reset, across a
+    /// mode toggle: a Hex -> Text -> Hex round trip resumes sideways-
+    /// scrolled exactly where it left off.
+    pub h_offset: u64,
+    /// Hex only (T142): the leftover fraction of a `Point`-unit Shift+wheel
+    /// delta, carried to the next event - the horizontal counterpart of
+    /// `wheel_remainder`, kept separate so accumulating one axis's
+    /// fractional scroll never bleeds into the other's. Mirrors
+    /// `compare::ModeState::h_wheel_remainder`.
+    pub h_wheel_remainder: f32,
 }
 
 /// [`ViewerAction`] without `ToggleMode`/`Close`, which `apply` handles
@@ -194,7 +224,10 @@ impl TextMovement {
             ViewerAction::PageDown => Some(Self::PageDown),
             ViewerAction::Top => Some(Self::Top),
             ViewerAction::Bottom => Some(Self::Bottom),
-            ViewerAction::ToggleMode | ViewerAction::Close => None,
+            ViewerAction::ToggleMode
+            | ViewerAction::Close
+            | ViewerAction::ScrollLeft
+            | ViewerAction::ScrollRight => None,
         }
     }
 }
@@ -222,7 +255,10 @@ impl HexMovement {
             ViewerAction::PageDown => Some(Self::PageDown),
             ViewerAction::Top => Some(Self::Top),
             ViewerAction::Bottom => Some(Self::Bottom),
-            ViewerAction::ToggleMode | ViewerAction::Close => None,
+            ViewerAction::ToggleMode
+            | ViewerAction::Close
+            | ViewerAction::ScrollLeft
+            | ViewerAction::ScrollRight => None,
         }
     }
 }
@@ -254,6 +290,8 @@ impl Viewer {
             error: None,
             action_error_pending: false,
             wheel_remainder: 0.0,
+            h_offset: 0,
+            h_wheel_remainder: 0.0,
         }
     }
 
@@ -293,6 +331,21 @@ impl Viewer {
                     }
                 }
             },
+            ViewerAction::ScrollLeft | ViewerAction::ScrollRight => {
+                // T142 (F36 Finding 41): a no-op in Text mode ("Home/End
+                // keep their current meaning" - and so, by the same rule,
+                // does every other key Text mode never gave sideways
+                // meaning to), mirroring `compare::Compare::apply`'s own
+                // `ScrollLeft`/`ScrollRight` arm.
+                if self.mode == ViewMode::Hex {
+                    let columns: i64 = if action == ViewerAction::ScrollRight {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.apply_hex_scroll_delta(columns);
+                }
+            }
         }
     }
 
@@ -496,6 +549,33 @@ impl Viewer {
         self.action_error_pending = false;
     }
 
+    /// F36 Finding 41's Hex-mode sideways scroll (T142): moves `h_offset` by
+    /// `columns` (positive right, negative left), clamped by
+    /// [`hex::clamp_h_offset`] to the last-rendered row width
+    /// (`layout.visible_columns`) and the file's own real row width
+    /// (`hex::row_char_width_for` over `hex::effective_row_cells`, so a short
+    /// file's single, partly-empty row never lets this scroll into its own
+    /// blank filler - mirrors `compare::Compare::apply_hex_scroll_delta`'s
+    /// own ux-review round 2 fix). `pub` so `ui/viewer_view.rs`'s own
+    /// Shift+wheel handling (`scroll::shift_wheel_columns`) can apply a raw
+    /// column count straight through, rather than being limited to
+    /// `ViewerAction::ScrollLeft`/`ScrollRight`'s own fixed ±1. A no-op in
+    /// Text mode is the caller's job (`apply`'s own `ScrollLeft`/
+    /// `ScrollRight` arm) - this always scrolls, regardless of `self.mode`.
+    pub fn apply_hex_scroll_delta(&mut self, columns: i64) {
+        let len = self.source.len();
+        let width = hex::offset_width(len);
+        let cell_count = hex::effective_row_cells(len);
+        let row_width = hex::row_char_width_for(width, cell_count);
+        let visible = self.layout.visible_columns;
+        let new_offset = if columns >= 0 {
+            self.h_offset.saturating_add(columns as u64)
+        } else {
+            self.h_offset.saturating_sub(columns.unsigned_abs())
+        };
+        self.h_offset = hex::clamp_h_offset(new_offset, row_width, visible);
+    }
+
     /// Jumps to the fraction `f` of the file (T132: dragging the scroll
     /// bar's thumb, F36.5). In Text mode, `Bottom`'s own target when
     /// `f >= 1.0`, otherwise the display line containing byte `floor(f *
@@ -548,7 +628,20 @@ impl Viewer {
             page_lines: page_lines.max(1),
             page_end,
             eof_visible,
+            // T142: left as whatever it already was - a Text-mode render
+            // never measures this, and a Hex-mode render sets it separately
+            // through `set_visible_columns`, mirroring
+            // `compare::ModeState::note_layout`'s own reason.
+            visible_columns: self.layout.visible_columns,
         };
+    }
+
+    /// Hex only (T142, F36 Finding 41): records how many character columns
+    /// of one row's own text fit at the last render -
+    /// [`PageLayout::visible_columns`]'s own doc comment. Mirrors
+    /// `compare::ModeState::set_visible_columns`.
+    pub fn set_visible_columns(&mut self, visible_columns: usize) {
+        self.layout.visible_columns = visible_columns;
     }
 }
 
@@ -961,5 +1054,85 @@ mod tests {
         assert_eq!(viewer.mode, ViewMode::Hex);
         assert!(viewer.error.is_none());
         assert!(!viewer.action_error_pending);
+    }
+
+    /// T142 (F36 Finding 41): `ScrollLeft`/`ScrollRight` move `h_offset` by
+    /// one character column in Hex mode - a 100-byte file (7 rows,
+    /// `offset_width` 8, full row width 76 columns), with
+    /// `layout.visible_columns` set directly (as a render would have left
+    /// it) rather than through a real render.
+    #[test]
+    fn scroll_left_and_right_move_h_offset_by_one_column_in_hex_mode() {
+        let bytes = vec![0u8; 100];
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.layout.visible_columns = 40;
+
+        viewer.apply(ViewerAction::ScrollLeft);
+        assert_eq!(viewer.h_offset, 0, "Left at offset 0 does nothing");
+
+        viewer.apply(ViewerAction::ScrollRight);
+        assert_eq!(viewer.h_offset, 1);
+        viewer.apply(ViewerAction::ScrollRight);
+        assert_eq!(viewer.h_offset, 2);
+
+        viewer.apply(ViewerAction::ScrollLeft);
+        assert_eq!(viewer.h_offset, 1);
+    }
+
+    /// T142: `ScrollRight` clamps `h_offset` to `row_width -
+    /// visible_columns` (76 - 70 == 6 here), never scrolling into the row's
+    /// own blank filler past its real end.
+    #[test]
+    fn scroll_right_clamps_at_the_rows_own_width() {
+        let bytes = vec![0u8; 100];
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.layout.visible_columns = 70;
+
+        for _ in 0..20 {
+            viewer.apply(ViewerAction::ScrollRight);
+        }
+        assert_eq!(viewer.h_offset, 6);
+    }
+
+    /// T142: `ScrollLeft`/`ScrollRight` do nothing in Text mode ("Home/End
+    /// keep their current meaning" - and, by the same rule, so does every
+    /// other key Text mode never gave sideways meaning to, since lines wrap
+    /// there instead).
+    #[test]
+    fn scroll_left_and_right_do_nothing_in_text_mode() {
+        let bytes = vec![0u8; 100];
+        let mut viewer = viewer_over(&bytes);
+        assert_eq!(viewer.mode, ViewMode::Text);
+
+        viewer.apply(ViewerAction::ScrollRight);
+        assert_eq!(viewer.h_offset, 0);
+        viewer.apply(ViewerAction::ScrollLeft);
+        assert_eq!(viewer.h_offset, 0);
+    }
+
+    /// T142's code review follow-up (MINOR): `h_offset`'s own doc comment
+    /// used to claim it is "always 0 in Text mode" - but `toggle_mode` never
+    /// actually resets it, so a Hex -> Text -> Hex round trip preserves
+    /// whatever sideways position it was left at, rather than snapping back
+    /// to 0.
+    #[test]
+    fn h_offset_survives_a_hex_to_text_to_hex_round_trip() {
+        let bytes = vec![0u8; 100];
+        let mut viewer = viewer_over(&bytes);
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.layout.visible_columns = 40;
+        viewer.apply(ViewerAction::ScrollRight);
+        viewer.apply(ViewerAction::ScrollRight);
+        assert_eq!(viewer.h_offset, 2);
+
+        viewer.apply(ViewerAction::ToggleMode); // Hex -> Text.
+        assert_eq!(viewer.mode, ViewMode::Text);
+        assert_eq!(viewer.h_offset, 2, "unused in Text mode, but not reset");
+
+        viewer.apply(ViewerAction::ToggleMode); // Text -> Hex.
+        assert_eq!(viewer.mode, ViewMode::Hex);
+        assert_eq!(viewer.h_offset, 2, "still the same value it left off at");
     }
 }

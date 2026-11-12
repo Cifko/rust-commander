@@ -348,9 +348,13 @@ pub fn map_history_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// PageUp/PageDown move one window-full; Home and Ctrl+Home both go to the
 /// start, End and Ctrl+End both go to the last window-full (F36.5: "Home or
 /// Ctrl+Home", "End or Ctrl+End") - the only two keys mapped under both
-/// `Modifiers::NONE` and exact Ctrl. Every other key, including F3/F4 (so F3
-/// never opens a second viewer from inside one, F36.4) and Tab/Enter, gives
-/// `None` ("Any other key does nothing", F36.5).
+/// `Modifiers::NONE` and exact Ctrl. Plain Left/Right map to `ScrollLeft`/
+/// `ScrollRight` (T142, F36 Finding 41: Hex-only sideways scroll by one
+/// character column - a no-op in Text mode, `Viewer::apply`'s own doc
+/// comment, since Home/End keep their current meaning there unchanged).
+/// Every other key, including F3/F4 (so F3 never opens a second viewer from
+/// inside one, F36.4) and Tab/Enter, gives `None` ("Any other key does
+/// nothing", F36.5).
 pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
@@ -371,6 +375,8 @@ pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
         Key::PageDown => Some(ViewerAction::PageDown),
         Key::Home => Some(ViewerAction::Top),
         Key::End => Some(ViewerAction::Bottom),
+        Key::ArrowLeft => Some(ViewerAction::ScrollLeft),
+        Key::ArrowRight => Some(ViewerAction::ScrollRight),
         _ => None,
     }
 }
@@ -1326,6 +1332,15 @@ mod tests {
         assert_eq!(map_viewer_key(Key::End, none), Some(ViewerAction::Bottom));
         assert_eq!(map_viewer_key(Key::Home, ctrl), Some(ViewerAction::Top));
         assert_eq!(map_viewer_key(Key::End, ctrl), Some(ViewerAction::Bottom));
+        assert_eq!(
+            map_viewer_key(Key::ArrowLeft, none),
+            Some(ViewerAction::ScrollLeft),
+            "T142 (F36 Finding 41): plain Left is Hex mode's sideways scroll"
+        );
+        assert_eq!(
+            map_viewer_key(Key::ArrowRight, none),
+            Some(ViewerAction::ScrollRight)
+        );
     }
 
     /// F36.5/T131: "Any other key does nothing" - F3/F4 (so a viewer can

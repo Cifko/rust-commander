@@ -252,8 +252,8 @@ fn compare_key_actions(ctx: &egui::Context) -> Vec<CompareAction> {
 /// `Viewer::wheel_remainder`'s own counterpart, unchanged since T156.
 ///
 /// In `ViewMode::Hex` (T158), there is no per-pane `ScrollArea` for a
-/// Shift-held notch to fall through to (unlike the single-file viewer's own
-/// Hex mode, `scroll::wheel_moves`'s own doc comment on `skip_shift`), so
+/// Shift-held notch to fall through to (nor, since T142, F36 Finding 41,
+/// does the single-file viewer's own Hex mode have one any more), so
 /// [`scroll::shift_wheel_columns`] reads those events itself first, moving
 /// `hex.h_offset` by F37.10's own per-unit rule; every remaining (non-Shift)
 /// event then reaches a second `scroll::wheel_moves` call, moving `hex.top`
@@ -267,8 +267,7 @@ fn apply_compare_wheel(
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
     match compare.mode {
         ViewMode::Text => {
-            let moves =
-                scroll::wheel_moves(ctx, row_height, &mut compare.text.wheel_remainder, false);
+            let moves = scroll::wheel_moves(ctx, row_height, &mut compare.text.wheel_remainder);
             for mv in moves {
                 apply_compare_wheel_move(compare, mv, repaint.clone());
             }
@@ -290,7 +289,7 @@ fn apply_compare_wheel(
                 compare.apply_hex_scroll_delta(columns);
             }
             let moves = match compare.hex.as_mut() {
-                Some(hex) => scroll::wheel_moves(ctx, row_height, &mut hex.wheel_remainder, false),
+                Some(hex) => scroll::wheel_moves(ctx, row_height, &mut hex.wheel_remainder),
                 None => Vec::new(),
             };
             for mv in moves {

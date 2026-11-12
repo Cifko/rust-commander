@@ -69,6 +69,70 @@ pub fn clamp_top(top: u64, len: u64, page_rows: u64) -> u64 {
     top.min(max_top(len, page_rows))
 }
 
+/// The full, 16-slot hex column's own character width (F36.7's layout): 16
+/// two-digit hex cells with a single space between each and one extra after
+/// the 8th (`16*2 + 15 + 1`) - always this width, regardless of how few
+/// cells a row actually has, since [`format_row`] only ever shrinks the
+/// *ASCII* tail for a short row, never the hex column itself (it pads every
+/// missing cell with blank space rather than omitting it). Mirrors
+/// `compare::hex_rows::FULL_HEX_COLUMN` (T158), which predates this and
+/// could not be reused directly (private to that module, over a different
+/// unit - weight cells, not a single file's own bytes) - T142 (F36 Finding
+/// 41) adds this smaller, single-file copy rather than widening that one's
+/// API for it.
+const FULL_HEX_COLUMN: usize = (BYTES_PER_ROW as usize) * 2 + (BYTES_PER_ROW as usize - 1) + 1;
+
+/// One full hex row's own character width (F36.7's layout, T142): `width`
+/// offset digits, 2 separator spaces, the full 16-slot hex column
+/// ([`FULL_HEX_COLUMN`]), 2 more separator spaces, then [`BYTES_PER_ROW`]
+/// ASCII characters - the same shape [`format_row`] itself builds, just
+/// measured rather than built. Mirrors `compare::hex_rows::row_char_width`.
+pub fn row_char_width(width: usize) -> usize {
+    width + 2 + FULL_HEX_COLUMN + 2 + BYTES_PER_ROW as usize
+}
+
+/// [`row_char_width`] for a row whose ASCII tail has only `cell_count` real
+/// characters (clamped to at most [`BYTES_PER_ROW`]) rather than a full
+/// row's worth - [`row_char_width`]'s own total, minus exactly the ASCII
+/// characters a short row's own tail does not print (`BYTES_PER_ROW -
+/// cell_count`). The hex column itself never shrinks ([`FULL_HEX_COLUMN`]'s
+/// own doc comment has why). Mirrors `compare::hex_rows::row_char_width_for`.
+pub fn row_char_width_for(width: usize, cell_count: usize) -> usize {
+    let cell_count = cell_count.min(BYTES_PER_ROW as usize);
+    row_char_width(width) - (BYTES_PER_ROW as usize - cell_count)
+}
+
+/// The widest row's own real cell count for a file of `len` bytes (T142,
+/// mirrors `compare::hex_rows::effective_row_cells`): every row before the
+/// last is always a full [`BYTES_PER_ROW`] cells, so only when the *whole*
+/// file fits in a single row (`row_count(len) <= 1`) does the real width
+/// shrink to `len` itself. Without this, a file shorter than one row would
+/// be measured (`row_char_width_for`) as if its one short row were a full
+/// 16-cell one - padded with the blank filler cells [`format_row`] always
+/// prints up to [`BYTES_PER_ROW`] regardless of how few cells a short row
+/// actually has - falsely suggesting hidden content past its own last real
+/// byte (showing a horizontal scroll bar, and letting Left/Right/Shift+wheel
+/// scroll into that blank filler).
+pub fn effective_row_cells(len: u64) -> usize {
+    if row_count(len) <= 1 {
+        len.min(BYTES_PER_ROW) as usize
+    } else {
+        BYTES_PER_ROW as usize
+    }
+}
+
+/// F36 Finding 41's sideways-scroll clamp (T142): `offset` (in character
+/// columns) into `0..=row_width - visible_columns` (0 if the whole row
+/// already fits in `visible_columns`), given an already-measured `row_width`
+/// (e.g. [`row_char_width_for`] with [`effective_row_cells`]'s own real cell
+/// count, rather than always assuming a full row). Mirrors
+/// `compare::hex_rows::clamp_h_offset_for`.
+pub fn clamp_h_offset(offset: u64, row_width: usize, visible_columns: usize) -> u64 {
+    let row_width = row_width as u64;
+    let max_offset = row_width.saturating_sub(visible_columns as u64);
+    offset.min(max_offset)
+}
+
 /// `0x20..=0x7E` as itself, anything else as `.` (F36.7).
 pub fn ascii_char(byte: u8) -> char {
     if PRINTABLE_ASCII.contains(&byte) {
@@ -172,6 +236,67 @@ mod tests {
         assert_eq!(ascii_char(0xFF), '.');
         assert_eq!(ascii_char(0x20), ' ');
         assert_eq!(ascii_char(0x7E), '~');
+    }
+
+    /// T142 (F36 Finding 41): `row_char_width` must equal `format_row`'s own
+    /// *actual* printed length for a full 16-byte row, at both an 8-digit
+    /// and a wider offset width.
+    #[test]
+    fn row_char_width_matches_format_row_for_a_full_row() {
+        let bytes: Vec<u8> = (0u8..16).collect();
+        assert_eq!(row_char_width(8), format_row(0, &bytes, 8).chars().count());
+        assert_eq!(row_char_width(9), format_row(0, &bytes, 9).chars().count());
+    }
+
+    /// T142: `row_char_width_for` must equal `format_row`'s own actual
+    /// printed length for a short last row (F36.7's own 14-byte example),
+    /// where only the ASCII tail shrinks, never the hex column.
+    #[test]
+    fn row_char_width_for_matches_format_row_for_a_short_last_row() {
+        let bytes = b"Hello, world!\n";
+        assert_eq!(
+            row_char_width_for(8, bytes.len()),
+            format_row(0, bytes, 8).chars().count()
+        );
+    }
+
+    /// T142: `effective_row_cells` is the file's own byte count when the
+    /// whole file fits in one row, and a full 16 once there is more than one
+    /// row - mirrors `compare::hex_rows::effective_row_cells`'s own rule.
+    #[test]
+    fn effective_row_cells_examples() {
+        assert_eq!(effective_row_cells(0), 0);
+        assert_eq!(effective_row_cells(4), 4);
+        assert_eq!(effective_row_cells(16), 16);
+        assert_eq!(
+            effective_row_cells(17),
+            16,
+            "a second, short row is never the widest one"
+        );
+    }
+
+    /// T142: `clamp_h_offset` - offset 0 stays 0 ("Left at offset 0 does
+    /// nothing"), and a large requested offset clamps to `row_width -
+    /// visible_columns` ("Right stops at the clamp").
+    #[test]
+    fn clamp_h_offset_examples() {
+        let row_width = row_char_width(8) as u64;
+        assert_eq!(clamp_h_offset(0, row_width as usize, 40), 0);
+        assert_eq!(
+            clamp_h_offset(row_width, row_width as usize, 40),
+            row_width - 40,
+            "must clamp to the row's own width minus the visible columns"
+        );
+        assert_eq!(
+            clamp_h_offset(1_000_000, row_width as usize, 40),
+            row_width - 40,
+            "a huge request still only clamps to the same bound"
+        );
+        assert_eq!(
+            clamp_h_offset(5, row_width as usize, 1_000_000),
+            0,
+            "the whole row already fitting clamps every offset down to 0"
+        );
     }
 
     /// Hex `Bottom` with `page_lines` 10 on a 1000-byte file gives `top`

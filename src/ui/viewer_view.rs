@@ -4,11 +4,26 @@
 //! (F36.1, `AppState::open_internal_viewer` in `app.rs`). Text mode's
 //! content area (F36.6) is rendered by [`show_text_content`] (T132); Hex
 //! mode's (F36.7, T133) by [`show_hex_content`], which reuses this same
-//! module's scroll bar ([`show_text_scrollbar`]) and wheel handling
-//! ([`apply_viewer_wheel`]) unchanged - both already move `Viewer::top` in
-//! plain byte offsets, so "the same scroll bar and wheel handling as T132,
-//! with rows in place of lines" (T133's own task text) needs no new code at
-//! all, just the same functions called from both content paths.
+//! module's vertical scroll bar ([`show_text_scrollbar`]) unchanged - it
+//! already moves `Viewer::top` in plain byte offsets, so "the same scroll
+//! bar ... as T132, with rows in place of lines" (T133's own task text)
+//! needs no new code at all there, just the same function called from both
+//! content paths.
+//!
+//! *Changed by T142 (F36 Finding 41):* Hex mode's own sideways scrolling
+//! used to be egui's own `ScrollArea::horizontal()`, invisible until
+//! hovered and keyboard-unreachable (Left/Right did nothing, F36.5). Now
+//! [`show_hex_content`] paints each row itself, shifted left by
+//! `viewer.h_offset` character columns, and draws its own styled horizontal
+//! scroll bar ([`show_hex_h_scrollbar`], matching [`show_text_scrollbar`]'s
+//! own palette colours and width) whenever a row is wider than the content
+//! area - its height reserved out of the row-count calculation up front, so
+//! it never overlaps a row. [`apply_viewer_wheel`] now also reads a
+//! Shift-held wheel notch itself (`scroll::shift_wheel_columns`, mirroring
+//! `ui/compare_view.rs::apply_compare_wheel`'s own F37.10 handling, since
+//! there is no `ScrollArea` left to fall through to) and `ui/keys.rs::
+//! map_viewer_key` maps plain Left/Right to `ViewerAction::ScrollLeft`/
+//! `ScrollRight`, one character column at a time.
 //!
 //! [`show_windows`] follows `ui/queue_view.rs::show_window`'s exact shape
 //! (DESIGN.md section 5.4 "Windows") once per currently open viewer id: an
@@ -71,7 +86,7 @@ use eframe::egui;
 use crate::app::AppState;
 use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
-use crate::ui::palette::{Palette, ThemeSync};
+use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
 use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 
@@ -380,22 +395,43 @@ fn viewer_key_actions(ctx: &egui::Context) -> Vec<ViewerAction> {
 /// same wheel delta twice.
 ///
 /// *Changed by T133 fix round 2 (ux-reviewer MAJOR):* in Hex mode, an event
-/// whose modifiers include Shift - the standard way to reach
-/// [`show_hex_content`]'s own `ScrollArea::horizontal()` in a narrow window -
-/// is skipped entirely rather than also moving `top`, so reaching for the
-/// ASCII column no longer also scrambles which row is on screen.
+/// whose modifiers include Shift used to be skipped entirely rather than
+/// also moving `top`, reserved for egui's own `ScrollArea::horizontal()` to
+/// pick up - see the next change for why that is no longer how it is read.
 ///
 /// *Changed by T152 (F37):* the event collection and per-unit arithmetic
 /// above moved, unchanged, into `ui/scroll.rs::wheel_moves` (mode-agnostic,
 /// for the new compare window to reuse) - this function is now a thin
 /// wrapper turning each `WheelMove` it returns into [`apply_wheel_steps`]'s
-/// repeated `Viewer::apply` calls. The Hex-mode Shift skip above is now
-/// `wheel_moves`'s own `skip_shift` parameter, and the pass-0 guard is now
-/// inside `wheel_moves` itself.
+/// repeated `Viewer::apply` calls. The Hex-mode Shift skip above was, at the
+/// time, `wheel_moves`'s own `skip_shift` parameter.
+///
+/// *Changed by T142 (F36 Finding 41):* [`show_hex_content`] no longer has an
+/// `egui::ScrollArea` of its own for a Shift-held notch to fall through to
+/// (that doc comment has why) - so, mirroring `ui/compare_view.rs::
+/// apply_compare_wheel`'s own F37.10 handling, a Hex-mode event is now read
+/// by [`scroll::shift_wheel_columns`] first, moving `viewer.h_offset`
+/// sideways; every remaining (non-Shift) event then still reaches the
+/// `wheel_moves` call below exactly as before - `shift_wheel_columns` has
+/// already fully consumed any Shift-held event by the time `wheel_moves`
+/// runs, so there is nothing left for it to skip.
+///
+/// *Changed by T142's code review follow-up (MINOR):* `wheel_moves` used to
+/// take a `skip_shift` flag for this; by this point every caller (this
+/// function included) always passed `false`, so the dead parameter and its
+/// branch were removed from `wheel_moves` itself instead (`ui/scroll.rs`'s
+/// own doc comment on it).
 fn apply_viewer_wheel(ctx: &egui::Context, ui: &egui::Ui, viewer: &mut Viewer) {
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-    let skip_shift = viewer.mode == ViewMode::Hex;
-    for mv in scroll::wheel_moves(ctx, row_height, &mut viewer.wheel_remainder, skip_shift) {
+    if viewer.mode == ViewMode::Hex {
+        let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+        let glyph_width = ui.fonts_mut(|f| f.glyph_width(&font_id, '0')).max(1.0);
+        let columns = scroll::shift_wheel_columns(ctx, glyph_width, &mut viewer.h_wheel_remainder);
+        if columns != 0 {
+            viewer.apply_hex_scroll_delta(columns);
+        }
+    }
+    for mv in scroll::wheel_moves(ctx, row_height, &mut viewer.wheel_remainder) {
         match mv {
             WheelMove::Lines(steps) => {
                 apply_wheel_steps(viewer, steps, ViewerAction::LineUp, ViewerAction::LineDown)
@@ -903,22 +939,42 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
 
 /// Hex mode's content (F36.7, T133): from `viewer.top` (already a multiple
 /// of [`hex::BYTES_PER_ROW`]), formats and paints one [`hex::format_row`]
-/// per row that fits the window's height, inside an
-/// `egui::ScrollArea::horizontal()` so a narrow window can still scroll
-/// sideways to see every column (F36.7: "Rows never wrap. In a narrow
-/// window the rows scroll sideways.") - the custom vertical scroll bar to
-/// the right of the content ([`show_text_scrollbar`]) is unchanged, T132's
-/// own, reused exactly as-is (this module's own doc comment has why that
-/// needs no new code).
+/// per row that fits the window's height, shifted left by `viewer.h_offset`
+/// character columns so a narrow window can still reach every column
+/// sideways (F36.7: "Rows never wrap. In a narrow window the rows scroll
+/// sideways.") - the custom vertical scroll bar to the right of the content
+/// ([`show_text_scrollbar`]) is unchanged, T132's own, reused exactly as-is
+/// (this module's own doc comment has why that needs no new code).
 ///
 /// Unlike [`show_text_content`], there is no backward-correction loop here:
 /// every hex row is exactly one line tall (never wrapped), so how many rows
-/// fit is `floor(content_rect.height() / row_height)`, known directly
-/// without any trial layout, and [`hex::clamp_top`] (pure arithmetic, no
-/// read needed, unlike [`text::clamp_top_into`]) corrects `top` for a
-/// window resize or a concurrent shrink (F36.9) *before* a single row is
-/// ever read, rather than after an overshoot is discovered by laying
-/// content out.
+/// fit is `floor(available_height / row_height)`, known directly without any
+/// trial layout, and [`hex::clamp_top`] (pure arithmetic, no read needed,
+/// unlike [`text::clamp_top_into`]) corrects `top` for a window resize or a
+/// concurrent shrink (F36.9) *before* a single row is ever read, rather than
+/// after an overshoot is discovered by laying content out.
+///
+/// *Changed by T142 (F36 Finding 41):* this used to lay every row out as its
+/// own `egui::Label` inside an `egui::ScrollArea::horizontal()`, whose own
+/// floating scroll bar only ever appeared on hover, covered the bottom row
+/// when it did, and painted an unstyled, near-black thumb unrelated to the
+/// vertical bar's own muted palette colour (fixed in T132) right next to it.
+/// Now every row is painted directly (mirroring `ui/compare_view.rs::
+/// show_hex_body`'s own F37.10 shape), shifted left by `x_shift = viewer.
+/// h_offset as f32 * glyph_width`, clipped to `content_rect` so the part
+/// scrolled past on either side is simply cut off rather than reflowed.
+/// `visible_columns` (how many character columns of a row actually fit) and
+/// `h_row_width` (the widest row's own real width, `hex::row_char_width_for`
+/// over `hex::effective_row_cells` - never a full 16 cells for a file short
+/// enough to fit in one partly-empty row) decide `needs_h_bar`; when set,
+/// `h_bar_height` (`ui.spacing().scroll.bar_width`, the same value the
+/// vertical bar's own width uses) is reserved out of `available_height`
+/// *before* `page_rows` is computed, so [`show_hex_h_scrollbar`]'s own strip
+/// at the bottom of `content_rect` never overlaps a row - `available_height`
+/// in place of the former `content_rect.height()` is this function's own,
+/// otherwise unchanged, "how many rows fit" arithmetic. `viewer.h_offset`
+/// itself is clamped (`hex::clamp_h_offset`) right alongside `top`, for the
+/// same "before a single row is read" reason.
 ///
 /// The read-failure convention is exactly [`show_text_content`]'s own (see
 /// its doc comment, and `Viewer::action_error_pending`'s, for the full
@@ -929,19 +985,34 @@ fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
     let (content_rect, bar_rect) = split_content_and_scrollbar(ui);
     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
     let text_color = ui.visuals().text_color();
+    let painter = ui.painter().clone();
 
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(1.0);
-    let page_rows = ((content_rect.height() / row_height).floor() as u64).max(1);
+    let glyph_width = ui.fonts_mut(|f| f.glyph_width(&font_id, '0')).max(1.0);
 
     let len = viewer.source.len();
+    let width = hex::offset_width(len);
+    let cell_count = hex::effective_row_cells(len);
+    let h_row_width = hex::row_char_width_for(width, cell_count);
+    let visible_columns = ((content_rect.width() / glyph_width).floor().max(1.0)) as usize;
+    let needs_h_bar = h_row_width > visible_columns;
+    let h_bar_height: f32 = if needs_h_bar {
+        ui.spacing().scroll.bar_width.max(1.0)
+    } else {
+        0.0
+    };
+
+    let available_height = (content_rect.height() - h_bar_height).max(row_height);
+    let page_rows = ((available_height / row_height).floor() as u64).max(1);
+
     let top = hex::clamp_top(viewer.top, len, page_rows);
     viewer.top = top;
+    viewer.h_offset = hex::clamp_h_offset(viewer.h_offset, h_row_width, visible_columns);
 
     let total_rows = hex::row_count(len);
     let rows_remaining = total_rows.saturating_sub(top / hex::BYTES_PER_ROW);
     let rows_to_show = rows_remaining.min(page_rows);
 
-    let width = hex::offset_width(len);
     let mut rows_text: Vec<String> = Vec::with_capacity(rows_to_show as usize);
     let mut read_error: Option<io::Error> = None;
     for i in 0..rows_to_show {
@@ -985,6 +1056,7 @@ fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
     let eof_visible = len_after == 0 || page_end >= len_after;
     let previous_layout = viewer.layout;
     viewer.note_layout(rows_text.len(), page_end, eof_visible);
+    viewer.set_visible_columns(visible_columns);
     if viewer.layout != previous_layout {
         // T132's own "a changed page layout requests a repaint on its own"
         // rule (`show_text_content`'s doc comment), reused as-is.
@@ -992,7 +1064,7 @@ fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
     }
 
     if let Some(message) = viewer.error.clone() {
-        ui.painter().with_clip_rect(content_rect).text(
+        painter.with_clip_rect(content_rect).text(
             content_rect.left_top(),
             egui::Align2::LEFT_TOP,
             message,
@@ -1000,44 +1072,182 @@ fn show_hex_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) {
             palette.error_text,
         );
     } else {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-            egui::ScrollArea::horizontal()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // T133 fix round 2 (code review + ux-reviewer BLOCKER):
-                    // each row below is its own `ui.add(..)` call, so
-                    // without this egui would insert its own default
-                    // `item_spacing.y` (3.0 logical px) between every pair
-                    // of rows - a gap `page_rows` above (`floor(content_
-                    // rect.height() / row_height)`) never accounts for, so
-                    // it counts more rows as "fitting" than the real, wider
-                    // row pitch actually leaves room for (at 900x640, 39
-                    // counted but only 33 actually fit): `End` then stopped
-                    // with rows still below the visible area, the status
-                    // bar's own `%` wrongly read 100%, and `PageDown`
-                    // skipped whole rows of real data on every page. Zeroing
-                    // it here makes the real row pitch match `row_height`
-                    // exactly, the same effective line pitch Text mode's own
-                    // direct painter layout (`layout_text_page`) already
-                    // has without ever needing this fix, since it lays out
-                    // lines itself rather than through separate widgets.
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for row in &rows_text {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(row)
-                                    .font(font_id.clone())
-                                    .color(text_color),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .selectable(false),
-                        );
-                    }
-                });
-        });
+        // T142 (F36 Finding 41): painted directly, shifted left by
+        // `x_shift`, rather than through an `egui::Label` inside an
+        // `egui::ScrollArea::horizontal()` (this function's own doc comment
+        // has why) - mirrors `ui/compare_view.rs::show_hex_body`'s own row
+        // painting.
+        let x_shift = viewer.h_offset as f32 * glyph_width;
+        let content_painter = painter.with_clip_rect(content_rect);
+        let mut y = content_rect.top();
+        for row in &rows_text {
+            let galley = painter.layout_no_wrap(row.clone(), font_id.clone(), text_color);
+            content_painter.galley(
+                egui::pos2(content_rect.left() - x_shift, y),
+                galley,
+                text_color,
+            );
+            y += row_height;
+        }
+    }
+
+    if needs_h_bar {
+        let h_bar_rect = egui::Rect::from_min_max(
+            egui::pos2(content_rect.left(), content_rect.bottom() - h_bar_height),
+            egui::pos2(content_rect.right(), content_rect.bottom()),
+        );
+        let h_bar_id = ui.id().with(("viewer_h_scrollbar", viewer.id));
+        if let Some(new_offset) = show_hex_h_scrollbar(
+            ui,
+            h_bar_rect,
+            h_bar_id,
+            viewer.h_offset,
+            h_row_width,
+            visible_columns,
+            palette,
+        ) {
+            viewer.h_offset = new_offset;
+        }
     }
 
     show_text_scrollbar(ui, viewer, bar_rect, palette);
+}
+
+/// T142's own horizontal counterpart of [`show_text_scrollbar`] (F36 Finding
+/// 41): a thin strip matching that bar's own track/thumb palette colours
+/// (`palette.background` track, `palette.muted_text` resting thumb,
+/// [`CONTROL_RADIUS`] corners) and thickness (`ui.spacing().scroll.
+/// bar_width`, the same value [`split_content_and_scrollbar`] reserves for
+/// the vertical bar) - shown only while [`show_hex_content`] finds a row
+/// wider than what currently fits. Thumb width is `visible_columns /
+/// row_width` of the track, with the same 16px floor
+/// [`scroll::byte_scroll_bar`] uses so a very wide row's own thumb never
+/// shrinks to nothing. Thumb position is `h_offset / max_offset` of the
+/// *scrollable* track range (`track_width - thumb_width`, where
+/// `max_offset = row_width - visible_columns`) rather than of the full
+/// `row_width` - that scale has to match the drag math below exactly, or
+/// the thumb stops tracking the pointer during a drag (T142 code review
+/// round 2, Finding 41).
+///
+/// *Changed by T142's code review follow-up (MAJOR):* this used to have no
+/// click/drag handling at all (the task's own text only asked for the bar
+/// to be visible and reachable from the keyboard/wheel,
+/// `ViewerAction::ScrollLeft`/`ScrollRight`/`scroll::shift_wheel_columns`),
+/// but removing `egui::ScrollArea::horizontal()` (`show_hex_content`'s own
+/// doc comment has why) silently took away the drag-to-scroll and
+/// click-the-track behaviour that `ScrollArea`'s own bar provided for free,
+/// with nothing replacing it. Now interactive
+/// (`ui.interact(.., Sense::click_and_drag())`, like every other scroll bar
+/// in this codebase), mirroring [`scroll::byte_scroll_bar`]'s own drag/click
+/// shape and hover/active thumb colour
+/// (`blend_towards(palette.muted_text, palette.text, 0.3)`) but read along x
+/// instead of y: dragging moves the thumb, tracking where on the thumb the
+/// drag grabbed it (the same `grab_offset_id`-on-`drag_started()`
+/// convention `byte_scroll_bar` uses), to `round(frac * max_offset)` where
+/// `frac` is how far across the *scrollable* track range (`track_width -
+/// thumb_width`) the pointer sits - the same scale the thumb is drawn
+/// with, so the thumb's left edge lands under the pointer 1:1 (T142 code
+/// review round 2, Finding 41: these two used to disagree, a different
+/// scale each, so the thumb only crept along at a fraction of the
+/// pointer's own drag speed); a plain click on the track to either side of
+/// the thumb moves by one whole `visible_columns` page in that direction; a
+/// click on the thumb itself changes nothing (`byte_scroll_bar`'s own
+/// rule). Both the drag and the click result are clamped through
+/// [`hex::clamp_h_offset`] (the same clamp [`show_hex_content`] itself
+/// applies every render) before being returned; `None` means `h_offset` is
+/// unchanged.
+fn show_hex_h_scrollbar(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    h_offset: u64,
+    row_width: usize,
+    visible_columns: usize,
+    palette: &Palette,
+) -> Option<u64> {
+    let response = ui.interact(rect, id, egui::Sense::click_and_drag());
+
+    ui.painter().rect_filled(rect, 0.0, palette.background);
+    let row_width_f = (row_width.max(1) as f32).max(1.0);
+    let track_width = rect.width();
+    let thumb_width = (track_width * (visible_columns as f32 / row_width_f))
+        .max(16.0)
+        .min(track_width);
+    // Drawn and dragged against the same scale - the *scrollable* range
+    // (`max_offset`), not the full `row_width` - so the thumb's left edge
+    // tracks the mouse 1:1 during a drag (T142 code review round 2,
+    // Finding 41: these used to disagree, a drag by dx px moved the thumb
+    // by only `dx * max_offset / row_width` px).
+    let max_offset = row_width.saturating_sub(visible_columns) as u64;
+    let h_frac = if max_offset == 0 {
+        0.0
+    } else {
+        h_offset as f32 / max_offset as f32
+    };
+    let thumb_left = rect.left() + (track_width - thumb_width).max(0.0) * h_frac;
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(thumb_left, rect.top()),
+        egui::vec2(thumb_width, rect.height()),
+    );
+
+    let active_thumb = blend_towards(palette.muted_text, palette.text, 0.3);
+    let thumb_color =
+        if response.dragged() || response.is_pointer_button_down_on() || response.hovered() {
+            active_thumb
+        } else {
+            palette.muted_text
+        };
+    ui.painter()
+        .rect_filled(thumb_rect, CONTROL_RADIUS as f32, thumb_color);
+
+    let grab_offset_id = id.with("grab_offset");
+    if response.drag_started() {
+        // The *original* press position, not `interact_pointer_pos()`'s
+        // current one - mirrors `byte_scroll_bar`'s own reasoning for why
+        // (this module's `scroll::byte_scroll_bar`'s doc comment).
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.press_origin()) {
+            let grab = if thumb_rect.contains(pos) {
+                pos.x - thumb_rect.left()
+            } else {
+                thumb_width / 2.0
+            };
+            ui.data_mut(|data| data.insert_temp(grab_offset_id, grab));
+        }
+    }
+
+    if response.dragged() {
+        let pos = response.interact_pointer_pos()?;
+        let grab = ui
+            .data(|data| data.get_temp::<f32>(grab_offset_id))
+            .unwrap_or(thumb_width / 2.0);
+        // Same `(track_width - thumb_width)` / `max_offset` scale the thumb
+        // is drawn with above, so the thumb's left edge lands exactly under
+        // the pointer (minus the original grab offset) rather than only a
+        // fraction of the way there.
+        let travel = (track_width - thumb_width).max(1.0);
+        let frac = ((pos.x - grab - rect.left()) / travel).clamp(0.0, 1.0);
+        let new_offset = (frac * max_offset as f32).round() as u64;
+        Some(hex::clamp_h_offset(new_offset, row_width, visible_columns))
+    } else if response.clicked() {
+        let pos = response.interact_pointer_pos()?;
+        if pos.x < thumb_rect.left() {
+            Some(hex::clamp_h_offset(
+                h_offset.saturating_sub(visible_columns as u64),
+                row_width,
+                visible_columns,
+            ))
+        } else if pos.x > thumb_rect.right() {
+            Some(hex::clamp_h_offset(
+                h_offset.saturating_add(visible_columns as u64),
+                row_width,
+                visible_columns,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// F36.5's scroll bar, custom-painted rather than `egui::ScrollArea` (Q171,
@@ -1290,6 +1500,19 @@ mod tests {
         collect_rect_fills(shapes)
             .into_iter()
             .filter(|(rect, _)| rect.width() <= 10.0)
+            .collect()
+    }
+
+    /// [`show_hex_h_scrollbar`]'s own track/thumb rects (T142, F36 Finding
+    /// 41) are the mirror image of [`narrow_rect_fills`]'s own: at most 10
+    /// points *tall* (comfortably above `ui.spacing().scroll.bar_width`'s
+    /// own default), rather than narrow - everything else a Hex-mode viewer
+    /// paints is either a full-height row of text or the vertical bar's own
+    /// tall, narrow strip, so this never collides with either.
+    fn short_rect_fills(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Color32)> {
+        collect_rect_fills(shapes)
+            .into_iter()
+            .filter(|(rect, _)| rect.height() <= 10.0)
             .collect()
     }
 
@@ -3111,11 +3334,19 @@ mod tests {
     }
 
     /// T133 fix round 2 (ux-reviewer MAJOR): a Shift+wheel event in Hex mode
-    /// must leave `viewer.top` unchanged - it is reserved for `egui`'s own
-    /// `ScrollArea::horizontal()` handling of Shift+wheel (`show_hex_
-    /// content`'s own doc comment), which reads its pre-processed `smooth_
-    /// scroll_delta` rather than this very `Event::MouseWheel`, so skipping
-    /// it here for `top` costs that sideways scroll nothing.
+    /// must leave `viewer.top` unchanged.
+    ///
+    /// *Changed by T142 (F36 Finding 41):* this event is no longer reserved
+    /// for `egui`'s own `ScrollArea::horizontal()` (removed, `show_hex_
+    /// content`'s own doc comment has why) - `apply_viewer_wheel` now reads
+    /// it itself, through `scroll::shift_wheel_columns`, and applies it to
+    /// `viewer.h_offset` instead. At this test's own 900x640 window, the
+    /// file's one row (76 columns) already fits entirely, so `h_offset`
+    /// clamps straight back to 0 regardless (`hex::clamp_h_offset`) -
+    /// `top` staying unchanged is still the real assertion either way; the
+    /// dedicated T142 tests in `mod.rs`/below exercise `h_offset` actually
+    /// moving, at a window narrow enough that it cannot clamp away to
+    /// nothing.
     #[test]
     fn shift_wheel_in_hex_mode_leaves_top_unchanged() {
         // Big enough that `LineDown` would otherwise have somewhere real to
@@ -3147,6 +3378,408 @@ mod tests {
         assert_eq!(
             state.viewers[0].top, 0,
             "a Shift+wheel event must not move `top` in Hex mode"
+        );
+    }
+
+    /// T142 (F36 Finding 41): at the viewer window's own 480x320 minimum
+    /// (F36.4) - narrow enough that a full 76-column row
+    /// (`hex::row_char_width(8)`) does not fit, and keyboard-only - enough
+    /// plain `ArrowRight` presses must scroll `viewer.h_offset` far enough
+    /// to bring the top row's own ASCII column (previously cut off, with no
+    /// visible or keyboard-reachable way to get to it - the whole bug this
+    /// task fixes) fully on screen, without moving `top` (which row is
+    /// shown) at all.
+    #[test]
+    fn enough_right_presses_reveal_the_top_rows_ascii_column_in_a_narrow_window() {
+        fn find_text_and_clip(
+            shapes: &[egui::epaint::ClippedShape],
+            target: &str,
+        ) -> Option<(egui::Rect, egui::Rect)> {
+            fn walk(
+                shape: &egui::Shape,
+                clip_rect: egui::Rect,
+                target: &str,
+                out: &mut Option<(egui::Rect, egui::Rect)>,
+            ) {
+                match shape {
+                    egui::Shape::Text(text_shape) => {
+                        if text_shape.galley.job.text == target {
+                            let rect = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                            *out = Some((rect, clip_rect));
+                        }
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for s in shapes {
+                            walk(s, clip_rect, target, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for clipped in shapes {
+                walk(&clipped.shape, clipped.clip_rect, target, &mut found);
+            }
+            found
+        }
+
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let bytes: Vec<u8> = (0..64u32).map(|i| i as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = narrow_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+        assert_eq!(state.viewers[0].top, 0);
+
+        // A couple of settle passes, no new events: the very first Hex-mode
+        // pass of a freshly opened viewport can measure a slightly
+        // different glyph/row metric than later passes once egui's own font
+        // atlas has actually settled (`end_on_a_multi_page_file_reaches_
+        // the_true_last_row_fully_on_screen`'s own doc comment, same
+        // reason).
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        let width = hex::offset_width(bytes.len() as u64);
+        let top_row_text = hex::format_row(0, &bytes[0..16], width);
+
+        let mut before_out = ctx.run_ui(narrow_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        before_out.textures_delta.clear();
+        let (before_rect, before_clip) = find_text_and_clip(&before_out.shapes, &top_row_text)
+            .expect("the top row must be painted");
+        assert!(
+            before_rect.right() > before_clip.right() + 0.5,
+            "the window must start too narrow for the full row (including \
+             the ASCII column) to fit, or this test proves nothing - got \
+             row rect {before_rect:?}, clip {before_clip:?}"
+        );
+
+        // Many more presses than the row/window-width arithmetic actually
+        // needs, so this does not depend on reproducing that arithmetic by
+        // hand to still pass.
+        for _ in 0..100 {
+            let mut right = narrow_input();
+            right
+                .events
+                .push(key_event(egui::Key::ArrowRight, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, right);
+        }
+
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "sideways scrolling must never move which row is shown"
+        );
+        assert!(
+            state.viewers[0].h_offset > 0,
+            "enough Right presses must have scrolled sideways at all"
+        );
+
+        let mut after_out = ctx.run_ui(narrow_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        after_out.textures_delta.clear();
+        let (after_rect, after_clip) = find_text_and_clip(&after_out.shapes, &top_row_text)
+            .expect("the top row must still be painted after scrolling");
+        assert!(
+            after_rect.right() <= after_clip.right() + 0.5,
+            "the top row's own ASCII column must now be fully visible, got \
+             row rect {after_rect:?}, clip {after_clip:?}"
+        );
+    }
+
+    /// T142's code review follow-up (MAJOR): no earlier test covered the
+    /// scroll bar's own visibility/positioning directly - the test above
+    /// only ever checks `ArrowRight` presses. This renders a file with far
+    /// more rows than a 320px-tall window can show, narrow enough (480px
+    /// wide) that a full row does not fit either, and confirms: the bar
+    /// strip is actually painted ([`short_rect_fills`] finds at least one),
+    /// and the last visible hex row's own painted bottom sits at or above
+    /// the strip's own top (within 0.5px) - i.e. `h_bar_height` really is
+    /// reserved out of the row-count calculation before `page_rows` is
+    /// computed, so the strip never covers a row (`show_hex_content`'s own
+    /// doc comment on `available_height`).
+    #[test]
+    fn hex_h_scrollbar_is_painted_above_the_last_visible_row_in_a_narrow_window() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        /// A hex row's own text always starts with `width` uppercase hex
+        /// digits followed by two spaces (`hex::format_row`'s own shape) -
+        /// specific enough to tell a row apart from every other text this
+        /// window paints (title, status bar, ...), without hardcoding how
+        /// many rows actually show.
+        fn is_hex_row_text(text: &str, width: usize) -> bool {
+            if text.len() < width + 2 {
+                return false;
+            }
+            let (offset_part, rest) = text.split_at(width);
+            offset_part
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+                && rest.starts_with("  ")
+        }
+
+        let len = 10_000u64;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+        let width = hex::offset_width(len);
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = narrow_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+
+        // A settle pass, no new events (same reasoning as the keyboard-only
+        // test above: the very first Hex-mode pass can measure slightly
+        // different metrics once the font atlas has actually settled).
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        let mut out = ctx.run_ui(narrow_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let short = short_rect_fills(&out.shapes);
+        assert!(
+            !short.is_empty(),
+            "the horizontal scroll bar must be painted when rows are wider \
+             than the content area, got no short rects"
+        );
+        let bar_top = short
+            .iter()
+            .map(|(rect, _)| rect.top())
+            .fold(f32::INFINITY, f32::min);
+
+        let last_row_bottom = collect_text_rects(&out.shapes)
+            .into_iter()
+            .filter(|(text, _)| is_hex_row_text(text, width))
+            .map(|(_, rect)| rect.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            last_row_bottom.is_finite(),
+            "at least one hex row must be painted"
+        );
+
+        assert!(
+            last_row_bottom <= bar_top + 0.5,
+            "the last visible row's own bottom ({last_row_bottom}) must sit \
+             at or above the bar strip's own top ({bar_top}), never covered \
+             by it"
+        );
+    }
+
+    /// T142's code review follow-up (MAJOR): the mirror image of the test
+    /// above - at the viewer window's own default 900x640 size, where a
+    /// full hex row already fits (`shift_wheel_in_hex_mode_leaves_top_
+    /// unchanged`'s own doc comment confirms 76 columns fits at this width),
+    /// no horizontal bar strip must be painted at all, even though the same
+    /// file still needs plenty of *vertical* scrolling.
+    #[test]
+    fn hex_h_scrollbar_is_not_painted_when_every_row_already_fits() {
+        let len = 10_000u64;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+
+        let out = render_past_fade_in(&ctx, &mut state, &mut theme_sync);
+        let short = short_rect_fills(&out.shapes);
+        assert!(
+            short.is_empty(),
+            "no horizontal scroll bar strip must be painted once every row \
+             already fits, got {short:?}"
+        );
+    }
+
+    /// T142's code review follow-up (MAJOR): removing `egui::ScrollArea::
+    /// horizontal()` (`show_hex_content`'s own doc comment has why) took
+    /// away the drag-to-scroll behaviour that `ScrollArea`'s own bar used to
+    /// provide for free, with [`show_hex_h_scrollbar`] only ever painting a
+    /// read-only strip in its place - this locks in the fix: dragging the
+    /// thumb must move `viewer.h_offset` sideways, exactly like dragging
+    /// [`show_text_scrollbar`]'s own thumb moves `top` (`dragging_from_the_
+    /// thumbs_centre_moves_by_the_pointers_own_movement_only`'s own
+    /// press-then-move shape, mirrored here along x instead of y), and must
+    /// leave `top` itself untouched.
+    #[test]
+    fn dragging_the_hex_h_scrollbar_thumb_moves_h_offset_not_top() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let len = 10_000u64;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = narrow_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.viewers[0].mode, ViewMode::Hex);
+
+        // Settle past `egui::Area`'s own fade-in animation, at this test's
+        // own narrow window size (`render_past_fade_in`'s own doc comment
+        // has the exact mechanism and why a *painted rect's* colour cannot
+        // be compared exactly before it completes) - needed here since the
+        // thumb is located by its own resting colour just below.
+        let mut warm_up_input = narrow_input();
+        warm_up_input.time = Some(0.0);
+        let mut warm_up = ctx.run_ui(warm_up_input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut first_visible_input = narrow_input();
+        first_visible_input.time = Some(0.0);
+        let mut first_visible = ctx.run_ui(first_visible_input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        first_visible.textures_delta.clear();
+
+        let mut later_input = narrow_input();
+        later_input.time = Some(1.0);
+        let mut out = ctx.run_ui(later_input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+        let palette = Palette::from(&state.current_theme());
+        let thumb_rect = short_rect_fills(&out.shapes)
+            .into_iter()
+            .find(|(_, fill)| *fill == palette.muted_text)
+            .map(|(rect, _)| rect)
+            .expect("the horizontal thumb must be painted");
+
+        let top_before = state.viewers[0].top;
+        let h_offset_before = state.viewers[0].h_offset;
+        assert_eq!(h_offset_before, 0, "starts scrolled all the way left");
+
+        let press_pos = thumb_rect.center();
+        let move_by = 20.0_f32;
+        let mut press_input = narrow_input();
+        press_input.events.push(egui::Event::PointerButton {
+            pos: press_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, press_input);
+
+        // Move just past egui's own click-vs-drag distance threshold, held,
+        // in the same gesture - the very frame dragging is first recognized
+        // (`Response::drag_started()`), mirroring `dragging_from_the_
+        // thumbs_centre_moves_by_the_pointers_own_movement_only`'s own shape.
+        // Captured with `ctx.run_ui` directly (rather than `render`, which
+        // only returns painted *text*) so the thumb's own newly-painted rect
+        // can be read back below.
+        let mut move_input = narrow_input();
+        move_input.events.push(egui::Event::PointerMoved(
+            press_pos + egui::vec2(move_by, 0.0),
+        ));
+        let mut moved = ctx.run_ui(move_input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        moved.textures_delta.clear();
+
+        // `show_hex_h_scrollbar` paints the thumb from the `h_offset` it was
+        // *called* with, then only returns the new one for the caller to
+        // apply to `viewer.h_offset` afterwards - so the drag's own frame
+        // still paints the thumb at the pre-drag position, and the moved
+        // thumb only shows up the frame after. One more event-free frame
+        // (pointer still held at the same spot, same as a real continuously
+        // repainting window the instant after the drag event is processed)
+        // settles that.
+        let mut settled = ctx.run_ui(narrow_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        settled.textures_delta.clear();
+
+        assert_eq!(
+            state.viewers[0].top, top_before,
+            "dragging the horizontal bar must never move `top`"
+        );
+        assert!(
+            state.viewers[0].h_offset > h_offset_before,
+            "dragging the thumb right must increase `h_offset`, got {}",
+            state.viewers[0].h_offset
+        );
+
+        // T142 code review round 2 (MAJOR, Finding 41): the drag mapping
+        // used to disagree with the draw formula (a different denominator
+        // each - the full `row_width` when drawing, only the scrollable
+        // `max_offset` when dragging), so the painted thumb crept along at
+        // only a fraction of the pointer's own drag speed. The track itself
+        // (`palette.background`) is the only other short rect painted here,
+        // so whatever isn't that must be the thumb - still held/hovered at
+        // this point, so it may be painted in `active_thumb`
+        // (`blend_towards(palette.muted_text, palette.text, 0.3)`) rather
+        // than the resting `palette.muted_text` found above.
+        let thumb_rect_after = short_rect_fills(&settled.shapes)
+            .into_iter()
+            .find(|(_, fill)| *fill != palette.background)
+            .map(|(rect, _)| rect)
+            .expect("the dragged horizontal thumb must still be painted");
+
+        // The thumb's left edge must track the pointer 1:1, not just move
+        // in the same direction - within roughly one hex column's worth of
+        // pixels, to absorb `h_offset` itself only landing on whole integer
+        // columns (this test's own ~6px/column at 480x320, per Finding 41's
+        // own worked numbers).
+        let moved_by = thumb_rect_after.left() - thumb_rect.left();
+        assert!(
+            (moved_by - move_by).abs() <= 10.0,
+            "the thumb's own left edge must move by ~{move_by}px alongside \
+             the pointer, moved by {moved_by}px instead (thumb before {:?}, \
+             after {:?})",
+            thumb_rect,
+            thumb_rect_after
         );
     }
 

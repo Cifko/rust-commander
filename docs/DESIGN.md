@@ -4449,6 +4449,9 @@ Acceptance criteria:
     the thumb jumps there, and a click on the track above or below the thumb is PageUp/PageDown.
   - Scrolling down stops once the end of the file is fully visible. Scrolling up stops at the
     start.
+  - In Hex mode, Left/Right scroll sideways by one character column, clamped to the row's own
+    width (T142, F36 Finding 41 - previously neither visible nor keyboard-reachable in a narrow
+    window). In Text mode Left/Right do nothing, because lines wrap.
   - Any other key does nothing.
 - F36.6 **Text mode.**
   - Lines end at LF or CRLF, and the terminator is not shown. A lone CR is treated as a control
@@ -4472,7 +4475,11 @@ Acceptance criteria:
     aligned;
   - two spaces;
   - one character per byte that is present: 0x20-0x7E as itself, any other byte as `.`.
-  Rows never wrap. In a narrow window the rows scroll sideways. Examples:
+  Rows never wrap. In a narrow window the rows scroll sideways (F36.5's Left/Right); a horizontal
+  scroll bar styled like the vertical one (same palette colours and width) is always shown
+  whenever a row is wider than the content area, with its own height reserved out of how many
+  rows fit so it never covers one (T142, F36 Finding 41 - previously egui's own unstyled,
+  hover-only floating bar). Examples:
   - bytes 00-0F at offset 0x10: `00000010  00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F  ................`;
   - `Hello, world!` followed by LF (14 bytes) at offset 0:
     `00000000  48 65 6C 6C 6F 2C 20 77  6F 72 6C 64 21 0A`, then 8 spaces (two missing cells
@@ -12682,12 +12689,27 @@ earlier one landing differently than planned.
   edge. Two code-review rounds (MINOR: clipping risk, missing soft-wrap/narrow-window test
   coverage - both fixed) and one ux-review round (MINOR: 0px gap to the last glyph - fixed,
   re-verified via headless render), all ending APPROVE.)*
-- [ ] T142 (F36, Finding 41): In Hex mode, make sideways scrolling visible and reachable from the
+- [x] T142 (F36, Finding 41): In Hex mode, make sideways scrolling visible and reachable from the
   keyboard: (a) always show a styled horizontal scroll bar (matching the vertical bar's palette
   colours/width) when rows are wider than the content area, with its height reserved out of the
   row-count calculation so it never overlaps a row; (b) map Left/Right to scroll sideways by one
   character width in Hex mode (Home/End unchanged). Test: at 480x320 logical, enough Right presses
   show the ASCII column of the top row, and `top` does not change.
+  *(Done - `egui::ScrollArea::horizontal()` replaced with manual row painting shifted by a new
+  `Viewer::h_offset`, a styled always-visible bar (`show_hex_h_scrollbar`) matching the vertical
+  bar's palette/radius, and Left/Right mapped to `ScrollLeft`/`ScrollRight`
+  (`Viewer::apply_hex_scroll_delta`, clamped via `viewer::hex::clamp_h_offset`). Shift+wheel
+  sideways scrolling (previously via `ScrollArea`) now goes through `scroll::shift_wheel_columns`
+  directly, same as the F37.10 compare window. Three code-review rounds: (1) MAJOR - the new bar
+  was a non-interactive visual only, losing the drag-to-scroll `ScrollArea` used to provide, plus
+  several MINORs (stale "h_offset always 0 in Text mode" doc comment - it's actually preserved
+  across mode toggles; dead `skip_shift` parameter in `scroll::wheel_moves`; no test for the bar's
+  own visibility) - all fixed; (2) MAJOR - the fixed drag code's pointer-to-offset mapping used a
+  different scale than the draw code's offset-to-pixel mapping (`row_width` vs the scrollable
+  `max_offset`), so the thumb moved at only ~15% of the pointer's speed - fixed by anchoring both
+  to the same `max_offset`-based scale; (3) APPROVE, confirmed algebraically. ux-review APPROVE,
+  independently confirmed via a headless paint-output harness: 1:1 drag tracking, click-on-track
+  paging, Left/Right/Home/End, Shift+wheel, and bar visibility/hiding all correct.)*
 - [ ] T143 (F36, Finding 42): Investigate whether Text mode can leave avoidable blank space at the
   bottom of the window on a binary/long-line file that is NOT at true end-of-file. Reproduce with
   a binary file whose lines wrap into several display rows each, at a window size where the next

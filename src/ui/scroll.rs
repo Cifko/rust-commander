@@ -169,32 +169,33 @@ pub(crate) enum WheelMove {
 /// returns an empty list without touching the input at all, so a repeat
 /// pass (e.g. a theme change) never scrolls the same wheel delta twice.
 ///
-/// `skip_shift` is the T133 fix round 2 (ux-reviewer MAJOR) Hex-mode
-/// exception, moved unchanged: when set, any event whose modifiers include
-/// Shift - the standard way to reach a horizontal `ScrollArea` in a narrow
-/// window - is dropped entirely rather than turned into a `WheelMove`, so
-/// reaching for a sideways column no longer also scrambles which row is on
-/// screen.
+/// *Changed by T133 fix round 2 (ux-reviewer MAJOR):* this used to take a
+/// `skip_shift` flag - the single-file viewer's own Hex-mode exception, set
+/// so any event whose modifiers include Shift (the standard way to reach a
+/// horizontal `ScrollArea` in a narrow window) was dropped entirely rather
+/// than turned into a `WheelMove`, reserving it for that `ScrollArea` to
+/// pick up on its own.
+///
+/// *Removed by T142's code review follow-up (MINOR):* once `viewer_view.rs
+/// ::show_hex_content` stopped using an `egui::ScrollArea` at all (T142, F36
+/// Finding 41) and started reading a Shift-held event itself through
+/// [`shift_wheel_columns`] instead, every caller - the single-file viewer
+/// included - was left passing `false` unconditionally; the now-dead
+/// parameter and its branch were removed outright rather than kept around
+/// unused.
 pub(crate) fn wheel_moves(
     ctx: &egui::Context,
     row_height: f32,
     remainder: &mut f32,
-    skip_shift: bool,
 ) -> Vec<WheelMove> {
     if ctx.current_pass_index() != 0 {
         return Vec::new();
     }
-    let events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::Modifiers)> = ctx.input_mut(|input| {
+    let events: Vec<(egui::MouseWheelUnit, egui::Vec2)> = ctx.input_mut(|input| {
         let mut collected = Vec::new();
         input.events.retain(|event| {
-            if let egui::Event::MouseWheel {
-                unit,
-                delta,
-                modifiers,
-                ..
-            } = event
-            {
-                collected.push((*unit, *delta, *modifiers));
+            if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                collected.push((*unit, *delta));
                 return false;
             }
             true
@@ -203,16 +204,7 @@ pub(crate) fn wheel_moves(
     });
 
     let mut moves = Vec::new();
-    for (unit, delta, modifiers) in events {
-        if skip_shift && modifiers.shift {
-            // T133 fix round 2 (ux-reviewer MAJOR): see this function's own
-            // doc comment for why - the sideways scroll this leaves alone
-            // is unaffected either way, since egui reads it from its own
-            // pre-processed `smooth_scroll_delta`, computed from this very
-            // event before this function's own `input_mut` call above ever
-            // runs.
-            continue;
-        }
+    for (unit, delta) in events {
         match unit {
             egui::MouseWheelUnit::Line => {
                 moves.push(WheelMove::Lines((delta.y * 3.0).round() as i64));
@@ -231,28 +223,25 @@ pub(crate) fn wheel_moves(
     moves
 }
 
-/// F37.10's Hex-mode sideways scroll (the compare window only, T158): the
-/// mirror image of [`wheel_moves`]'s own `skip_shift` - the compare window
-/// has no `ScrollArea` of its own to pick a Shift-held notch (or a native
-/// horizontal delta) up the way the single-file viewer's Hex mode does
-/// (`wheel_moves`'s own doc comment on `skip_shift`), so it needs an actual
-/// column count instead. Collects this pass's `Event::MouseWheel` events
-/// that are either Shift-held *or* already carry a non-zero `delta.x` (a
-/// tilt wheel, a touchpad's own sideways swipe, or macOS, where Shift+wheel
-/// can arrive as `delta.x` directly rather than `delta.y`) - every other
-/// event is left alone, for a sibling `wheel_moves(.., skip_shift = false)`
-/// call right after; since this function has already removed every such
-/// event from `ctx`'s input by the time that runs, `skip_shift` does not
-/// actually need to be `true` there any more, but passing it is harmless.
+/// F37.10's Hex-mode sideways scroll (originally the compare window only,
+/// T158; the single-file viewer's own Hex mode reads it too since T142, F36
+/// Finding 41): neither pane has an `egui::ScrollArea` of its own any more
+/// to pick a Shift-held notch (or a native horizontal delta) up by itself,
+/// so this reads an actual column count directly instead, for both to
+/// share. Collects this pass's `Event::MouseWheel` events that are either
+/// Shift-held *or* already carry a non-zero `delta.x` (a tilt wheel, a
+/// touchpad's own sideways swipe, or macOS, where Shift+wheel can arrive as
+/// `delta.x` directly rather than `delta.y`) - every other event is left
+/// alone, for a sibling [`wheel_moves`] call right after; since this
+/// function has already removed every such event from `ctx`'s input by the
+/// time that runs, there is nothing left for it to see.
 ///
 /// *Code review MAJOR, round 1:* egui 0.36.2 folds a Shift-held notch into
 /// `delta.x + delta.y`, and its own `ScrollArea` scrolls *right* for a
 /// *negative* combined delta - this function matched neither rule,
-/// scrolling the opposite way from every other Windows app (including this
-/// app's own single-file Hex viewer's `ScrollArea::horizontal()`) and
-/// ignoring a native horizontal delta outright. Fixed: a Shift-held event
-/// reads `-(delta.x + delta.y)`, and a non-Shift event with its own
-/// `delta.x` is no longer dropped by the old Shift-only check.
+/// scrolling the opposite way from every other Windows app. Fixed: a
+/// Shift-held event reads `-(delta.x + delta.y)`, and a non-Shift event
+/// with its own `delta.x` is no longer dropped by the old Shift-only check.
 ///
 /// *Code review MAJOR, round 2:* that first fix combined `delta.x +
 /// delta.y` for *every* event with a nonzero `delta.x`, not just a Shift-
@@ -266,8 +255,7 @@ pub(crate) fn wheel_moves(
 /// users never saw this (`WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` arrive as separate
 /// single-axis events there), but macOS/Linux are explicitly in scope.
 /// Fixed again: only a Shift-held event still combines `delta.x +
-/// delta.y`, fully consumed, exactly as `wheel_moves`'s own `skip_shift`
-/// doc comment describes; a non-Shift event with a nonzero `delta.x` takes
+/// delta.y`, fully consumed; a non-Shift event with a nonzero `delta.x` takes
 /// *only* `delta.x` into columns, then has its own `delta.x` zeroed (via
 /// `Vec::retain_mut`, not removed) so the event itself is left in `ctx`'s
 /// input with just its own `delta.y` intact, for the sibling `wheel_moves`
@@ -445,7 +433,7 @@ mod tests {
         let mut moves = Vec::new();
         let mut remainder = 0.0f32;
         with_events(vec![wheel_event(egui::MouseWheelUnit::Line, 1.0)], |ctx| {
-            moves = wheel_moves(ctx, 20.0, &mut remainder, false)
+            moves = wheel_moves(ctx, 20.0, &mut remainder)
         });
         assert_eq!(moves, vec![WheelMove::Lines(3)]);
     }
@@ -457,7 +445,7 @@ mod tests {
         let mut moves = Vec::new();
         let mut remainder = 0.0f32;
         with_events(vec![wheel_event(egui::MouseWheelUnit::Page, -1.0)], |ctx| {
-            moves = wheel_moves(ctx, 20.0, &mut remainder, false)
+            moves = wheel_moves(ctx, 20.0, &mut remainder)
         });
         assert_eq!(moves, vec![WheelMove::Pages(-1)]);
     }
@@ -474,7 +462,7 @@ mod tests {
         let mut first = Vec::new();
         with_events(
             vec![wheel_event(egui::MouseWheelUnit::Point, -6.0)],
-            |ctx| first = wheel_moves(ctx, row_height, &mut remainder, false),
+            |ctx| first = wheel_moves(ctx, row_height, &mut remainder),
         );
         assert_eq!(
             first,
@@ -489,7 +477,7 @@ mod tests {
         let mut second = Vec::new();
         with_events(
             vec![wheel_event(egui::MouseWheelUnit::Point, -6.0)],
-            |ctx| second = wheel_moves(ctx, row_height, &mut remainder, false),
+            |ctx| second = wheel_moves(ctx, row_height, &mut remainder),
         );
         assert_eq!(
             second,
@@ -499,27 +487,6 @@ mod tests {
         assert!(
             (remainder - (-0.2)).abs() < 1e-4,
             "1.2 rows trunc to 1 whole line, leaving -0.2 over, got {remainder}"
-        );
-    }
-
-    /// `skip_shift` drops a Shift-modified event entirely, rather than
-    /// turning it into a `WheelMove` (T133 fix round 2, moved unchanged).
-    #[test]
-    fn skip_shift_drops_shift_modified_events() {
-        let mut moves = Vec::new();
-        let mut remainder = 0.0f32;
-        let shift_event = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, 1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::SHIFT,
-        };
-        with_events(vec![shift_event], |ctx| {
-            moves = wheel_moves(ctx, 20.0, &mut remainder, true)
-        });
-        assert!(
-            moves.is_empty(),
-            "a Shift-modified event must be dropped when skip_shift is set, got {moves:?}"
         );
     }
 
@@ -549,7 +516,7 @@ mod tests {
         let mut vertical_remainder = 0.0f32;
         with_events(vec![shift_event, plain_event], |ctx| {
             columns = shift_wheel_columns(ctx, 20.0, &mut remainder);
-            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder, false);
+            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder);
         });
         assert_eq!(
             columns, -4,
@@ -608,7 +575,7 @@ mod tests {
         let mut vertical_remainder = 0.0f32;
         with_events(vec![tilt_wheel], |ctx| {
             columns = shift_wheel_columns(ctx, 20.0, &mut remainder);
-            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder, false);
+            vertical = wheel_moves(ctx, 20.0, &mut vertical_remainder);
         });
         assert_eq!(
             columns, 4,
@@ -645,7 +612,7 @@ mod tests {
         let mut vertical = Vec::new();
         with_events(vec![diagonal_swipe], |ctx| {
             let _ = shift_wheel_columns(ctx, 20.0, &mut h_remainder);
-            vertical = wheel_moves(ctx, 20.0, &mut v_remainder, false);
+            vertical = wheel_moves(ctx, 20.0, &mut v_remainder);
         });
         assert_eq!(
             vertical,
