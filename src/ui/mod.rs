@@ -5968,6 +5968,150 @@ mod dialog_tab_order_tests {
         );
     }
 
+    /// T150 (F32, Finding 49): `show_mkdir` used to compute OK's enabled
+    /// state from the field's value *before* this same frame's `TextEdit`
+    /// applied its typing, so OK was built disabled (and skipped by egui's
+    /// own Tab traversal, which only visits enabled widgets) even on a
+    /// batch that fills the field in - landing Tab on Cancel instead, and
+    /// Enter then closed the dialog with nothing created, silently
+    /// discarding the typed name. Starting from an empty field, one batch
+    /// `[n, e, w, Tab, Enter]` must land on OK and create the directory.
+    #[test]
+    fn same_batch_name_then_tab_then_enter_on_empty_mkdir_dialog_creates_the_directory() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "the field should be focused when F7 opens"
+        );
+        let ok = ok_id(&ctx);
+
+        // The whole batch under test, in one `RawInput`: `n`, `e`, `w`, Tab,
+        // Enter - exactly Finding 49's repro, starting from an empty field.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("n".to_string()),
+                egui::Event::Text("e".to_string()),
+                egui::Event::Text("w".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::MkDir { text, .. }) => {
+                assert_eq!(
+                    text, "new",
+                    "this frame's own TextEdit should have applied n/e/w \
+                     before Tab/Enter are considered"
+                );
+            }
+            other => panic!(
+                "the batch's own text edit should defer Enter (Finding 9/\
+                 T112), so the dialog should still be open as Dialog::MkDir, \
+                 got {other:?}"
+            ),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "Tab should land on the now-enabled OK, not skip it to Cancel"
+        );
+        assert!(
+            !dir.path().join("new").exists(),
+            "the deferred Enter must not have created the directory yet"
+        );
+
+        // The deferred Enter resolves on the next (idle) frame, against
+        // whichever button Tab actually landed on - OK, once T150's fix is
+        // in place.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "the deferred Enter, landed on OK, should have confirmed and \
+             closed the dialog"
+        );
+        assert!(
+            dir.path().join("new").is_dir(),
+            "the typed name must not be silently discarded by landing on \
+             Cancel instead of OK"
+        );
+    }
+
+    /// T150 (F32, Finding 49, UX review Finding 49): a cheap matching test
+    /// for `Dialog::Transfer`, since the mkdir test above only covers the
+    /// `show_mkdir` call site directly - `show_transfer` goes through the
+    /// same shared `text_input_modal_with_focus_snapshot` function, but
+    /// Finding 49 asked for a dedicated test anyway. Starting from an empty
+    /// destination field, one batch `[x, Tab]` must land on OK (not
+    /// Cancel), matching `transfer_ok_enabled("x")`.
+    #[test]
+    fn same_batch_text_then_tab_on_empty_transfer_dialog_lands_on_ok() {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+
+        app.state.dialog = Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![dir.path().join("readme")],
+            text: String::new(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("transfer_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "the field should be focused when the transfer dialog opens"
+        );
+        let ok = ok_id(&ctx);
+        let cancel = cancel_id(&ctx);
+
+        // The whole batch under test, in one `RawInput`: `x`, Tab - starting
+        // from an empty field, same shape as Finding 49's mkdir repro.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("x".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+            ],
+        );
+        match &app.state.dialog {
+            Some(Dialog::Transfer { text, .. }) => {
+                assert_eq!(
+                    text, "x",
+                    "this frame's own TextEdit should have applied the typed \
+                     character before Tab is considered"
+                );
+                assert!(
+                    crate::app::transfer_ok_enabled(text),
+                    "sanity: transfer_ok_enabled should agree the field is \
+                     non-blank"
+                );
+            }
+            other => panic!("expected the dialog still open as Dialog::Transfer, got {other:?}"),
+        }
+        assert_eq!(
+            focused(&ctx),
+            Some(ok),
+            "Tab should land on the now-enabled OK, not skip it to Cancel"
+        );
+        assert_ne!(
+            focused(&ctx),
+            Some(cancel),
+            "focus must not have landed on Cancel"
+        );
+    }
+
     /// MINOR (T112 review round, both the code reviewer and the
     /// ux-reviewer independently): the Finding 9/T112 fix originally only
     /// checked for a same-batch `Event::Text` before Enter, missing

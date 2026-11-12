@@ -600,7 +600,6 @@ pub(crate) fn mkdir_with_focus_snapshot(
     just_opened: bool,
     palette: &Palette,
 ) -> (Option<DialogOutcome>, bool) {
-    let ok_enabled = mkdir_ok_enabled(text);
     let prompt = format!("New directory in {}:", active_path.display());
     text_input_modal_with_focus_snapshot(
         ctx,
@@ -608,7 +607,7 @@ pub(crate) fn mkdir_with_focus_snapshot(
             id: egui::Id::new("mkdir_dialog"),
             title: "Create directory",
             prompt: &prompt,
-            ok_enabled,
+            ok_enabled: mkdir_ok_enabled,
             just_opened,
         },
         text,
@@ -634,7 +633,6 @@ fn show_transfer(
     just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
-    let ok_enabled = transfer_ok_enabled(text);
     let prompt = transfer_prompt(kind, sources);
     text_input_modal(
         ctx,
@@ -642,7 +640,7 @@ fn show_transfer(
             id: egui::Id::new("transfer_dialog"),
             title: transfer_title(kind),
             prompt: &prompt,
-            ok_enabled,
+            ok_enabled: transfer_ok_enabled,
             just_opened,
         },
         text,
@@ -661,7 +659,13 @@ struct TextModalParams<'a> {
     id: egui::Id,
     title: &'a str,
     prompt: &'a str,
-    ok_enabled: bool,
+    /// Computed from the field's own text, but only *after*
+    /// `TextEdit::show` has applied this frame's edits to it (T150, Finding
+    /// 49) - see [`text_input_modal_with_focus_snapshot`]'s call site below.
+    /// Taking a plain `fn(&str) -> bool` rather than a pre-computed `bool`
+    /// is what makes that ordering possible: the caller no longer reads
+    /// `text` itself before handing it off.
+    ok_enabled: fn(&str) -> bool,
     just_opened: bool,
 }
 
@@ -804,6 +808,13 @@ fn text_input_modal_with_focus_snapshot(
             ui.colored_label(palette.error_text, message);
         }
 
+        // T150 (F32, Finding 49): read *after* `TextEdit::show` above has
+        // already applied this frame's edits to `text`, not before - so a
+        // same-batch `[name, Tab, Enter]` on a till-now-empty field builds
+        // OK already enabled, and egui's own Tab traversal (which only
+        // visits enabled widgets) can land on it instead of skipping
+        // straight to Cancel.
+        let ok_enabled = ok_enabled(text);
         dialog_button_row(ui, |ui| {
             let ok_response = ui.add_enabled(ok_enabled, egui::Button::new("OK"));
             buttons.push(&ok_response, DialogButton::Ok);
@@ -1190,7 +1201,6 @@ pub(crate) fn credentials_with_focus_snapshot(
     let id = egui::Id::new("credentials_dialog");
     let forced_resize = modal_needs_resize(ctx, id);
     let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
-    let ok_enabled = credentials_ok_enabled(user);
     let message = credentials_message(target);
     let user_field_id = id.with("user");
     let password_field_id = id.with("password");
@@ -1228,6 +1238,12 @@ pub(crate) fn credentials_with_focus_snapshot(
             // doc comment.
             user_response.request_focus();
         }
+        // T150 (F32, Finding 49): read `user` only after the field above has
+        // already applied this frame's edits to it, not before - see
+        // `text_input_modal_with_focus_snapshot`'s matching fix for why
+        // (reading it any earlier builds OK stale-disabled, so egui's own
+        // Tab traversal skips it even on a batch that fills the field in).
+        let ok_enabled = credentials_ok_enabled(user);
         ui.add_space(4.0);
         ui.label("Password:");
         let password_response = ui

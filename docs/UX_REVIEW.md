@@ -1623,10 +1623,11 @@ button-skip rather than a focus/text race.
 AFTER the field has applied this frame's edits, not before - or keep OK focusable-but-inert while
 disabled, so Tab can still reach it structurally even though pressing it does nothing.
 
-- [ ] T150 (F32): Compute Create directory/Copy-Move/Credentials OK-enabled state from the text
+- [x] T150 (F32): Compute Create directory/Copy-Move/Credentials OK-enabled state from the text
   field's value after it applies the current frame's edits, so a same-batch `[name, Tab, Enter]`
   lands on OK instead of skipping a stale-disabled OK to Cancel. Test: Create directory from an
   empty field with `[n, e, w, Tab, Enter]` in one batch creates the folder.
+  *(Done - see docs/DESIGN.md's T150 entry.)*
 
 ### 50. Two focus-move keys in one input batch with no text after them still only move focus once, so a fast `[Tab, Tab, Enter]` in Create directory creates the folder instead of cancelling (Low, pre-existing, not a T124 regression; found live during T124's re-review)
 

@@ -8954,15 +8954,19 @@ Rules:
     dialog that has never been drawn once still needs its first Enter resolved against the
     hardcoded default without an extra frame of delay).
 
-    Known, logged, non-blocking gaps left open by this task (not regressions - both already
-    present at HEAD): a second focus-move key in the same batch with *no* text edit after the
-    first one still only moves focus once per frame, since the hold-back above only triggers when
-    a text edit follows (Finding 50/T151); and Create directory/Transfer/Credentials compute
-    their OK-enabled state from the text field's value *before* the current frame's own edit
-    applies, so a same-batch `[name, Tab, Enter]` from an empty field can skip a stale-disabled OK
-    straight to Cancel (Finding 49/T150) - a third instance of the same "read before this frame's
-    edit has landed" root cause as Findings 9 and 32/33, via a disabled-button-skip rather than a
-    text or focus race.
+    Known, logged, non-blocking gap left open by this task (not a regression - already present
+    at HEAD): a second focus-move key in the same batch with *no* text edit after the first one
+    still only moves focus once per frame, since the hold-back above only triggers when a text
+    edit follows (Finding 50/T151, not yet implemented).
+
+    The other gap this paragraph used to describe - Create directory/Transfer/Credentials
+    computing their OK-enabled state from the text field's value *before* the current frame's
+    own edit applies, so a same-batch `[name, Tab, Enter]` from an empty field could skip a
+    stale-disabled OK straight to Cancel - is fixed by T150 (Finding 49): see its own entry in
+    section 6's task list. Credentials' specific `[username, Tab, Tab]` shape still can't be
+    exercised today, since reaching OK from the user field needs two same-batch focus moves,
+    which Finding 50/T151 above hasn't fixed yet either - the ordering fix is in place there too,
+    just not yet behaviorally testable past a single Tab.
   - **Settings window.** In `settings_view::show_window`, before Enter is consumed, read
     `focused_button(&child_ctx, settings_buttons_scope())`. When Enter is consumed and that is
     `Some(DialogButton::Cancel)`, the outcome is Cancel; otherwise Enter is OK as before.
@@ -12829,10 +12833,22 @@ earlier one landing differently than planned.
   independently confirmed via a headless harness that both the cd and Run/terminal-launch cases
   run against the originally-active side while the click still switches the active panel
   normally, with no glitch.)*
-- [ ] T150 (F32, Finding 49): Compute Create directory/Copy-Move/Credentials OK-enabled state from
+- [x] T150 (F32, Finding 49): Compute Create directory/Copy-Move/Credentials OK-enabled state from
   the text field's value after it applies the current frame's edits, not before, so a same-batch
   `[name, Tab, Enter]` lands on OK instead of skipping a stale-disabled OK to Cancel. Test: Create
   directory from an empty field with `[n, e, w, Tab, Enter]` in one batch creates the folder.
+  *(Done - `TextModalParams::ok_enabled` changed from a pre-computed `bool` to `fn(&str) -> bool`
+  in the shared `text_input_modal_with_focus_snapshot` (fixing Create directory and Transfer at
+  once), called after `TextEdit::show` applies the frame's edit; Credentials' own
+  `credentials_ok_enabled(user)` call moved to right after its username field's `TextEdit`
+  response, before the button row. The reverse case (clearing the field) was verified to
+  correctly disable OK same-frame too, so an empty name can't be confirmed. Credentials' specific
+  `[username, Tab, Tab]` shape still can't be behaviorally exercised until Finding 50/T151 lands
+  (reaching OK from the user field needs two same-batch focus moves, which egui still only
+  grants one of per frame) - the ordering fix is in place there regardless. Code review (1 fix
+  round adding Transfer test coverage) and ux-review both APPROVE; ux-review independently
+  verified via a headless harness that batched typing creates/copies correctly and the reverse
+  (empty-field) case stays safe, for both Create directory and Transfer.)*
 - [ ] T151 (F32, Finding 50): In `apply_dialog_focus_move_hook`, also split a dialog's input batch
   after a Tab/Shift+Tab/focus-moving arrow whenever a later focus-move key *or* Enter follows it
   (not only a text edit), so each focus move gets its own frame. Check the Enter deferral in
