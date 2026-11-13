@@ -1458,14 +1458,18 @@ them, and nothing in this pass depends on them.
 "Windows backend".
 
 **F25 adds no crates (Q119).**
-- **Windows icons:** `SHGetFileInfoW` (`shell32`) with `SHGFI_ICON | SHGFI_SMALLICON |
-  SHGFI_USEFILEATTRIBUTES` gives the small icon Windows shows for a file *type*, without touching
-  any file. `GetIconInfo`, `GetObjectW` and `GetDIBits` (`user32`, `gdi32`) turn that `HICON`
-  into 32-bit pixels. `DestroyIcon`, `DeleteObject` and `ReleaseDC` free everything.
-  `CoInitializeEx` and `CoUninitialize` (`ole32`) set up COM on the icon thread, which
-  `SHGetFileInfoW` requires. All of them are declared in local `extern "system"` blocks in
-  `icons/windows.rs`, behind `#[cfg(windows)]`, as `net/windows.rs` does (no `windows-sys`).
-  Details are in 5.12 "Windows provider".
+- **Windows icons:** `SHGetFileInfoW` (`shell32`) gives the icon Windows shows for a file *type*,
+  without touching any file. Which icon-size flag it is asked for depends on the requested pixel
+  size's bucket (T119, Finding 28): `SHGFI_ICON | SHGFI_SMALLICON` for `Small`, `SHGFI_ICON` alone
+  for `Large`, or `SHGFI_SYSICONINDEX` for `ExtraLarge` (resolved into a real `HICON` through
+  `SHGetImageList` and `ImageList_GetIcon`, `comctl32`) - always additionally OR'd with
+  `SHGFI_USEFILEATTRIBUTES` so no file is touched. `GetIconInfo`, `GetObjectW` and `GetDIBits`
+  (`user32`, `gdi32`) turn the resulting `HICON` into 32-bit pixels. `DestroyIcon`, `DeleteObject`
+  and `ReleaseDC` free everything. `CoInitializeEx` and `CoUninitialize` (`ole32`) set up COM on
+  the icon thread, which `SHGetFileInfoW` requires. All of them are declared in local
+  `extern "system"` blocks in `icons/windows.rs`, behind `#[cfg(windows)]`, as `net/windows.rs`
+  does (no `windows-sys`). Full detail, including the bucket choice itself, is in 5.12 "Windows
+  provider".
 - **Textures:** `egui::Context::load_texture` with `egui::ColorImage::from_rgba_unmultiplied`,
   drawn with `egui::Painter::image`. All are in the pinned egui 0.36.2.
 - **Background lookups:** one `std::thread` per icon cache, with `std::sync::mpsc`, as `net` and
@@ -1475,11 +1479,13 @@ them, and nothing in this pass depends on them.
   `png`. Nothing is added now.
 
 **F26 adds no crates (Q119 stands).**
-- **Windows drive icons:** the same `SHGetFileInfoW` call as F25, with `SHGFI_ICON |
-  SHGFI_SMALLICON`. `SHGFI_USEFILEATTRIBUTES` is left out, so Windows looks at the real drive
-  root (`C:\`). That is what gives each drive its own icon (2.26). The rest of the conversion
-  (`GetIconInfo`, `GetObjectW`, `GetDIBits`, the handle guard, COM per thread) is reused
-  unchanged (5.13 "Windows provider").
+- **Windows drive icons:** the same `SHGetFileInfoW` call as F25, with the same bucket-dependent
+  icon-size flag (`SHGFI_ICON | SHGFI_SMALLICON` for `Small`, `SHGFI_ICON` for `Large`, or
+  `SHGFI_SYSICONINDEX` for `ExtraLarge`), but `SHGFI_USEFILEATTRIBUTES` is left out, so Windows
+  looks at the real drive root (`C:\`). That is what gives each drive its own icon (2.26). The
+  rest of the conversion (`GetIconInfo`, `GetObjectW`, `GetDIBits`, the handle guard, COM per
+  thread) is reused unchanged. Full detail is in 5.13 "Windows provider" (which reuses 5.12's
+  bucket choice unchanged).
 - **Rendering:** egui 0.36.2's `Button::selectable(selected, (Atom::custom(id, size), text))` with
   `Button::atom_ui`, for buttons and list entries. For the closed combo, an
   `egui::text::LayoutJob` with `leading_space` passed to `ComboBox::selected_text`. Both are
@@ -12987,7 +12993,7 @@ earlier one landing differently than planned.
   required scenarios plus the ConfirmExit regression end-to-end on the public API
   (`tests/deferred_post_enter_replay.rs`), mutation-testing both fixes to confirm neither test is
   vacuous. RESULT: PASS.)*
-- [ ] T167 (F25/F26, Finding 46 follow-up): Documentation only. The F25/F26 crates-overview
+- [x] T167 (F25/F26, Finding 46 follow-up): Documentation only. The F25/F26 crates-overview
   bullets (docs/DESIGN.md around lines 1461-1462 and 1478-1482, "what crates/APIs this feature
   adds" summaries) still describe the pre-T119 fixed `SHGFI_ICON | SHGFI_SMALLICON |
   SHGFI_USEFILEATTRIBUTES` flag behavior for file and drive icons, left untouched by both T119's
@@ -12995,6 +13001,10 @@ earlier one landing differently than planned.
   bucket-dependent flags (`Small`/`Large`/`ExtraLarge` via `SHGFI_SYSICONINDEX`) and point to
   5.12/5.13 for the full detail, instead of the removed two-flag description. No code change
   expected.
+  *(Done - both bullets (section 1, F25/F26 crates overview) rewritten to describe the current
+  bucket-dependent flags and cross-reference 5.12/5.13, verified against those sections and
+  directly against `src/icons/windows.rs`'s `shell_flags`/`fetch_extra_large_icon`. No code
+  touched; one review round, APPROVE.)*
 - [ ] T166 (F1, Finding 55): Investigate Finding 45's still-unexplained live symptom (window left
   one zoom step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did NOT
   fix (that repaint was already guaranteed by an existing `MinInnerSize` resend - see T146's own
