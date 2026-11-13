@@ -41,8 +41,9 @@ pub fn read_dir(path: &Path) -> Result<Vec<Entry>, ListError> {
 }
 
 /// [`read_dir`] with the leading `..` row decided by the caller instead of by
-/// [`is_root`]. Network folders (F23.4) use it: a share root has no `..` row
-/// even though it is not a drive root.
+/// [`is_root`]. Network folders (F23.4) use it: a share root gets a `..` row
+/// too (T173, Finding 61), going up to the share list, same as every other
+/// network folder - `is_root`'s drive-root rule does not apply there.
 pub fn read_dir_with_parent(path: &Path, has_parent: bool) -> Result<Vec<Entry>, ListError> {
     let mut entries = Vec::new();
 

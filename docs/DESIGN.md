@@ -272,8 +272,9 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 **Non-goals added with F23.15 (going up to the share list):**
 - Anything above a server's share list: no list of servers, domains or workgroups (unchanged,
   F23.14). Backspace and Ctrl+PageUp in a share list still do nothing.
-- A `[..]` row at a share root, and `cd ..` or the path field's `..` leaving a share root
-  (Q130, Q131).
+- `cd ..` or the path field's `..` leaving a share root (Q130).
+  *(Q131's half of this - no `[..]` row at a share root - was reversed by T173/Finding 61: see
+  Finding 61 below.)*
 - Going up from the root of a drive letter mapped to a share (`Z:\`). It is a drive root
   (F11.2, F23.11).
 
@@ -1539,8 +1540,9 @@ Acceptance criteria:
   *(F28: this is the default order, Name ascending. Ctrl+F3-Ctrl+F6 change a panel's order, see
   F28.3. F28 also adds a last tie-break to every order: two names that are equal ignoring case,
   which only a case-sensitive share can hold, are ordered by the exact name, ordinal.)*
-- F1.3 A drive root such as `C:\` has no `[..]` row. *(F23.4: neither has the root of a network
-  share, such as `\\srv\share\`.)*
+- F1.3 A drive root such as `C:\` has no `[..]` row. *(F23.4: a share root, such as
+  `\\srv\share\`, used to have none either, but T173/Finding 61 reversed that - a share root now
+  has one too, going up to the server's share list.)*
 - F1.4 Name/Ext split (files only, at the last dot, with a leading dot not counting as a
   separator): `CLAUDE.md` -> (`CLAUDE`, `md`); `archive.tar.gz` -> (`archive.tar`, `gz`);
   `.gitignore` -> (`.gitignore`, ``); `README` -> (`README`, ``); `x.` -> (`x.`, ``). Directories
@@ -2919,10 +2921,14 @@ Acceptance criteria:
   - F3 and F4 open the file with its local path (F22). On Windows that is the UNC path; on macOS
     and Linux (later pass, Q81) it is the file's path in the mount folder;
   - the panels re-read after every operation (F1.16, F2.7).
-  The share root is a root: it has no `[..]` row (F1.3), `cd ..` stays there, and Ctrl+\ goes to
-  the share root (F11.6), doing nothing when already there. *(Changed in the tenth pass:
-  Backspace and Ctrl+PageUp at the share root no longer do nothing. They go up to the server's
-  share list, F23.15. Inside the share they go to the parent folder, as listed above.)*
+  The share root is a root: `cd ..` stays there, and Ctrl+\ goes to the share root (F11.6), doing
+  nothing when already there. *(Changed in the tenth pass: Backspace and Ctrl+PageUp at the share
+  root no longer do nothing. They go up to the server's share list, F23.15. Inside the share they
+  go to the parent folder, as listed above.)* *(Changed again, T173/Finding 61: a share root now
+  shows a `[..]` row after all, reversing Q131's assumption - see Finding 61 below. Enter,
+  double-click and Ctrl+PageDown on that row go up to the server's share list, exactly like
+  Backspace/Ctrl+PageUp already do. `cd ..`/`cd .`/the path field's `..` still stay at the share
+  root, Q130 unchanged.)*
 - F23.5 **Credentials.** When a share refuses access while it is being opened (F23.3), a modal
   dialog titled `Connect to server` opens in the main window.
   - Text: `The share "\\srv\share" refused access. Enter a user name and password for the server "srv".`
@@ -3239,7 +3245,9 @@ Acceptance criteria:
   server's share list (F23.14). Source: 2.27. The mechanism is in 5.14, and the remaining details
   are assumptions (Q130-Q134). In the examples, `srv` is a server and `share` one of its shares.
   - **Where.** It applies only when the active panel shows the root of an open share,
-    `\\srv\share\`, which has no `[..]` row (F23.4). Everywhere else nothing changes:
+    `\\srv\share\`. *(At the time of this pass, that row list had no `[..]` row (F23.4); T173/
+    Finding 61 later gave it one, routed through this same mechanism - see F23.4 and 2.27's
+    note above.)* Everywhere else nothing changes:
     - in a folder inside a share (`\\srv\share\docs`), Backspace and Ctrl+PageUp go to the parent
       folder, with the cursor on the folder just left (F1.10, F11.1, F23.4);
     - in a share list (`\\srv`), they still do nothing (F23.14). Nothing is above it;
@@ -3272,8 +3280,9 @@ Acceptance criteria:
     - Ctrl+\ at a share root still does nothing. It goes to the root of the current share (F11.6,
       F23.4), never to the share list.
     - `cd ..`, `cd .` and `..` in the path field at a share root stay there (F23.4, Q130).
-    - The share root still has no `[..]` row, so Enter, a double-click and Ctrl+PageDown never go
-      up from it (Q131).
+    - *(At the time of this pass, the share root had no `[..]` row, so Enter, a double-click and
+      Ctrl+PageDown could not go up from it, Q131. T173/Finding 61 later reversed this - see
+      F23.4 above.)*
     - There is no new text, dialog or setting.
   - **Examples.** These use the fake backend of F23.13 and F23.14. The left panel is active. "Open
     without session credentials" means the share is already in the mounts, as when Windows already
@@ -13172,6 +13181,35 @@ earlier one landing differently than planned.
   the content area's height (e.g. a long run of `"a"*28 + " "` or an all-TAB line) is fully
   reachable via repeated PageDown, each step advancing by one content-area's-worth of rows within
   the line rather than skipping the whole line or stalling.
+- [x] T173 (F23, Finding 61): Give a share root (`\\srv\share\`) a `[..]` row, reversing Q131's
+  assumption. Enter, double-click and Ctrl+PageDown on that row go up to the server's share list
+  (`\\srv`), exactly as Backspace and Ctrl+PageUp already do there (F23.15) - same background
+  connect, credentials dialog, errors, and the cursor landing on the share just left. Everywhere
+  else is unchanged: `cd ..`, `cd .` and the path field's `..` still stay at the share root
+  (Q130); Ctrl+\ still means the share root, not the share list (F11.6); a share list's own root
+  and a drive root still have no `[..]` row.
+  *(Done - reported live by the user on `\\naska\Other`, not found during a task review:
+  `net/worker.rs`'s `NetJob::Open` now always passes `has_parent: true`; `app.rs`'s `has_parent_row`
+  (used for a plain `List` job - re-reads, refreshes, bookmarks) was first simplified to
+  `!is_root(path)`, but round-1 code review (CHANGES_REQUESTED) caught that this is wrong on real
+  Windows: `Path::parent()` is `None` not just at a drive root but at a real UNC share root too
+  (`\\srv\share\`), so the simplification silently brought back the old "no row" result there -
+  the fake-mount tests all used tempdir-backed `local_root`s, where `parent()` behaves differently,
+  so none of them caught it. Fixed to `self.mounts.is_network(path) || !is_root(path)`; both call
+  sites are already past an `is_network` check, so this cannot wrongly fire for a local path.
+  `enter_row`'s fallback to `share_root_server`/`open_server` (reached when `plan_enter()` returns
+  `None`) was also narrowed in the same round, from firing on any `None` to firing only when the
+  cursor is actually on an `EntryKind::Parent` row - the original comment claimed an empty
+  share-root panel "cannot happen", which was already false and stayed fragile regardless. Round-2
+  code review APPROVE. No `src/ui/**` files are touched by this task (only `app.rs`, `net/worker.rs`,
+  `fs/listing.rs` and their tests), so the ux-reviewer gate does not apply here. Tester independently
+  re-derived the UNC-`parent()`-is-`None` fact with a standalone probe rather than trusting the fix's
+  doc comment, added coverage with a different literal UNC fixture (`\\naska\Other`, the user's own
+  example) and a real Ctrl+PageDown key event through the actual `map_key`/`handle_keyboard`
+  pipeline (not just a direct `dispatch(Command::Enter)` call), and mutation-tested each of the three
+  fixes (the `has_parent_row` fix, the `enter_row` fallback, and the pre-existing Q130 floor-clamp)
+  by reverting each in turn and confirming a clean, non-tautological failure before restoring it.
+  RESULT: PASS.)*
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt
@@ -14440,11 +14478,12 @@ raised with the user. T94 goes ahead on these assumptions.
   only. The same `floor` clamp also keeps text such as `cd ..\..\x` inside the share.
   *Alternative:* a `cd ..` that folds to above the share root lists the server's shares too, like
   Backspace. `cd ..\other` would then open `\\srv\other`.
-- **Q131 - Still no `[..]` row at a share root.** *Assumption:* unchanged (F1.3, F23.4). So Enter,
-  a double-click and Ctrl+PageDown cannot go up from a share root. Only Backspace and Ctrl+PageUp
-  can.
-  *Alternative:* a `[..]` row at a share root that lists the shares, as file managers of this type
-  often show. That changes F23.13's rows, `has_parent_row` and several existing tests.
+- **Q131 - Still no `[..]` row at a share root.** *Assumption, at the time:* unchanged (F1.3,
+  F23.4). So Enter, a double-click and Ctrl+PageDown could not go up from a share root. Only
+  Backspace and Ctrl+PageUp could.
+  *Alternative, taken by T173/Finding 61:* a `[..]` row at a share root that lists the shares, as
+  file managers of this type often show - the user asked for exactly this live, after using the
+  app. This changes F23.13's rows, `has_parent_row` and several existing tests, as flagged here.
 - **Q132 - Failures that a key can now cause.** *Assumption:* the same dialogs and texts as
   `cd \\srv` (F23.14), with no new text. For example, at `\\srv\C$\` on a server whose only shares
   end in `$`, Backspace shows `The server "srv" has no shared folders to show.`. A server that

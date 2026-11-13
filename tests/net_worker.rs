@@ -100,8 +100,11 @@ fn the_worker_returns_a_listing_for_a_fake_share() {
     );
 }
 
+/// T173/Finding 61 (reversing Q131): a fresh `Open` connect that lands
+/// exactly on the share root now gets a `[..]` row too, same as any other
+/// folder - `has_parent` no longer depends on `unc.rest`.
 #[test]
-fn the_share_root_listing_has_no_parent_row() {
+fn the_share_root_listing_also_has_a_parent_row() {
     let tree = fake_share_tree();
     let result = run(
         NetJob::Open {
@@ -115,6 +118,7 @@ fn the_share_root_listing_has_no_parent_row() {
     assert_eq!(
         names(&result.outcome),
         vec![
+            ("..".to_string(), EntryKind::Parent),
             ("docs".to_string(), EntryKind::Dir),
             ("a.txt".to_string(), EntryKind::File),
         ]

@@ -11883,7 +11883,7 @@ mod ctrl_navigation_keyboard_tests {
     use super::*;
     use crate::app::{AppState, Dialog, QuickSearch, SearchStatus};
     use crate::launch::{LaunchRequest, Launcher};
-    use crate::panel::PanelState;
+    use crate::panel::{Landing, PanelState};
 
     /// A launcher that always succeeds without starting anything - used only
     /// where a test's cursor lands on a file row and F38 (T160) now opens it
@@ -12363,6 +12363,144 @@ mod ctrl_navigation_keyboard_tests {
             "Ctrl+\\ must have ended the sweep, so this new Shift+Down \
              recomputes s fresh (row 0 unmarked -> s = true) instead of \
              reusing the previous sweep's stale s = false"
+        );
+    }
+
+    /// T173/Finding 61: a `NetBackend` whose `list_shares` returns one
+    /// scripted, successful result - everything
+    /// `ctrl_page_down_on_a_share_roots_parent_row_lists_the_servers_shares`
+    /// below needs to drive `Command::Enter`'s `share_root_server`/
+    /// `open_server` fallback through to a share list. The share itself is
+    /// mounted directly into `state.mounts` (as `tests/app.rs`'s own
+    /// `mount_share` does for its FakeNet), so `connect` is never exercised
+    /// here - it panics if it ever is, to catch a wrong code path early
+    /// rather than silently returning a bogus `Mount`.
+    struct FakeShareList {
+        names: Vec<String>,
+    }
+
+    impl crate::net::NetBackend for FakeShareList {
+        fn connect(
+            &self,
+            _share: &crate::net::ShareName,
+            _creds: Option<&crate::net::Credentials>,
+        ) -> Result<crate::net::Mount, crate::net::NetError> {
+            unreachable!("the share is already mounted; connect must not be called")
+        }
+
+        fn disconnect(&self, _mount: &crate::net::Mount) {}
+
+        fn list_shares(
+            &self,
+            _server: &str,
+            _creds: Option<&crate::net::Credentials>,
+        ) -> Result<crate::net::ShareList, crate::net::NetError> {
+            Ok(crate::net::ShareList {
+                names: self.names.clone(),
+                session: None,
+            })
+        }
+    }
+
+    /// Waits (bounded, never a fixed sleep) until the worker thread has sent
+    /// `count` results in total, then applies them with `poll_net` - the
+    /// same two-step `wait_for_results`/`await_result` pattern `tests/app.rs`
+    /// uses for its own network rig, reimplemented here since this module's
+    /// `press`-based tests have no equivalent helper yet.
+    fn await_net_result(
+        state: &mut AppState,
+        repaints: &std::sync::atomic::AtomicUsize,
+        count: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while repaints.load(std::sync::atomic::Ordering::SeqCst) < count {
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not send result {count}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.poll_net(Instant::now());
+    }
+
+    /// T173/Finding 61, independently of `tests/app.rs`'s own
+    /// `enter_on_the_share_roots_parent_row_lists_the_servers_shares` and
+    /// `double_click_on_the_share_roots_parent_row_lists_the_servers_shares`
+    /// tests (which both call `dispatch(Command::Enter)`/`double_click_row`
+    /// directly, bypassing `ui::keys::map_key`): a *real* Ctrl+PageDown key
+    /// event, through the actual `map_key` + `handle_keyboard` pipeline this
+    /// module's other tests already drive (see
+    /// `ctrl_page_down_on_parent_row_goes_up` above for the plain local-
+    /// folder equivalent), on a share root's new `[..]` row lands on the
+    /// server's share list with the cursor on the share just left - the same
+    /// `share_root_server`/`open_server` fallback `Command::GoUp`'s own
+    /// dispatch arm (Backspace/Ctrl+PageUp, F23.15) already used before this
+    /// task, now also reachable from `enter_row`'s `on_parent_row` case.
+    #[test]
+    fn ctrl_page_down_on_a_share_roots_parent_row_lists_the_servers_shares() {
+        let share_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(share_dir.path().join("docs")).unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(share_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+
+        let repaints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = repaints.clone();
+        let mut state = AppState::new_with_repaint(
+            left,
+            right,
+            std::sync::Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        state.mounts.add(crate::net::Mount {
+            share: crate::net::ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            local_root: share_dir.path().to_path_buf(),
+            owned: false,
+        });
+        state.net_backend = std::sync::Arc::new(FakeShareList {
+            names: vec!["other".to_string(), "share".to_string()],
+        });
+
+        state
+            .navigate(Side::Left, share_dir.path().to_path_buf(), Landing::Top)
+            .expect("the share root read starts");
+        await_net_result(&mut state, &repaints, 1);
+        assert_eq!(
+            state.left.entries[0].name, "..",
+            "sanity: the share root's new `[..]` row (T173/Finding 61) is \
+             listed first"
+        );
+        assert_eq!(state.left.floor, Some(share_dir.path().to_path_buf()));
+        state.left.cursor = 0;
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {});
+        out.textures_delta.clear();
+
+        press(&mut state, &ctx, egui::Key::PageDown, ctrl());
+
+        assert_eq!(
+            state.left.path,
+            share_dir.path(),
+            "the panel keeps its folder while the share list connects"
+        );
+        assert_eq!(
+            state.pending_status(Side::Left),
+            Some(r"Connecting to \\srv...")
+        );
+
+        await_net_result(&mut state, &repaints, 2);
+        assert_eq!(state.left.path, PathBuf::from(r"\\srv"));
+        assert_eq!(state.left.floor, Some(PathBuf::from(r"\\srv")));
+        let names: Vec<&str> = state.left.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["other", "share"]);
+        assert_eq!(
+            state.left.entries[state.left.cursor].name, "share",
+            "the cursor must land on the share just left (Q134), not row 0"
         );
     }
 }

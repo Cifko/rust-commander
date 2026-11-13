@@ -2736,9 +2736,13 @@ impl AppState {
     /// `navigate_plan`'s own failures do. Otherwise, when the cursor is on an
     /// `EntryKind::File` (never true in a share list, F38.3 - it never shows
     /// files), F38 now opens that file via `open_entered_file` instead of
-    /// doing nothing (Q15). Otherwise still (a directory, `[..]`, or an empty
-    /// panel) this is exactly the old `navigate_plan(side, plan_enter())`
-    /// call, unchanged (F38.2).
+    /// doing nothing (Q15). Otherwise still (a directory or an empty panel)
+    /// this is exactly the old `navigate_plan(side, plan_enter())` call,
+    /// unchanged (F38.2). On the share root's own `[..]` row (T173, Finding
+    /// 61), `plan_enter` gives `None` (`plan_up` is `None` at `floor`,
+    /// F23.4), so this falls back to the same `share_root_server`/
+    /// `open_server` path `Command::GoUp`'s dispatch arm already uses for
+    /// Backspace/Ctrl+PageUp there, landing the same way.
     fn enter_row(&mut self, side: Side) {
         if let Some(server) = self.share_list_server(side) {
             let panel = self.side_panel(side);
@@ -2768,7 +2772,23 @@ impl AppState {
             self.open_entered_file(path, cwd);
             return;
         }
-        let plan = self.side_panel(side).plan_enter();
+        let panel = self.side_panel(side);
+        let plan = panel.plan_enter();
+        let on_parent_row = panel
+            .entries
+            .get(panel.cursor)
+            .is_some_and(|entry| entry.kind == EntryKind::Parent);
+        if plan.is_none() && on_parent_row {
+            // T173/Finding 61: `plan_enter` gives `None` on a `Parent` row
+            // only at `floor` (drive root or share root), where `plan_up` is
+            // `None`. Fall back to `Command::GoUp`'s own share-root case;
+            // `share_root_server` is itself `None` at a drive root, so this
+            // stays a no-op there, same as before.
+            if let Some(server) = self.share_root_server(side) {
+                self.open_server(side, server);
+                return;
+            }
+        }
         self.navigate_plan(side, plan);
     }
 
@@ -2960,14 +2980,20 @@ impl AppState {
         parse_unc(&path.to_string_lossy()).map(|unc| unc.share)
     }
 
-    /// True when a network folder listing gets a `[..]` row: every folder but a
-    /// drive root and a share root (F23.4).
+    /// True when a network folder listing gets a `[..]` row: every network
+    /// folder, including a share root (T173, Finding 61, reversing Q131),
+    /// gets one. Enter, double-click and Ctrl+PageDown on a share root's
+    /// `[..]` row fall back to `share_root_server`/`open_server`, the same
+    /// path Backspace/Ctrl+PageUp's `Command::GoUp` arm already uses there
+    /// (F23.15).
+    ///
+    /// This cannot delegate to `is_root` (`path.parent().is_none()`): on
+    /// Windows a real UNC share root's `parent()` is also `None`, which
+    /// would make `is_root` true and the row vanish there. Both call sites
+    /// are already past an `is_network` check, so every network path simply
+    /// gets the row.
     fn has_parent_row(&self, path: &Path) -> bool {
-        let at_share_root = self
-            .mounts
-            .share_root_of(path)
-            .is_some_and(|root| root.as_path() == path);
-        !is_root(path) && !at_share_root
+        self.mounts.is_network(path) || !is_root(path)
     }
 
     /// Re-reads `side`'s folder after an operation (F1.16, F2.7), keeping the
@@ -6148,6 +6174,125 @@ mod tests {
         state.left.floor = Some(share_root);
 
         assert_eq!(state.refresh_side(Side::Left, None), Ok(()));
+    }
+
+    /// Review fix-up (T173/Finding 61 BLOCKER): on a real Windows UNC share
+    /// root, `Path::parent()` is `None` (same as a drive root), so
+    /// `has_parent_row` must not fall back to `is_root`'s `!parent().
+    /// is_none()` rule there - unlike every test above, which mounts a fake
+    /// share on a tempdir (where `parent()` is always `Some`) and so never
+    /// exercises this. This mounts a `Mount` whose `local_root` is a literal
+    /// `\\srv\share\` and checks `has_parent_row` directly at that same
+    /// path.
+    #[cfg(windows)]
+    #[test]
+    fn has_parent_row_is_true_at_a_real_unc_share_root() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\srv\share\");
+        state.mounts.add(Mount {
+            share: ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            local_root: share_root.clone(),
+            owned: false,
+        });
+
+        assert!(
+            state.has_parent_row(&share_root),
+            "a share root must still get a `[..]` row even though a real \
+             UNC share root's `Path::parent()` is `None`"
+        );
+    }
+
+    /// Tester-added, independent of `has_parent_row_is_true_at_a_real_unc_
+    /// share_root` above: a different literal UNC fixture (`\\naska\Other`,
+    /// the exact server/share Finding 61's own report hit live, not `\\srv\
+    /// share`), and the expectation is re-derived from first principles -
+    /// confirmed with a standalone `Path::new(r"\\naska\Other").parent()`
+    /// probe before writing this assertion, rather than trusting
+    /// `has_parent_row`'s own reasoning - instead of copied from the fix's
+    /// doc comment. Also covers a trailing-separator spelling of the same
+    /// root (must agree) and one level inside the share (already has a real
+    /// OS parent, so this is a regression guard that merging in
+    /// `mounts.is_network` did not somehow suppress the plain `!is_root`
+    /// case for an ordinary subfolder).
+    #[cfg(windows)]
+    #[test]
+    fn has_parent_row_end_to_end_for_a_different_real_unc_share_root_and_its_subfolder() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let share_root = PathBuf::from(r"\\naska\Other");
+        state.mounts.add(Mount {
+            share: ShareName {
+                server: "naska".to_string(),
+                share: "Other".to_string(),
+            },
+            local_root: share_root.clone(),
+            owned: false,
+        });
+
+        assert_eq!(
+            share_root.parent(),
+            None,
+            "sanity (independently re-derived, not assumed): a real UNC \
+             share root has no OS parent"
+        );
+        assert!(
+            state.has_parent_row(&share_root),
+            "a share root must get a [..] row even though it has no OS parent"
+        );
+
+        let with_trailing_slash = PathBuf::from(r"\\naska\Other\");
+        assert!(
+            state.has_parent_row(&with_trailing_slash),
+            "a trailing-separator spelling of the same root must agree"
+        );
+
+        let sub = share_root.join("docs");
+        assert_eq!(
+            sub.parent(),
+            Some(share_root.as_path()),
+            "sanity: one level inside the share already has a real OS parent"
+        );
+        assert!(
+            state.has_parent_row(&sub),
+            "an ordinary subfolder inside the share must still get a [..] row"
+        );
+    }
+
+    /// Tester-added regression guard, independent fixture: an unmounted
+    /// local drive root (built from this test's own tempdir rather than a
+    /// hardcoded `C:\`, so it works on any drive letter) still gets no
+    /// `[..]` row - the one case this task's `mounts.is_network(path) ||`
+    /// addition must not flip, since a plain local drive root is neither
+    /// inside a mount nor UNC-shaped.
+    #[test]
+    fn has_parent_row_is_still_false_at_an_unmounted_drive_root() {
+        let (left_dir, _right_dir, state) = two_panel_state();
+        let root: PathBuf = left_dir.path().components().take(2).collect();
+        assert_eq!(
+            root.parent(),
+            None,
+            "sanity: a drive root has no OS parent either"
+        );
+
+        assert!(
+            !state.has_parent_row(&root),
+            "an unmounted local drive root must still have no [..] row"
+        );
+
+        // End-to-end agreement check: a real `PanelState::open` at that same
+        // drive root (the actual `read_dir`/`is_root` path `AppState::
+        // has_parent_row` is never even consulted for, since it is not
+        // network) must not list a `[..]` row either.
+        let panel = PanelState::open(root.clone()).expect("open the real drive root");
+        assert!(
+            !panel
+                .entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Parent),
+            "a real drive root listing must contain no Parent row"
+        );
     }
 
     /// A `Mounts` with one fake, already-open mount for `\\srv\share`,

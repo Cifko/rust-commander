@@ -2112,3 +2112,27 @@ guarantee.
   the content area's height (e.g. a long run of `"a"*28 + " "` or an all-TAB line) is fully
   reachable via repeated PageDown, each step advancing by one content-area's-worth of rows within
   the line rather than skipping the whole line or stalling.
+
+### 61. A share root shows no `[..]` row, even though Backspace/Ctrl+PageUp already go up from it (Medium; reported live by the user, not found during a task review)
+
+**What's wrong:** `docs/DESIGN.md`'s F23.15 pass (T94) made Backspace and Ctrl+PageUp go up from
+a share root (`\\srv\share\`) to the server's share list (`\\srv`), but deliberately left the
+listing itself with no `[..]` row (Q131's assumption, never put to the user at the time - its own
+"Alternative" already described exactly this). The user hit this live on `\\naska\Other`: no
+`[..]` row is shown, so a mouse-only user, or anyone who does not know the keyboard shortcut, has
+no visible way up - even though Ctrl+PageUp silently works. The affordance and the actual
+capability disagree.
+
+**Why it matters:** this is the same "visible the row list promises, invisible the keys allow"
+mismatch other findings in this file have flagged for different controls - here it means the one
+documented way up from a share root is a keyboard shortcut nothing on screen mentions, while the
+row list's own `..`-row convention (every other folder in the app) suggests there is no way up at
+all.
+
+**Proposed fix:** reverse Q131: show a `[..]` row at a share root, and route Enter/double-click/
+Ctrl+PageDown on it through the same `share_root_server`/`open_server` path Backspace/
+Ctrl+PageUp's `Command::GoUp` arm already uses, so all four ways agree.
+
+- [x] T173 (F23, Finding 61): see `docs/DESIGN.md`'s T173 entry for the full implementation and
+  review history (round-1 CHANGES_REQUESTED caught a real-UNC-vs-tempdir-fixture gap; round-2
+  APPROVE; tester RESULT: PASS).

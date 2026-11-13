@@ -11034,8 +11034,10 @@ fn a_navigation_into_a_share_reads_in_the_background_and_sets_the_floor() {
     await_result(&mut net, 1);
     assert_eq!(net.state.left.path, root);
     assert_eq!(net.state.left.floor, Some(root));
-    // The share root has no `[..]` row (F23.4).
-    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+    // The share root now has a `[..]` row too (T173/Finding 61, reversing
+    // Q131): Enter/double-click/Ctrl+PageDown on it go up to the server's
+    // share list, exactly like Backspace/Ctrl+PageUp already do (F23.15).
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "docs", "a.txt"]);
     assert_eq!(net.state.pending_status(Side::Left), None);
 }
 
@@ -11164,7 +11166,7 @@ fn a_newer_navigation_replaces_the_older_pending_read() {
         net.state.left.path, root,
         "the first request's folder was not applied"
     );
-    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "docs", "a.txt"]);
 }
 
 #[test]
@@ -11623,7 +11625,8 @@ fn a_second_silent_refresh_supersedes_the_first_with_its_own_focus() {
 /// supported" error's replacement: `cd \\srv\share` reaches
 /// `AppState::navigate` through `open_typed_path`, not an immediate `cmdline`
 /// rejection. The field clears and the panel stays put as the connect
-/// starts; once it lands, the share's root is shown with no `[..]` row.
+/// starts; once it lands, the share's root is shown with its `[..]` row
+/// (T173/Finding 61) first, and the cursor still lands on row 0.
 #[test]
 fn cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error() {
     let mut net = net_rig(None, false);
@@ -11648,21 +11651,24 @@ fn cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error() 
 
     await_result(&mut net, 1);
     assert_eq!(net.state.left.path, root);
-    assert_eq!(names_of(&net.state, Side::Left), ["docs", "a.txt"]);
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "docs", "a.txt"]);
     assert_eq!(net.state.left.cursor, 0);
     assert_eq!(net.state.dialog, None);
 }
 
-/// F23.13's second example (updated by F23.15/T94): `cd docs` descends with
-/// a `[..]` row; Backspace (`Command::GoUp`) returns to the share root,
-/// landing the cursor on `docs` (F12.7); `cd ..` there still leaves the
-/// panel at the root (F23.4's "`cd ..` stays there") - via
-/// `open_typed_path`'s `cmdline::is_relative_cd_arg` floor-clamp, since the
-/// fake's mount-folder `local_root` (standing in for a later macOS/Linux
-/// mount, 5.9 "Test seam") gives `resolve_cd_target` no anchor of its own
-/// that would otherwise stop there; and a second Backspace at the root now
-/// goes up again, to the server's share list (F23.15), landing on the share
-/// just left.
+/// F23.13's second example (updated by F23.15/T94, and by T173/Finding 61
+/// for the `[..]` row): `cd docs` descends with a `[..]` row; Backspace
+/// (`Command::GoUp`) returns to the share root, landing the cursor on `docs`
+/// (F12.7); `cd ..` there still leaves the panel's *path* at the root (Q130,
+/// F23.4's "`cd ..` stays there") - via `open_typed_path`'s
+/// `cmdline::is_relative_cd_arg` floor-clamp, since the fake's mount-folder
+/// `local_root` (standing in for a later macOS/Linux mount, 5.9 "Test seam")
+/// gives `resolve_cd_target` no anchor of its own that would otherwise stop
+/// there - though since `cd_landing`'s `is_parent` check does not hold for a
+/// clamped target, this re-reads the root with `Landing::Top`, so the cursor
+/// now lands on the root's own `[..]` row (row 0) rather than staying on
+/// `docs`; and a second Backspace at the root now goes up again, to the
+/// server's share list (F23.15), landing on the share just left.
 #[test]
 fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     let mut net = net_rig(None, false);
@@ -11686,7 +11692,11 @@ fn cd_docs_up_and_cd_dotdot_stay_in_the_share_then_up_lists_the_shares() {
     net.state.run_command_line(net.state.active);
     await_result(&mut net, 4);
     assert_eq!(net.state.left.path, root);
-    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "docs");
+    assert_eq!(
+        net.state.left.entries[net.state.left.cursor].name, "..",
+        "T173/Finding 61: `cd ..`'s own re-read lands on the share root's \
+         new `[..]` row (`Landing::Top`), not back on `docs`"
+    );
     assert_eq!(net.state.dialog, None);
 
     // Backspace again at the share root now goes up to the server's share
@@ -11895,7 +11905,9 @@ fn locked_server_share_list_asks_for_credentials_and_reuses_them_for_its_shares(
         "no dialog: the session credentials are reused"
     );
     assert_eq!(net.state.left.path, net.locked.path());
-    assert_eq!(names_of(&net.state, Side::Left), ["x.txt"]);
+    // T173/Finding 61: a fresh `Open` connect's share root also gets a
+    // `[..]` row now, same as a `List` of an already-open one.
+    assert_eq!(names_of(&net.state, Side::Left), ["..", "x.txt"]);
 
     let calls = net.calls.lock().expect("calls").clone();
     assert_eq!(
@@ -13775,6 +13787,225 @@ fn go_up_after_reaching_a_share_root_via_a_bookmark_lists_the_servers_shares() {
     assert_eq!(
         net.state.left.entries[net.state.left.cursor].name, "share",
         "same landing as if the share had been reached by typing"
+    );
+}
+
+// ---- T173 (F23, Finding 61): a `[..]` row at a share root -----------------
+//
+// Reverses Q131: a share root now lists a `[..]` row first, like every other
+// folder (F1.3's `is_root` exception stays only for a drive root). Enter,
+// double-click and Ctrl+PageDown on that row fall back to the same
+// `share_root_server`/`open_server` path `Command::GoUp`'s dispatch arm
+// already uses for Backspace/Ctrl+PageUp (F23.15, T94), so the credentials
+// dialog, error and landing coverage above already applies unchanged; these
+// tests only need to prove the three new ways to activate that row reach the
+// same place.
+
+/// The share root's row list starts with `[..]`, both for an already-open
+/// share read via `navigate` and for a fresh connect via `start_open`
+/// (`cd_into_a_share_opens_it_via_open_typed_path_not_the_old_unsupported_error`
+/// above covers the latter).
+#[test]
+fn share_root_lists_a_parent_row_first() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root, Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["..", "docs", "a.txt"],
+        "T173/Finding 61: a share root now gets a `[..]` row, first"
+    );
+}
+
+/// Enter on the share root's `[..]` row (`Command::Enter`, also reached by
+/// Ctrl+PageDown, F11.6) lists the server's shares exactly like `GoUp`'s own
+/// basic example (`go_up_at_a_share_root_lists_the_servers_shares` above):
+/// the `Connecting to \\srv...` status while the panel keeps the share root,
+/// then the share list with the cursor on the share just left, nothing
+/// marked, and exactly one `list_shares` call with no credentials.
+#[test]
+fn enter_on_the_share_roots_parent_row_lists_the_servers_shares() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "..");
+
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.left.path, root,
+        "the panel keeps its folder meanwhile"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(net.state.left.floor, Some(PathBuf::from(r"\\srv")));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
+    assert_eq!(net.state.left.summary().marked_files, 0);
+    assert_eq!(net.state.left.summary().marked_dirs, 0, "nothing is marked");
+    assert_eq!(
+        net.share_calls.lock().expect("share_calls").as_slice(),
+        [("srv".to_string(), None)]
+    );
+}
+
+/// A double-click on the share root's `[..]` row (`double_click_row`, row 0)
+/// gives the exact same result as the keyboard Enter test above.
+#[test]
+fn double_click_on_the_share_roots_parent_row_lists_the_servers_shares() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.left.entries[0].name, "..",
+        "sanity: `[..]` is row 0"
+    );
+
+    net.state.double_click_row(Side::Left, 0);
+    assert_eq!(net.state.active, Side::Left, "a click also activates it");
+    assert_eq!(
+        net.state.left.path, root,
+        "the panel keeps its folder meanwhile"
+    );
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv...")
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\srv"));
+    assert_eq!(
+        names_of(&net.state, Side::Left),
+        ["Music", "private", "share"]
+    );
+    assert_eq!(net.state.left.entries[net.state.left.cursor].name, "share");
+}
+
+/// Enter on the `[..]` row of an already-mounted share with no session
+/// credentials recorded asks for them exactly like `GoUp` does
+/// (`go_up_at_an_already_mounted_share_without_session_credentials_asks_then_lands_on_it`
+/// above): `Connect to server` opens with F23.14's text, and the accepted
+/// password lands the share list with the cursor on the share just left
+/// (Q134's retry-landing rule), not row 0.
+#[test]
+fn enter_on_the_share_roots_parent_row_asks_for_credentials_then_lands_on_it() {
+    let mut net = net_rig(None, false);
+    let music = mount_share_directly(
+        &mut net,
+        ShareName {
+            server: "locked".to_string(),
+            share: "Music".to_string(),
+        },
+    );
+    let music_root = music.path().to_path_buf();
+    net.state
+        .navigate(Side::Left, music_root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "..");
+
+    net.state.dispatch(Command::Enter);
+    await_result(&mut net, 2);
+    let Some(Dialog::Credentials { side, target, .. }) = &net.state.dialog else {
+        panic!("expected Dialog::Credentials, got {:?}", net.state.dialog);
+    };
+    assert_eq!(*side, Side::Left);
+    assert_eq!(target, &UncTarget::Server("locked".to_string()));
+
+    if let Some(Dialog::Credentials { user, password, .. }) = &mut net.state.dialog {
+        *user = "bob".to_string();
+        *password = "pw".to_string();
+    }
+    net.state.confirm_dialog();
+    await_result(&mut net, 3);
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.left.path, PathBuf::from(r"\\locked"));
+    assert_eq!(names_of(&net.state, Side::Left), ["data", "Music"]);
+    assert_eq!(
+        net.state.left.entries[net.state.left.cursor].name, "Music",
+        "Q134: lands on the share just left, not row 0"
+    );
+}
+
+/// `cd ..`/`cd .`/Ctrl+\ at a share root are unchanged by the new `[..]` row
+/// (Q130, F11.6) - `go_root_and_cd_dotdot_at_a_share_root_start_no_list_and_stay_put`
+/// above already covers this directly; this only confirms the row's presence
+/// does not make `plan_up`/`plan_root` see a parent that floor-clamping must
+/// still rule out.
+#[test]
+fn cd_dot_at_a_share_root_also_stays_put_with_the_new_parent_row_present() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+
+    net.state.command_line = "cd .".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, root);
+    assert_eq!(net.state.left.floor, Some(root));
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "cd . never lists the shares at a share root"
+    );
+}
+
+/// Tester-added, independent of the `cd ..`-via-command-line coverage above
+/// (`go_root_and_cd_dotdot_at_a_share_root_start_no_list_and_stay_put`): the
+/// *path field* (`begin_path_edit`/`confirm_path_edit`, F23.2), typing `..`
+/// directly rather than going through `command_line`/`run_command_line` at
+/// all, must still stay at the share root (Q130) now that the root has a
+/// `[..]` row (T173/Finding 61) - the row's mere presence must not make the
+/// path field's own `..` resolution (`cmdline::resolve_cd_target` + the
+/// `floor`-clamp in `open_typed_path`) walk up to the share list.
+#[test]
+fn path_field_dotdot_at_a_share_root_also_stays_put() {
+    let mut net = net_rig(None, false);
+    mount_share(&mut net);
+    let root = share_root(&net);
+    net.state
+        .navigate(Side::Left, root.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.left.entries[0].name, "..",
+        "sanity: the share root's new [..] row is present"
+    );
+
+    net.state.begin_path_edit(Side::Left);
+    net.state.path_edit.as_mut().expect("path edit open").text = "..".to_string();
+    net.state.confirm_path_edit();
+
+    assert_eq!(net.state.path_edit, None, "the field closes either way");
+    assert_eq!(net.state.left.path, root, "the path field's .. stays put");
+    assert_eq!(net.state.left.floor, Some(root));
+    assert_eq!(net.state.dialog, None, "no error dialog");
+    assert!(
+        net.share_calls.lock().expect("share_calls").is_empty(),
+        "the path field's .. must never list the shares at a share root"
     );
 }
 

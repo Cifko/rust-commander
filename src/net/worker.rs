@@ -26,7 +26,8 @@ pub enum NetJob {
         creds: Option<Credentials>,
     },
     /// List a folder that is already reachable. `has_parent` says whether a
-    /// `[..]` row goes first (F23.4: none at a share root).
+    /// `[..]` row goes first (F1.3: none at a drive root; a share root has
+    /// one too since T173/Finding 61).
     List { path: PathBuf, has_parent: bool },
     /// List `server`'s shares (F23.14), with `creds` when the user gave any.
     Shares {
@@ -85,7 +86,10 @@ fn run(id: u64, side: Side, job: NetJob, backend: &dyn NetBackend) -> NetResult 
         NetJob::Open { share, unc, creds } => match backend.connect(&share, creds.as_ref()) {
             Ok(mount) => {
                 let path = mount.local_path(&unc);
-                let has_parent = !unc.rest.is_empty();
+                // T173/Finding 61: a share root now gets a `[..]` row too
+                // (it used to be `!unc.rest.is_empty()`, `false` at the
+                // share root itself), so this never depends on `unc.rest`.
+                let has_parent = true;
                 let outcome = list(&path, has_parent);
                 NetResult {
                     id,
