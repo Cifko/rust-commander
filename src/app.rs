@@ -785,6 +785,76 @@ pub struct AppState {
     /// and no separate defensive clearing is needed any more. `AppState::
     /// new`/`new_with_repaint` leave this `None`.
     pub command_line_pending_enter: Option<Side>,
+    /// T168 (F12, UX review Finding 56): events that followed a deferred
+    /// command-line or path-edit Enter in the very same input batch -
+    /// `handle_command_line_keyboard`'s and `handle_path_edit_keyboard`'s own
+    /// `after_deferred_enter` guards, and `handle_panel_keyboard`'s T148
+    /// equivalent for a same-batch Enter that follows the character which
+    /// just started the command line - used to drop every one of those
+    /// trailing events outright, rather than leave them for a `TextEdit`
+    /// that either isn't live yet this frame (`handle_panel_keyboard`) or
+    /// would otherwise apply them against text one edit too stale
+    /// (`handle_command_line_keyboard`/`handle_path_edit_keyboard`, T123).
+    /// Queued here instead, and replayed at the very front of the next
+    /// frame's `egui::RawInput` by `CommanderApp::raw_input_hook` (`ui/
+    /// mod.rs::apply_deferred_post_enter_replay`), the same pattern
+    /// `deferred_dialog_focus_move_events` already uses: that hook runs
+    /// before `egui::Context::begin_pass`, so by the time `handle_keyboard`
+    /// reads this frame's events, the replayed ones are indistinguishable
+    /// from this frame's own. `handle_keyboard`'s own unconditional,
+    /// top-of-frame resolution of `command_line_pending_enter`/`PathEdit::
+    /// enter_pending` (above/`AppState::path_edit`) always runs first, before
+    /// the branch-dispatch chain that then sees these replayed events -
+    /// exactly "after the top-of-frame resolution of the pending Enter", as
+    /// the event that deferred the Enter no longer needs these to be held
+    /// back for.
+    ///
+    /// Every event that reaches this queue is one of three retain closures'
+    /// own `event.clone()` - `egui::Event` is cheap to clone (no original is
+    /// ever read again once queued, so cloning rather than restructuring the
+    /// retain loop to move it is simplest). Each of the three call sites
+    /// also requests a repaint whenever it actually queues something, the
+    /// same "the next frame must not wait for unrelated input" reason
+    /// `defer_repaint` already requests one for the deferred Enter itself.
+    ///
+    /// Only ever holds events meant for the *immediately following* call,
+    /// the same one-shot shape `deferred_dialog_focus_move_events` has -
+    /// `apply_deferred_post_enter_replay` always drains it completely on
+    /// every call, whether or not it was empty. `AppState::new`/`new_with_
+    /// repaint` leave this empty.
+    pub deferred_post_enter_events: Vec<egui::Event>,
+    /// T168 fix round 1 (UX review MINOR, Finding 56 follow-up): how many
+    /// events `ui/mod.rs::apply_deferred_post_enter_replay` actually spliced
+    /// onto the very front of this frame's `egui::RawInput`, if any - `0`
+    /// whenever nothing was replayed this frame (including when the queue
+    /// was cleared instead of spliced, because a dialog was already open at
+    /// hook time; see `deferred_post_enter_events`'s own doc comment).
+    ///
+    /// Read, and always cleared (one-shot), by `ui/mod.rs::handle_keyboard`'s
+    /// own top-of-frame resolution of `command_line_pending_enter`/`PathEdit::
+    /// enter_pending` - covers every timing distinct from the hook-time check
+    /// above (a dialog already open when the hook ran): a dialog that opens
+    /// *during* that very resolution (e.g. a failed `cd nope` opening an
+    /// `Error` dialog), or by some other means entirely, anywhere later in
+    /// this same frame (T168 fix round 2, code review MAJOR - e.g.
+    /// `CommanderApp::frame`'s own close-request handling opening `Dialog::
+    /// ConfirmExit` between the hook and `handle_keyboard`). `handle_keyboard`
+    /// doesn't need to know, or care, which of these it is: a nonzero count
+    /// here already guarantees no dialog was open back when the hook ran
+    /// this same frame (`apply_deferred_post_enter_replay` clears the queue,
+    /// leaving this at its default `0`, instead of splicing, whenever one
+    /// was) - so a dialog that's open *now*, by the time `handle_keyboard`
+    /// checks this field (after both top-of-frame resolutions, and after
+    /// every other piece of this frame's own dispatch that could have opened
+    /// one), necessarily opened after these events were typed, regardless of
+    /// which code path opened it. With no count to consult, `handle_keyboard`
+    /// would otherwise hand the replayed events straight to that dialog,
+    /// letting them answer/dismiss/confirm one they were never typed for -
+    /// including, unchecked, silently approving `Dialog::ConfirmExit` with
+    /// the user never seeing it. `handle_keyboard` strips exactly this many
+    /// events off the front of the frame's remaining input instead, in that
+    /// case. `AppState::new`/`new_with_repaint` leave this `0`.
+    pub deferred_post_enter_events_replayed: usize,
     /// F30.3/F30.7: set by `HistoryMenu` opening the popup and by
     /// `choose_history`, asking the UI to focus the command line, show it
     /// (F29.2) and move its text cursor to the end - `ui/mod.rs` (T102) is
@@ -1398,6 +1468,8 @@ impl AppState {
             exit_approved: false,
             command_line: String::new(),
             command_line_pending_enter: None,
+            deferred_post_enter_events: Vec::new(),
+            deferred_post_enter_events_replayed: 0,
             command_line_focus_request: false,
             pending_dialog_enter: false,
             dialog_enter_focus_grace_used: false,
@@ -3626,6 +3698,16 @@ impl AppState {
         self.deferred_dialog_focus_move_events.clear();
         self.dialog_focus_move_split_pre_focus = None;
         self.dialog_focus_move_split_grace_used = false;
+        // T168 fix round 2 (code review MINOR, Finding 56 follow-up):
+        // cleared here too, defensively, mirroring `deferred_dialog_focus_
+        // move_events` just above - by construction this is already empty
+        // whenever this runs (`ui/mod.rs::apply_deferred_post_enter_replay`
+        // one-shot-drains it at this very frame's own hook, before
+        // `handle_keyboard`/this function ever runs), but kept as the same
+        // documented, locally-obvious guarantee this file gives every other
+        // dialog-swap field here, rather than relying on a reader tracing
+        // that drain to confirm it.
+        self.deferred_post_enter_events.clear();
         self.dialog = Some(dialog);
     }
 
@@ -3662,6 +3744,11 @@ impl AppState {
         self.deferred_dialog_focus_move_events.clear();
         self.dialog_focus_move_split_pre_focus = None;
         self.dialog_focus_move_split_grace_used = false;
+        // T168 fix round 2 (code review MINOR, Finding 56 follow-up): see
+        // `replace_dialog`'s matching comment - kept for the same
+        // locally-obvious-guarantee reason, even though this is already
+        // empty by construction whenever this runs.
+        self.deferred_post_enter_events.clear();
         match &self.dialog {
             Some(Dialog::MkDir { text, .. }) => {
                 if !mkdir_ok_enabled(text) {
@@ -3914,6 +4001,11 @@ impl AppState {
         self.deferred_dialog_focus_move_events.clear();
         self.dialog_focus_move_split_pre_focus = None;
         self.dialog_focus_move_split_grace_used = false;
+        // T168 fix round 2 (code review MINOR, Finding 56 follow-up): see
+        // `replace_dialog`'s matching comment - kept for the same
+        // locally-obvious-guarantee reason, even though this is already
+        // empty by construction whenever this runs.
+        self.deferred_post_enter_events.clear();
         self.dialog = None;
         // See the matching comment in `confirm_dialog` (5.4 "Errors from
         // windows", F10.6).

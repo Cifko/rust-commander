@@ -1921,7 +1921,7 @@ replayed keys then go where they would have gone at normal speed: the panels, or
 line. That includes a second deferred Enter, which then gets its own frame. T149
 (`Option<Side>`) still matters for mouse clicks, which this queue does not carry.
 
-- [ ] T168 (F12): Instead of dropping every event that follows a deferred command-line or
+- [x] T168 (F12): Instead of dropping every event that follows a deferred command-line or
   path-edit Enter in the same batch (`handle_command_line_keyboard`, `handle_path_edit_keyboard`,
   and T148's `handle_panel_keyboard` `after_deferred_enter`), queue those events on `AppState`
   and replay them at the front of the next frame's input. They run after the top-of-frame
@@ -1930,6 +1930,10 @@ line. That includes a second deferred Enter, which then gets its own frame. T149
   Enter]` with `abc` containing nothing. After the frames settle, the left panel is in `abc` and
   exactly one `/K ls` launch was recorded with cwd `abc`. One batch `[cd abc, Enter, x, y]`
   leaves the command line reading `xy` and focused, in `abc`.
+  *(Done - see docs/DESIGN.md's T168 entry. Two fix rounds caught real bugs beyond the original
+  design: a popup-key exemption reordering input (a replayed Delete could remove a bookmark out
+  of order), replayed mouse events causing phantom double-clicks, and a window-close request
+  letting a replayed Enter silently approve ConfirmExit without the user ever seeing it.)*
 
 ### 57. A Shift+Tab back onto a text field, or a Tab that wraps around to the first field, lands one frame late, so a focus key queued right behind it in the same batch is applied from the old focus (Low, mostly pre-existing; three sequences newly affected by T151; measured headlessly during T151's UX review)
 

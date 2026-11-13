@@ -12951,7 +12951,7 @@ earlier one landing differently than planned.
   independent integration-test file (`tests/dialog_focus_move_grace.rs`) built directly on the
   public API, mutation-tested against both the grace condition and the reorder fix to confirm
   each catches its own specific bug precisely. RESULT: PASS.)*
-- [ ] T168 (F12, Finding 56): Instead of dropping every event that follows a deferred
+- [x] T168 (F12, Finding 56): Instead of dropping every event that follows a deferred
   command-line or path-edit Enter in the same batch (`handle_command_line_keyboard`,
   `handle_path_edit_keyboard`, and T148's `handle_panel_keyboard` `after_deferred_enter`), queue
   those events on `AppState` and replay them at the front of the next frame's input. They run
@@ -12960,6 +12960,33 @@ earlier one landing differently than planned.
   Enter, l, s, Enter]` with `abc` containing nothing - after the frames settle, the left panel is
   in `abc` and exactly one `/K ls` launch was recorded with cwd `abc`. One batch `[cd abc, Enter,
   x, y]` leaves the command line reading `xy` and focused, in `abc`.
+  *(Done, after two fix rounds that each caught a real bug beyond the original design. New
+  `AppState::deferred_post_enter_events` queue + `apply_deferred_post_enter_replay` hook (run in
+  `raw_input_hook` before `apply_dialog_focus_move_hook`) splice queued events to the front of the
+  next frame's input, at all three named call sites. Round 1 found two MAJOR bugs: (a) the
+  command line's Alt+F1/Alt+F2/Ctrl+D popup-key exemption let those keys jump ahead of
+  already-queued events, reordering input - e.g. a replayed `Delete` could silently remove a
+  bookmark out of order; fixed by removing the exemption entirely, since the top-of-frame
+  resolution order (not the exemption) was already what made queuing safe. (b) replayed mouse
+  events caused phantom double-clicks - a real click plus its replayed copy ~16ms later read as a
+  double-click to egui, which could open a folder/file the user only clicked once; fixed by only
+  queuing/replaying keyboard and text events (`Key`/`Text`/`Paste`/`Copy`/`Cut`/`Ime` via a new
+  `is_replayable_post_enter_event`), never mouse/pointer/scroll/touch/zoom/focus events, which
+  were already correctly processed in their original frame. Round 1 also fixed a dialog opened by
+  the deferred command's own resolution (e.g. an Error dialog from a failing `cd`) being
+  dismissed within the same frame by its own replayed trailing keys, so the user never saw it.
+  Round 2 found a further MAJOR safety bug: round 1's dialog-dismissal guard only checked a
+  dialog-open snapshot taken before `CommanderApp::frame`'s close-request handling runs, missing
+  that a window-close request opening `ConfirmExit` in that later window let a replayed Enter
+  silently approve the exit with the user never seeing the confirmation; fixed by draining
+  replayed events whenever ANY dialog is open at that point in the frame, regardless of which
+  code path opened it. Three code-review rounds (round 1 CHANGES_REQUESTED on the reordering bug,
+  round 2 CHANGES_REQUESTED on the ConfirmExit gap, round 3 APPROVE) and three ux-review rounds
+  (round 1 CHANGES_REQUESTED on the phantom-double-click bug, round 2 APPROVE, a final targeted
+  round 3 APPROVE confirming the ConfirmExit fix specifically); tester independently re-drove both
+  required scenarios plus the ConfirmExit regression end-to-end on the public API
+  (`tests/deferred_post_enter_replay.rs`), mutation-testing both fixes to confirm neither test is
+  vacuous. RESULT: PASS.)*
 - [ ] T167 (F25/F26, Finding 46 follow-up): Documentation only. The F25/F26 crates-overview
   bullets (docs/DESIGN.md around lines 1461-1462 and 1478-1482, "what crates/APIs this feature
   adds" summaries) still describe the pre-T119 fixed `SHGFI_ICON | SHGFI_SMALLICON |

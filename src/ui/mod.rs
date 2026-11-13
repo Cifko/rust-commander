@@ -2791,6 +2791,7 @@ impl eframe::App for CommanderApp {
     /// directly, immediately before `run_ui`, to exercise exactly the same
     /// sequence a real run gets.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        apply_deferred_post_enter_replay(&mut self.state, raw_input);
         apply_dialog_focus_move_hook(ctx, &mut self.state, raw_input);
     }
 
@@ -2816,6 +2817,61 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
         Some(panel_view::PanelClick::Open(row)) => state.double_click_row(side, row),
         None => {}
     }
+}
+
+/// T168 (F12, UX review Finding 56): `CommanderApp::raw_input_hook`'s own
+/// first step, run *before* [`apply_dialog_focus_move_hook`] - see
+/// `AppState::deferred_post_enter_events`'s own doc comment for the full
+/// design. Splices whatever the immediately preceding call to `handle_
+/// command_line_keyboard`/`handle_path_edit_keyboard`/`handle_panel_keyboard`
+/// queued onto the very front of this frame's own events, ahead of anything
+/// new this frame brought with it - mirroring `apply_dialog_focus_move_
+/// hook`'s own step 2 exactly, but with no grace: unlike a dialog's focus
+/// move, there is nothing here that might not have "landed" yet by the next
+/// call - these events were simply queued instead of applied, with no timing
+/// condition left to wait out, so one straight splice is always enough.
+///
+/// T168 fix round 1 (code review MINOR): unlike `apply_dialog_focus_move_
+/// hook`'s own step 1, this *does* now need a dialog-open gate of its own -
+/// a dialog (e.g. `ConfirmExit`) can open by some other means between the
+/// queue being filled (at the end of the previous frame) and this hook
+/// running (the very start of this one). Splicing into that frame regardless
+/// would hand the replayed events to `run_command_line`'s own "a dialog is
+/// open" early return, which silently drops the queued command while the
+/// replayed Enter/text goes on to answer/fill the *new* dialog instead - so
+/// the queue is cleared instead of spliced whenever that's the case, the same
+/// way `confirm_dialog`/`cancel_dialog`/`replace_dialog` already clear this
+/// same field defensively. `AppState::deferred_post_enter_events_replayed` is
+/// left at `0` (its default) when that happens, so `handle_keyboard` knows
+/// nothing was actually replayed this frame.
+///
+/// T168 fix round 2 (code review MAJOR, Finding 56 follow-up): a dialog can
+/// also open *after* this hook runs and *before* `handle_keyboard` ever gets
+/// to resolve the deferred Enter against it - not just as a direct result of
+/// that resolution (e.g. a failed `cd nope` opening an `Error` dialog), but
+/// by some other means entirely later in the very same frame (e.g.
+/// `CommanderApp::frame`'s own close-request handling opening `Dialog::
+/// ConfirmExit`, which runs between this hook and `handle_keyboard`). Nothing
+/// at hook time can tell any of these apart, or even know one is coming, so
+/// none of them can be caught here. `deferred_post_enter_events_replayed`'s
+/// own doc comment covers all of them instead, with one broader condition
+/// that doesn't need to know which specific path opened the dialog.
+///
+/// Always drains `deferred_post_enter_events` completely, whether or not it
+/// was empty, the same one-shot shape `AppState::deferred_dialog_focus_move_
+/// events` has.
+fn apply_deferred_post_enter_replay(state: &mut AppState, raw_input: &mut egui::RawInput) {
+    if state.deferred_post_enter_events.is_empty() {
+        return;
+    }
+    let queued = std::mem::take(&mut state.deferred_post_enter_events);
+    if state.dialog.is_some() {
+        return;
+    }
+    state.deferred_post_enter_events_replayed = queued.len();
+    let rest = std::mem::take(&mut raw_input.events);
+    raw_input.events = queued;
+    raw_input.events.extend(rest);
 }
 
 /// T124 redesign (F32.8): `CommanderApp::raw_input_hook`'s own logic - see
@@ -3206,6 +3262,46 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
         {
             state.cancel_path_edit();
         }
+    }
+    // T168 fix round 2 (code review MAJOR, Finding 56 follow-up): a dialog
+    // that is open *right here* - whether it opened as a direct result of
+    // one of the two resolutions just above (e.g. a failed `cd nope` opening
+    // an `Error` dialog), or by some other means entirely earlier in this
+    // same frame (e.g. `CommanderApp::frame`'s own close-request handling
+    // opening `Dialog::ConfirmExit`, which runs *before* this function is
+    // ever called) - is about to be handled by the `else` branch below. On
+    // the very same frame whatever `apply_deferred_post_enter_replay`
+    // spliced onto the front of this frame's input is still sitting there.
+    // Left alone, those replayed events (typed before this dialog ever
+    // existed, for whatever had focus back then) would reach the dialog's
+    // own Enter/Esc/focus-move handling immediately, possibly answering or
+    // dismissing it before the user ever saw it rendered even once (e.g. a
+    // failed `cd nope` followed by a queued `[Tab, Enter]` would open the
+    // `Error` dialog and have the replayed Enter dismiss it in that same
+    // frame; a command-line Enter deferred then queued a second time, with a
+    // `ViewportEvent::Close` arriving the very next frame, would have the
+    // replayed Enter silently approve `Dialog::ConfirmExit` with the user
+    // never seeing it).
+    //
+    // `replayed_this_frame > 0` already guarantees no dialog was open back
+    // when `apply_deferred_post_enter_replay` ran this same frame's hook -
+    // that function clears the queue instead of splicing it, and leaves
+    // `deferred_post_enter_events_replayed` at its default `0`, whenever a
+    // dialog is already open at hook time. So if a dialog is open *now*,
+    // after replay, after both resolutions above, and after whatever else
+    // this frame's own dispatch has run so far, it necessarily opened after
+    // those replayed events were originally typed, regardless of exactly
+    // which code path opened it - no need to separately track which one.
+    // Dropped here instead - not replayed again on some later frame, the
+    // same "nothing to resolve them against any more" judgment `apply_
+    // deferred_post_enter_replay`'s own hook-time dialog check makes for the
+    // *other* timing (a dialog already open when the hook runs).
+    let replayed_this_frame = std::mem::take(&mut state.deferred_post_enter_events_replayed);
+    if replayed_this_frame > 0 && state.dialog.is_some() {
+        ctx.input_mut(|input| {
+            let drop = replayed_this_frame.min(input.events.len());
+            input.events.drain(0..drop);
+        });
     }
     if state.dialog.is_none() {
         // 3rd T109 fix round (see `AppState::pending_dialog_enter`'s own
@@ -3617,45 +3713,55 @@ fn resolve_dialog_enter_with_grace(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-/// T123 fix round 3 (UX review Finding 32, second follow-up, live-confirmed
-/// MAJOR): whether `event` is one of the two key presses `handle_command_
-/// line_keyboard`'s retain pass still lets through *after* this batch's own
-/// Enter has already been deferred - Alt+F1/Alt+F2 (`Command::DriveMenu`,
-/// F20.1) and Ctrl+D (`Command::BookmarkMenu`, F24.1). Every other event
-/// after a deferred Enter is now dropped outright (see that function's own
-/// doc comment for why) - these two are the sole exception, because merely
-/// *opening* either popup changes nothing about which folder/panel the
-/// deferred command is about to run against, and because the live-confirmed
-/// case this round's fix must not regress (`[c, Enter, Alt+F1]` still opens
-/// the drive menu and runs the deferred `cd`/command correctly next frame)
-/// depends on exactly this. Looked up via `keys::map_command_line_key`
-/// itself rather than duplicating its key/modifier matching, so the two can
-/// never drift apart.
+/// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): `handle_
+/// command_line_keyboard`'s retain pass used to let Alt+F1/Alt+F2
+/// (`Command::DriveMenu`, F20.1) and Ctrl+D (`Command::BookmarkMenu`, F24.1)
+/// run immediately, in the very same frame, even after this batch's own
+/// Enter had already been deferred - on the live-confirmed judgment that
+/// merely *opening* either popup changes nothing about which folder/panel
+/// the deferred command is about to run against. The reviewer found this
+/// exemption itself reorders input: everything *else* after the deferred
+/// Enter is queued and replayed next frame, strictly after `handle_keyboard`
+/// resolves the deferred command - but the exempted key jumped ahead of that
+/// queue, opening its popup in *this* frame, so a later-queued key (one
+/// typed *before* the exempted key, but queued because it isn't one of the
+/// two) then replayed *into* that popup the next frame instead of wherever
+/// it would have landed at normal typing speed. Concretely: command line
+/// focused, one saved bookmark, `[c, Enter, Delete, Ctrl+D]` - Ctrl+D opens
+/// the bookmark popup this frame; the replayed `Delete` next frame becomes a
+/// `BookmarkRemove`, silently deleting the highlighted bookmark with no
+/// confirmation. `[c, Enter, d, Alt+F1]` similarly turns the replayed `d`
+/// into a `DriveMenuLetter('D')`.
 ///
-/// Deliberately narrow: a *later* event that would only do something once
-/// one of these popups is already open (a drive letter, an arrow key) is
-/// *not* exempted by this function and is still dropped - only the keys that
-/// themselves map to opening one of the two popups are. (At the point the
-/// opening key is processed, the popup in question is not open yet, so the
-/// retain loop's own `state.drive_menu.is_some()`/`state.bookmark_menu.
-/// is_some()` checks route it to the ordinary `map_command_line_key` match
-/// arm below, not to `drive_menu_event`/`bookmark_menu_event` - this function
-/// only ever needs to recognize the opening key itself.)
-fn is_command_line_post_deferred_enter_exempt(event: &egui::Event) -> bool {
-    if let egui::Event::Key {
-        key,
-        pressed: true,
-        modifiers,
-        ..
-    } = event
-    {
-        matches!(
-            keys::map_command_line_key(*key, *modifiers),
-            Some(Command::DriveMenu(_)) | Some(Command::BookmarkMenu)
-        )
-    } else {
-        false
-    }
+/// Removed rather than reworked to "queue everything, including these two,
+/// but still in order" (the other option the task text offered): T123's own
+/// top-of-frame resolution in `handle_keyboard` (see that function's doc
+/// comment) already guarantees the deferred command resolves, against the
+/// side it was typed for, strictly *before* any replayed event (Alt+F1/
+/// Alt+F2/Ctrl+D included) is ever processed - the exemption's original
+/// purpose, "don't let a popup swallow the command", is handled by that
+/// ordering alone and no longer needs an exemption to preserve it. A
+/// replayed Alt+F1/Ctrl+D now simply opens its popup one frame later than
+/// before, in the order it was actually typed, exactly like every other
+/// trailing key.
+///
+/// Only [`is_replayable_post_enter_event`] now decides what crosses into
+/// next frame's queue at all (UX review MAJOR, Finding 56 follow-up,
+/// addressed in the same fix round) - mouse/pointer, scroll, touch, zoom and
+/// focus-related events are *never* queued, replayable or not, because they
+/// were already fully processed against this frame's actual egui pointer
+/// state the instant they arrived; replaying one a frame later makes egui
+/// see a second click on top of the first, misread as a double-click.
+fn is_replayable_post_enter_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
 }
 
 /// F32.8, reworked by the T124 redesign (code review + ux-reviewer
@@ -3928,11 +4034,12 @@ fn apply_pending_clipboard_text(ctx: &egui::Context, state: &mut AppState) {
 /// one batch (`[c, d, ' ', a, Enter, l, s, Enter]`) were worse still - both
 /// collapsed into the single pending `bool`, running `cd als` instead of the
 /// command the user actually submitted. Unlike `handle_command_line_
-/// keyboard`'s own `after_deferred_enter`, there is no popup-reachable
-/// exemption to carry over here (`is_command_line_post_deferred_enter_
-/// exempt`'s own): the drive menu/bookmark popup/history popup checks below
-/// all run *before* `command_line_started` can ever become `true`, never
-/// after, so dropping everything once it is set is correct, not just
+/// keyboard`'s own `after_deferred_enter` *before* this task's fix round,
+/// there was never a popup-reachable exemption to carry over here either:
+/// the drive menu/bookmark popup/history popup checks below all run
+/// *before* `command_line_started` can ever become `true`, never after, so
+/// queuing everything once it is set (subject to [`is_replayable_post_
+/// enter_event`], same as the other two call sites) is correct, not just
 /// simplest.
 fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F7.4/section 5.2 "Keyboard (F6-F8)" step 1: releasing Shift always
@@ -3962,15 +4069,19 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // same-batch Enter following the command line's starting character has
     // been deferred (see the `command_line_started` branch below) - mirrors
     // `handle_command_line_keyboard`'s own `after_deferred_enter` (T123 fix
-    // round 3). From then on every later event in this same batch is
-    // dropped outright, never left for this frame's not-yet-built
-    // `TextEdit`: unlike that function, nothing reachable once `command_
-    // line_started` is `true` is ever routed to a popup (the drive menu/
-    // bookmark popup/history popup checks above all run *before* this
-    // branch, never after), so there is no exemption to carry over from
-    // `is_command_line_post_deferred_enter_exempt` - dropping everything is
-    // both simplest and correct here.
+    // round 3). From then on every later replayable event in this same batch
+    // (`is_replayable_post_enter_event`) is queued on `AppState::deferred_
+    // post_enter_events` (T168, F12, UX review Finding 56) rather than left
+    // for this frame's not-yet-built `TextEdit`; a non-replayable one (a
+    // mouse click, say) is dropped outright instead of queued - see that
+    // function's own doc comment for why.
     let mut after_deferred_enter = false;
+    // T168: set alongside `after_deferred_enter` whenever this batch
+    // actually queues something, so a repaint is requested once, after the
+    // `ctx.input_mut` closure returns (mirroring every other deferred-Enter
+    // repaint request in this file) - without it, the queued events would
+    // sit unreplayed until something else happens to trigger a repaint.
+    let mut queued_post_enter_events = false;
     // 5.17 "Keyboard (F30)" step 7/Finding 18 (T104): set by `history_menu_
     // event` (see its own doc comment for why it's an out-param rather than
     // an immediate `ctx.memory_mut` call from inside this closure) and
@@ -3980,6 +4091,20 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     ctx.input_mut(|input| {
         input.events.retain(|event| {
             if after_deferred_enter {
+                // T168 (F12, UX review Finding 56): queued for replay at
+                // the very front of the next frame's input, right after
+                // `handle_keyboard`'s own top-of-frame resolution of
+                // `command_line_pending_enter` - see `AppState::deferred_
+                // post_enter_events`'s own doc comment. T168 fix round 1
+                // (UX review MAJOR): only if it's actually replayable
+                // (`is_replayable_post_enter_event`) - a mouse event here
+                // was already fully processed against this frame's real
+                // pointer state and must not be replayed into a second,
+                // phantom click next frame.
+                if is_replayable_post_enter_event(event) {
+                    state.deferred_post_enter_events.push(event.clone());
+                    queued_post_enter_events = true;
+                }
                 return false;
             }
             if command_line_started {
@@ -4156,6 +4281,11 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
     }
     if history_surrender_focus {
         ctx.memory_mut(|m| m.surrender_focus(command_line::command_line_id()));
+    }
+    if queued_post_enter_events {
+        // T168: the next frame must not wait for unrelated input to replay
+        // what this batch just queued.
+        ctx.request_repaint();
     }
 }
 
@@ -4377,24 +4507,50 @@ fn apply_bookmark_menu_outcome(state: &mut AppState, choice: Option<usize>, dism
 /// `command_line_pending_enter` is setting it, in the Enter arm below.
 ///
 /// T123 fix round 3 (UX review Finding 32, second follow-up, live-confirmed
-/// MAJOR): once deferred, `after_deferred_enter` now drops *every* later
-/// event in the same batch, not just text-field edits - a mapped command
-/// (`map_command_line_key`: Tab/`SwitchPanel`, Ctrl+PgUp/PgDn/`GoUp`/`Enter`,
-/// Ctrl+\\/`GoRoot`, Ctrl+Up/Down/`HistoryMenu`, Ctrl+,/`OpenSettings`,
-/// Ctrl+F3-F6/`SortBy`), a bare Esc, or anything else is just as capable of
-/// mutating state this frame as a text-field edit is, and three
-/// live-confirmed bugs all share the same root cause: `[t, Enter, Tab]`
-/// switched the active panel, and `[c, Enter, Tab]` changed the active
-/// folder, *before* the deferred `cd`/terminal command ran next frame,
-/// running it in the wrong folder; `[c, Enter, Ctrl+Down]` opened the
+/// MAJOR): once deferred, `after_deferred_enter` used to drop *every* later
+/// event in the same batch outright, not just text-field edits - a mapped
+/// command (`map_command_line_key`: Tab/`SwitchPanel`, Ctrl+PgUp/PgDn/
+/// `GoUp`/`Enter`, Ctrl+\\/`GoRoot`, Ctrl+Up/Down/`HistoryMenu`,
+/// Ctrl+,/`OpenSettings`, Ctrl+F3-F6/`SortBy`), a bare Esc, or anything else
+/// is just as capable of mutating state this frame as a text-field edit is,
+/// and three live-confirmed bugs all shared the same root cause: `[t,
+/// Enter, Tab]` switched the active panel, and `[c, Enter, Tab]` changed
+/// the active folder, *before* the deferred `cd`/terminal command ran next
+/// frame, running it in the wrong folder; `[c, Enter, Ctrl+Down]` opened the
 /// history popup only for the next frame's deferred-Enter focus-surrender to
 /// silently close it again; `[c, Enter, Esc]`/`[c, Enter, Tab]` cleared the
 /// field before the deferred Enter ran, silently losing the command. Dropped
-/// outright rather than replayed next frame, on both reviewers' own judgment
-/// that a lost Tab is far safer than a command executing in the wrong
-/// folder. `is_command_line_post_deferred_enter_exempt`'s own doc comment
-/// explains the one exception (Alt+F1/Alt+F2/Ctrl+D, opening a popup rather
-/// than changing anything destructively) kept out of this drop.
+/// outright at the time, on both reviewers' own judgment that a lost Tab was
+/// safer than a command executing in the wrong folder.
+///
+/// T168 (F12, UX review Finding 56) revisits that judgment: every one of
+/// these trailing events is now queued on `AppState::deferred_post_enter_
+/// events` instead of dropped (subject to [`is_replayable_post_enter_event`]
+/// as of this task's fix round - see below), replayed at the very front of
+/// the next frame's input, *after* `handle_keyboard`'s own top-of-frame
+/// resolution of the deferred Enter - so by the time a replayed Tab/
+/// Ctrl+Down/Esc/anything else actually runs, the deferred command has
+/// already resolved. That safety rests on `handle_keyboard`'s resolution
+/// *order* - it reads/runs against `command_line_pending_enter`'s recorded
+/// state unconditionally, at its own very top, strictly before any branch
+/// that could see a replayed event ever runs - not on T149 (Finding 48):
+/// T149 only pins *which side* a deferred command resolves against, closing
+/// a narrower hole (a same-batch mouse click on the other panel, which
+/// isn't an `input.events` entry at all and so isn't something this
+/// queue/replay mechanism could ever catch either way); it doesn't apply to
+/// the path edit's own equivalent deferral at all (`confirm_path_edit` runs
+/// against `PathEdit::side`, recorded when the edit itself opened, never
+/// `state.active`).
+///
+/// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): a first
+/// version of this exempted the key presses that open the drive menu or the
+/// bookmark popup (Alt+F1/Alt+F2/Ctrl+D) from queuing, running them
+/// immediately instead - removed now; see [`is_replayable_post_enter_event`]'s
+/// own doc comment for why that reordered input and how removing it (rather
+/// than reworking it) is both simplest and sufficient. The same fix round
+/// also narrows what's queued at all: mouse/pointer events are never queued,
+/// replayable or not (UX review MAJOR, same round) - see that function's doc
+/// comment.
 fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F11.3/F12.3: every key this function handles is an ordinary command
     // (or acts like one) as far as a Shift sweep is concerned, so this ends
@@ -4408,15 +4564,31 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     let mut defer_repaint = false;
     let mut seen_text_edit = false;
     let mut after_deferred_enter = false;
+    // T168: set alongside `after_deferred_enter` whenever this batch
+    // actually queues something onto `AppState::deferred_post_enter_events`,
+    // so a repaint is requested once, after `ctx.input_mut` returns below -
+    // the same "the next frame must not wait for unrelated input" reason
+    // `defer_repaint` already requests one for the deferred Enter itself.
+    let mut queued_post_enter_events = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| {
             // T123 fix round 3: once this batch's own Enter has been
-            // deferred, every later event is dropped outright - not just a
-            // text-field edit - with the sole exception of the key presses
-            // that open the drive menu or the bookmark popup (see this
-            // function's own doc comment and `is_command_line_post_
-            // deferred_enter_exempt`'s).
-            if after_deferred_enter && !is_command_line_post_deferred_enter_exempt(event) {
+            // deferred, every later event is queued (T168, F12, UX review
+            // Finding 56) rather than left in place - not just a text-field
+            // edit. T168 fix round 1 (code review MAJOR): no exemption any
+            // more for the drive menu/bookmark popup opening keys - see this
+            // function's own doc comment for why removing that exemption
+            // (rather than queuing those two as well) is correct. T168 fix
+            // round 1 (UX review MAJOR): only queued at all if actually
+            // replayable (`is_replayable_post_enter_event`) - a mouse event
+            // here was already fully processed against this frame's real
+            // pointer state and must not be replayed into a second, phantom
+            // click next frame.
+            if after_deferred_enter {
+                if is_replayable_post_enter_event(event) {
+                    state.deferred_post_enter_events.push(event.clone());
+                    queued_post_enter_events = true;
+                }
                 return false;
             }
             let keep = if state.drive_menu.is_some() {
@@ -4498,10 +4670,11 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     if surrender_focus {
         ctx.memory_mut(|m| m.surrender_focus(command_line::command_line_id()));
     }
-    if defer_repaint {
+    if defer_repaint || queued_post_enter_events {
         // T123: the bug needs this, exactly as the dialog branch's own
         // deferral does - the two keys already arrived together with
-        // nothing further to prompt a frame on its own.
+        // nothing further to prompt a frame on its own. T168: queuing a
+        // trailing event needs the same prompt, for the same reason.
         ctx.request_repaint();
     }
 }
@@ -4547,6 +4720,19 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
 /// batch once that happens, not just a text-field edit (see the retain loop
 /// below), closing the same Esc/Tab-cancels-the-pending-navigation hole
 /// `handle_command_line_keyboard`'s own retain loop just closed.
+///
+/// T168 (F12, UX review Finding 56): "drop" above is now "queue" - every
+/// *replayable* (`is_replayable_post_enter_event`, T168 fix round 1, UX
+/// review MAJOR) trailing event this retain loop used to drop outright is
+/// instead pushed onto `AppState::deferred_post_enter_events` and replayed
+/// at the very front of the next frame's input, right after `handle_
+/// keyboard`'s own top-of-frame resolution of `enter_pending` - see that
+/// field's own doc comment for the full design, shared with `handle_
+/// command_line_keyboard` and `handle_panel_keyboard`'s own equivalent
+/// sites. A non-replayable trailing event (a mouse click, say) is still
+/// dropped outright, never queued - it was already fully processed against
+/// this frame's real pointer state, so replaying it risks a phantom second
+/// click next frame.
 fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F7.4/F11.3-style: every key this function handles on its own (Enter/
     // Esc/Tab) acts like an ordinary command as far as a Shift sweep is
@@ -4557,15 +4743,26 @@ fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
     let mut seen_text_edit = false;
     let mut after_deferred_enter = false;
     let mut defer_repaint = false;
+    // T168: set alongside `after_deferred_enter` whenever this batch
+    // actually queues something - see `handle_command_line_keyboard`'s own
+    // identical local for why.
+    let mut queued_post_enter_events = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| {
             // T123 fix round 3: once this batch's own Enter has been
-            // deferred, every later event in the same batch is dropped
-            // outright, not just a text-field edit - unlike the command
-            // line, nothing this function maps (Alt+F1/Alt+F2/Ctrl+D
-            // included) is left for the field anyway, so there is no
-            // equivalent exemption to make here.
+            // deferred, every later event in the same batch is queued
+            // (T168) rather than left in place, not just a text-field edit -
+            // unlike the command line, nothing this function maps (Alt+F1/
+            // Alt+F2/Ctrl+D included) is left for the field anyway, so there
+            // is no equivalent exemption to make here. T168 fix round 1 (UX
+            // review MAJOR): only queued if actually replayable
+            // (`is_replayable_post_enter_event`) - see this function's own
+            // doc comment.
             if after_deferred_enter {
+                if is_replayable_post_enter_event(event) {
+                    state.deferred_post_enter_events.push(event.clone());
+                    queued_post_enter_events = true;
+                }
                 return false;
             }
             let keep = match event {
@@ -4608,10 +4805,12 @@ fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
             keep
         });
     });
-    if defer_repaint {
+    if defer_repaint || queued_post_enter_events {
         // T123: the bug needs this, exactly as `handle_command_line_
         // keyboard`'s own deferral does - the two keys already arrived
-        // together with nothing further to prompt a frame on its own.
+        // together with nothing further to prompt a frame on its own. T168:
+        // queuing a trailing event needs the same prompt, for the same
+        // reason.
         ctx.request_repaint();
     }
 }
@@ -12648,6 +12847,22 @@ mod command_line_keyboard_tests {
         out.textures_delta.clear();
     }
 
+    /// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): like
+    /// [`run`] above, but first puts `raw_input` through the same two
+    /// `CommanderApp::raw_input_hook` steps a real run always takes
+    /// (`apply_deferred_post_enter_replay`, `apply_dialog_focus_move_hook`) -
+    /// `run`'s own doc comment notes this module never used to need that
+    /// seam, since every test here only ever checked that trailing events
+    /// were dropped, not that they were later replayed. Needed by any test
+    /// in this module that must observe a queued event (an Alt+F1/Ctrl+D
+    /// that removing the old exemption now defers like everything else)
+    /// actually replay on a later frame.
+    fn run_with_hook(state: &mut AppState, ctx: &egui::Context, mut raw_input: egui::RawInput) {
+        apply_deferred_post_enter_replay(state, &mut raw_input);
+        apply_dialog_focus_move_hook(ctx, state, &mut raw_input);
+        run(state, ctx, raw_input);
+    }
+
     fn press(
         state: &mut AppState,
         ctx: &egui::Context,
@@ -13115,16 +13330,20 @@ mod command_line_keyboard_tests {
     /// character, Enter and Alt+F1 all arriving in the very same input
     /// batch used to lose the command entirely. The character completes the
     /// text and Enter is deferred (a text-field edit precedes it in the
-    /// same batch), then Alt+F1 opens the drive menu without taking the
-    /// field's focus away (F20.1: "the field keeps its text and its
-    /// focus"). On the *next* frame, the old code's dispatch favoured the
-    /// now-open drive menu over the command line, so `handle_command_line_
-    /// keyboard` (the only place that used to resolve the deferred Enter)
-    /// never ran - and a defensive clear in `handle_keyboard` wiped the
-    /// flag before anything else got a chance to, dropping the command for
-    /// good, even after the menu closed. `handle_keyboard` now resolves a
-    /// pending Enter unconditionally at its own very top, before that
-    /// dispatch choice is even made, so the command still runs.
+    /// same batch).
+    ///
+    /// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): Alt+F1
+    /// used to be exempted from the drop-everything-after-a-deferred-Enter
+    /// rule, opening the drive menu immediately, in this same frame - the
+    /// reviewer found that reordering (a later-typed, non-exempt key could
+    /// then replay *into* the popup a since-removed exemption let jump
+    /// ahead of it) was itself the bug this fix round closes; see
+    /// `is_replayable_post_enter_event`'s own doc comment. Alt+F1 is now
+    /// queued like everything else and replayed, through `run_with_hook`,
+    /// on the very next frame - *after* that frame's own top-of-frame
+    /// resolution of the deferred Enter, so the command still runs first,
+    /// not dropped by the now-open popup, exactly as this test always
+    /// proved, just one frame later than before this fix round.
     #[test]
     fn enter_deferred_by_a_batch_that_also_opens_the_drive_menu_still_runs_on_the_next_frame() {
         let left_dir = tempfile::tempdir().unwrap();
@@ -13159,8 +13378,9 @@ mod command_line_keyboard_tests {
 
         assert_eq!(state.command_line, "cd abc");
         assert!(
-            state.drive_menu.is_some(),
-            "sanity: Alt+F1 opened the drive menu in the same batch"
+            state.drive_menu.is_none(),
+            "Alt+F1 is queued, not exempt any more - it must not open the \
+             drive menu in this same frame"
         );
         assert_eq!(
             state.left.path,
@@ -13169,45 +13389,57 @@ mod command_line_keyboard_tests {
         );
         assert!(
             has_command_line_focus(&ctx),
-            "the field keeps its focus while the menu is open (F20.1)"
+            "the field keeps its focus while the Enter is deferred"
         );
 
-        // Frame 2: idle. This frame's dispatch runs `handle_drive_menu_
-        // keyboard` (the drive menu is open), not `handle_command_line_
-        // keyboard` - the deferred Enter must still resolve regardless.
-        run(&mut state, &ctx, windowed_input());
+        // Frame 2: idle input, but the queued Alt+F1 replays at the front of
+        // it (`run_with_hook`) - resolves the deferred `cd` first (top of
+        // `handle_keyboard`), surrendering the field's focus, then the
+        // replayed Alt+F1 reaches `handle_panel_keyboard` (no dialog, no
+        // popup, no focused field left to claim it) and opens the drive
+        // menu, same as if the user had typed it from scratch right after
+        // the command.
+        run_with_hook(&mut state, &ctx, windowed_input());
 
         assert_eq!(
             state.left.path, abc,
             "the deferred command must run on the very next frame, not be \
-             silently dropped because a popup opened in the same batch \
-             that deferred it"
+             silently dropped because the replayed Alt+F1 opens a popup \
+             that same frame"
         );
         assert_eq!(state.command_line, "");
         assert!(!has_command_line_focus(&ctx));
         assert!(
             state.drive_menu.is_some(),
-            "resolving the deferred command does not require the popup to \
-             have been closed first"
+            "the replayed Alt+F1 must still open the drive menu, one frame \
+             later than before this fix round"
         );
     }
 
     /// UX review Finding 32/T123, code reviewer gap left for the test phase
-    /// (final round): `is_command_line_post_deferred_enter_exempt` exempts
-    /// only the key press that *opens* the drive menu/bookmark popup
-    /// (Alt+F1/Alt+F2/Ctrl+D) from the drop-everything rule a deferred Enter
-    /// triggers - a *later* event in the same batch, once that popup is
-    /// open, is still dropped (its own doc comment: "a later event that
-    /// would only do something once one of these popups is already open ...
-    /// is *not* exempted ... and is still dropped"). The sibling test above
-    /// only exercises the opening key itself; this one proves a key *after*
-    /// it is still dropped, not just let through because some popup happens
-    /// to be open. `D` would choose a fake `D:` drive (closing the menu and,
-    /// since it does not really exist, opening an error dialog) if it ever
-    /// reached `drive_menu_event` - a reliable signal a dropped-vs-not-
-    /// dropped letter alone would not give on a machine with no real `D:`.
+    /// (final round), **repurposed by T168 fix round 1** (code review
+    /// MAJOR, Finding 56 follow-up): this used to prove a key typed *after*
+    /// the drive-menu-opening key in the same batch was still dropped, not
+    /// let through just because the (then-exempt) opening key had already
+    /// opened the popup in that same frame - a defensive narrowing of the
+    /// since-removed exemption, which this fix round's reviewer found
+    /// reordered input (see `is_replayable_post_enter_event`'s own doc
+    /// comment) rather than merely under- or over-including events.
+    ///
+    /// With the exemption gone, Alt+F1 and the trailing `D` now queue and
+    /// replay *together*, strictly in the order they were typed: Alt+F1
+    /// opens the drive menu first, within the replay frame, and `D` - now
+    /// correctly following it in that same frame, not stranded a frame
+    /// behind as the old exemption risked - reaches the now-open menu and
+    /// chooses the fake `D:` drive, exactly as fast normal typing (Alt+F1
+    /// immediately followed by D, no deferred Enter involved at all) always
+    /// would. The fake drive's root is a subfolder that cannot possibly
+    /// exist (not bare `D:\`, which some sandboxes genuinely mount) - what
+    /// makes this a reliable, unambiguous signal (an Error dialog) that `D`
+    /// really did reach the menu, in order, regardless of this machine's
+    /// own real drive list.
     #[test]
-    fn a_key_typed_after_the_drive_menu_opening_key_in_the_same_batch_as_a_deferred_enter_is_still_dropped(
+    fn a_key_typed_after_the_drive_menu_opening_key_in_the_same_batch_as_a_deferred_enter_replays_into_the_now_open_menu(
     ) {
         let left_dir = tempfile::tempdir().unwrap();
         let right_dir = tempfile::tempdir().unwrap();
@@ -13219,7 +13451,14 @@ mod command_line_keyboard_tests {
         let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
         let mut state = AppState::new(left, right);
         state.command_line = "cd ab".to_string();
-        set_fake_drives(vec![PathBuf::from(r"D:\")]);
+        // A path that reads as drive letter "D" (`drive_letter` only looks
+        // at the first two characters) but under a subfolder that can't
+        // really exist, regardless of whether this machine happens to have
+        // a real `D:` drive mounted (some sandboxes do) - guarantees
+        // `navigate` fails and opens the Error dialog below either way.
+        set_fake_drives(vec![PathBuf::from(
+            r"D:\this-path-cannot-possibly-exist-f56",
+        )]);
         state.list_drives_fn = fake_list_drives;
 
         let ctx = egui::Context::default();
@@ -13227,9 +13466,9 @@ mod command_line_keyboard_tests {
         out.textures_delta.clear();
         focus_command_line(&ctx);
 
-        // Frame 1: "c", Enter, Alt+F1 (opens the drive menu, exempt) and
-        // then D (not exempt - would choose the fake "D:" drive if it ever
-        // reached the menu) all arrive together.
+        // Frame 1: "c", Enter, Alt+F1 and then D all arrive together -
+        // neither is exempt any more, so both are queued, not processed
+        // this frame.
         let mut raw_input = windowed_input();
         raw_input
             .events
@@ -13249,46 +13488,58 @@ mod command_line_keyboard_tests {
 
         assert_eq!(state.command_line, "cd abc");
         assert!(
-            state.drive_menu.is_some(),
-            "sanity: Alt+F1 opened the drive menu in the same batch"
-        );
-        assert_eq!(
-            state.drive_menu.as_ref().unwrap().highlighted,
-            0,
-            "the D typed after Alt+F1 must not reach the menu and move its \
-             highlight/choose a drive"
-        );
-        assert!(
-            state.dialog.is_none(),
-            "a D that reached the menu would choose the fake \"D:\" drive, \
-             closing the menu and opening an error dialog (it doesn't \
-             exist) - neither must happen"
+            state.drive_menu.is_none(),
+            "Alt+F1 is queued, not exempt any more - it must not open the \
+             drive menu in this same frame"
         );
         assert_eq!(
             state.left.path,
             left_dir.path(),
-            "nothing was chosen - the panel must not have navigated"
+            "the command must still be deferred (not dropped) on this frame"
         );
         assert!(
             has_command_line_focus(&ctx),
-            "the field keeps its focus while the menu is open (F20.1)"
+            "the field keeps its focus while the Enter is deferred"
         );
 
-        // Frame 2: idle. The deferred Enter still resolves correctly, even
-        // though the D after the opening key was dropped, not replayed.
+        // Frame 2: idle input, but this module's own `run` never exercises
+        // `CommanderApp::raw_input_hook` (see its own doc comment) - nothing
+        // replays here, so neither Alt+F1 nor D have run yet; only the
+        // deferred "cd abc" resolves, via `handle_keyboard`'s unconditional
+        // top-of-frame resolution, independent of the hook.
         run(&mut state, &ctx, windowed_input());
 
         assert_eq!(
             state.left.path, abc,
             "the deferred command must still run against the \
-             originally-typed text next frame"
+             originally-typed text, regardless of anything queued behind it"
         );
         assert_eq!(state.command_line, "");
         assert!(!has_command_line_focus(&ctx));
         assert!(
-            state.drive_menu.is_some(),
-            "resolving the deferred command does not require the popup to \
-             have been closed first"
+            state.drive_menu.is_none(),
+            "Alt+F1/D are still only queued - this harness cannot replay \
+             them (see `run_with_hook` for the harness that can)"
+        );
+
+        // Frame 3: through `run_with_hook`, which does splice the queue -
+        // Alt+F1 opens the drive menu first, then D (now correctly
+        // following it in the very same frame) chooses the fake "D:"
+        // drive, which doesn't really exist, closing the menu and opening
+        // an Error dialog - proving D reached the menu in the order it was
+        // actually typed, not a frame early or late.
+        run_with_hook(&mut state, &ctx, windowed_input());
+
+        assert!(
+            state.drive_menu.is_none(),
+            "D closes the menu on choosing (successfully or not)"
+        );
+        assert!(
+            state.dialog.is_some(),
+            "D must have reached the now-open menu and chosen the fake \
+             \"D:\" drive, which fails to navigate to (it doesn't really \
+             exist), opening the Error dialog - the reliable signal that \
+             it was processed in order, not dropped and not misrouted"
         );
     }
 
@@ -13354,9 +13605,16 @@ mod command_line_keyboard_tests {
     /// `self.active` as Tab had just left it, not as it stood when the
     /// command was typed. Live repro: `echo x>>tab.tx` with `[t, Enter, Tab]`
     /// created the file in the *other* panel's folder. `after_deferred_
-    /// enter` now drops every event after the deferred Enter (bar Alt+F1/
-    /// Alt+F2/Ctrl+D - see `is_command_line_post_deferred_enter_exempt`), so
-    /// Tab is dropped here instead of switching panels.
+    /// enter` now queues every event after the deferred Enter on `AppState::
+    /// deferred_post_enter_events` instead of applying it this frame (T168,
+    /// F12, UX review Finding 56; see that field's own doc comment) - so Tab
+    /// never switches panels this frame, only (in a real run, through
+    /// `CommanderApp::raw_input_hook`) on the frame after the deferred
+    /// command has already resolved against the panel that was active when
+    /// it was typed. This test's own `run` helper never puts input through
+    /// that hook (see its own doc comment), so here the queued Tab is simply
+    /// never replayed at all, rather than replayed one frame later as a real
+    /// run would.
     #[test]
     fn tab_after_a_deferred_enter_does_not_switch_panels_before_the_deferred_command_runs() {
         let left_dir = tempfile::tempdir().unwrap();
@@ -13404,8 +13662,13 @@ mod command_line_keyboard_tests {
         );
 
         // Frame 2: idle. The deferred Enter resolves against the
-        // originally-active (left) panel/folder, not wherever a (dropped)
-        // Tab would have switched to.
+        // originally-active (left) panel/folder, not wherever a queued-then-
+        // replayed Tab would have switched to. `run` (unlike a real
+        // `CommanderApp::frame`) never puts this frame's input through
+        // `raw_input_hook`, so the Tab queued last frame is never replayed
+        // here at all - it stays queued-and-discarded, rather than applied
+        // one frame later as it would be in a real run (see `run`'s and
+        // `AppState::deferred_post_enter_events`'s own doc comments).
         run(&mut state, &ctx, windowed_input());
 
         assert_eq!(
@@ -13414,7 +13677,14 @@ mod command_line_keyboard_tests {
              panel, never the wrong one a later-batch Tab would have \
              switched to"
         );
-        assert_eq!(state.active, Side::Left, "Tab was dropped, not replayed");
+        assert_eq!(
+            state.active,
+            Side::Left,
+            "this hookless harness never replays the queued Tab at all, so \
+             it cannot have switched panels here - a real run would replay \
+             it on this frame, after the path above, but still switch \
+             panels only after the deferred command already resolved"
+        );
         assert_eq!(state.command_line, "");
     }
 
@@ -13882,6 +14152,702 @@ mod command_line_keyboard_tests {
              in this same frame"
         );
         assert!(has_command_line_focus(&ctx));
+    }
+}
+
+/// T168 (F12, UX review Finding 56): `handle_command_line_keyboard`,
+/// `handle_path_edit_keyboard` and `handle_panel_keyboard`'s own
+/// `after_deferred_enter`/`enter_pending` guards used to drop every event
+/// that followed a deferred Enter in the same input batch outright. These
+/// queue them on `AppState::deferred_post_enter_events` instead, replayed at
+/// the very front of the next frame's input by `CommanderApp::raw_input_
+/// hook` (`apply_deferred_post_enter_replay`) - a real seam
+/// `command_line_keyboard_tests`'/`path_edit_tests`' own `run`/`frame`
+/// helpers above/below never exercise (they call `egui::Context::run_ui`
+/// directly, skipping the `eframe::App::raw_input_hook` step a real run
+/// always takes - see `CommanderApp::raw_input_hook`'s own doc comment), so
+/// every test here instead uses the `dialog_focus_tests`/`dialog_tab_order_
+/// tests`-style harness that calls `CommanderApp::raw_input_hook` itself,
+/// immediately before `run_ui`, matching a real run.
+#[cfg(test)]
+mod deferred_post_enter_replay_tests {
+    use super::*;
+    use crate::app::AppState;
+    use crate::launch::{LaunchArgs, LaunchRequest, Launcher};
+    use crate::panel::PanelState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    /// T168 fix round 1: gives the command line's field focus directly,
+    /// the same way the `command_line_keyboard_tests` module's own helper
+    /// of the same name does - needed by any test here that starts with
+    /// the command line already focused, rather than letting `handle_
+    /// panel_keyboard`'s own F12.2 "typing starts it" path give it focus.
+    fn focus_command_line(ctx: &egui::Context) {
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+    }
+
+    /// One whole frame, through `CommanderApp::raw_input_hook` first (the
+    /// `eframe::App` trait method `eframe` itself always calls before
+    /// handing a frame's `RawInput` to `egui::Context::run_ui`) and then
+    /// `run_ui`/`CommanderApp::frame` - the same order a real run uses, and
+    /// the only way a test can actually exercise `apply_deferred_post_enter_
+    /// replay`/`AppState::deferred_post_enter_events`. Returns the pass's own
+    /// `FullOutput` (its `shapes`, mainly) for tests that need to find a
+    /// painted row's rect - callers that don't care simply ignore it.
+    fn frame(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+
+        let mut input = windowed_input();
+        input.events = events;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting) - mirrors every other
+    /// module's own small `text_rect` helper in this file.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    fn idle(app: &mut CommanderApp, ctx: &egui::Context) {
+        frame(app, ctx, Vec::new());
+    }
+
+    struct RecordingLauncher {
+        requests: Rc<RefCell<Vec<LaunchRequest>>>,
+    }
+    impl Launcher for RecordingLauncher {
+        fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+            self.requests.borrow_mut().push(request.clone());
+            Ok(())
+        }
+    }
+
+    /// Every "cd abc" keystroke, as `(Key, Text)` pairs, shared by both
+    /// tests below.
+    fn cd_abc_keys() -> [(egui::Key, &'static str); 6] {
+        [
+            (egui::Key::C, "c"),
+            (egui::Key::D, "d"),
+            (egui::Key::Space, " "),
+            (egui::Key::A, "a"),
+            (egui::Key::B, "b"),
+            (egui::Key::C, "c"),
+        ]
+    }
+
+    fn push_typed(events: &mut Vec<egui::Event>, key: egui::Key, text: &str) {
+        events.push(key_event(key, egui::Modifiers::NONE));
+        events.push(egui::Event::Text(text.to_string()));
+    }
+
+    /// T168's own task text, verbatim: "panel focused, one batch `[cd abc,
+    /// Enter, l, s, Enter]` with `abc` containing nothing - after the frames
+    /// settle, the left panel is in `abc` and exactly one `/K ls` launch was
+    /// recorded with cwd `abc`."
+    ///
+    /// Before this task, `handle_panel_keyboard`'s own T148 `after_deferred_
+    /// enter` guard dropped `l`, `s` and the second `Enter` outright (see
+    /// `command_line_keyboard_tests::panel_focused_batch_with_a_second_
+    /// enter_only_runs_the_first_command`, which still passes unchanged -
+    /// its own `run` helper never exercises `raw_input_hook`, so it cannot
+    /// observe the replay this test proves happens in a real run). Now they
+    /// are queued and replayed instead: the next frame resolves the first
+    /// deferred Enter (`cd abc`, navigating), then (still that same frame,
+    /// through `handle_panel_keyboard`'s ordinary F12.2 "typing starts the
+    /// command line" path) the replayed `l` starts a fresh command-line
+    /// entry, `s` completes it to "ls", and the replayed second `Enter`
+    /// defers *that* command in turn, exactly as if the user had typed it
+    /// from scratch; one more frame resolves it, launching `ls` in `abc`.
+    #[test]
+    fn panel_focused_batch_cd_enter_ls_enter_settles_into_abc_and_launches_ls_once() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let abc = left_dir.path().join("abc");
+        std::fs::create_dir(&abc).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx); // warm-up, matching every other such test.
+        assert!(!has_command_line_focus(&ctx), "sanity: no focus yet");
+
+        // Frame 1: "cd abc", Enter, "l", "s", Enter - one batch, panel
+        // focused (the command line does not exist as a widget yet).
+        let mut events = Vec::new();
+        for (key, text) in cd_abc_keys() {
+            push_typed(&mut events, key, text);
+        }
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        push_typed(&mut events, egui::Key::L, "l");
+        push_typed(&mut events, egui::Key::S, "s");
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(
+            app.state.command_line, "cd abc",
+            "the first Enter must still defer, with \"l\"/\"s\"/the second \
+             Enter queued rather than reaching this frame's TextEdit"
+        );
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path(),
+            "the deferred \"cd abc\" must not have run yet on this frame"
+        );
+
+        // Frame 2: idle input, but `deferred_post_enter_events` replays
+        // "l","s",Enter at the front - resolves "cd abc" first, then starts
+        // and defers "ls" via the ordinary F12.2 path.
+        idle(&mut app, &ctx);
+        assert_eq!(
+            app.state.left.path, abc,
+            "the first deferred command must have run by now"
+        );
+
+        // Frame 3: idle. Resolves the replayed batch's own deferred Enter,
+        // launching "ls" against the panel's now-current folder.
+        idle(&mut app, &ctx);
+
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "\"ls\" must launch exactly once - not zero times (dropped) and \
+             not more than once (double-processed): got {:?}",
+            requests.borrow()
+        );
+        match &requests.borrow()[0] {
+            LaunchRequest::Program {
+                args: LaunchArgs::Raw(raw),
+                cwd,
+                ..
+            } => {
+                assert_eq!(raw, "/K ls");
+                assert_eq!(cwd, &abc);
+            }
+            other => panic!("expected a Program request, got {other:?}"),
+        }
+        assert_eq!(app.state.command_line, "");
+    }
+
+    /// T168's own task text, verbatim: "One batch `[cd abc, Enter, x, y]`
+    /// leaves the command line reading `xy` and focused, in `abc`." Unlike
+    /// the test above, there is no trailing Enter, so nothing defers a
+    /// second time - the replayed `x`/`y` simply start and fill a fresh
+    /// command-line entry on the very next frame.
+    #[test]
+    fn panel_focused_batch_cd_enter_x_y_settles_with_xy_typed_into_a_fresh_command_line() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let abc = left_dir.path().join("abc");
+        std::fs::create_dir(&abc).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx);
+        assert!(!has_command_line_focus(&ctx), "sanity: no focus yet");
+
+        // Frame 1: "cd abc", Enter, "x", "y" - one batch, panel focused.
+        let mut events = Vec::new();
+        for (key, text) in cd_abc_keys() {
+            push_typed(&mut events, key, text);
+        }
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        push_typed(&mut events, egui::Key::X, "x");
+        push_typed(&mut events, egui::Key::Y, "y");
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(app.state.command_line, "cd abc");
+        assert_eq!(app.state.left.path, left_dir.path(), "still deferred");
+
+        // Frame 2: idle input; "x","y" replay at the front, after the
+        // deferred "cd abc" resolves.
+        idle(&mut app, &ctx);
+
+        assert_eq!(app.state.left.path, abc);
+        assert_eq!(
+            app.state.command_line, "xy",
+            "the replayed \"x\"/\"y\" must start and fill a fresh \
+             command-line entry, not be lost"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "the fresh entry must have focus"
+        );
+    }
+
+    /// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): the
+    /// reviewer's own repro. Before this fix round, Ctrl+D was exempt from
+    /// the drop/queue rule and opened the bookmark popup immediately, in
+    /// the same frame - jumping ahead of the already-queued `Delete` typed
+    /// just before it in the very same batch. Replayed next frame, that
+    /// `Delete` then landed on the now-open popup as `Command::
+    /// BookmarkRemove` (`keys.rs`), silently deleting the highlighted
+    /// bookmark with no confirmation and persisting the change via `save_
+    /// bookmarks`. With the exemption removed, `Delete` and `Ctrl+D` queue
+    /// and replay in the order they were actually typed: `Delete` (with no
+    /// popup open yet to claim it) is simply dropped, and `Ctrl+D` opens the
+    /// popup - not the other way around.
+    #[test]
+    fn delete_queued_before_ctrl_d_does_not_jump_the_queue_and_remove_a_bookmark() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::clone(&requests),
+        });
+        app.state.settings.bookmarks.add(r"C:\bookmarked");
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx); // warm-up, matching every other such test.
+        focus_command_line(&ctx);
+
+        // Frame 1: "c", Enter, Delete, Ctrl+D all arrive together, command
+        // line focused throughout.
+        let events = vec![
+            key_event(egui::Key::C, egui::Modifiers::NONE),
+            egui::Event::Text("c".to_string()),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            key_event(egui::Key::Delete, egui::Modifiers::NONE),
+            key_event(egui::Key::D, egui::Modifiers::CTRL),
+        ];
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(app.state.command_line, "c");
+        assert!(
+            app.state.bookmark_menu.is_none(),
+            "Ctrl+D is queued, not exempt any more - it must not open the \
+             popup in this same frame"
+        );
+        assert_eq!(
+            app.state.settings.bookmarks.paths.len(),
+            1,
+            "sanity: the bookmark exists before anything replays"
+        );
+
+        // Frame 2: idle input, but the queued Delete/Ctrl+D replay, in that
+        // order, at the front of it - resolves the deferred "c" command
+        // first (launching it, since "c" is not a "cd"), then Delete (no
+        // popup open yet) is dropped, then Ctrl+D opens the popup.
+        idle(&mut app, &ctx);
+
+        assert_eq!(
+            app.state.settings.bookmarks.paths.len(),
+            1,
+            "the replayed Delete must not have removed the bookmark out of \
+             order"
+        );
+        assert!(
+            app.state.bookmark_menu.is_some(),
+            "the replayed Ctrl+D must open the bookmark popup"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            1,
+            "the deferred \"c\" command must still have launched exactly \
+             once"
+        );
+    }
+
+    /// T168 fix round 1 (code review MAJOR, Finding 56 follow-up): the
+    /// reviewer's second repro, for the drive menu's own letter-choosing key
+    /// rather than the bookmark popup's `Delete`. Before this fix round,
+    /// Alt+F1 was exempt and opened the drive menu immediately, jumping
+    /// ahead of the already-queued `d` typed just before it; replayed next
+    /// frame, that `d` then landed on the now-open menu as `Command::
+    /// DriveMenuLetter('D')`, jumping to drive `D:` with no confirmation.
+    ///
+    /// With the exemption removed, `d` and Alt+F1 queue and replay in
+    /// order, through `handle_panel_keyboard` (resolving the deferred "c"
+    /// surrenders the command line's focus first, same as the sibling
+    /// `panel_focused_batch_cd_enter_ls_enter...`/`..._x_y...` tests above):
+    /// `d` starts a fresh command-line entry first (the ordinary F12.2
+    /// path), and - verified directly against the real code, not assumed -
+    /// once that happens *within the same replay frame*, `handle_panel_
+    /// keyboard`'s own T148 `command_line_started` guard leaves every
+    /// later key but Enter for the field, same as it would for any
+    /// ordinary same-frame `[d, Alt+F1]` batch typed with nothing deferred
+    /// at all - so Alt+F1 is absorbed with no effect, not dispatched. The
+    /// drive menu does not open, but critically - the actual safety
+    /// property Finding 56 cares about - neither does `d` jump ahead and
+    /// get misread as a drive letter by a menu Alt+F1 opened first: no
+    /// drive is chosen, nothing navigates, and no dialog opens.
+    #[test]
+    fn letter_d_queued_before_alt_f1_does_not_jump_the_queue_and_choose_a_drive() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        // A launcher that actually succeeds - the default `NoLauncher`
+        // would open an unrelated Error dialog for "c" and (correctly,
+        // per Finding 56's own MINOR fix) swallow the replayed "d"/Alt+F1
+        // meant for this frame's `handle_panel_keyboard`, not that dialog.
+        app.state.launcher = Box::new(RecordingLauncher {
+            requests: Rc::new(RefCell::new(Vec::new())),
+        });
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx);
+        focus_command_line(&ctx);
+
+        // Frame 1: "c", Enter, "d", Alt+F1 all arrive together, command
+        // line focused throughout.
+        let events = vec![
+            key_event(egui::Key::C, egui::Modifiers::NONE),
+            egui::Event::Text("c".to_string()),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            key_event(egui::Key::D, egui::Modifiers::NONE),
+            egui::Event::Text("d".to_string()),
+            key_event(egui::Key::F1, egui::Modifiers::ALT),
+        ];
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(app.state.command_line, "c");
+        assert!(
+            app.state.drive_menu.is_none(),
+            "Alt+F1 is queued, not exempt any more - it must not open the \
+             drive menu in this same frame"
+        );
+
+        // Frame 2: idle input, but "d"/Alt+F1 replay, in order, at the
+        // front of it, after the deferred "c" command launches
+        // successfully (no dialog opens to swallow the replay).
+        idle(&mut app, &ctx);
+
+        assert!(
+            app.state.drive_menu.is_none(),
+            "no out-of-order drive menu must have opened either"
+        );
+        assert!(
+            app.state.dialog.is_none(),
+            "most importantly: \"d\" must not have jumped ahead of Alt+F1 \
+             and been misread as a DriveMenuLetter('D') choosing a \
+             (likely nonexistent) D: drive - that would show up as an \
+             Error dialog"
+        );
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path(),
+            "nothing must have navigated away from the left panel's \
+             original folder"
+        );
+        assert_eq!(
+            app.state.command_line, "d",
+            "the replayed \"d\" must still start a fresh command-line \
+             entry, in order, not be lost or misrouted"
+        );
+    }
+
+    /// UX review MAJOR, Finding 56 follow-up: all three queue-push sites
+    /// used to queue *every* event type, including mouse events, even
+    /// though the original click/release was already fully processed
+    /// against this frame's real egui pointer state (never actually
+    /// suppressed, only also queued). Replaying a press/release pair a
+    /// second time on the next frame - mere milliseconds later, well inside
+    /// egui's own double-click window - makes egui see a double-click: a
+    /// single real click on a folder row ends up opening it, through F38's
+    /// open-on-double-click mechanism, when the user never double-clicked
+    /// at all. Fixed by [`is_replayable_post_enter_event`] excluding every
+    /// mouse/pointer (and scroll/touch/zoom/focus) event from the queue
+    /// entirely - they are dropped, like every other non-replayable event
+    /// after a deferred Enter, not replayed. The reviewer's own repro:
+    /// command line focused and empty, `[" ", Enter, press, release]` on a
+    /// folder row.
+    #[test]
+    fn a_replayed_mouse_click_after_a_deferred_enter_does_not_become_a_phantom_double_click() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(left_dir.path().join("zzz")).unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+
+        let ctx = egui::Context::default();
+        // Row text (e.g. "zzz") can otherwise steal the click from the row
+        // itself - see `row_click_through_label_tests` - so every other
+        // integration test here that clicks on a row's own text turns this
+        // off first.
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let warm_up = frame(&mut app, &ctx, Vec::new());
+        focus_command_line(&ctx);
+        assert_eq!(app.state.left.path, left_dir.path(), "sanity: no move yet");
+
+        let row_rect =
+            text_rect(&warm_up.shapes, "[zzz]").expect("the \"zzz\" row should be painted");
+        let pos = row_rect.center();
+
+        // Frame 1: command line focused and empty - " " starts/fills it
+        // (F12.2), Enter defers it (nothing to run, but still deferred the
+        // same way any other text would be), then a mouse press/release on
+        // the "zzz" row arrive in the same batch. The click itself is
+        // processed normally this frame (moves the cursor) - egui computes
+        // `input.pointer`'s clicked-this-frame state independently of
+        // anything in this file, the same reason T149's own same-batch
+        // click test needs no special handling for *this* frame either.
+        let events = vec![
+            key_event(egui::Key::Space, egui::Modifiers::NONE),
+            egui::Event::Text(" ".to_string()),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(
+            app.state.command_line, " ",
+            "the space must still start and fill the command line this \
+             frame"
+        );
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path(),
+            "a single click must only move the cursor, not open \"zzz\" - \
+             sanity, unaffected by this task's fix"
+        );
+
+        // Frame 2: idle input. If the click had been queued and replayed,
+        // egui would see a second press/release on top of the first, this
+        // close together in time, and report a double-click; the panel
+        // must not react to one.
+        idle(&mut app, &ctx);
+
+        assert_eq!(
+            app.state.left.path,
+            left_dir.path(),
+            "a replayed click must not be misread as a double-click that \
+             opens the \"zzz\" folder"
+        );
+    }
+
+    /// UX review MINOR, Finding 56 follow-up: when the deferred command's
+    /// own top-of-frame resolution (`handle_keyboard`, `run_command_line`)
+    /// opens an `Error` dialog in the very same frame a batch's trailing
+    /// events replay into (a failed `cd nope`, say), those replayed events
+    /// were typed for the command line that just resolved, not for a
+    /// dialog that did not exist yet when they were typed - left alone,
+    /// they would reach the dialog's own Enter/Esc handling immediately,
+    /// in that same frame, dismissing it before the user ever saw it
+    /// rendered even once. Fixed by `handle_keyboard` dropping the
+    /// just-spliced replayed events for that one frame whenever a dialog
+    /// opens as a direct result of the resolution it just ran (`AppState::
+    /// deferred_post_enter_events_replayed`).
+    #[test]
+    fn a_dialog_opened_by_the_resolving_command_is_not_dismissed_by_its_own_replayed_trailing_keys()
+    {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx);
+        focus_command_line(&ctx);
+
+        // Frame 1: "cd nope", Enter, Tab, Enter - one batch, command line
+        // focused throughout. The final "e" (completing "nope") precedes
+        // the first Enter, deferring it; Tab and the second Enter queue
+        // behind it.
+        let mut events = Vec::new();
+        for (key, text) in [
+            (egui::Key::C, "c"),
+            (egui::Key::D, "d"),
+            (egui::Key::Space, " "),
+            (egui::Key::N, "n"),
+            (egui::Key::O, "o"),
+            (egui::Key::P, "p"),
+            (egui::Key::E, "e"),
+        ] {
+            events.push(key_event(key, egui::Modifiers::NONE));
+            events.push(egui::Event::Text(text.to_string()));
+        }
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        events.push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        events.push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(app.state.command_line, "cd nope");
+        assert!(
+            app.state.dialog.is_none(),
+            "the failed cd must not have resolved yet on this frame"
+        );
+
+        // Frame 2: idle input, but the queued Tab/Enter replay at the
+        // front of it. `cd nope` fails, opening the Error dialog - the
+        // replayed Tab/Enter must not reach it and dismiss it in this same
+        // frame.
+        idle(&mut app, &ctx);
+
+        match &app.state.dialog {
+            Some(Dialog::Error { .. }) => {}
+            other => panic!(
+                "expected the Error dialog to still be open (and visible) \
+                 after this frame, got {other:?}"
+            ),
+        }
+
+        // One further idle frame: with nothing left queued, the dialog
+        // stays open indefinitely rather than having been merely delayed
+        // by one frame - the replayed keys were dropped outright, not
+        // deferred again.
+        idle(&mut app, &ctx);
+        match &app.state.dialog {
+            Some(Dialog::Error { .. }) => {}
+            other => panic!("expected the Error dialog to still be open, got {other:?}"),
+        }
+    }
+
+    /// T168 fix round 2 (code review MAJOR, Finding 56 follow-up): the
+    /// previous round's fix only caught a dialog opening as a *direct*
+    /// result of `handle_keyboard`'s own top-of-frame resolution of the
+    /// deferred Enter - it missed a dialog opened by some entirely
+    /// different means, later in the very same frame, before `handle_
+    /// keyboard` ever gets to check. `CommanderApp::frame`'s own
+    /// close-request handling opening `Dialog::ConfirmExit` is exactly such
+    /// a case: it runs *before* `handle_keyboard`, so by the time `handle_
+    /// keyboard` looks, a dialog is already open, but not because of
+    /// anything it just resolved.
+    ///
+    /// Live repro from the code review: command line focused, exit
+    /// confirmation on (the default), one batch `[c, Enter, Enter]` (the
+    /// first Enter deferred, the second queued), then a real close request
+    /// (`ViewportEvent::Close`) arriving the very next frame. Before this
+    /// round's fix, the replayed second Enter reached the brand-new
+    /// `ConfirmExit` dialog's own Enter handling in that same frame and
+    /// silently approved the exit (Yes is F17.3's default, since nothing is
+    /// in progress) - the user never saw the dialog at all.
+    #[test]
+    fn a_close_request_opening_confirm_exit_is_not_silently_approved_by_a_replayed_enter() {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        assert!(
+            app.state.settings.general.confirm_exit,
+            "sanity: exit confirmation is on by default"
+        );
+
+        let ctx = egui::Context::default();
+        idle(&mut app, &ctx);
+        focus_command_line(&ctx);
+
+        // Frame 1: "c", Enter, Enter - one batch, command line focused
+        // throughout. The "c" text defers the first Enter (T123); the
+        // second Enter then queues behind it (T168) rather than running
+        // immediately.
+        let events = vec![
+            key_event(egui::Key::C, egui::Modifiers::NONE),
+            egui::Event::Text("c".to_string()),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+        ];
+        frame(&mut app, &ctx, events);
+
+        assert_eq!(app.state.command_line, "c");
+        assert!(
+            app.state.dialog.is_none(),
+            "no dialog should be open yet on this frame"
+        );
+
+        // Frame 2: a real close request (the window's close button, Alt+F4,
+        // or Close from the taskbar) arrives, with no other new input. This
+        // module's own `frame` helper has no way to set a close request, so
+        // this builds the `RawInput` directly, the same two steps (`raw_
+        // input_hook` then `run_ui`) that helper takes.
+        //
+        // `raw_input_hook` splices the queued second Enter onto the front
+        // of this frame's input *before* `CommanderApp::frame`'s own
+        // close-request handling ever runs - so by the time `handle_
+        // keyboard` resolves the deferred first Enter (a no-op: `run_
+        // command_line` itself returns early once a dialog is open) and
+        // then checks `deferred_post_enter_events_replayed`, `Dialog::
+        // ConfirmExit` is already open - opened by the close request
+        // itself, not by resolving "c".
+        use eframe::App as _;
+        let mut input = windowed_input();
+        input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        app.raw_input_hook(&ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.state.exit_approved,
+            "the replayed Enter must not silently approve the exit - the \
+             user never saw Dialog::ConfirmExit at all otherwise"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::ConfirmExit { .. })),
+            "Dialog::ConfirmExit must still be open, unanswered, got {:?}",
+            app.state.dialog
+        );
     }
 }
 
