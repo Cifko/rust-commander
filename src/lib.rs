@@ -13,6 +13,7 @@ pub mod app;
 pub mod cmdline;
 pub mod command;
 pub mod compare;
+pub mod dnd;
 pub mod format;
 pub mod fs;
 pub mod icons;

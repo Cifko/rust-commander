@@ -110,6 +110,13 @@ items 31-33, see F31-F33):
 
 It works on local drives and, from F23, on Samba shares opened by their UNC path.
 
+**Beyond SPEC.md (user request, F39):** OS drag-and-drop for the two file panels, both ways.
+Files dragged from Explorer or another app onto a panel are copied into that panel's folder,
+through the F3 Copy dialog. Rows dragged out of a panel are offered to Explorer or another app as
+files to copy. Dragging from one panel onto the other opens the same Copy dialog. Windows only in
+this pass (Q81). This reverses Q3's "no drag-and-drop" for the panels. Q99 (the bookmark popup)
+does not change.
+
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
   *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
@@ -236,6 +243,9 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
   the popup, which only Ctrl+D opens (the user's decision).
 - Mouse controls for adding, removing and reordering: no buttons in the popup, no right-click
   menu and no drag-and-drop. The mouse can only go to an entry and close the popup (Q99).
+  *(F39 does not change this. F39 adds OS drag-and-drop of files for the two file panels only.
+  Reordering bookmarks by dragging inside this popup is a different feature, and it is still a
+  non-goal. See Q99 and Q191.)*
 - Opening a bookmark in the other panel, bookmarking files, and remembering the highlighted entry
   between openings.
 - Removing or marking bookmarks whose folder no longer exists (Q100).
@@ -323,6 +333,23 @@ It works on local drives and, from F23, on Samba shares opened by their UNC path
 - A setting that turns the window saving off, saving the geometry while the app runs, and
   per-monitor-ID bookkeeping or one geometry per monitor arrangement (Q166).
 - Window geometry on macOS and Linux in this pass.
+
+**Non-goals added with F39 (drag and drop):**
+- Moving by drag-and-drop in either direction, and modifier keys that change what a drop does
+  (Q192, Q193). F6 is still the way to move.
+- Dropping on a directory row to copy into it (Q194), spring-loaded folders (hovering over a
+  folder opens it), and auto-scrolling the list while dragging.
+- Drag-and-drop anywhere except the main window's two file panels. That rules out the bookmark
+  popup (Q99 stands), the command line, the drive selector, and the Settings, Queue, viewer and
+  compare windows (Q191).
+- Creating shortcuts or links by dragging, right-button drag, and a menu after the drop.
+- Dropping virtual items that have no file path (the contents of a zip folder, mail attachments,
+  images from a browser), and dragging out anything other than whole files and folders. Paths
+  are never dragged as text.
+- Mark-by-mouse-drag (Q24 stands). Dragging never changes marks.
+- A drag image or mouse pointer of our own. Windows draws them.
+- Tracking or refreshing a copy that another program makes from a drag out (Q16 stands).
+- Drag out on macOS and Linux, and testing drag in there (Q81).
 
 ## 2. Reference analysis
 
@@ -1305,6 +1332,27 @@ Not observed: the wording for several items or for directories, a permanent-dele
   the real window, the size and position winit and Windows actually give it, maximizing,
   monitors and their scales can only be checked by hand.
 
+### 2.32 Drag and drop (F39). Source: the user's request only
+- **Nothing in SPEC.md or `reference/` covers it.** There is no screenshot, note or sample of
+  drag-and-drop. The request was "add drag and drop, from the commander, into the commander as
+  well". That means two things: files dragged out of a panel onto Explorer or another app, and
+  files dragged from Explorer or another app onto a panel.
+- **Inputs and outputs.**
+  - Drag in: the input is an OS file drag (a list of full paths) that enters the main window,
+    moves over it and is dropped. The output is our existing F3 Copy dialog and Copy job.
+  - Drag out: the input is a mouse press on panel rows followed by a move. The output is an OS
+    drag of those files. The copy itself is done by the program that receives the drop.
+- **Our own choices.** Everything else is decided by us and recorded as Q191-Q202: copy vs move,
+  which panel or row is the target, the feedback, the confirmation, and network shares.
+- **Facts from the pinned winit 0.30.13 source.** winit is a dependency we build against, not the
+  reference app. Its Windows drop target gives no pointer position and no key state, always
+  answers "copy", and never writes the effect it performed (Q195, Q196, Q202). Its event loop
+  buffers events while the app is inside a modal OS loop (Q200).
+- **Not copied.** The reference app's own drag-and-drop behaviour is unknown and is not imitated.
+  No icons, pointers or drag images are taken from it.
+- **History.** Q3's original "no drag-and-drop" assumption is reversed, for the panels only. Q99
+  is not affected: it is about the bookmark popup's mouse controls.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1517,6 +1565,26 @@ them, and nothing in this pass depends on them.
     `window_geometry.rs`, behind `#[cfg(windows)]`;
   - eframe's `persistence` feature stays off (2.31).
 
+**F39 adds no crates (Q198).**
+- **Drag in:** eframe already turns OS file drags into egui input. winit registers an OLE drop
+  target on every window by default (`drag_and_drop` is on unless `with_drag_and_drop(false)`,
+  which the app never calls). egui-winit then fills `RawInput::hovered_files` and
+  `RawInput::dropped_files`. That drop target reports no pointer position (Q195). The panel under
+  the pointer is therefore found with `GetCursorPos` and `ScreenToClient`. Both come from
+  `user32`, declared in a local `extern "system"` block in `dnd/windows.rs` (the Q83/Q119
+  pattern).
+- **Drag out:** the shell's own data object plus `SHDoDragDrop`. That is `SHParseDisplayName`,
+  `ILFindLastID`, `ILFree`, `SHCreateDataObject` and `SHDoDragDrop` from `shell32`, and one
+  `IUnknown::Release` vtable call. All of them are in the same local `extern "system"` block,
+  behind `#[cfg(windows)]`. OLE is already initialised on the UI thread: winit calls
+  `OleInitialize` when it registers its drop target.
+- **Considered and not used:**
+  - the `drag` crate (CrabNebula, used by Tauri). It would pull in the large `windows` crate,
+    in a project that has avoided even `windows-sys` so far (Q119). Its allowed-effects control
+    and current version could not be checked in this design pass (no network access);
+  - hand-written `IDataObject`/`IDropSource` COM objects. That is the most `unsafe` code of the
+    three options, and it would offer fewer clipboard formats than Explorer's own data object.
+
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
 
@@ -1595,6 +1663,8 @@ Acceptance criteria:
   and activates that panel. *(F11 adds Ctrl+PageUp as another way to go to the parent. F23.15:
   at the root of a network share, Backspace goes to the server's share list instead. F38: Enter
   (and so double-click) on a file no longer does nothing - it opens the file, see F38.)*
+  *(F39: pressing on a row and moving at least 6 points with the button held starts an OS drag
+  of that row, or of the marked rows. A press that moves less is still a click. See F39.6.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
@@ -3416,6 +3486,7 @@ Acceptance criteria:
     nothing on the last one. Each move is saved.
   - Adding, removing and reordering are keyboard-only. A click on a row goes to that bookmark.
     There is no drag-and-drop (Q99).
+    *(Unchanged by F39. F39's drag-and-drop covers the file panels only, Q191.)*
 - F24.7 **Storage.** The bookmarks are the `paths` array of the `[bookmarks]` table in the
   settings file (5.10 schema), in list order. The default is an empty list.
   - Every add, remove and move saves the settings file at once (F6.5: `.tmp`, then rename). It
@@ -5187,6 +5258,319 @@ Acceptance criteria:
   setting mirroring `Viewer`/`Editor` (over-engineering for a one-line ask with no custom-program
   requirement); gate program extensions behind a confirmation dialog (not asked for, and
   inconsistent with how Explorer itself behaves).
+
+### F39 - Drag and drop of files into and out of the panels (user request, not in SPEC.md)
+Source: the user's request only (2.32). Nothing in `reference/` shows drag-and-drop, so every
+choice below is ours (Q191-Q202, after the criteria). The mechanism is in 5.19. The tasks are
+T174-T177.
+
+F39 works in two directions. Both use the operating system's own drag-and-drop, so they work with
+Windows Explorer and with any other program that drags or accepts files:
+- **Drag in.** Files and folders dropped on a panel are copied into the folder that panel shows.
+  This goes through the existing F3 Copy dialog and Copy job.
+- **Drag out.** Rows dragged out of a panel are offered to the drop target as files to copy.
+Dragging from one panel and dropping on the other is both directions at once (F39.10).
+
+Acceptance criteria:
+- F39.1 **Drop target.**
+  - A drop counts for a panel when the mouse pointer is anywhere over that panel in the main
+    window: its path header, column header, table or status line (Q194).
+  - The target folder is the folder the panel shows now. That is also true while a navigation of
+    that panel is still pending (F23.9, the F24.5 rule).
+  - The row under the pointer does not matter. Dropping on `[sub]` copies into the panel's own
+    folder, not into `sub` (Q194).
+- F39.2 **Feedback while dragging in.**
+  - While files are dragged over the main window and no modal dialog is open, the panel under the
+    pointer gets a 2 px `accent` outline, drawn just inside the panel's edge. The other panel gets
+    none.
+  - When the pointer crosses to the other panel, the outline follows within about 50 ms.
+  - Over neither panel (the menu bar, the operations strip, the command line or the gap between
+    the panels) there is no outline.
+  - The outline goes away as soon as the drag leaves the window, is dropped, or is cancelled with
+    Esc.
+  - Nothing else changes: no row highlight, no cursor move and no status text.
+  - The mouse pointer is the OS drag pointer. It shows the source program's "copy" badge
+    everywhere over the main window, including outside the panels (Q202).
+  - Data that is not files shows the OS "no drop" pointer, and dropping it does nothing.
+    Examples are text, a link, or a mail attachment that comes with no file path.
+- F39.3 **A drop opens the Copy dialog.** When files are dropped on a panel and no modal dialog
+  is open:
+  - That panel becomes active, exactly as a click on it does (F1.10): a Shift sweep ends and a
+    quick search closes. The cursor and the marks of both panels do not change.
+  - The F3.1 Copy dialog opens with the dropped paths as its sources:
+    - the title is `Copy`;
+    - the text is `Copy "<name>" to` for one item (its file name), or `Copy <N> item(s) to` for
+      several;
+    - the target field is prefilled with the target folder as shown (F23.6) followed by `\`. It
+      is fully selected and has focus;
+    - for a single dropped file the field does not add the file name. This differs from F3.1
+      (Q197).
+  - Opening the dialog closes the path field, the drive menu, the bookmark popup and the history
+    popup, as any dialog does (F23.2, F24.8, F30).
+  - From here everything is F3, unchanged:
+    - OK resolves and validates the target (F3.3, F3.4, F23.6), then queues one Copy job;
+    - the job has its progress in the operations strip and the Queue window, conflict prompts,
+      cancel and the per-file error list;
+    - both panels refresh at the end (F3.5-F3.12, F1.16);
+    - Cancel or Esc copies nothing.
+  - A drop never moves anything, whatever keys are held (Q192). A drop never opens the Move
+    dialog.
+  - Example: the left panel shows `D:\a` and is active, and the right panel shows `D:\b`.
+    - Dropping `C:\tmp\x.txt` and the folder `C:\tmp\pics` from Explorer on the right panel makes
+      the right panel active. The dialog shows `Copy 2 item(s) to` with `D:\b\`.
+    - OK copies them to `D:\b\x.txt` and `D:\b\pics\...`. `C:\tmp` is unchanged.
+    - Dropping only `C:\tmp\x.txt` shows `Copy "x.txt" to` with `D:\b\`.
+- F39.4 **Drops that do nothing.** In these cases there is no dialog, no message and no change:
+  - every dropped path's parent folder is the target folder (`same_folder`, F6.14). This is
+    dropping files back where they came from, which also does nothing in Explorer (Q197);
+  - the pointer is over neither panel;
+  - a modal dialog is open in the main window. The drop is not kept for later;
+  - the drop lands on another window of the app: Settings, Queue, a viewer or a compare window
+    (Q191).
+  If only some of the dropped paths are already in the target folder, the dialog opens with all
+  of them. OK then shows F3.4's `Cannot copy a file onto itself` in the dialog.
+- F39.5 **Drop errors.**
+  - The target panel shows a server's share list (F23.14). An Error dialog shows
+    `Cannot copy into the share list of "\\srv". Open one of its shares first.` and nothing else
+    happens. The panel still becomes active.
+  - A folder dropped into itself or one of its subfolders: F3.4's
+    `Cannot copy a directory into itself` appears in the dialog, and the dialog stays open.
+  - The share of the target panel was disconnected after it was opened: F23.6's
+    `The share "\\srv\share" is not open. Open it in a panel first.` appears in the dialog.
+  - Some failures can only happen while copying. Each of them is a per-file error of the job
+    (F3.10), exactly as for F5:
+    - a read-only or access-denied target folder;
+    - a full disk;
+    - a dropped file that was deleted or locked after the drag started;
+    - a dropped UNC file on a share the user has no access to.
+  - A drop never opens the `Connect to server` dialog. That dialog is only for opening a share in
+    a panel (F23.5, Q201).
+  - Windows itself blocks drag-and-drop from a program without administrator rights into one with
+    them (UIPI). If the app runs elevated, drops from a normal Explorer show the "no drop"
+    pointer. This is not worked around.
+- F39.6 **Starting a drag out.**
+  - A drag starts when the left mouse button is pressed on a row of a panel and the pointer then
+    moves at least 6 points (egui's click distance) from the press point while the button is
+    still held. The drag carries that panel's rows.
+  - When the drag starts, the panel becomes active and the cursor moves to the pressed row,
+    exactly as a plain click does (F1.10). That includes ending a Shift sweep and closing a quick
+    search and any popup that a click closes.
+  - A press that moves less than that is a click, a double-click or a Ctrl+click, as before
+    (F1.10, F1.12, F38). Holding the button still for a long time does not start a drag.
+  - These are not draggable. Pressing on them and moving does nothing, as before F39:
+    - `[..]`;
+    - the empty space below the last row;
+    - the column header, the path header and the status line;
+    - the rows of a server's share list (F23.14);
+    - anything while a modal dialog is open.
+  - Dragging never scrolls the table and never marks rows (Q24 stands).
+- F39.7 **What is dragged.**
+  - If the pressed row is marked, every marked row of that panel is dragged (F1.13).
+  - If the pressed row is not marked, only that row is dragged, even when other rows are marked.
+  - Marks never change.
+  - Example: in `D:\a`, `x.txt` and `y.txt` are marked. Dragging `x.txt` drags both. Dragging the
+    unmarked `z.txt` drags only `z.txt`, and `x.txt` and `y.txt` stay marked.
+- F39.8 **Drag out to another program.** The rows are offered as files: their full paths, which
+  are UNC paths in a share. **Copy is the only allowed effect** (Q193). So:
+  - dropping on an Explorer folder, the desktop or another program that accepts files copies them
+    there;
+  - the receiving program does the copying, with its own progress and conflict windows. Nothing
+    appears in our operations strip or Queue window. Nothing in our panels is moved or deleted;
+  - holding Shift (move) over a target does not turn the drop into a move. The target either
+    copies or refuses, as Windows decides for a source that only allows copy;
+  - Esc, or a drop somewhere that does not accept files, cancels the drag, and nothing happens;
+  - Windows draws the drag image and the pointer. The app adds nothing;
+  - our panels are not refreshed afterwards, even when the drop target is a folder one of them
+    shows (Q16 stands). F39.10 is the exception, because there our own job refreshes them;
+  - while the drag is in progress, the app's windows do not repaint and do not react to input,
+    because the OS runs its own loop until the drop (Q200). A running job keeps working in the
+    background, and its progress shows again after the drop;
+  - as soon as the drag ends, the mouse works normally. The next click is an ordinary click, and
+    egui does not treat the button as still held.
+- F39.9 **Drag-out errors.** Sometimes the dragged items cannot be handed to Windows: for example,
+  a row's file was deleted outside the app after the last refresh, or the shell cannot parse the
+  path. Then an Error dialog shows `Cannot drag "<path>": <reason>`, and no drag starts.
+  - For several items, `<path>` is the first one that failed.
+  - `<reason>` is the OS text, formatted as the app already formats OS errors (F1.11).
+- F39.10 **Between the app's own panels.**
+  - Dragging rows out of one panel and dropping them on the other is a drag out (F39.6-F39.8)
+    whose drop target is our own window. It is therefore handled as a drop (F39.1-F39.5), and the
+    Copy dialog opens for the other panel's folder.
+  - Example: the left panel shows `D:\a` with `x.txt` marked, and the right panel shows `D:\b`.
+    Dragging `x.txt` onto the right panel opens `Copy "x.txt" to` with `D:\b\`, and the right
+    panel becomes active.
+  - Dropping the rows back on the panel they came from does nothing (F39.4).
+  - This is always a copy. F6 is still the way to move (Q192).
+- F39.11 **Network shares.**
+  - Rows of a folder in an open share drag out like local rows, as UNC paths. The receiving
+    program reads them through the same Windows connection: F23.5's credentials belong to the
+    logon session, so Explorer can use them.
+  - Closing the app while the receiving program is still copying from a share the app connected
+    with credentials may cut that copy off, because F23.10 closes the connection. This is not
+    guarded against.
+  - A panel in a share is a drop target like a local panel (F39.3, F39.5).
+  - Rows of a share list are not draggable, and a share list is not a drop target (F39.5,
+    F39.6).
+  - A panel that is still connecting to a share (F23.3) is a drop target for the folder it still
+    shows.
+- F39.12 **Platforms.** Windows only in this pass (Q81).
+  - On macOS and Linux (a later pass), the drag-out gesture does nothing (`NoDragSource`, 5.19).
+  - Drag in there gets egui's own drop events. The pointer lookup has only a Windows
+    implementation, though, so a drop there goes to the active panel. None of this is tested
+    there.
+- **Q191 - Scope.** *Assumption:* only the main window's two file panels, in both directions.
+  - Not included:
+    - the bookmark popup (Q99 still stands; its "drag-and-drop reordering" alternative is a
+      different feature);
+    - the Settings, Queue, viewer and compare windows, where a drop does nothing;
+    - the command line, the drive selector, and mark-by-drag (Q24).
+  - The user's words, "from the commander, into the commander", name only the panels.
+  - *Alternatives:*
+    - a drop on the command line pastes the quoted path, as `cmd.exe` does;
+    - a drop on a viewer or compare window opens that file there.
+- **Q192 - Drag in always copies, after the Copy dialog.** *Assumption:* always a copy, always
+  confirmed. The reasons:
+  - winit 0.30.13's drop target (the one eframe installs, `platform_impl/windows/
+    drop_handler.rs`) answers `DROPEFFECT_COPY` for every file drag and never sees the key state.
+    The source program's pointer badge therefore always says Copy, and a move would contradict
+    what the user was shown;
+  - the dialog shows where the files will go. That matters because the target comes from the
+    pointer position (Q195). The dialog also reuses F3's validation, conflicts, progress and
+    errors unchanged;
+  - a drop is easy to make by accident, and a copy can be undone.
+  *Alternatives:*
+  - Explorer's rule: a move on the same volume, a copy across volumes, Shift forces a move and
+    Ctrl forces a copy. This needs our own drop target (Q195) to get the key state and to answer
+    an effect per drop;
+  - Shift at drop time opens the F4 Move dialog instead (read with `GetAsyncKeyState`), while the
+    badge still says Copy;
+  - copy at once, with no dialog.
+- **Q193 - Drag out only copies.** *Assumption:* only `DROPEFFECT_COPY` is offered.
+  - A source that allows move has two possible outcomes. When a target reports a "non-optimized"
+    move, the source must delete its files itself. And Explorer carries out some moves itself
+    ("optimized move").
+  - Either way, files would vanish from our panels behind the app's back, with no confirmation
+    and none of F4's safeguards. Copy-only can never lose data.
+  *Alternative:* allow copy and move with Explorer's defaults (a move on the same volume, Shift
+  moves, Ctrl copies). The app would then delete the sources itself after a non-optimized move,
+  and refresh the panel.
+- **Q194 - What a drop targets.** *Assumption:* the whole panel area, copying into the folder the
+  panel shows. The row under the pointer is ignored.
+  - This needs no per-row hit test and no directory-row highlight, and the dialog shows the
+    target anyway.
+  *Alternative:* a drop on a directory row (not `[..]`) copies into that directory, and that row
+  is highlighted while the pointer is over it, as Explorer does. That needs the row rectangles and
+  a highlight-colour decision from the ux-reviewer.
+- **Q195 - Finding the panel under the pointer.**
+  - *Facts* (checked in the pinned winit 0.30.13 source, `platform_impl/windows/
+    drop_handler.rs`; a dependency, not the reference app):
+    - winit's drop target sends only `HoveredFile(path)`, `HoveredFileCancelled` and
+      `DroppedFile(path)`, with no position and no key state;
+    - the source program holds the mouse capture during the drag, so our window gets no
+      mouse-move events, and egui's pointer position is out of date.
+  - *Assumption:* ask Windows for the pointer position:
+    - in every frame while egui's `hovered_files` is not empty, and in the frame that gets
+      `dropped_files`, call `GetCursorPos` and then `ScreenToClient` on the main window;
+    - divide by `pixels_per_point`, and hit-test against the previous frame's panel rectangles;
+    - while hovering, request a repaint every 50 ms, because no event arrives when the pointer
+      moves;
+    - if the position cannot be read, the drop goes to the active panel. The dialog shows where.
+  - *Alternative:* revoke winit's drop target (`RevokeDragDrop`) and register our own
+    `IDropTarget`.
+    - Gains: exact positions and key state; a "no drop" badge outside the panels; Move for Shift;
+      and a fix for Q196.
+    - Cost: a hand-written COM object, about 150 lines of `unsafe` vtable code, against
+      Q83/Q119's "small extern blocks" rule.
+- **Q196 - What the drag source is told after a drop on our window (needs a hand check).**
+  - *Fact* (same winit source): winit's `IDropTarget::Drop` never writes its `pdwEffect`
+    out-parameter.
+  - So `DoDragDrop` in the source program returns whatever the source offered, typically copy,
+    move and link for Explorer, instead of the copy we actually perform.
+  - This pass could not find out from documentation whether any common source then treats the
+    drop as a finished move and deletes its originals. Explorer with Shift held is the case that
+    matters most.
+  - *Assumption:* it does not. This winit path is the default for every eframe and winit app on
+    Windows, and data loss from it would be well known.
+  - T175 still cannot be marked done until this has been checked once by hand, with scratch
+    files only:
+    - drag from Explorer onto a panel plainly, with Shift held and with Ctrl held;
+    - each time, once cancelling our dialog and once confirming it;
+    - every time, confirm that the files on Explorer's side are still there.
+  - Per CLAUDE.md this check launches the real app and uses the real mouse, so it needs the
+    user's explicit permission first.
+  - If any source deletes its files, drag in must switch to Q195's alternative before it ships:
+    our own `IDropTarget` that reports `DROPEFFECT_COPY` on the drop.
+- **Q197 - The prefill, and drops into the same folder.** *Assumption:* the field is always
+  `<target folder>\`.
+  - F3.1's single-file prefill (`<folder>\<name>`) needs to know whether the one dropped path is
+    a file. That takes a file-system call on the UI thread, for a path that may be on a slow
+    share (the Q90 limit).
+  - Both prefills copy to the same place anyway.
+  - A drop where every source is already in the target folder does nothing, as in Explorer,
+    instead of showing F3.4's error.
+  *Alternatives:*
+  - stat the single source and use F3.1's prefill exactly;
+  - open the dialog anyway and let F3.4 reject it.
+- **Q198 - How drag out reaches Windows.** *Assumption:* no new crate.
+  - `SHParseDisplayName` gives an item ID list for the folder and for each row.
+  - `SHCreateDataObject(folder, rows)` builds the shell's own data object. It is the same one
+    Explorer drags, so every target that accepts Explorer drags also accepts ours: it carries
+    `CF_HDROP`, the shell ID lists and UNC paths.
+  - `SHDoDragDrop(hwnd, data, NULL, DROPEFFECT_COPY, &effect)` runs the drag with the shell's
+    default drop source and drag image.
+  - These are five `shell32` functions plus one vtable call (`IUnknown::Release` on the data
+    object), in a local `extern "system"` block (Q83, Q119).
+  - OLE is already initialised on the UI thread by winit. winit calls `OleInitialize` when it
+    registers its drop target. `drag_and_drop` is on by default, and `main.rs` never turns it
+    off.
+  - Microsoft documents `SHDoDragDrop`'s drop-source parameter as optional, meaning a default
+    drop source is used when it is null. T176 confirms this against the current documentation
+    first. If it does not hold, the fallback is a minimal hand-written `IDropSource`: two methods
+    plus `IUnknown`, using `DRAGDROP_S_USEDEFAULTCURSORS`.
+  *Alternatives:*
+  - the `drag` crate (cross-platform, one `start_drag` call). It is rejected because it brings in
+    the large `windows` crate, and because its allowed-effects control and current version could
+    not be checked in this design pass;
+  - a hand-written `IDataObject` and `IDropSource`. That is the most code and the most `unsafe`,
+    and other programs expect more formats than `CF_HDROP` alone.
+- **Q199 - The drag-out gesture.** *Assumption:*
+  - a press on a row plus 6 points of movement with the button held. That is egui's own
+    click/drag distance, so a slightly shaky click stays a click;
+  - a long press without moving is still a click;
+  - the dragged rows follow F39.7: dragging an unmarked item drags only that item, as in
+    Explorer.
+  *Alternatives:*
+  - Windows' own drag rectangle (`SM_CXDRAG`/`SM_CYDRAG`, 4 px at 100 %) instead of egui's
+    distance;
+  - always dragging F1.13's targets (the marked set, otherwise the cursor row), whichever row was
+    pressed.
+- **Q200 - The app freezes during a drag out.** *Assumption:* this is acceptable.
+  - `SHDoDragDrop` runs its own modal message loop on the UI thread until the drop.
+  - winit 0.30.13 buffers every event that arrives meanwhile, and turns `WM_PAINT` into a later
+    redraw instead of calling into the app again. This was checked in its source: `runner.rs`
+    `should_buffer`, and `event_loop.rs` `WM_PAINT`. So the modal loop is safe.
+  - The only effect is that no window repaints until the drop. The operations strip's progress
+    stops moving on screen, but the job itself keeps running.
+  - The OS loop swallows the mouse-button release. The app therefore adds a synthetic release to
+    the next frame's input (`raw_input_hook`, 5.19).
+  *Alternative:* run the drag on a separate thread with its own OLE apartment. The mouse capture
+  belongs to the thread that received the button press, so this is fragile, and it is not done.
+- **Q201 - Network shares.** *Assumption:* as F39.11 says.
+  - The app never "opens" a drop's sources. A UNC source on a share that refuses access therefore
+    fails per file inside the job, and no credentials are asked for.
+  - The drop does not say up front which server to ask about, and the source program clearly had
+    access already.
+  *Alternatives:*
+  - before the dialog opens, check each UNC source's share and run F23.5's credentials flow for
+    the ones that refuse access. That needs a background step before the dialog (F23.9);
+  - refuse drag out from shares the app connected with its own credentials, so F23.10 cannot cut
+    a target's copy off.
+- **Q202 - The pointer badge outside the panels.**
+  - *Fact:* winit answers copy for the whole window (Q195). The source program therefore shows
+    its copy badge over the menu bar, the operations strip and the command line too, where a drop
+    does nothing (F39.4).
+  - *Assumption:* this is accepted. The missing outline is the only hint.
+  *Alternative:* Q195's own drop target, which answers "no drop" outside the panels.
 
 ## 5. Architecture
 
@@ -9366,6 +9750,150 @@ Rules:
   fit a label, as F26.8 already lets it grow for icons). F32 and F33 draw nothing new. No
   `Style::spacing` field, margin, panel, column or row size changes.
 
+### 5.19 Additions and rules for F39 (drag and drop)
+
+New and changed files:
+
+```
+src/
+  dnd/
+    mod.rs          # egui-free: DragOut, drag_out_items, DropPlan, plan_drop, DragError,
+                    # DragSource + PointerProbe traits, NoDragSource, NoPointerProbe
+    windows.rs      # #[cfg(windows)]: ShellDragSource (shell32), WinPointerProbe (user32)
+  app.rs            # AppState::drop_files, start_drag_out, drag_out_failed, pending_drag_out
+  ui/mod.rs         # reads hovered/dropped files, runs the drag source, synthetic release
+  ui/panel_view.rs  # row sense CLICK|DRAG, drag-start detection, panel rect, drop outline
+  main.rs           # main HWND from CreationContext; ShellDragSource + WinPointerProbe
+```
+
+```rust
+// dnd/mod.rs (egui-free, unit-testable)
+pub struct DragOut { pub folder: PathBuf, pub names: Vec<String> } // names: non-empty, in `folder`
+/// F39.7. None for `[..]`, an out-of-range row, an empty panel, or a share list.
+pub fn drag_out_items(panel: &PanelState, row: usize, is_share_list: bool) -> Option<DragOut>;
+pub enum DropPlan {
+    Ignore,                                        // F39.4
+    Error(String),                                 // F39.5 share-list message
+    Copy { sources: Vec<PathBuf>, text: String },  // F39.3 Dialog::Transfer contents
+}
+/// Pure: never touches the file system. `folder_display` is the folder as shown (F23.6).
+pub fn plan_drop(folder: &Path, folder_display: &str, share_list_server: Option<&str>,
+                 paths: &[PathBuf]) -> DropPlan;
+pub enum DragOutcome { Dropped, Cancelled }
+pub struct DragError { pub path: PathBuf, pub reason: String }      // F39.9
+pub trait DragSource {
+    /// Blocks until the drop or cancel (Q200). `hwnd` is the main window's raw HWND.
+    fn run(&mut self, hwnd: Option<isize>, drag: &DragOut) -> Result<DragOutcome, DragError>;
+}
+pub struct NoDragSource;                 // Ok(Cancelled), touches nothing (non-Windows, default)
+pub trait PointerProbe {
+    /// The OS pointer in the main window's client area, in physical pixels.
+    fn client_pos(&self, hwnd: Option<isize>) -> Option<(f32, f32)>;
+}
+pub struct NoPointerProbe;               // always None
+
+// app.rs (additions)
+impl AppState {
+    pub fn drop_files(&mut self, side: Side, paths: Vec<PathBuf>); // F39.3-F39.5
+    pub fn start_drag_out(&mut self, side: Side, row: usize);      // F39.6 + pending_drag_out
+    pub fn drag_out_failed(&mut self, e: DragError);               // F39.9 Error dialog
+}
+// AppState field: pub pending_drag_out: Option<DragOut>  (set by start_drag_out,
+// taken by ui/mod.rs in the same frame - the T126 "dispatch sets a field, ui drains it"
+// convention)
+// CommanderApp fields: drag_source: Box<dyn DragSource>, pointer_probe: Box<dyn PointerProbe>,
+// main_hwnd: Option<isize>, panel_rects: [Option<egui::Rect>; 2] (last frame),
+// drop_hover: Option<Side>, release_pending: bool
+```
+
+Rules:
+- **Drag in, per frame (`ui/mod.rs`, root viewport only, before the panels are built).**
+  1. Read `i.raw.hovered_files` and `i.raw.dropped_files`. Only entries with `path: Some(..)`
+     count, and all dropped paths in one frame are one drop (winit delivers one OLE drop as
+     consecutive `DroppedFile` events that egui-winit gathers into one frame).
+  2. If a modal dialog is open: `drop_hover = None`, and the drop is discarded (F39.4).
+  3. Otherwise ask `pointer_probe.client_pos(main_hwnd)`, divide by `ctx.pixels_per_point()`, and
+     hit-test the result against `panel_rects` (the rectangles from the previous frame).
+     - Hovering: `drop_hover` is the side that was hit, or `None`. Call
+       `ctx.request_repaint_after(50 ms)` while `hovered_files` is not empty.
+     - Dropped: call `state.drop_files(side, paths)` for the side that was hit. If no side was
+       hit, the drop is ignored. If the probe returned `None`, use the active side (Q195).
+       Afterwards `drop_hover = None`.
+  4. Other viewports (Settings, Queue, viewer, compare) never read their own dropped files
+     (F39.4).
+- **`AppState::drop_files`.** It does nothing while a dialog is open. Otherwise:
+  - it activates `side` the way a click does (ends a Shift sweep, closes a quick search);
+  - it calls `plan_drop` with that panel's `path`, its display text (F23.6) and
+    `share_list_server(side)`;
+  - `Copy` becomes `Dialog::Transfer { kind: OpKind::Copy, sources, text, error: None }`.
+    `confirm_dialog` needs no change: the prefill is absolute, and `base` is the panel that is
+    now active anyway;
+  - `Error` becomes `Dialog::Error`, and `Ignore` does nothing.
+- **Outline (`ui/panel_view.rs`).**
+  - Each panel records its whole rectangle, from the path header through the status line, into
+    `panel_rects`.
+  - When `drop_hover == Some(side)`, it paints `rect_stroke(rect, <the panel's existing F19
+    corner radius>, Stroke::new(2.0, palette.accent), StrokeKind::Inside)` on top of the panel
+    with the panel's painter, after the panel's own content.
+  - No layout changes (F19.7 spacing invariant), and no new colour role.
+- **Drag out.**
+  - Rows sense `Sense::CLICK | Sense::DRAG` and must not add `FOCUSABLE` (5.x note at
+    `panel_view.rs:568`).
+  - A drag starts at most once per press, in the first frame in which all of these hold:
+    - the primary button is down;
+    - `pointer.press_origin()` lies on a draggable row (F39.6);
+    - the distance from the press origin to `interact_pos()` is at least 6 points.
+    It is checked explicitly, so egui's time-based "decidedly dragging" never starts a drag.
+    Then call `state.start_drag_out(side, row)`.
+  - The table must not drag-to-scroll. Turn it off on the table's scroll area if egui_extras
+    0.36.2 exposes that; either way a headless test proves that a row drag leaves the scroll
+    offset unchanged.
+  - After both panels are built, in the same frame (the button is still down, which the OS drag
+    loop requires): if `state.pending_drag_out.take()` is `Some(d)`, call
+    `drag_source.run(main_hwnd, &d)`.
+    - `Err(e)` -> `state.drag_out_failed(e)`.
+    - In every case, set `release_pending = true` and call `ctx.request_repaint()`.
+  - `CommanderApp::raw_input_hook`: if `release_pending` is set, append
+    `egui::Event::PointerButton { pos: <egui's last pointer position>, button: Primary,
+    pressed: false, modifiers: Default::default() }` to the frame's events and clear the flag.
+    This goes before the existing F32 hook logic, which never looks at pointer events.
+- **`ShellDragSource::run` (Windows).**
+  - It is split into `prepare(folder, names) -> Result<PreparedDrag, DragError>` and the drag
+    itself, so that tests can call `prepare` without ever starting a real drag.
+  - `prepare`:
+    - calls `SHParseDisplayName` on the folder and on each `folder.join(name)`; the child ID is
+      `ILFindLastID(item_pidl)`;
+    - then calls `SHCreateDataObject(folder_pidl, n, children, null, &IID_IDataObject, &obj)`;
+    - a failure returns `DragError { path, reason }`. `reason` comes from the HRESULT: a
+      `0x8007xxxx` code is turned into the Win32 error's OS text, the same way the app already
+      formats OS errors, and anything else is shown as `error 0x<8 hex digits>`.
+  - The drag: `SHDoDragDrop(hwnd, obj, null, DROPEFFECT_COPY /* 1 */, &mut effect)`.
+    - `DRAGDROP_S_DROP` (0x00040100) -> `Dropped`;
+    - `DRAGDROP_S_CANCEL` (0x00040101) -> `Cancelled`;
+    - any other failure -> `DragError` for the first name;
+    - `hwnd == None` -> `DragError` with the reason `the main window is not available`.
+  - A guard struct releases `obj` (vtable slot 2) and `ILFree`s every PIDL on every path.
+  - Every `unsafe` call has a `// SAFETY:` comment.
+  - `IID_IDataObject` is `{0000010E-0000-0000-C000-000000000046}`, a local `#[repr(C)] Guid`
+    constant.
+- **`WinPointerProbe` (Windows).** `GetCursorPos(&mut pt)`, then `ScreenToClient(hwnd, &mut pt)`.
+  Either one failing gives `None`. Both come from a local `#[link(name = "user32")]` block.
+- **OLE and winit.** Nothing may call `with_drag_and_drop(false)` on the main viewport. Drag in
+  depends on winit's drop target, and drag out depends on the `OleInitialize` that winit calls
+  together with it.
+- **Testing (headless, CLAUDE.md).**
+  - Drag in: feed `RawInput::hovered_files` and `dropped_files` (`egui::HoveredFile` and
+    `egui::DroppedFile` with `path: Some(..)`), with a fake `PointerProbe` that returns a chosen
+    point. Assert on `AppState::dialog`, on the active side, and on the outline shape in the
+    frame's paint output.
+  - Drag out: feed a synthetic press and pointer moves, with a fake `DragSource` that records
+    its `DragOut` and returns a chosen result. Assert that the next frame starts with the button
+    released.
+  - `ShellDragSource::prepare` gets Windows-only unit tests on tempdir files.
+  - No test may call `SHDoDragDrop`: it would take the real mouse.
+  - Real drags (Q196's check, drag out to Explorer, panel to panel) are manual checks, and need
+    the user's explicit permission first, each time.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -13210,6 +13738,134 @@ earlier one landing differently than planned.
   fixes (the `has_parent_row` fix, the `enter_row` fallback, and the pre-existing Q130 floor-clamp)
   by reverting each in turn and confirming a clean, non-tautological failure before restoring it.
   RESULT: PASS.)*
+- [x] T174 (F39): The egui-free core of drag and drop (5.19). No `src/ui/**` changes, so the
+  ux-reviewer gate does not apply.
+  - New `src/dnd/mod.rs` with:
+    - `DragOut` and `drag_out_items`, following F39.7: if the pressed row is marked, every marked
+      row of the panel, otherwise that row only. It returns `None` for `[..]`, an out-of-range
+      row, an empty panel and a share list;
+    - `DropPlan` and `plan_drop`: F39.3's text and prefill, F39.4's same-folder ignore (using
+      `same_folder` on each path's parent), and F39.5's share-list error. It makes no
+      file-system calls;
+    - `DragError`, the `DragSource` and `PointerProbe` traits, and `NoDragSource` and
+      `NoPointerProbe`.
+  - In `app.rs`:
+    - `AppState::drop_files(side, paths)`: ignored while a dialog is open. It activates `side`
+      the way a click does, then applies the plan: `Dialog::Transfer { kind: Copy, .. }`,
+      `Dialog::Error`, or nothing;
+    - `start_drag_out(side, row)`: the click-like activation of F39.6, then
+      `pending_drag_out = drag_out_items(..)`;
+    - `drag_out_failed(e)`: F39.9's exact text.
+  - Unit tests for `plan_drop`, covering the full matrix:
+    - one file, and several items with the `<N>` wording;
+    - a UNC target displayed as `\\srv\share\docs\`, and a share root `\\srv\share\` whose `\`
+      is not doubled;
+    - all paths already in the target folder -> `Ignore`, and a mix -> `Copy` with every path;
+    - a share list -> F39.5's exact text.
+  - Unit tests for `drag_out_items`: F39.7's example, `[..]`, an empty panel, and a share list.
+  - App tests:
+    - a drop on the inactive panel activates it and opens the exact dialog;
+    - OK copies real tempdir files into the target folder through the existing job, and the
+      sources still exist afterwards;
+    - a drop while a dialog is open changes nothing;
+    - a folder dropped into its own subfolder gives F3.4's error inside the dialog;
+    - `start_drag_out` on an unmarked row leaves the other rows' marks alone.
+  Deps: none.
+  *(Done - new `src/dnd/mod.rs` (`DragOut`, `drag_out_items`, `DropPlan`, `plan_drop`, `DragError`,
+  `DragOutcome`, the `DragSource`/`PointerProbe` traits and their `NoDragSource`/`NoPointerProbe`
+  no-ops - fully egui-free, no file-system calls in `plan_drop`); `AppState::drop_files`,
+  `start_drag_out`, `drag_out_failed` and the new `pending_drag_out` field in `src/app.rs`, with a
+  new private `activate_panel(side)` helper factored out of the existing `click_row` so a drop
+  (F39.3: cursor/marks unchanged) and a drag-out start (F39.6: cursor moves, like a plain click)
+  get the right one. `DropPlan::Copy.text` is the `Dialog::Transfer` target-field prefill, not the
+  prompt line - the prompt (`Copy "<name>" to` / `Copy <N> item(s) to`) is computed separately at
+  render time by the existing `transfer_prompt`, confirmed never stored. No `src/ui/**` touched;
+  `pending_drag_out` is set but deliberately left undrained for T175/T177. One unrelated,
+  behavior-preserving clippy fix bundled in `src/ops/mv.rs::is_cross_device_error` (a `needless_bool`
+  lint newly surfaced by a toolchain bump, blocking the mandated clippy gate regardless of this
+  task; reviewer independently re-derived the old per-cfg logic and confirmed the rewrite is
+  identical). Review: round 1 APPROVE, no blockers/majors; three MINORs (no test proved F39.3's
+  "cursor/marks unchanged on a drop" rule - confirmed missing by mutation; no test of
+  `drag_out_failed`'s exact F39.9 wording; no app-level test of a drop on a share-list panel) sent
+  to the tester to close rather than back to the programmer, since the implementation itself was
+  already correct. Tester closed all three (each mutation-verified: reverting the relevant behavior
+  made the new test fail with a clean, non-tautological message, then restored) and added further
+  independent coverage: marked-drag name ordering matches the panel's own listing order (not just
+  set-equal), the F39.5 share-list error wins over F39.4's "already here" check even when every
+  dropped path is already in the folder, `plan_drop` routes through `same_folder`'s case-insensitive
+  comparison rather than `==`, a parent-less dropped path (a bare drive root) fails closed into
+  `Copy` rather than being vacuously "already here", and a drop during a share's still-pending
+  background open still targets the share list it's still showing (F39.1/F23.9/F24.5). Confirmed
+  throughout that `src/main.rs`'s pre-existing uncommitted `windows_subsystem` line and the
+  untracked `assets/` directory are unrelated prior work and stayed out of every diff. RESULT:
+  PASS.)*
+- [ ] T175 (F39): Drag in, the UI wiring (F39.1-F39.5, F39.12, 5.19 "Drag in", Q195, Q202).
+  - `WinPointerProbe` in `src/dnd/windows.rs`.
+  - `main.rs` stores the main window's HWND from `CreationContext`, reusing
+    `set_window_cloaked`'s handle extraction, and passes the probe in. Elsewhere the default is
+    `NoPointerProbe`.
+  - `ui/mod.rs` reads the root viewport's hovered and dropped files before any widget is built,
+    hit-tests them, requests repaints every 50 ms while hovering, and calls `drop_files`.
+  - `ui/panel_view.rs` records each panel's rectangle and paints the outline.
+  - Headless tests, with a fake probe:
+    - hovering over the right panel paints exactly one 2 px `accent` outline, inside the right
+      panel's rectangle;
+    - moving the probe point to the left panel moves the outline there;
+    - a point over the operations strip paints no outline;
+    - `HoveredFileCancelled` (an empty `hovered_files`) clears the outline;
+    - a drop over the right panel opens F39.3's dialog with the right panel active;
+    - a drop outside both panels, and a drop while a dialog is open, change nothing;
+    - a probe returning `None` sends the drop to the active panel;
+    - the panels' layout rectangles are pixel-identical with and without the outline
+      (F19.7).
+  - A test or code-review check that the main `ViewportBuilder` never sets
+    `drag_and_drop(false)`.
+  - **Before this task is marked done:** Q196's manual check, which needs the user's explicit
+    permission first (CLAUDE.md).
+  - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
+  Deps: T174.
+- [ ] T176 (F39): The Windows drag source (F39.8, F39.9, Q198, 5.19 "`ShellDragSource::run`").
+  - First confirm, against Microsoft's current documentation, that `SHDoDragDrop` accepts a null
+    `IDropSource`. If it does not, build the minimal `IDropSource` described in Q198 and record
+    that in Q198.
+  - Add `ShellDragSource` with `prepare` and `run` to `src/dnd/windows.rs` (local `shell32`
+    block, `// SAFETY:` comments, a guard struct that frees every PIDL and the data object).
+    Off Windows, use `NoDragSource`.
+  - Windows-only unit tests of `prepare` only:
+    - it succeeds for two tempdir files and one tempdir folder in one parent;
+    - it succeeds for a folder whose name has spaces and non-ASCII characters;
+    - it fails for a deleted file, with that file's path in `DragError` and a non-empty reason.
+  - Never call `SHDoDragDrop` in a test.
+  - No `src/ui/**` changes.
+  Deps: T174.
+- [ ] T177 (F39): Drag out, the UI wiring (F39.6-F39.10, Q199, Q200, 5.19 "Drag out").
+  - In `ui/panel_view.rs`, rows sense `CLICK | DRAG` without `FOCUSABLE`.
+  - Explicit drag-start detection: at most once per press, at 6 points from the press origin.
+  - No drag-to-scroll.
+  - `ui/mod.rs` takes `pending_drag_out` after the panels are built and calls
+    `drag_source.run(main_hwnd, ..)`. On `Err` it calls `drag_out_failed`. It sets
+    `release_pending`, and `raw_input_hook` adds the synthetic release in the next frame.
+  - `main.rs` passes `ShellDragSource`.
+  - Headless tests, with a fake `DragSource`:
+    - a press on a row moved 3 points does not call the source, and is still a normal click
+      (cursor moved, no drag);
+    - moved 8 points, the source is called exactly once, with F39.7's `DragOut`, and the panel
+      is activated with its cursor on the pressed row;
+    - a press on `[..]`, on the empty space below the rows, or on a share-list row never calls
+      it;
+    - holding still for 2 seconds of frames never calls it;
+    - the frame after the drag has the primary button released, and the next press-and-release
+      is an ordinary click;
+    - the source returning `Err` gives F39.9's exact Error dialog;
+    - the table's scroll offset does not change during a row drag;
+    - existing click, double-click and Ctrl+click tests still pass unchanged.
+  - Manual checks, each needing the user's explicit permission first:
+    - drag out to an Explorer folder copies the files, and the sources stay;
+    - Shift over Explorer does not move;
+    - left panel to right panel opens the Copy dialog (F39.10);
+    - drag from a share panel works.
+  - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
+  Deps: T174, T175 (F39.10 goes through drag in), T176.
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt
@@ -13238,6 +13894,10 @@ source material, not a decision.
   F24 adds Ctrl+D, the bookmark popup, Q96.)*
 - **Q3 - Mouse behavior not documented.** *Assumption:* click = cursor + activate panel,
   double-click = Enter, Ctrl+click = toggle mark. No drag-and-drop and no right-click context menu.
+  *(Drag-and-drop half reversed by F39 (user request), T174-T177. The file panels now accept OS
+  file drops, which open the F3 Copy dialog, and their rows can be dragged out to other programs
+  as a copy. See F39 and Q191-Q202. Still not built: a right-click context menu, drag-and-drop
+  anywhere other than the panels (Q191), and moving by drag (Q192, Q193).)*
 - **Q4 - Sort order.** The reference shows per-panel, user-selectable sorting (left by Ext
   ascending, right by Date descending). SPEC does not ask for sorting. *Assumption:* one fixed
   order (`..`, then directories, then files, each by name case-insensitively) and no clickable
@@ -14258,6 +14918,10 @@ and the code, not a choice (like Q69 and Q80).
   - a right-click menu on a row;
   - drag-and-drop reordering.
   These are non-goals unless the user asks for them.
+  *(Not affected by F39. F39 adds OS drag-and-drop of files to and from the two file panels
+  (T174-T177). It does not reach this popup, so the popup's mouse still only goes to an entry
+  and closes the popup, and the "drag-and-drop reordering" alternative above is still not built,
+  Q191.)*
 - **Q100 - What going to a bookmark means.** *Assumption:* exactly `cd <bookmark>` in the popup's
   panel, through `open_typed_path` (T68, done):
   - F12.7's landing for local folders, and F12.8's errors;

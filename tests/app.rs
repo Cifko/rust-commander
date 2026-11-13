@@ -25,6 +25,7 @@ use commander::app::{
     SettingsDraft, SettingsTab, Side,
 };
 use commander::command::Command;
+use commander::dnd::{DragError, DragOut};
 use commander::format::format_status;
 use commander::fs::{EntryKind, SortColumn, SortDirection, SortOrder};
 use commander::jobs::{JobEvent, JobId, JobOutcome, JobRun};
@@ -16146,4 +16147,363 @@ fn open_compare_does_not_block_or_count_as_work_in_progress_on_close() {
         1,
         "on_close_requested itself does not touch the compares list"
     );
+}
+
+// ---- T174 (F39): the egui-free core of drag-and-drop, app-level wiring ---
+
+/// F39.3: a drop lands on the panel that was *not* active, which that drop
+/// must activate (exactly as a click would), and the dialog it opens must
+/// show that panel's own folder as the target - not the one that was active
+/// before the drop.
+#[test]
+fn drop_on_the_inactive_panel_activates_it_and_opens_the_copy_dialog() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("x.txt");
+    File::create(&source).expect("create file");
+
+    state.drop_files(Side::Right, vec![source.clone()]);
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "F39.3: the dropped-on panel becomes active"
+    );
+    match &state.dialog {
+        Some(Dialog::Transfer {
+            kind,
+            sources,
+            text,
+            error,
+        }) => {
+            assert_eq!(*kind, OpKind::Copy);
+            assert_eq!(sources, &vec![source]);
+            assert_eq!(text, &format!("{}\\", right_dir.path().display()));
+            assert_eq!(error, &None);
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+}
+
+/// F39.3's "From here everything is F3": OK on the dialog a drop opened
+/// actually copies the real files into the target folder through the
+/// existing Copy job machinery (`wait_for_job_to_finish` runs the real
+/// `commander::jobs::JobQueue` worker thread), and the dropped-from
+/// directory's files still exist afterward - a drop never moves anything
+/// (F39.3's "A drop never moves anything, whatever keys are held").
+#[test]
+fn drop_confirm_copies_the_real_files_and_leaves_the_sources_in_place() {
+    let (_left_dir, right_dir, mut state) = two_panel_state();
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("drag.txt");
+    std::fs::write(&source, b"dragged").expect("write file");
+
+    state.drop_files(Side::Right, vec![source.clone()]);
+    assert!(state.dialog.is_some());
+
+    state.confirm_dialog();
+    assert!(
+        state.dialog.is_none(),
+        "a valid drop target closes the dialog"
+    );
+    assert_eq!(state.ops.queued.len(), 1);
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Copy);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(5));
+
+    assert!(
+        right_dir.path().join("drag.txt").exists(),
+        "the dropped file is copied into the target folder"
+    );
+    assert!(
+        source.exists(),
+        "F39.3: a drop never moves anything - the source must still exist"
+    );
+}
+
+/// F39.4: "a modal dialog is open in the main window... The drop is not kept
+/// for later" - a drop while some other dialog is already open changes
+/// nothing at all: the open dialog, the active side and the marks all stay
+/// exactly as they were.
+#[test]
+fn drop_while_a_dialog_is_already_open_changes_nothing() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    state.dispatch(Command::MkDir);
+    let dialog_before = state.dialog.clone();
+    assert!(matches!(dialog_before, Some(Dialog::MkDir { .. })));
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("x.txt");
+    File::create(&source).expect("create file");
+
+    state.drop_files(Side::Right, vec![source]);
+
+    assert_eq!(
+        state.dialog, dialog_before,
+        "a drop while a dialog is open must not touch it"
+    );
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "a discarded drop must not activate the other panel either"
+    );
+}
+
+/// F39.5: "A folder dropped into itself or one of its subfolders: F3.4's
+/// `Cannot copy a directory into itself` appears in the dialog, and the
+/// dialog stays open" - the same existing `ops::validate` error F3 already
+/// has, not a new one, reached through exactly the same `confirm_dialog`
+/// path a plain F5 Copy uses.
+#[test]
+fn folder_dropped_into_its_own_subfolder_gives_the_existing_f3_4_error() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let base = tempfile::tempdir().expect("tempdir");
+    let sub = base.path().join("sub");
+    let nested = sub.join("nested");
+    std::fs::create_dir_all(&nested).expect("mkdir -p sub/nested");
+    state.right = PanelState::open(nested.clone()).expect("open right on nested");
+
+    state.drop_files(Side::Right, vec![sub]);
+    assert!(state.dialog.is_some());
+
+    state.confirm_dialog();
+
+    match &state.dialog {
+        Some(Dialog::Transfer { error, .. }) => {
+            assert_eq!(
+                error.as_deref(),
+                Some("Cannot copy a directory into itself")
+            );
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+}
+
+/// F39.7's "Dragging the unmarked `z.txt` drags only `z.txt`, and `x.txt`
+/// and `y.txt` stay marked" - at the `AppState` level: `start_drag_out` on
+/// an unmarked row must not touch any other row's mark.
+#[test]
+fn start_drag_out_on_an_unmarked_row_leaves_other_marks_untouched() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let a = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .expect("a.txt listed");
+    let b = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "b.txt")
+        .expect("b.txt listed");
+    let c = state
+        .left
+        .entries
+        .iter()
+        .position(|e| e.name == "c.txt")
+        .expect("c.txt listed");
+    state.left.toggle_mark_at(a);
+    state.left.toggle_mark_at(b);
+    assert!(!state.left.is_marked(c), "sanity: c.txt starts unmarked");
+
+    state.start_drag_out(Side::Left, c);
+
+    assert!(state.left.is_marked(a), "a.txt must stay marked");
+    assert!(state.left.is_marked(b), "b.txt must stay marked");
+    assert!(!state.left.is_marked(c));
+    assert_eq!(
+        state.left.cursor, c,
+        "F39.6: the cursor moves to the pressed row"
+    );
+    match &state.pending_drag_out {
+        Some(DragOut { names, .. }) => assert_eq!(names, &vec!["c.txt".to_string()]),
+        other => panic!("expected pending_drag_out to be Some, got {other:?}"),
+    }
+}
+
+/// Closes a T174 review MINOR: no test asserted F39.3's "The cursor and the
+/// marks of both panels do not change" on a drop. Both panels start with
+/// their cursor away from row 0 and some rows marked; after a drop on the
+/// inactive (right) panel, only `state.active` may have changed - every
+/// cursor and every mark, on both sides, must come back byte-for-byte the
+/// same. (Mutation-tested: temporarily changing `AppState::drop_files`, in
+/// `src/app.rs`, from `self.activate_panel(side)` to `self.click_row(side,
+/// 0)` moves the right panel's cursor from `y_row` to `0` and fails the
+/// cursor assertion below with a clean, non-tautological message - restored
+/// afterward, not left in the tree.)
+#[test]
+fn drop_does_not_move_either_panels_cursor_or_change_either_panels_marks() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+    let a_row = row_named(&state, Side::Left, "a.txt");
+    let b_row = row_named(&state, Side::Left, "b.txt");
+    let c_row = row_named(&state, Side::Left, "c.txt");
+    let x_row = row_named(&state, Side::Right, "x.txt");
+    let y_row = row_named(&state, Side::Right, "y.txt");
+
+    state.left.cursor = b_row;
+    state.left.toggle_mark_at(a_row);
+    state.left.toggle_mark_at(c_row);
+    state.right.cursor = y_row;
+    state.right.toggle_mark_at(x_row);
+    assert_eq!(state.active, Side::Left, "sanity: left starts active");
+    assert_ne!(
+        state.right.cursor, 0,
+        "sanity: right's cursor is away from row 0"
+    );
+
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let left_marks_before: Vec<bool> = (0..state.left.entries.len())
+        .map(|i| state.left.is_marked(i))
+        .collect();
+    let right_marks_before: Vec<bool> = (0..state.right.entries.len())
+        .map(|i| state.right.is_marked(i))
+        .collect();
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("dropped.txt");
+    File::create(&source).expect("create file");
+
+    state.drop_files(Side::Right, vec![source]);
+
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "the dropped-on panel still becomes active (F39.3)"
+    );
+    assert!(
+        state.dialog.is_some(),
+        "sanity: the drop still opened the Copy dialog"
+    );
+    assert_eq!(
+        state.left.cursor, left_cursor_before,
+        "F39.3: the inactive panel's cursor must not move"
+    );
+    assert_eq!(
+        state.right.cursor, right_cursor_before,
+        "F39.3: the dropped-on panel's own cursor must not move either"
+    );
+    let left_marks_after: Vec<bool> = (0..state.left.entries.len())
+        .map(|i| state.left.is_marked(i))
+        .collect();
+    let right_marks_after: Vec<bool> = (0..state.right.entries.len())
+        .map(|i| state.right.is_marked(i))
+        .collect();
+    assert_eq!(
+        left_marks_after, left_marks_before,
+        "F39.3: the left panel's marks must not change"
+    );
+    assert_eq!(
+        right_marks_after, right_marks_before,
+        "F39.3: the right panel's marks must not change"
+    );
+}
+
+/// Closes a T174 review MINOR: `drag_out_failed` had no test of F39.9's
+/// exact error text. Spelled out literally (not built with the same
+/// `format!` template `drag_out_failed` itself uses), so a template typo in
+/// the implementation could not cancel out against the test.
+#[test]
+fn drag_out_failed_shows_f39_9_exact_wording() {
+    let (_left_dir, _right_dir, mut state) = two_panel_state();
+
+    state.drag_out_failed(DragError {
+        path: PathBuf::from(r"D:\a\x.txt"),
+        reason: "Access is denied.".to_string(),
+    });
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, r#"Cannot drag "D:\a\x.txt": Access is denied."#);
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// Closes a T174 review MINOR: no app-level test of `drop_files` on a
+/// share-list panel (F23.14). Built the same way the existing F23.14 tests
+/// build one (`net_rig` + `cd \\srv`). F39.5's last sentence, "The panel
+/// still becomes active", holds even though the drop itself is refused -
+/// proven here by switching the active side away first.
+#[test]
+fn drop_on_a_share_list_panel_shows_the_f39_5_error_and_still_activates_it() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.left.path,
+        PathBuf::from(r"\\srv"),
+        "sanity: the left panel now shows srv's share list"
+    );
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right, "sanity: right is now active");
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("x.txt");
+    File::create(&source).expect("create file");
+
+    net.state.drop_files(Side::Left, vec![source]);
+
+    assert_eq!(
+        net.state.active,
+        Side::Left,
+        "F39.5: the panel still becomes active even though the drop is refused"
+    );
+    match &net.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                r#"Cannot copy into the share list of "\\srv". Open one of its shares first."#
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F39.1's "the target folder is the folder the panel shows now. That is
+/// also true while a navigation of that panel is still pending" (F23.9,
+/// the F24.5 rule) - exercised through a pending *share open*, a different
+/// angle than the plain share-list case above: the left panel has already
+/// started opening `\\srv\share` (`Command::Enter`'s background job is
+/// still in flight) but, per `enter_on_a_share_list_row_opens_that_share`'s
+/// own comment, "keeps the share list until the open lands". A drop that
+/// lands in that window must use what is still shown (the share list, so
+/// F39.5's error) rather than, say, blocking on the pending open or
+/// guessing at the share's eventual folder.
+#[test]
+fn drop_during_a_pending_share_open_still_targets_the_still_shown_share_list() {
+    let mut net = net_rig(None, false);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(net.state.active);
+    await_result(&mut net, 1);
+    net.state.left.cursor = row_named(&net.state, Side::Left, "share");
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.left.path,
+        PathBuf::from(r"\\srv"),
+        "sanity: the open is still pending, the panel still shows the share list"
+    );
+
+    let source_dir = tempfile::tempdir().expect("tempdir");
+    let source = source_dir.path().join("x.txt");
+    File::create(&source).expect("create file");
+    net.state.drop_files(Side::Left, vec![source]);
+
+    match &net.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                r#"Cannot copy into the share list of "\\srv". Open one of its shares first."#
+            );
+        }
+        other => panic!("expected Dialog::Error (still the share list), got {other:?}"),
+    }
+
+    // Let the pending open land so it cannot leak a late worker result
+    // into a later test.
+    await_result(&mut net, 2);
 }

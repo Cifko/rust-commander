@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::compare::Compare;
+use crate::dnd::{drag_out_items, plan_drop, DragError, DragOut, DropPlan};
 use crate::fs::volume::{LabelLookup, VolumeLabels};
 use crate::fs::{is_root, list_drives, read_dir, EntryKind, ListError};
 use crate::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue, JobRun, Progress};
@@ -1196,6 +1197,15 @@ pub struct AppState {
     /// a later, unrelated frame never re-copies stale text. `AppState::new`/
     /// `new_with_repaint` leave this `None`.
     pub pending_clipboard_text: Option<String>,
+    /// F39.6 (T174): set by `start_drag_out` to what that press-and-drag
+    /// carries (`drag_out_items`, F39.7), for `ui/mod.rs` (T177) to take
+    /// (`Option::take`) and hand to a `DragSource`, later in the same frame
+    /// (the "`dispatch` sets a field, `ui/mod.rs` drains it" convention
+    /// `pending_clipboard_text` above already uses). `None` means no drag
+    /// is pending - either nothing has started one yet, or a previous frame
+    /// already took it. `AppState::new`/`new_with_repaint` leave this
+    /// `None`. T174 itself never drains this; there is no UI wiring yet.
+    pub pending_drag_out: Option<DragOut>,
     /// The pending background read of each panel, by [`net_slot`] (F23.9).
     net_pending: [Option<PendingNav>; 2],
     /// The id the next background read gets. Results with another id are stale.
@@ -1483,6 +1493,7 @@ impl AppState {
             net_timeout: NET_TIMEOUT,
             path_edit: None,
             pending_clipboard_text: None,
+            pending_drag_out: None,
             net_pending: [None, None],
             net_next_id: 1,
             net_tx,
@@ -2667,6 +2678,21 @@ impl AppState {
         }
     }
 
+    /// The "activate a panel" half of a plain click (F1.10, Q3): ends a
+    /// Shift sweep and closes a quick search (F8.11's "A mouse click,
+    /// double-click, Ctrl+click or drive selection on either panel also
+    /// closes it first"), then makes `side` active. Pulled out of
+    /// `click_row` below (T174) so that F39.3's drop and F39.6's drag-out
+    /// start can reuse exactly this - a drop (unlike a click) must not move
+    /// the cursor (F39.3: "The cursor and the marks of both panels do not
+    /// change"), so it cannot just call `click_row` itself. Callers must
+    /// check `self.dialog.is_some()` themselves first, as `click_row` does.
+    fn activate_panel(&mut self, side: Side) {
+        self.end_shift_sweep();
+        self.search = None;
+        self.active = side;
+    }
+
     /// Plain click on row `row` of `side`'s panel (`ui/panel_view.rs`'s
     /// `PanelClick::Cursor`): moves that panel's cursor there and makes it
     /// the active panel (F1.10, Q3: "click = cursor + activate panel").
@@ -2675,15 +2701,79 @@ impl AppState {
         if self.dialog.is_some() {
             return;
         }
-        self.end_shift_sweep();
-        // F8.11: "A mouse click, double-click, Ctrl+click or drive
-        // selection on either panel also closes it first."
-        self.search = None;
-        self.active = side;
+        self.activate_panel(side);
         let panel = self.panel_mut(side);
         if !panel.entries.is_empty() {
             panel.cursor = row.min(panel.entries.len() - 1);
         }
+    }
+
+    /// F39.3 (T174): a drop of `paths` on `side`'s panel - `ui/mod.rs` (T175)
+    /// calls this once it has hit-tested the OS drop onto a panel. Ignored
+    /// while a dialog is open (F39.4: "the drop is not kept for later").
+    /// Otherwise activates `side` exactly like a click (F39.3), but leaves
+    /// the cursor and both panels' marks untouched - unlike `click_row`,
+    /// which is why this calls `activate_panel` directly rather than
+    /// `click_row` itself - then turns [`plan_drop`]'s answer into a dialog
+    /// or nothing: `Copy` opens the existing F3 Copy dialog (reusing
+    /// `Dialog::Transfer`/`confirm_dialog` unchanged, per F39.3's "From here
+    /// everything is F3"), `Error` shows F39.5's message, and `Ignore` does
+    /// nothing (F39.4).
+    pub fn drop_files(&mut self, side: Side, paths: Vec<PathBuf>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.activate_panel(side);
+        let folder = self.side_panel(side).path.clone();
+        let folder_display = self.display_path(&folder);
+        let share_list_server = self.share_list_server(side);
+        match plan_drop(
+            &folder,
+            &folder_display,
+            share_list_server.as_deref(),
+            &paths,
+        ) {
+            DropPlan::Ignore => {}
+            DropPlan::Error(message) => self.show_error(message),
+            DropPlan::Copy { sources, text } => {
+                self.replace_dialog(Dialog::Transfer {
+                    kind: OpKind::Copy,
+                    sources,
+                    text,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    /// F39.6 (T174): starts a drag out of `side`'s panel row `row`. The
+    /// gesture detection itself (a press plus 6 points of movement) is
+    /// `ui/panel_view.rs`'s job (T177) - this is only what firing that
+    /// gesture does: activate `side` and move its cursor to `row` exactly
+    /// like a plain click (F39.6: "the panel becomes active and the cursor
+    /// moves to the pressed row, exactly as a plain click does" - so, unlike
+    /// `drop_files`, this reuses `click_row` itself), then records what is
+    /// dragged (`drag_out_items`, F39.7) in `pending_drag_out` for `ui/
+    /// mod.rs` (T177) to take and hand to a `DragSource`, later in the same
+    /// frame. Ignored while a dialog is open, like `click_row`.
+    pub fn start_drag_out(&mut self, side: Side, row: usize) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.click_row(side, row);
+        let is_share_list = self.share_list_server(side).is_some();
+        self.pending_drag_out = drag_out_items(self.side_panel(side), row, is_share_list);
+    }
+
+    /// F39.9 (T174): shown when a `DragSource::run` call fails outright -
+    /// `ui/mod.rs` (T177) calls this on `Err`. Exact wording: `Cannot drag
+    /// "<path>": <reason>`.
+    pub fn drag_out_failed(&mut self, e: DragError) {
+        self.show_error(format!(
+            "Cannot drag \"{}\": {}",
+            e.path.display(),
+            e.reason
+        ));
     }
 
     /// Ctrl+click on row `row` of `side`'s panel (`PanelClick::CtrlMark`):

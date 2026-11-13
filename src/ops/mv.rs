@@ -83,15 +83,14 @@ const ERROR_NOT_SAME_DEVICE: i32 = 17;
 const EXDEV: i32 = 18;
 
 fn is_cross_device_error(e: &io::Error) -> bool {
+    let code = e.raw_os_error();
     #[cfg(windows)]
-    if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) {
-        return true;
-    }
+    let is_cross_device = code == Some(ERROR_NOT_SAME_DEVICE);
     #[cfg(unix)]
-    if e.raw_os_error() == Some(EXDEV) {
-        return true;
-    }
-    false
+    let is_cross_device = code == Some(EXDEV);
+    #[cfg(not(any(windows, unix)))]
+    let is_cross_device = false;
+    is_cross_device
 }
 
 #[cfg(test)]
