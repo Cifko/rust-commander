@@ -1766,13 +1766,14 @@ conclusion is correct. The problem is how big that limit is in practice. Text mo
    scrolling by visual row inside an over-tall line, is a much bigger change to F36.6's Up/Down
    model and is probably not worth it.
 
-- [ ] T163 (F36): In Text mode, after the last fully fitting display line, also paint the
+- [x] T163 (F36): In Text mode, after the last fully fitting display line, also paint the
   deferred next display line clipped to the content area (paint only - it does not count toward
   `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer shows up to one
   display line's height (about 109px, 19% of the window at the default size) of blank space at the
   bottom of every page. Headless test: a no-LF file at 900x640 paints text within one row height
   (15px) of the content bottom, and PageDown still moves `top` to the first line that was only
   partly visible.
+  *(Done - see docs/DESIGN.md's T163 entry.)*
 - [ ] T164 (F36): Raise the viewer window's minimum inner height (`viewer_view.rs:273`, now 320)
   so a 1024-byte hard-split display line always fits the Text-mode content area at the minimum
   width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom 36px of

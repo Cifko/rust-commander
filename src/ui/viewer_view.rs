@@ -728,19 +728,31 @@ fn split_content_and_scrollbar(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 /// One pass of [`show_text_content`]'s own layout loop, laying out display
 /// lines from `top` down to the bottom of `content_rect` - everything
 /// [`Viewer::note_layout`] eventually gets, plus `bottom_y`: the y
-/// coordinate right after the last line drawn, which is strictly less than
-/// `content_rect.bottom()` exactly when there is unused vertical space below
-/// the page (the signal [`show_text_content`]'s own backward-correction
-/// loop, fix round 2's item A, reads to decide whether `top` needs walking
-/// back). Factored out of [`show_text_content`] so that loop can run this
-/// more than once in the same frame without duplicating it.
+/// coordinate right after the last *fully fitting* line (`lines`, not
+/// `deferred` below), which is strictly less than `content_rect.bottom()`
+/// exactly when there is unused vertical space below the page (the signal
+/// [`show_text_content`]'s own backward-correction loop, fix round 2's item
+/// A, reads to decide whether `top` needs walking back). Factored out of
+/// [`show_text_content`] so that loop can run this more than once in the
+/// same frame without duplicating it.
 ///
 /// Each line's `bool` is [`text::is_hard_split`] (T141, F36 Finding 40):
 /// whether that display line ended at a 1024-byte hard split rather than a
 /// real LF or EOF, so [`show_text_content`]'s own final paint pass knows
 /// which lines need the muted `↩` marker drawn after them.
+///
+/// `deferred` (T163, F36 Finding 53): the one display line, if any, that
+/// would come right after `lines` but does not fully fit `content_rect`'s
+/// remaining height - the same line the main loop below defers whole to the
+/// next page. It is laid out and kept here purely so [`show_text_content`]
+/// can paint it once, clipped to `content_rect`, instead of leaving up to
+/// one display line's height of blank space at the bottom of the page; it
+/// is deliberately kept out of `lines` so it plays no part in `page_end`,
+/// `eof_visible`, or the `page_lines` count derived from `lines.len()` -
+/// `top` still lands on exactly this line on the next `PageDown`.
 struct TextPage {
     lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)>,
+    deferred: Option<(egui::Pos2, Arc<egui::Galley>, bool)>,
     page_end: u64,
     eof_visible: bool,
     bottom_y: f32,
@@ -755,6 +767,7 @@ fn layout_text_page(
     painter: &egui::Painter,
 ) -> (TextPage, Option<io::Error>) {
     let mut lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)> = Vec::new();
+    let mut deferred: Option<(egui::Pos2, Arc<egui::Galley>, bool)> = None;
     let mut y = content_rect.top();
     let mut cursor = top;
     let mut page_end = top;
@@ -838,6 +851,12 @@ fn layout_text_page(
         let line_height = galley.size().y;
         let fits = y + line_height <= content_rect.bottom();
         if !lines.is_empty() && !fits {
+            // T163 fix (F36, Finding 53): this line doesn't fully fit and is
+            // deferred whole to the next page (unchanged - `page_end`,
+            // `cursor` and `lines` are not touched below), but it is still
+            // laid out already, so keep it to paint clipped rather than
+            // discard it and leave blank space.
+            deferred = Some((egui::pos2(content_rect.left(), y), galley, hard_split));
             break;
         }
         lines.push((egui::pos2(content_rect.left(), y), galley, hard_split));
@@ -856,6 +875,7 @@ fn layout_text_page(
     (
         TextPage {
             lines,
+            deferred,
             page_end,
             eof_visible,
             bottom_y: y,
@@ -1248,6 +1268,22 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     } else {
         let content_painter = ui.painter().with_clip_rect(content_rect);
         for (pos, galley, hard_split) in page.lines {
+            if hard_split {
+                paint_hard_split_marker(
+                    &content_painter,
+                    pos,
+                    &galley,
+                    font_id.clone(),
+                    palette.muted_text,
+                );
+            }
+            content_painter.galley(pos, galley, text_color);
+        }
+        // T163 fix (F36, Finding 53): paint the deferred next display line
+        // too, clipped to `content_rect` by `content_painter` exactly like
+        // every other line above - paint-only, as `page.deferred` played no
+        // part in `page_lines`/`page_end`/`eof_visible` above.
+        if let Some((pos, galley, hard_split)) = page.deferred {
             if hard_split {
                 paint_hard_split_marker(
                     &content_painter,
@@ -1786,6 +1822,42 @@ mod tests {
             .flat_map(|clipped| {
                 let mut out = Vec::new();
                 walk(&clipped.shape, &mut out);
+                out
+            })
+            .collect()
+    }
+
+    /// Same as [`collect_text_rects`], but keeping each painted text's own
+    /// `ClippedShape::clip_rect` alongside it - used by the T163 (F36,
+    /// Finding 53) deferred-line test below, which needs to tell a fully
+    /// visible paint from one deliberately clipped by `show_text_content`'s
+    /// `content_painter` apart. A nested `Shape::Vec`'s own elements share
+    /// their containing `ClippedShape`'s one `clip_rect` (`egui` has no
+    /// per-nested-shape clip), so it is simply threaded down through the
+    /// recursion unchanged.
+    fn collect_text_shapes_with_clip(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        fn walk(
+            shape: &egui::Shape,
+            clip_rect: egui::Rect,
+            out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    let rect =
+                        egui::Rect::from_min_size(text_shape.pos, text_shape.galley.rect.size());
+                    out.push((text_shape.galley.job.text.clone(), rect, clip_rect));
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, clip_rect, out)),
+                _ => {}
+            }
+        }
+        shapes
+            .iter()
+            .flat_map(|clipped| {
+                let mut out = Vec::new();
+                walk(&clipped.shape, clipped.clip_rect, &mut out);
                 out
             })
             .collect()
@@ -2560,6 +2632,329 @@ mod tests {
             );
         });
         out.textures_delta.clear();
+    }
+
+    /// T163 (F36, Finding 53): the sibling test above pins that the line
+    /// deferred whole to the next page leaves less than its own height of
+    /// blank space - this one pins that `layout_text_page` now also lays
+    /// that exact line out a second time, unattached to `lines`, purely so
+    /// [`show_text_content`] can paint it clipped instead of leaving that
+    /// space blank, and that doing so changes none of the page's own
+    /// bookkeeping (`lines.len()`, `page_end`, `eof_visible`) - the whole
+    /// point being that `PageDown` still lands exactly where it always did.
+    #[test]
+    fn layout_text_page_also_returns_the_deferred_line_for_paint_only() {
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let painter = ui.painter().clone();
+
+            let width = 200.0;
+            let line_text = "x".repeat(400);
+            let one_line_galley =
+                painter.layout(line_text.clone(), font_id.clone(), text_color, width);
+            let line_height = one_line_galley.size().y;
+
+            let mut text = String::new();
+            for _ in 0..6 {
+                text.push_str(&line_text);
+                text.push('\n');
+            }
+            text.push_str("tail\n");
+            let mut viewer = viewer_over(1, &text.into_bytes());
+
+            let n = 3usize;
+            let sliver = line_height * 0.4;
+            let content_rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, n as f32 * line_height + sliver),
+            );
+
+            let (page, err) =
+                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            assert!(err.is_none(), "{err:?}");
+            assert_eq!(
+                page.lines.len(),
+                n,
+                "the deferred line must not be counted as part of the page"
+            );
+            assert!(!page.eof_visible, "the file must have more content below");
+            assert_eq!(
+                page.page_end,
+                (n * 401) as u64,
+                "page_end must sit exactly at the start of the deferred \
+                 line - n lines of 400 `x`s plus their own LF - not past it"
+            );
+
+            let (pos, galley, _hard_split) = page
+                .deferred
+                .as_ref()
+                .expect("a line was deferred - it must be kept for paint-only use");
+            assert_eq!(
+                *pos,
+                egui::pos2(content_rect.left(), page.bottom_y),
+                "the deferred line must start exactly where the last fully \
+                 fitting line ends"
+            );
+            let visible_bottom = (pos.y + galley.size().y).min(content_rect.bottom());
+            let gap = content_rect.bottom() - visible_bottom;
+            assert!(
+                (-0.01..=0.01).contains(&gap),
+                "the deferred line, clipped to content_rect, must reach \
+                 exactly to the bottom (it is taller than the leftover \
+                 sliver): got a gap of {gap}px"
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// T163 (F36, Finding 53): end-to-end at the viewer window's own
+    /// 900x640 default (`windowed_input`) over a long no-LF file, which
+    /// hard-splits (`text::MAX_LINE_BYTES`) into several display lines with
+    /// nothing resembling a real line break anywhere - the exact shape of
+    /// the UX review's binary-file repro. Before this task, the page
+    /// stopped at the last fully-fitting hard split and left the rest of
+    /// the content area blank; now the next, deferred hard split is also
+    /// painted, clipped. `PageDown` must still move `top` to that same
+    /// deferred line (now page 2's first line), proving the new paint-only
+    /// line changed no pagination bookkeeping.
+    #[test]
+    fn no_lf_file_paints_within_one_row_height_of_the_bottom_and_pagedown_still_lands_on_the_deferred_line(
+    ) {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &vec![b'x'; 20_000]));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: a 20000-byte no-LF file must not fit in one page"
+        );
+
+        let row_height = {
+            let measuring_ctx = egui::Context::default();
+            let mut height = 0.0;
+            let mut m_out = measuring_ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.text_style_height(&egui::TextStyle::Monospace);
+            });
+            m_out.textures_delta.clear();
+            height
+        };
+
+        // Every painted run of `x`s carries the content area's own clip
+        // rect (set by `show_text_content`'s `content_painter`); the
+        // deepest one actually cut short by it (unclipped bottom beyond its
+        // own clip rect - T163's new deferred line) must come within one
+        // row height of that clip rect's own bottom, not the old ~one-line
+        // gap.
+        let mut found_clip_bottom: Option<f32> = None;
+        let mut deepest_visible_bottom: f32 = 0.0;
+        for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+            if !text.starts_with('x') {
+                continue;
+            }
+            found_clip_bottom = Some(clip_rect.bottom());
+            let visible_bottom = rect.bottom().min(clip_rect.bottom());
+            if visible_bottom > deepest_visible_bottom {
+                deepest_visible_bottom = visible_bottom;
+            }
+        }
+        let content_bottom = found_clip_bottom.expect("must have painted some `x` text");
+        let gap = content_bottom - deepest_visible_bottom;
+        assert!(
+            (0.0..=row_height).contains(&gap),
+            "text must paint within one row height ({row_height}px) of the \
+             content area's own bottom ({content_bottom}px): got a gap of \
+             {gap}px"
+        );
+
+        let page_end_before = state.viewers[0].layout.page_end;
+        let page_lines_before = state.viewers[0].layout.page_lines;
+
+        // Independently-derived expectation: every display line in this
+        // 20000-byte, LF-less file is exactly `MAX_LINE_BYTES` bytes (a hard
+        // split with no LF to shorten it), so the page's own line count
+        // pins exactly where `page_end` must sit - computed without going
+        // through `page_end` itself, so a bug that let the deferred/partly-
+        // visible line slip into pagination (counted in `page_lines` and so
+        // advancing `page_end` past it) would be caught here rather than
+        // only reproduced.
+        assert_eq!(
+            page_end_before,
+            page_lines_before as u64 * text::MAX_LINE_BYTES as u64,
+            "page_end must sit exactly `page_lines` hard splits in, with \
+             the deferred line itself not counted"
+        );
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let mut out2 = ctx.run_ui(input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out2.textures_delta.clear();
+
+        assert_eq!(
+            state.viewers[0].top,
+            page_lines_before as u64 * text::MAX_LINE_BYTES as u64,
+            "PageDown must move `top` to the previous page's own \
+             `page_end` - exactly the display line that was only clipped/\
+             partly visible, now becoming page 2's first line - computed \
+             independently of `page_end` itself so a bug that let the \
+             deferred line slip into pagination cannot also move this \
+             expectation"
+        );
+    }
+
+    /// Tester-added, independent re-verification of T163 (F36, Finding 53)'s
+    /// acceptance criteria - a different no-LF byte (`b'Q'`) and length
+    /// (15000, not the programmer's own 20000) than the sibling test above,
+    /// and critically a different *method*: instead of reading
+    /// `layout.page_lines`/`page_end` to decide what "correct" means, this
+    /// classifies every painted "Q..." run directly from its own paint
+    /// rect vs. its clip rect (fully fitting vs. cut short), and derives
+    /// the expected post-`PageDown` `top` purely from that count. A real
+    /// regression that let the deferred line slip into `page_lines`/
+    /// `page_end` (so this test's independently-counted expectation and the
+    /// production field disagree) would still be caught here even though
+    /// it might not move the sibling test's own, field-derived expectation.
+    #[test]
+    fn tester_independent_check_no_lf_file_paints_near_bottom_and_pagedown_lands_correctly() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &vec![b'Q'; 15_000]));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: a 15000-byte no-LF file must not fit in one page"
+        );
+
+        let row_height = {
+            let measuring_ctx = egui::Context::default();
+            let mut height = 0.0;
+            let mut m_out = measuring_ctx.run_ui(egui::RawInput::default(), |ui| {
+                height = ui.text_style_height(&egui::TextStyle::Monospace);
+            });
+            m_out.textures_delta.clear();
+            height
+        };
+
+        // Independently classify every painted "Q..." run as either fully
+        // fitting (its own bottom is within its clip rect) or clipped (cut
+        // short by it) - without consulting `page.lines`/`page.deferred`/
+        // `layout.page_lines`/`layout.page_end` at all.
+        let mut clip_bottom: Option<f32> = None;
+        let mut fully_fitting: u64 = 0;
+        let mut clipped_bottoms: Vec<f32> = Vec::new();
+        for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+            if !text.starts_with('Q') {
+                continue;
+            }
+            clip_bottom = Some(clip_rect.bottom());
+            if rect.bottom() <= clip_rect.bottom() + 0.01 {
+                fully_fitting += 1;
+            } else {
+                clipped_bottoms.push(rect.bottom().min(clip_rect.bottom()));
+            }
+        }
+        let clip_bottom = clip_bottom.expect("must have painted some 'Q' text");
+
+        assert_eq!(
+            clipped_bottoms.len(),
+            1,
+            "exactly one deferred line must be painted clipped at the \
+             bottom - zero would mean the old blank-space bug is back, \
+             more than one would mean more than the single deferred line \
+             is leaking past page_end"
+        );
+        let gap = clip_bottom - clipped_bottoms[0];
+        assert!(
+            (0.0..=row_height).contains(&gap),
+            "text must paint within one row height ({row_height}px) of \
+             the content area's own bottom ({clip_bottom}px): got a gap \
+             of {gap}px"
+        );
+
+        // Every hard-split line in this LF-less file is exactly
+        // `MAX_LINE_BYTES` bytes, so the number of *fully fitting* painted
+        // lines counted above - straight from paint output, with no
+        // reference to any pagination field - is exactly how far
+        // `PageDown` must move `top`.
+        let expected_top_after_pagedown = fully_fitting * text::MAX_LINE_BYTES as u64;
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let mut out2 = ctx.run_ui(input, |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out2.textures_delta.clear();
+
+        assert_eq!(
+            state.viewers[0].top, expected_top_after_pagedown,
+            "PageDown must land on the line that was only partly visible - \
+             computed here purely by counting unclipped painted lines, \
+             independently of the production page_end/page_lines fields"
+        );
+    }
+
+    /// Tester-added spot check for T163 (F36, Finding 53): an ordinary,
+    /// short file that already fits entirely on one page must gain no new
+    /// painted line at the bottom - `page.deferred` must stay `None` (and
+    /// so paint nothing extra) when there genuinely is nothing left to
+    /// show, so this fix must not introduce unwanted painting for the
+    /// common case.
+    #[test]
+    fn tester_ordinary_short_file_gets_no_deferred_line_painted() {
+        let mut state = state_with_no_viewers();
+        let text = "alpha\nbravo\ncharlie\n";
+        state.viewers.push(viewer_over(1, text.as_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "sanity: this tiny file must fit entirely on one page"
+        );
+        assert_eq!(
+            state.viewers[0].layout.page_end,
+            text.len() as u64,
+            "sanity: the whole file must be laid out"
+        );
+
+        let shapes = collect_text_shapes_with_clip(&out.shapes);
+        for word in ["alpha", "bravo", "charlie"] {
+            assert!(
+                shapes.iter().any(|(t, _, _)| t == word),
+                "expected {word:?} to be painted"
+            );
+        }
+        assert!(
+            !shapes.iter().any(|(t, rect, clip_rect)| {
+                (t == "alpha" || t == "bravo" || t == "charlie")
+                    && rect.bottom() > clip_rect.bottom() + 0.01
+            }),
+            "no line of this fully-fitting file should be clipped at the \
+             bottom - there is nothing left to defer"
+        );
     }
 
     /// T141 fix round 2 (code review MINOR, Finding 40, item 2): the test

@@ -13092,13 +13092,28 @@ earlier one landing differently than planned.
   and two ux-review rounds (same pattern) before sign-off; tester added one further integration
   sanity test confirming U+FFFD renders without panicking and with a real painted glyph (non-empty
   `uv_rect`) at all four ppp values. RESULT: PASS.)*
-- [ ] T163 (F36, Finding 53): In Text mode, after the last fully fitting display line, also
+- [x] T163 (F36, Finding 53): In Text mode, after the last fully fitting display line, also
   paint the deferred next display line clipped to the content area (paint only - it does not
   count toward `page_lines`, `page_end` or `eof_visible`), so a binary/long-line file no longer
   shows up to one display line's height (about 109px, 19% of the window at the default size) of
   blank space at the bottom of every page. Headless test: a no-LF file at 900x640 paints text
   within one row height (15px) of the content bottom, and PageDown still moves `top` to the line
   that was only partly visible.
+  *(Done - `TextPage` (`src/ui/viewer_view.rs`) gained a `deferred: Option<(Pos2, Arc<Galley>,
+  bool)>` field; `layout_text_page` stashes the first non-fitting display line there instead of
+  discarding it, without touching `page_end`/`cursor`/`y`/`lines`; `show_text_content` paints it
+  clipped (including its hard-split marker if applicable) after the normal fitting lines. One
+  code-review round found the acceptance test's PageDown assertion was tautological - it
+  compared against a value derived from the same `page_end` the code under test produces, so a
+  mutation that made the deferred line incorrectly count toward pagination still passed both new
+  tests; fixed by deriving the expected values independently (`page_lines * MAX_LINE_BYTES` for
+  the fixed-size no-LF fixture), confirmed via mutation testing to genuinely fail under that same
+  mutation and pass with the real code. UX review approved the production behavior outright on
+  the first pass - clipped partial line, hard-split marker, and PageDown landing all verified
+  correct headlessly, including no regression on ordinary short-line files. Tester independently
+  re-derived the acceptance scenario with a different fixture and its own from-scratch
+  expectations (never reading `page_end`/`page_lines` directly), confirming the fix end-to-end.
+  RESULT: PASS.)*
 - [ ] T164 (F36, Finding 53): Raise the viewer window's minimum inner height (`viewer_view.rs:273`,
   now 320) so a 1024-byte hard-split display line always fits the Text-mode content area at the
   minimum width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom
