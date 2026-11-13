@@ -13114,11 +13114,33 @@ earlier one landing differently than planned.
   re-derived the acceptance scenario with a different fixture and its own from-scratch
   expectations (never reading `page_end`/`page_lines` directly), confirming the fix end-to-end.
   RESULT: PASS.)*
-- [ ] T164 (F36, Finding 53): Raise the viewer window's minimum inner height (`viewer_view.rs:273`,
+- [x] T164 (F36, Finding 53): Raise the viewer window's minimum inner height (`viewer_view.rs:273`,
   now 320) so a 1024-byte hard-split display line always fits the Text-mode content area at the
   minimum width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom
   36px of every such line is clipped and skipped by every line step. Headless test at the new
   minimum: the 1024-byte all-ASCII line's galley bottom is no lower than `content_rect.bottom()`.
+  *(Done, with the "no file bytes are unreachable" claim narrowed to what's actually achievable
+  by a fixed minimum size - see Finding 60/T172 below. `VIEWER_MIN_INNER_SIZE` (`src/ui/viewer_view.rs`)
+  went 320 -> 400 (covers the all-ASCII 1024-byte hard split, measured crossover 356px) -> 560
+  (covers the all-0xFF/binary 1024-byte hard split too, measured with the app's REAL installed
+  fonts via `install_viewer_fonts` - U+FFFD renders from Segoe UI, wider than one monospace
+  column, so the all-0xFF case needed more height than all-ASCII; measured crossover 516px at
+  ppp 1.5, the worst of the tested ratios). Three code-review rounds (round 1 CHANGES_REQUESTED -
+  the acceptance test only ran at ppp 1.0, not the ppp 1.5 that actually drives the crossover,
+  so a regression to an insufficient minimum would have passed; round 2 APPROVE; round 3 APPROVE
+  after a trivial wording fix) and three ux-review rounds (round 1 CHANGES_REQUESTED - 400 only
+  covered the ASCII case, not the real-world binary-file case Finding 53 was raised for, which
+  still overflowed by over 100px; round 2 CHANGES_REQUESTED - even 560's own doc comments
+  overclaimed scope, since egui's whitespace-driven word-wrap gaps and some random binary content
+  can still overflow 560 by varying amounts (one measured case needed ~870px) even though all
+  such cases fit at the viewer's default 900x640; round 3 APPROVE once the doc comments were
+  corrected to honestly scope the guarantee to the two fixed-width worst cases actually measured,
+  and a real structural follow-up was filed - see Finding 60/T172). The doc comments on
+  `VIEWER_MIN_INNER_SIZE`/`show_one` now explicitly list the remaining gaps (TAB-expansion,
+  word-wrap-gap lines, some random binary) as known, out-of-scope limitations rather than
+  claiming a general fix, and point to T172 for the real fix (paging an over-tall line
+  row-by-row). Tester independently re-derived both acceptance scenarios with different fixtures
+  and confirmed T172's reference isn't dangling. RESULT: PASS.)*
 - [ ] T162 (F37, Finding 52): Change the compare window's (`src/ui/compare_view.rs`) key hints
   from the old separate-label style (`"Esc Close"`, `"P Prev"`, `"N Next"`, `"F2 Hex"`/
   `"F2 Text"`) to the app's own `Key: action · Key: action` format, matching T136's viewer fix:
@@ -13141,6 +13163,15 @@ earlier one landing differently than planned.
   neither the idle-frame reference nor the post-T169 batched result (both end on Cancel). Needs a
   new headless test-harness delivery mode (one key per frame, zero idle frames) to pin down the
   exact mismatches before deciding on a fix.
+- [ ] T172 (F36, Finding 60): Let a single Text-mode display line whose wrapped height exceeds
+  the content area be paged row-by-row across multiple PageDown/PageUp steps, instead of
+  requiring the whole wrapped line to fit within one page. This closes the TAB-expansion,
+  word-wrap-gap, and random-binary-content gaps that T164's minimum-height increase could not
+  (and structurally cannot) fully close - any fixed minimum height will always have some wrap
+  pattern that still overflows it. Headless test: a line whose wrapped height is several times
+  the content area's height (e.g. a long run of `"a"*28 + " "` or an all-TAB line) is fully
+  reachable via repeated PageDown, each step advancing by one content-area's-worth of rows within
+  the line rather than skipping the whole line or stalling.
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt

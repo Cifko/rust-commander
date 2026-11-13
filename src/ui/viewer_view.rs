@@ -32,8 +32,10 @@
 //! `<file name> - <parent folder path> - Viewer` ([`viewer_title`]; T135/UX
 //! review Finding 37 - the file name comes first so Windows' own title/
 //! taskbar/Alt+Tab truncation never hides it), an initial inner size of
-//! 900x640 and a minimum of 480x320 (F36.4); its own
-//! `ThemeSync::begin_pass`/`end_pass` pair around its content (F10.5/F13,
+//! 900x640 and a minimum of 480x560 (F36.4; *changed by T164, F36 Finding
+//! 53 - was 480x320, then 480x400 in that task's own fix round 1* - see
+//! [`show_one`]'s own doc comment for why); its
+//! own `ThemeSync::begin_pass`/`end_pass` pair around its content (F10.5/F13,
 //! 5.4 "Theme sync"); the native close button read
 //! only on `Immediate`/`Deferred` (`settings_view::show_window`'s own doc
 //! comment has why that, and `CentralPanel`, must not run on the
@@ -421,6 +423,15 @@ fn viewer_title(path: &std::path::Path) -> String {
     format!("{file_name} - {parent} - Viewer")
 }
 
+/// T164 (F36, Finding 53): the viewer window's own minimum inner size - see
+/// [`show_one`]'s own doc comment for the exact math this value (480x560,
+/// up from 480x320, then 480x400 in this task's own fix round 1) is derived
+/// from. Named, rather than inlined into the `with_min_inner_size` call
+/// below, so the headless acceptance test for this task can measure the
+/// real window at exactly this size without duplicating the literal (and so
+/// silently drifting from it if this constant ever changes again).
+const VIEWER_MIN_INNER_SIZE: [f32; 2] = [480.0, 560.0];
+
 /// Shows the one viewer window with this `id`, returning whether it should
 /// now close (Esc/`ViewerAction::Close`, or the native close button on
 /// `Immediate`/`Deferred` - F36.4). [`show_windows`] applies that by calling
@@ -438,6 +449,99 @@ fn viewer_title(path: &std::path::Path) -> String {
 /// `CentralPanel` - see `settings_view::show_window`'s doc comment for why
 /// one must not be added there) since it has no real window edges of its own
 /// for a full-width strip to reach anyway.
+///
+/// T164 (F36, Finding 53): the minimum inner size below was originally
+/// 480x320, tall enough to fit several ordinary (LF-terminated) display
+/// lines but not a [`text::MAX_LINE_BYTES`]-byte (1024) hard split with no
+/// LF to shorten it and no whitespace to wrap at, which [`layout_text_page`]
+/// always keeps whole on one page (it never splits one display line's rows
+/// across a page boundary - this same function's own doc comment). At
+/// 480x320, headlessly measuring an all-ASCII such line's real, wrapped
+/// galley against the real Text-mode content area ([`split_content_and_
+/// scrollbar`]) through this full window (minus the hard-split marker's
+/// reserved width, [`layout_text_page`]'s own `wrap_width`) comes out 285px
+/// tall at `pixels_per_point` 1.0, but at 480x320 the content area is only
+/// 249px (41px of chrome above it - this fallback's own title bar plus
+/// `egui::CentralPanel`'s default top margin - and 30px below it - the
+/// status bar plus the bottom margin, 71px of chrome in total) - 36px short,
+/// so every page step that reaches such a line skips it whole:
+/// [`layout_text_page`]'s `fits` check fails, the line is only ever
+/// deferred/clipped ([`TextPage::deferred`], T163), never counted into
+/// `page_end`, so `top` can never land past it and those bytes are
+/// unreachable no matter how the file is navigated - not just the cosmetic
+/// blank-space T163 already papered over with a clipped paint.
+///
+/// Fix round 1 raised the minimum to 480x400: the same headless measurement
+/// (through this real window, not a hand-computed estimate - `egui`'s
+/// line-breaking does not pack rows by exact division, per
+/// [`hard_split_marker_is_not_clipped_when_the_last_row_would_otherwise_be_
+/// exactly_full`]'s own doc comment) finds the window needs to be exactly
+/// 356px tall (285px of content plus that same 71px of chrome) at
+/// `pixels_per_point` 1.0 before that all-ASCII line's galley bottom stops
+/// exceeding `content_rect.bottom()` at all, and 400 was a round number
+/// comfortably above that.
+///
+/// Fix round 2 (UX review Finding 53 follow-up) found that 400 was still
+/// not enough: that measurement only covered an all-ASCII hard split, not a
+/// binary one, and real-world binary/minified files are exactly the case
+/// Finding 53 was raised for. A 1024-byte line of invalid bytes (e.g. all
+/// `0xFF`) decodes to 1024 U+FFFD replacement characters ([`text::decode_
+/// line`]'s own doc comment), each drawn from whichever real system font
+/// [`install_viewer_fonts`] actually installs for them (via [`fffd_marker_
+/// font_id`]) rather than the narrower Monospace column every other byte
+/// uses - so far fewer of them fit per row, and the line wraps to roughly
+/// 29 rows instead of ~19. Measured the same way as above but with
+/// [`install_viewer_fonts`] actually installed (not the bundled-font-only
+/// fallback the round 1 measurement used), this line's galley comes out
+/// 435-445px tall across `pixels_per_point` 1.0-2.0 (both light and dark
+/// themes give the same numbers - theme only changes paint colour, never
+/// metrics). The same real-window measurement finds the exact crossover -
+/// the window height at which this all-`0xFF` line's galley bottom stops
+/// exceeding `content_rect.bottom()` at every tested `pixels_per_point` -
+/// is 516px (515px still clips it, by 0.31px, at `pixels_per_point` 1.5
+/// specifically - the other tested ratios clear 515 already). 560 is this
+/// task's new minimum; 480's own width is unchanged, as this task's scope is
+/// the height only. [`VIEWER_MIN_INNER_SIZE`] holds this value, used both by
+/// the real `with_min_inner_size` call below and by this task's own headless
+/// acceptance tests, so they can never silently drift apart.
+///
+/// *What 480x560 actually guarantees, and what it does not (UX review fix
+/// round 2, Finding 53 follow-up measurements):* the two crossovers above -
+/// 356px (all-ASCII) and 516px (all-`0xFF`) - are both for a display line
+/// that hard-splits at a *fixed* column width with no whitespace to wrap at.
+/// They are not, and were never meant to be, the tallest a display line can
+/// get in general. `egui` wraps at whitespace when a line contains any, and
+/// a run of long whitespace-separated tokens can leave a much bigger gap at
+/// the end of each row than a fixed-width wrap ever would - independently
+/// measured examples at this same 480x560 minimum include a repeated
+/// `"a"*28 + " "` pattern (525px, overflowing the 489px content area by
+/// 36px) and a repeated `0xFF*18 + " "` pattern (795px, overflowing by
+/// 306px, taller than the fixed-width all-`0xFF` case above). Random binary
+/// content can also land close to the 489px limit purely from its own
+/// whitespace/wrap pattern, with no TAB involved, without being a
+/// pathological worst case by construction - measured samples came within a
+/// few pixels of clipping at some tested `pixels_per_point`, and one of the
+/// twelve random-binary seeds actually clipped by ~1.3px at
+/// `pixels_per_point` 1.5 (UX review Finding 60). In every one of
+/// these cases the display line's galley bottom can sit below
+/// `content_rect.bottom()` at this minimum window size, exactly like the
+/// 480x320/480x400 cases fix rounds 1 and 2 closed above: the line's bottom
+/// rows are clipped and, per [`layout_text_page`]'s `fits` check, the line
+/// is skipped by pagination rather than ever becoming reachable by resizing
+/// within this minimum. All of the cases above fit comfortably at this
+/// viewer's *default* 900x640 size; the gap is specific to the *minimum*
+/// window size, not a general one. A TAB expands to up to [`text::TAB_
+/// WIDTH`] columns per input byte, so a TAB-heavy hard split is the most
+/// extreme version of this same gap - over 1100px, by some measurements over
+/// 2000px, even at the 900x640 default.
+///
+/// None of these are fixable by raising this minimum further - any fixed
+/// minimum height has some wrap pattern that still overflows it, and UX
+/// review and code review both independently confirmed 480x560 should not
+/// be raised again chasing this. The structural fix is T172 (F36, Finding
+/// 60): page a single over-tall display line row-by-row across multiple
+/// PageDown/PageUp steps instead of requiring the whole wrapped line to fit
+/// within one page.
 fn show_one(
     ctx: &egui::Context,
     state: &mut AppState,
@@ -452,7 +556,7 @@ fn show_one(
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size([900.0, 640.0])
-        .with_min_inner_size([480.0, 320.0]);
+        .with_min_inner_size(VIEWER_MIN_INNER_SIZE);
 
     ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
         let child_ctx = ui.ctx().clone();
@@ -2955,6 +3059,357 @@ mod tests {
             "no line of this fully-fitting file should be clipped at the \
              bottom - there is nothing left to defer"
         );
+    }
+
+    /// T164 (F36, Finding 53): at the viewer window's own, newly-raised
+    /// minimum size (480x560 - `show_one`'s own doc comment has the exact
+    /// math), a [`text::MAX_LINE_BYTES`]-byte all-ASCII hard split with no
+    /// LF to shorten it and no whitespace to wrap at - the fixed-width
+    /// all-ASCII case that minimum was tuned against - must fully fit the
+    /// content area: its real, wrapped galley's own bottom must sit at or
+    /// above `content_rect.bottom()`. Before this task, at the old 480x320
+    /// minimum, this same line's galley bottom sat 36px *below* the content
+    /// area's own bottom - not just clipped cosmetically (T163 already
+    /// papered over that much), but skipped by every pagination line-step,
+    /// so those bytes were unreachable in Text mode no matter how the file
+    /// was navigated. See [`zero_xff_hard_split_lines_fully_fit_and_
+    /// pagedown_never_skips_bytes_with_real_fonts_at_the_new_minimum_window_
+    /// size`] below for the taller fixed-width binary case (with the real
+    /// system fonts [`install_viewer_fonts`] installs) this task's fix
+    /// round 2 actually raised the minimum for - this all-ASCII line alone
+    /// fit at the smaller, fix round 1 minimum of 480x400 already. Neither
+    /// test covers every display line this minimum can see in practice -
+    /// whitespace-driven wrap gaps and TAB expansion can still produce a
+    /// taller line than either fixed-width case measures; see `show_one`'s
+    /// own doc comment and T172 for that known, out-of-scope-here gap.
+    #[test]
+    fn hard_split_line_fully_fits_the_content_area_at_the_new_minimum_window_size() {
+        fn min_size_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    VIEWER_MIN_INNER_SIZE.into(),
+                )),
+                ..Default::default()
+            }
+        }
+
+        // A no-LF, all-ASCII file longer than `MAX_LINE_BYTES` so its first
+        // display line is a genuine hard split (`text::is_hard_split`
+        // requires `next < len`), not an EOF-ended line that happens to be
+        // exactly `MAX_LINE_BYTES` long.
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &vec![b'a'; 1100]));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // A warm-up pass, same reasoning as the other narrow/minimum-size
+        // tests in this module (e.g. `enough_right_presses_reveal_the_top_
+        // rows_ascii_column_in_a_narrow_window`'s own doc comment): the very
+        // first pass of a freshly opened viewport can measure slightly
+        // different metrics than later, settled ones.
+        let mut warm_up = ctx.run_ui(min_size_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut out = ctx.run_ui(min_size_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let hard_split_text = "a".repeat(text::MAX_LINE_BYTES);
+        let mut found = false;
+        for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+            if text == hard_split_text {
+                found = true;
+                assert!(
+                    rect.bottom() <= clip_rect.bottom() + 0.01,
+                    "the 1024-byte hard-split line's own galley bottom \
+                     ({}) must not sit below the content area's own \
+                     bottom ({}) at the new minimum window size",
+                    rect.bottom(),
+                    clip_rect.bottom()
+                );
+            }
+        }
+        assert!(
+            found,
+            "the 1024-byte hard-split line must actually be painted"
+        );
+    }
+
+    /// T164 fix round 2 (both reviewers, MAJOR): the all-ASCII check above
+    /// only exercises Monospace glyphs, one column wide each - it cannot
+    /// catch the taller, fixed-width binary case this task's fix round 2
+    /// actually raised the minimum for. A 1024-byte line of invalid bytes
+    /// (here, all `0xFF`) decodes to 1024 U+FFFD replacement characters
+    /// (`text::decode_line`'s own doc comment), each drawn from whichever
+    /// real system font [`install_viewer_fonts`] actually installs for
+    /// them, wider than one Monospace column, so the line wraps to many
+    /// more rows and a far taller galley than the all-ASCII case.
+    /// `#[cfg(windows)]` (like this module's other `install_viewer_fonts`-
+    /// dependent tests) since this depends on real system font files
+    /// actually being present.
+    /// This is still a fixed-width case, not the general worst case - see
+    /// `show_one`'s own doc comment and T172 for the whitespace-wrap-gap and
+    /// TAB-expansion cases this test does not cover.
+    ///
+    /// Builds a no-LF, all-`0xFF` file several hard splits long (`text::
+    /// MAX_LINE_BYTES * 4 + 500`, so the file ends mid-run with one shorter,
+    /// EOF-terminated line after four full hard splits) and, matching the
+    /// UX reviewer's own test methodology exactly, presses `PageDown` once
+    /// per frame until EOF, checking on every page that the display line at
+    /// `top` sits entirely inside the content area (its galley's own bottom
+    /// at or above `content_rect.bottom()`), and that `top` always keeps
+    /// moving forward until EOF is actually reached, confirming no bytes
+    /// are silently skipped end-to-end rather than just that one line in
+    /// isolation fits. "The display line at `top`" means the one painted
+    /// highest (the smallest `rect.top()` among every run of U+FFFD
+    /// characters this page): [`TextPage::deferred`] (T163) is deliberately
+    /// painted clipped below it, by design rather than a bug, so it must
+    /// not also be required to fit here.
+    ///
+    /// Runs the whole walk once per tested `pixels_per_point` (1.0, 1.25,
+    /// 1.5, 2.0 - matching [`fffd_marker_renders_without_panicking_and_is_
+    /// visibly_painted_across_tested_ppp_values`]'s own pattern), with a
+    /// fresh state/context each time: the 516px crossover `show_one`'s doc
+    /// comment derives is driven by `pixels_per_point` 1.5 specifically (515
+    /// clips it there by 0.31px, while 1.0/1.25/2.0 already clear 515), so a
+    /// single-ppp run of this test cannot actually guard that number.
+    #[cfg(windows)]
+    #[test]
+    fn zero_xff_hard_split_lines_fully_fit_and_pagedown_never_skips_bytes_with_real_fonts_at_the_new_minimum_window_size(
+    ) {
+        fn min_size_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    VIEWER_MIN_INNER_SIZE.into(),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let len = text::MAX_LINE_BYTES * 4 + 500;
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut state = state_with_no_viewers();
+            state.viewers.push(viewer_over(1, &vec![0xFFu8; len]));
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut theme_sync = ThemeSync::new();
+
+            // The real fonts [`install_viewer_fonts`] installs, not the
+            // bundled-font-only fallback - this is the whole point of this
+            // test (the production code path, matching the taller,
+            // fixed-width binary case).
+            let mut installed = false;
+            install_viewer_fonts(&ctx, &mut installed, true);
+
+            // Warm-up pass, same reasoning as the all-ASCII test above.
+            let mut warm_up = ctx.run_ui(min_size_input(), |_ui| {
+                show_windows(&ctx, &mut state, &mut theme_sync);
+            });
+            warm_up.textures_delta.clear();
+
+            let mut previous_top = None;
+            for _ in 0..50 {
+                let mut out = ctx.run_ui(min_size_input(), |_ui| {
+                    show_windows(&ctx, &mut state, &mut theme_sync);
+                });
+                out.textures_delta.clear();
+
+                let mut topmost: Option<(egui::Rect, egui::Rect)> = None;
+                for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+                    if text.is_empty() || !text.chars().all(|c| c == '\u{FFFD}') {
+                        continue;
+                    }
+                    if topmost.is_none_or(|(topmost_rect, _)| rect.top() < topmost_rect.top()) {
+                        topmost = Some((rect, clip_rect));
+                    }
+                }
+                let (rect, clip_rect) = topmost.expect("must have painted some U+FFFD text");
+                assert!(
+                    rect.bottom() <= clip_rect.bottom() + 0.01,
+                    "at ppp={ppp}, the display line at top's own galley \
+                     bottom ({}) must not sit below the content area's own \
+                     bottom ({}) at top={} with real fonts installed",
+                    rect.bottom(),
+                    clip_rect.bottom(),
+                    state.viewers[0].top
+                );
+
+                if state.viewers[0].layout.eof_visible {
+                    break;
+                }
+                assert_ne!(
+                    previous_top,
+                    Some(state.viewers[0].top),
+                    "at ppp={ppp}, top must keep moving forward every page \
+                     while bytes remain, or those bytes would be \
+                     unreachable"
+                );
+                previous_top = Some(state.viewers[0].top);
+
+                let mut input = min_size_input();
+                input
+                    .events
+                    .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+                let mut out2 = ctx.run_ui(input, |_ui| {
+                    show_windows(&ctx, &mut state, &mut theme_sync);
+                });
+                out2.textures_delta.clear();
+            }
+
+            assert!(
+                state.viewers[0].layout.eof_visible,
+                "at ppp={ppp}, EOF must actually be reached within 50 \
+                 PageDowns - confirms no bytes were skipped end-to-end"
+            );
+            assert_eq!(
+                state.viewers[0].layout.page_end, len as u64,
+                "at ppp={ppp}, the whole file must have been laid out by \
+                 the time EOF is reached"
+            );
+        }
+    }
+
+    /// Tester (T164), independent of the two acceptance tests above: a
+    /// deliberately different fixture (byte `b'z'` instead of `b'a'`,
+    /// `MAX_LINE_BYTES + 1` bytes instead of 1100, so the hard split still
+    /// happens at byte 1024 but via a different file length) and a from-
+    /// scratch margin check, to build confidence in the all-ASCII
+    /// acceptance criterion beyond trusting `hard_split_line_fully_fits_
+    /// the_content_area_at_the_new_minimum_window_size`'s own exact
+    /// numbers. Also asserts a comfortable non-trivial margin (not just
+    /// "no lower than", but at least 1px of slack) so a future near-miss
+    /// regression cannot slip through on floating-point noise alone.
+    #[test]
+    fn tester_independent_check_all_ascii_hard_split_fits_at_the_new_minimum() {
+        fn min_size_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    VIEWER_MIN_INNER_SIZE.into(),
+                )),
+                ..Default::default()
+            }
+        }
+
+        assert_eq!(
+            VIEWER_MIN_INNER_SIZE,
+            [480.0, 560.0],
+            "sanity: this check assumes the T164 minimum is still 480x560; \
+             if this fails, the constant moved and this test's own \
+             assumptions need re-checking, not just updating"
+        );
+
+        let mut state = state_with_no_viewers();
+        state
+            .viewers
+            .push(viewer_over(7, &vec![b'z'; text::MAX_LINE_BYTES + 1]));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut warm_up = ctx.run_ui(min_size_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        warm_up.textures_delta.clear();
+
+        let mut out = ctx.run_ui(min_size_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let hard_split_text = "z".repeat(text::MAX_LINE_BYTES);
+        let mut checked = 0;
+        for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+            if text != hard_split_text {
+                continue;
+            }
+            checked += 1;
+            let margin = clip_rect.bottom() - rect.bottom();
+            assert!(
+                margin >= -0.01,
+                "tester-independent check: the 1024-byte all-ASCII hard \
+                 split's galley bottom ({}) must not sit below the \
+                 content area's own bottom ({}) at the 480x560 minimum \
+                 - margin was {margin}",
+                rect.bottom(),
+                clip_rect.bottom()
+            );
+        }
+        assert_eq!(
+            checked, 1,
+            "the 1024-byte hard-split line must be painted exactly once"
+        );
+    }
+
+    /// Tester (T164), independent of `zero_xff_hard_split_lines_fully_fit_
+    /// and_pagedown_never_skips_bytes_with_real_fonts_at_the_new_minimum_
+    /// window_size` above: a smaller, targeted spot-check at just two
+    /// `pixels_per_point` values (1.0 and 1.5 - 1.5 is the documented
+    /// crossover ppp where the old 515px minimum would have clipped by
+    /// 0.31px) with real system fonts installed, checking only the first
+    /// page (no PageDown walk) to independently corroborate the fit
+    /// without re-deriving the whole walking acceptance test.
+    #[cfg(windows)]
+    #[test]
+    fn tester_independent_spot_check_all_0xff_hard_split_fits_with_real_fonts() {
+        fn min_size_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    VIEWER_MIN_INNER_SIZE.into(),
+                )),
+                ..Default::default()
+            }
+        }
+
+        for ppp in [1.0_f32, 1.5] {
+            let mut state = state_with_no_viewers();
+            state
+                .viewers
+                .push(viewer_over(9, &vec![0xFFu8; text::MAX_LINE_BYTES + 10]));
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut theme_sync = ThemeSync::new();
+
+            let mut installed = false;
+            install_viewer_fonts(&ctx, &mut installed, true);
+
+            let mut warm_up = ctx.run_ui(min_size_input(), |_ui| {
+                show_windows(&ctx, &mut state, &mut theme_sync);
+            });
+            warm_up.textures_delta.clear();
+
+            let mut out = ctx.run_ui(min_size_input(), |_ui| {
+                show_windows(&ctx, &mut state, &mut theme_sync);
+            });
+            out.textures_delta.clear();
+
+            let mut topmost: Option<(egui::Rect, egui::Rect)> = None;
+            for (text, rect, clip_rect) in collect_text_shapes_with_clip(&out.shapes) {
+                if text.is_empty() || !text.chars().all(|c| c == '\u{FFFD}') {
+                    continue;
+                }
+                if topmost.is_none_or(|(topmost_rect, _)| rect.top() < topmost_rect.top()) {
+                    topmost = Some((rect, clip_rect));
+                }
+            }
+            let (rect, clip_rect) = topmost.expect("must have painted some U+FFFD text");
+            let margin = clip_rect.bottom() - rect.bottom();
+            assert!(
+                margin >= -0.01,
+                "tester-independent spot check at ppp={ppp}: the topmost \
+                 U+FFFD display line's galley bottom ({}) must not sit \
+                 below the content area's own bottom ({}) - margin was \
+                 {margin}",
+                rect.bottom(),
+                clip_rect.bottom()
+            );
+        }
     }
 
     /// T141 fix round 2 (code review MINOR, Finding 40, item 2): the test

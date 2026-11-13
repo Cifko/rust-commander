@@ -1774,11 +1774,14 @@ conclusion is correct. The problem is how big that limit is in practice. Text mo
   (15px) of the content bottom, and PageDown still moves `top` to the first line that was only
   partly visible.
   *(Done - see docs/DESIGN.md's T163 entry.)*
-- [ ] T164 (F36): Raise the viewer window's minimum inner height (`viewer_view.rs:273`, now 320)
+- [x] T164 (F36): Raise the viewer window's minimum inner height (`viewer_view.rs:273`, now 320)
   so a 1024-byte hard-split display line always fits the Text-mode content area at the minimum
   width, and no file bytes are unreachable in Text mode. Today, at 480x320 the bottom 36px of
   every such line is clipped and skipped by every line step. Headless test at the new minimum:
   the 1024-byte all-ASCII line's galley bottom is no lower than `content_rect.bottom()`.
+  *(Done - see docs/DESIGN.md's T164 entry. The "no bytes unreachable" claim is narrowed to the
+  two fixed-width worst cases actually measured (all-ASCII, all-0xFF); the remaining gaps this
+  surfaced are filed as Finding 60/T172 below.)*
 
 ### 54. After T144, the U+FFFD replacement glyph in Text mode still sits about 2px below the surrounding brackets at 150% and 200% display scaling (Low, non-blocking; known residual of T144, measured headlessly during T144's UX review)
 
@@ -2062,3 +2065,50 @@ produces the same class of unsafe-direction result (Copy actually running) that 
 grace/split mechanism generalizes to this delivery pattern, or needs a distinct fix; a new
 headless test harness mode delivering one key per frame with zero idle frames (vs. the existing
 one-idle-frame-between-keys reference) would be needed to pin down the exact mismatches first.
+
+### 60. T164's raised minimum window height only covers the specific worst-case lines it was measured against (fixed-width-wrapped ASCII/0xFF); word-wrap gaps and some random binary still overflow it (Medium, pre-existing; measured headlessly during T164's UX review)
+
+**What's wrong:** T164 raised the viewer's minimum inner size to 480x560 specifically to fit a
+1024-byte hard-split line that wraps at a *fixed* character width (all-ASCII, all-0xFF - no
+whitespace, so egui wraps strictly at the character grid). But egui wraps at whitespace when
+whitespace is present, and the resulting right-edge gaps on wrapped rows make some lines
+substantially taller than either fixed-width worst case, even without TABs involved. Measured
+headlessly (`egui::Context::run`, real fonts via `install_viewer_fonts`, 480x560, content area
+489px tall):
+- A line of `"a"*28 + " "` repeated: 525px tall, overflowing by 36px.
+- A line of `0xFF*18 + " "` repeated: 795px tall, overflowing by 306px - far worse than the
+  1024-byte-0xFF case T164 was tuned against (435-445px).
+- 12 random-binary 32KB seeds at ppp 1.0-1.5: several came within 0-9px of the 489px limit (one
+  clipped by 1.3px at ppp 1.5) - this is the exact file type ("binary or minified files") Finding
+  53 was originally raised for, and the margin T164 measured (44px+) does not hold for it.
+- All of the above fit at the viewer's default 900x640 size; none are unreachable there.
+
+**Why it matters:** T164's own doc comments (and its docs/DESIGN.md entry's "no file bytes are
+unreachable in Text mode" framing) describe the 1024-byte fixed-width line as the absolute worst
+case and 560 as covering it with margin to spare. Neither claim holds once whitespace-driven wrap
+gaps or realistic random binary content are considered - some bytes can still be clipped and
+unreachable in Text mode at the new minimum, for the same class of file this whole Finding 53
+chain was raised to fix. Raising the minimum height further would not generalize - a
+`0xFF*18 + " "`-style line alone would need roughly 870px, and no fixed minimum height covers
+every possible wrap pattern.
+
+**Proposed fix:** the real fix is structural, not a bigger minimum: let a single display line
+whose wrapped height exceeds the content area be paged row-by-row (scrolled within the line,
+showing its rows across multiple PageDown steps) instead of requiring the whole line to fit in
+one page. This would fix the TAB case (Finding 55... no, Finding 53's own TAB sub-case), the
+wrap-gap case, and the random-binary case all at once, and would likely let the minimum window
+height come back down toward its original, more reasonable 320-480 range instead of needing to
+keep growing to chase worst cases. Until this lands, T164's own doc comments and done-note should
+describe the minimum-height fix's actual, narrower scope (the two specific fixed-width worst
+cases it was measured against) rather than claiming it as a general "no bytes unreachable"
+guarantee.
+
+- [ ] T172 (F36, Finding 60): Let a single Text-mode display line whose wrapped height exceeds
+  the content area be paged row-by-row across multiple PageDown/PageUp steps, instead of
+  requiring the whole wrapped line to fit within one page. This closes the TAB-expansion,
+  word-wrap-gap, and random-binary-content gaps that T164's minimum-height increase could not
+  (and structurally cannot) fully close - any fixed minimum height will always have some wrap
+  pattern that still overflows it. Headless test: a line whose wrapped height is several times
+  the content area's height (e.g. a long run of `"a"*28 + " "` or an all-TAB line) is fully
+  reachable via repeated PageDown, each step advancing by one content-area's-worth of rows within
+  the line rather than skipping the whole line or stalling.
