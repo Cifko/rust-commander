@@ -13005,7 +13005,7 @@ earlier one landing differently than planned.
   bucket-dependent flags and cross-reference 5.12/5.13, verified against those sections and
   directly against `src/icons/windows.rs`'s `shell_flags`/`fetch_extra_large_icon`. No code
   touched; one review round, APPROVE.)*
-- [ ] T166 (F1, Finding 55): Investigate Finding 45's still-unexplained live symptom (window left
+- [x] T166 (F1, Finding 55): Investigate Finding 45's still-unexplained live symptom (window left
   one zoom step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did NOT
   fix (that repaint was already guaranteed by an existing `MinInnerSize` resend - see T146's own
   entry). Add opt-in, env-var-gated per-frame tracing in `CommanderApp::logic`'s grow check (pass
@@ -13015,6 +13015,41 @@ earlier one landing differently than planned.
   the window growing to the floor with no further input. If either fails, keep requesting a
   bounded repaint while below the floor / a grow is pending, instead of relying on exactly one
   follow-up frame. Any live reproduction needs the user's explicit up-front permission.
+  *(Done, entirely headlessly - no live reproduction was attempted or permitted this session.
+  Test (a)/hypothesis 3 did NOT reproduce: egui/eframe's own "repeat twice to settle" credit
+  already keeps a follow-up frame alive across a discard-and-repeat pass, independent of the
+  grow check's own `request_repaint()` call (confirmed by mutation-removing that call entirely -
+  the captured repaint callbacks were byte-identical). Test (b)/hypothesis 1 DID reproduce: an
+  `inner_rect` lag of 2+ frames left nothing scheduling a further repaint under the old one-shot
+  mechanism (T146's fix only fired on the exact `ppp_changed_this_frame` frame). Fixed with a new
+  bounded `grow_check_retries_remaining: u8` counter (`GROW_CHECK_MAX_RETRIES = 3`), armed on the
+  ppp-change skip frame and consumed one-per-frame while `below_floor` reads ambiguously false,
+  reset on an actual grow. New opt-in tracing behind `COMMANDER_TRACE_GROW_CHECK` logs, per
+  pass-0 frame: timestamp (`ctx.input(|i| i.time)`), pass index, ppp, inner_rect,
+  ppp_changed_this_frame, below_floor, min_size_floor, the actual sent MinInnerSize/InnerSize
+  values (not just booleans), and retries_remaining - plus a companion trace line for skipped
+  (non-pass-0) frames. Two code-review rounds (round 1 CHANGES_REQUESTED - test (a) was vacuous
+  for the hypothesis it claimed to check, since it ran the next frame by hand regardless of
+  whether any repaint had actually been requested; fixed by capturing real repaint-callback
+  requests via `ctx.set_request_repaint_callback` and checking them against eframe's actual
+  pass-staleness acceptance rule - round 2 APPROVE) and two ux-review rounds (round 1 APPROVE
+  with several diagnostic-completeness notes, round 2 APPROVE); a small polish pass then fixed a
+  remaining doc-comment misattribution and three tracing-completeness gaps (timestamp on skipped
+  frames, accurate Option<Vec2> wording, logging retries_remaining) before testing. Both
+  reviewers independently investigated egui-winit/winit's actual Windows resize path and
+  concluded this fix, while correct and non-regressive, most likely does NOT explain Finding 45's
+  real "5+ second" live symptom - hypothesis 1's lag is a one-frame-level egui-internal timing
+  gap, not a plausible multi-frame async OS resize lag on Windows, where `inner_rect` comes from
+  a synchronous `GetClientRect`. Hypotheses 2 and 4 (the `MinInnerSize` -> `SetWindowPos` ->
+  `WM_GETMINMAXINFO` clamp path, or command ordering) remain the more likely real cause and are
+  not yet investigated. Finding 45/Finding 55 (docs/UX_REVIEW.md) are recorded as still open, not
+  closed by this task, pending a follow-up live-trace investigation using the new
+  `COMMANDER_TRACE_GROW_CHECK` env var - that investigation needs the user's explicit up-front
+  permission before any live reproduction, same restriction this task itself operated under.
+  Tester independently re-drove both headless scenarios, confirmed the tracing's output format
+  and opt-in/zero-cost behavior directly, and reconfirmed via mutation testing that test (b)
+  genuinely requires the 3-frame retry bound (a 2-frame version would pass vacuously due to
+  egui's own free settle-credit repaint). RESULT: PASS.)*
 - [x] T165 (F36, Finding 54): Make Text mode's invalid-byte marker (U+FFFD) sit within 1
   physical px of the surrounding brackets' bottom at ppp 1.0, 1.25, 1.5 and 2.0, without changing
   T129/T144's shared fallback-font order or `segoeui.ttf`'s `y_offset_factor` (moving `malgun.ttf`

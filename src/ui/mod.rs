@@ -187,6 +187,32 @@ pub struct CommanderApp {
     /// mismatched reading; the very next frame's `inner_rect` has caught up
     /// and is safe to act on.
     prev_frame_ppp: Option<f32>,
+    /// T166 (F1, Finding 55): a short, bounded number of further pass-0
+    /// frames, after the one `ppp_changed_this_frame` skip frame above, in
+    /// which the grow check keeps requesting an immediate repaint even if
+    /// `below_floor` reads `false` - rather than trusting that single
+    /// follow-up frame's own `inner_rect` reading to have already caught
+    /// up. Set to [`GROW_CHECK_MAX_RETRIES`] whenever `ppp_changed_this_
+    /// frame` fires. Code review round 1 (MINOR, T166): decremented by one
+    /// only on a later pass-0 frame where the check actually reads an
+    /// `inner_rect` and finds it still, ambiguously, not below the floor
+    /// (`!special_cased_state && !ppp_changed_this_frame && inner_rect is
+    /// Some(_) && !below_floor`); reset to `0` as soon as a grow actually
+    /// happens (`below_floor` true - nothing left to retry for once the
+    /// window has actually been resized); and left completely untouched -
+    /// neither decremented nor reset - on any frame where the window is
+    /// maximized/fullscreen/minimized, where `inner_rect` is `None` (no
+    /// reading to act on, ambiguous or otherwise), or on the `ppp_changed_
+    /// this_frame` skip frame itself (which just set it). `0` in `new`, so
+    /// a fresh app with no zoom change yet never retries anything. This
+    /// exists because the `ppp_changed_this_frame` skip's
+    /// own doc comment only ever confirmed a *one-frame* lag between
+    /// `ctx.pixels_per_point()` and `egui-winit`'s own `ViewportInfo.
+    /// inner_rect` live; nothing confirms that lag is always exactly one
+    /// frame on every machine/compositor, and Finding 45/T166's own still-
+    /// unexplained live symptom (the window left one zoom step below the
+    /// floor for 5+ seconds) is consistent with it sometimes taking longer.
+    grow_check_retries_remaining: u8,
     /// F33/T110: `Some` once `set_window_tracker` has installed it (`main.rs`,
     /// Windows only, with the `WindowSettings` loaded at startup), `None` in
     /// `new` - the same "safe default" pattern `icons`/`trasher_factory` use,
@@ -1297,6 +1323,7 @@ impl CommanderApp {
             min_size_floor: min_inner_size_floor(&egui::Context::default()),
             last_sent_min_size_ppp: None,
             prev_frame_ppp: None,
+            grow_check_retries_remaining: 0,
             window_tracker: None,
             startup_fix: None,
             cloak_state: CloakState::NotCloaked,
@@ -2522,6 +2549,97 @@ impl CommanderApp {
     }
 }
 
+/// T166 (F1, Finding 55): the bound [`CommanderApp::grow_check_retries_
+/// remaining`] (that field's own doc comment has the full reasoning) is
+/// reset to on every `ppp_changed_this_frame` skip frame - a handful of
+/// further pass-0 frames, not an unbounded poll, the same "cheap, bounded
+/// grace" idiom `resolve_dialog_enter_with_grace` (T114) and T169's own
+/// one-shot focus-move grace already use elsewhere in this file, just
+/// bounded by a small frame count here instead of a single bool.
+const GROW_CHECK_MAX_RETRIES: u8 = 3;
+
+/// T166 (F1, Finding 55): opt-in, per-frame diagnostic tracing for the
+/// active-grow check in `CommanderApp::logic` (T118/T146's own "is the
+/// window below its floor" mechanism) - added to investigate Finding 45's
+/// still-unexplained live symptom (the window left one zoom step below the
+/// grown floor for 5+ seconds after Ctrl+=) without permanently paying for
+/// an `eprintln!` on every frame of every run. Enabled only when the
+/// `COMMANDER_TRACE_GROW_CHECK` environment variable is set to anything,
+/// read once per process (not re-read from the environment every single
+/// frame) via a cached `OnceLock`. This crate has no logging framework of
+/// its own (no `log`/`tracing` dependency) - matching the existing bespoke,
+/// presence-only env-var style already used elsewhere in this crate (e.g.
+/// `app.rs`'s own `PATHEXT`/`USERNAME` reads), rather than inventing a new
+/// convention or adding a new dependency just for this.
+fn grow_check_tracing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("COMMANDER_TRACE_GROW_CHECK").is_some())
+}
+
+/// Prints one line per pass-0 frame the active-grow check actually runs on,
+/// when [`grow_check_tracing_enabled`] opts in - see that function's own
+/// doc comment for why this is gated at all. Every field named in T166's
+/// own task text: the pass index (always `0` here - the grow check itself
+/// only ever runs on pass 0 - included anyway so a trace line never has to
+/// be cross-referenced against a separate "which pass was this" log line),
+/// `pixels_per_point`, the raw `inner_rect` reading the grow check itself
+/// saw this frame, `ppp_changed_this_frame`, `below_floor`, and the actual
+/// `MinInnerSize`/`InnerSize` command values sent this frame (`None` if
+/// that command was not sent at all this frame).
+///
+/// Code review round 1 (MINOR, both reviewers): the task's own proposal
+/// (`docs/UX_REVIEW.md`'s Finding 55 entry) asked for a timestamp and the
+/// actual command values, not just whether they were sent - a live trace
+/// with neither cannot show the 5+ second timescale Finding 45's own
+/// symptom runs on (so cannot distinguish "no frame ran for 5s" from
+/// "frames ran but didn't grow"), and cannot help investigate hypothesis 4
+/// (clamping/ordering bugs in the resize path itself) without seeing what
+/// size was actually sent. `time` is `ctx.input(|i| i.time)` - egui's own
+/// per-frame clock (already seconds, monotonic within a run, and exactly
+/// what every other time-based test/mechanism in this file reads) - rather
+/// than a separate `Instant`, since this is purely a diagnostic label, not
+/// a value anything here computes from.
+#[allow(clippy::too_many_arguments)]
+fn trace_grow_check(
+    pass_index: usize,
+    time: f64,
+    ppp: f32,
+    inner_rect: Option<egui::Rect>,
+    ppp_changed_this_frame: bool,
+    below_floor: bool,
+    min_size_floor: egui::Vec2,
+    sent_min_inner_size: Option<egui::Vec2>,
+    sent_inner_size: Option<egui::Vec2>,
+    retries_remaining: u8,
+) {
+    if grow_check_tracing_enabled() {
+        eprintln!(
+            "[T166 grow check] t={time:.3} pass={pass_index} ppp={ppp} \
+             inner_rect={inner_rect:?} ppp_changed_this_frame={ppp_changed_this_frame} \
+             below_floor={below_floor} min_size_floor={min_size_floor:?} \
+             sent_min_inner_size={sent_min_inner_size:?} sent_inner_size={sent_inner_size:?} \
+             retries_remaining={retries_remaining}"
+        );
+    }
+}
+
+/// The companion of [`trace_grow_check`] for a pass the grow check does
+/// *not* run on at all (`ctx.current_pass_index() != 0` - e.g. a discard-
+/// and-repeat pass of the same frame, one of Finding 45/T166's own
+/// candidate hypotheses for the live symptom: "a discard-and-repeat pass
+/// consuming the repaint"). Logged separately from [`trace_grow_check`]
+/// itself (rather than folding a `skipped` case into it) since none of that
+/// function's other fields (`ppp_changed_this_frame`, `below_floor`, the
+/// two `Option<Vec2>` "what was sent" values) are computed - or meaningful -
+/// on a pass the whole check never runs on. `time` is `ctx.input(|i| i.time)`,
+/// the same clock `trace_grow_check` logs, so skipped-pass lines can be
+/// placed on the same timeline as the main trace's pass-0 lines.
+fn trace_grow_check_skipped(pass_index: usize, time: f64) {
+    if grow_check_tracing_enabled() {
+        eprintln!("[T166 grow check] t={time:.3} pass={pass_index} skipped (not pass 0)");
+    }
+}
+
 impl eframe::App for CommanderApp {
     /// Called every pass, including (unlike `ui`, below) while the root
     /// viewport is not visible (minimized or occluded) - see `handle_close_
@@ -2560,9 +2678,11 @@ impl eframe::App for CommanderApp {
         // own) carries no new scale change of its own worth resending for.
         if ctx.current_pass_index() == 0 {
             let ppp = ctx.pixels_per_point();
+            let mut sent_min_inner_size: Option<egui::Vec2> = None;
             if self.last_sent_min_size_ppp != Some(ppp) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size_floor));
                 self.last_sent_min_size_ppp = Some(ppp);
+                sent_min_inner_size = Some(self.min_size_floor);
             }
 
             // T118 MAJOR (ux-reviewer, re-review of T118): resending
@@ -2667,25 +2787,80 @@ impl eframe::App for CommanderApp {
             // that resend is ever moved, made conditional, or removed.
             if ppp_changed_this_frame {
                 ctx.request_repaint();
+                // T166 (F1, Finding 55): the single skip frame above relies
+                // on the very next frame's `inner_rect` having already
+                // caught up - confirmed to usually be exactly one frame
+                // behind, but never confirmed to be *at most* one frame
+                // behind on every machine/compositor, and Finding 45's own
+                // live symptom (the window left one zoom step below the
+                // floor for 5+ seconds) is consistent with it sometimes
+                // taking longer. Arm a short, bounded number of further
+                // retries (see `GROW_CHECK_MAX_RETRIES`'s own doc comment)
+                // so a slower-than-usual catch-up still gets a repeated
+                // nudge instead of being left to whatever other, unrelated
+                // repaint eventually happens to run next.
+                self.grow_check_retries_remaining = GROW_CHECK_MAX_RETRIES;
             }
             let info = ctx.input(|i| i.viewport().clone());
             let special_cased_state = info.maximized == Some(true)
                 || info.fullscreen == Some(true)
                 || info.minimized == Some(true);
+            let mut below_floor = false;
+            let mut sent_inner_size: Option<egui::Vec2> = None;
             if !special_cased_state && !ppp_changed_this_frame {
                 if let Some(inner) = info.inner_rect {
                     let current = inner.size();
                     let axis_below_floor_in_px = |current: f32, floor: f32| -> bool {
                         (current * ppp).round() < (floor * ppp).round()
                     };
-                    let below_floor = axis_below_floor_in_px(current.x, self.min_size_floor.x)
+                    below_floor = axis_below_floor_in_px(current.x, self.min_size_floor.x)
                         || axis_below_floor_in_px(current.y, self.min_size_floor.y);
                     if below_floor {
                         let grown = current.max(self.min_size_floor);
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(grown));
+                        sent_inner_size = Some(grown);
+                        // The window has actually been resized - nothing
+                        // left to retry blindly for.
+                        self.grow_check_retries_remaining = 0;
+                    } else if self.grow_check_retries_remaining > 0 {
+                        // T166 (F1, Finding 55): `below_floor` reading
+                        // `false` here is exactly as consistent with "the
+                        // window is genuinely fine" as it is with "inner_
+                        // rect hasn't caught up to the shrink yet" (both
+                        // look identical from this one frame's reading
+                        // alone) - so while retries remain armed, keep
+                        // requesting an immediate repaint rather than
+                        // assuming the former.
+                        self.grow_check_retries_remaining -= 1;
+                        ctx.request_repaint();
                     }
                 }
+                // No `else` arm for a missing `inner_rect` (`None`): unlike
+                // the "read, but not (yet) below the floor" case above,
+                // there is no ambiguity to retry here - a missing reading
+                // means there is nothing for this check to act on at all,
+                // lagging or not, so retrying would just be a bounded
+                // amount of pointless busy-work (and, confirmed while
+                // implementing this task, spuriously stole a later, non-
+                // zero-delay repaint request's "smallest delay wins" race
+                // in `eframe_app_logic_retries_the_uncloak_next_frame_
+                // when_it_fails`, which never supplies a `ViewportInfo` at
+                // all).
             }
+            trace_grow_check(
+                ctx.current_pass_index(),
+                ctx.input(|i| i.time),
+                ppp,
+                info.inner_rect,
+                ppp_changed_this_frame,
+                below_floor,
+                self.min_size_floor,
+                sent_min_inner_size,
+                sent_inner_size,
+                self.grow_check_retries_remaining,
+            );
+        } else {
+            trace_grow_check_skipped(ctx.current_pass_index(), ctx.input(|i| i.time));
         }
 
         // T117/T125 (F33, Findings 26 and 34): the uncloak half of the
@@ -30391,6 +30566,328 @@ mod window_geometry_wiring_tests {
             "expected the guaranteed follow-up frame to grow the window \
              with InnerSize({floor:?}) with no further input needed, got \
              {retry_frame:?}"
+        );
+    }
+
+    // ---- T166 (F1, Finding 55): investigating Finding 45's still-
+    // unexplained live symptom - a discard-and-repeat pass on the ppp-
+    // change frame, and `inner_rect` lagging more than the usual one frame
+    // ------------------------------------------------------------------
+
+    /// Required test (a): a `pixels_per_point` change on pass 0, with an
+    /// extra forced discard-and-repeat pass of that same frame (`ctx.
+    /// request_discard`, the same mechanism a real `ThemeSync` change can
+    /// trigger - and one of Finding 45/T166's own candidate hypotheses: "a
+    /// discard-and-repeat pass consuming the repaint"), must still leave
+    /// the very next real frame able to retry the grow check from a fresh
+    /// pass 0, exactly as if the discard had never happened.
+    ///
+    /// The discard-repeat pass itself runs with `ctx.current_pass_index()
+    /// == 1`, so the whole grow check (including `self.prev_frame_ppp`/
+    /// `self.last_sent_min_size_ppp`'s own bookkeeping) is skipped on it,
+    /// per the pass-0 guard a few lines above in `logic` - this test's
+    /// first part confirms that skip leaves no stale state behind: the
+    /// `MinInnerSize` resend from pass 0 still reaches the final
+    /// `FullOutput` (`ViewportOutput::append` concatenates every pass's
+    /// `commands`, regardless of which passes were discarded - confirmed
+    /// against egui 0.36.2's own `viewport.rs` source), and the grow check
+    /// itself still correctly skips (no `InnerSize`) on this frame.
+    ///
+    /// Code review round 1 (MAJOR): merely running a further frame by hand
+    /// afterward, regardless of whether anything actually scheduled it,
+    /// would also pass if pass 0's discard had silently swallowed the
+    /// retry - exactly hypothesis 3's failure mode. So this test's second
+    /// part instead installs `ctx.set_request_repaint_callback` (the same
+    /// idiom `eframe_frame_waiting_for_resize_survives_a_discarded_repeat_
+    /// pass`, above, uses for the same reason) *before* running the ppp-
+    /// change frame, to capture every repaint request it fires across both
+    /// of its passes, and asserts that at least one of them is both zero-
+    /// delay and would actually be accepted - not dropped as outdated - by
+    /// real eframe's own winit integration (`native/run.rs`'s `UserEvent::
+    /// RequestRepaint` handler: it only honours a captured `current_
+    /// cumulative_pass_nr` that still equals the viewport's current
+    /// `cumulative_pass_nr` by the time the event is handled, or is exactly
+    /// one less than it; anything older is logged and dropped).
+    ///
+    /// Measured directly on this scenario: the two repaint callbacks fired
+    /// are `(ZERO, pass_nr=2)` from pass 0 and `(ZERO, pass_nr=3)` from
+    /// pass 1, with `cumulative_pass_nr_for(ROOT)` at 4 once the whole frame
+    /// (both passes) has completed.
+    ///
+    /// Code review round 2 (MINOR, mutation-tested): neither of these two
+    /// entries is pass 0's own grow-check `ctx.request_repaint()` call
+    /// reaching the callback - egui 0.36.2's `request_repaint_after` only
+    /// invokes the callback when `delay < repaint_delay`, and on pass 0
+    /// `repaint_delay` is already ZERO by the time the grow check runs, so
+    /// that call fires no callback at all here. Removing the grow check's
+    /// `ctx.request_repaint()` entirely confirmed this: the captured
+    /// requests were byte-identical and the test still passed. Both
+    /// entries actually come from `Context::begin_pass_repaint_logic`
+    /// spending egui's own built-in "repeat a repaint twice to let things
+    /// settle" credit, which `ctx.set_zoom_factor` above is what arms - not
+    /// the grow check's own request. Real eframe would reject the pass-0
+    /// entry (2 is two behind 4, outside the "equal or one behind" window)
+    /// as outdated regardless; what survives and keeps the window alive is
+    /// the pass-1 entry. So in this scenario the surviving follow-up frame
+    /// does not depend on the app's own repaint request at all - this test
+    /// characterizes egui/eframe's own built-in settle-credit behavior, not
+    /// a guarantee provided by T146's specific repaint call. This test
+    /// asserts against `cumulative_pass_nr_for` read right after the frame
+    /// completes (matching the task's own `>= current - 1` framing), rather
+    /// than hardcoding these exact pass numbers, so it keeps working if
+    /// egui's own internal pass-numbering details shift.
+    ///
+    /// The third part is the actual "fresh pass-0 retry frame" the task
+    /// text asks for: one further plain frame, with no discard of its own,
+    /// now reporting the shrunk size - the window must still grow to the
+    /// floor here, proving the extra discard pass didn't silently consume
+    /// or corrupt the retry this same frame already armed.
+    #[test]
+    fn logic_still_retries_from_a_fresh_pass_zero_after_a_discarded_repeat_pass_on_the_ppp_change_frame(
+    ) {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        let _ =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+
+        ctx.set_zoom_factor(1.1);
+
+        // Code review round 1 (MAJOR): captures every repaint request
+        // fired across both passes of the frame below, so the assertion
+        // after it can check what real eframe would actually do with them
+        // - not just assume a repaint was requested at all.
+        let requested: Arc<Mutex<Vec<(Duration, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requested);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            captured
+                .lock()
+                .unwrap()
+                .push((info.delay, info.current_cumulative_pass_nr));
+        });
+
+        // The ppp-change frame itself, with a forced discard-and-repeat
+        // pass tacked on - the same idiom `eframe_app_logic_does_not_
+        // uncloak_on_a_discarded_repeat_pass_of_the_settled_frame` (above,
+        // in `window_geometry_wiring_tests`) already uses for the same
+        // mechanism.
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw_input = windowed_input();
+        raw_input
+            .viewports
+            .insert(egui::ViewportId::ROOT, info_with_inner_size(floor));
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            <CommanderApp as eframe::App>::logic(&mut app, ui.ctx(), &mut frame);
+            app.frame(ui);
+            if ui.ctx().current_pass_index() == 0 {
+                ui.ctx()
+                    .request_discard("force a repeat pass for this test");
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            out.platform_output.num_completed_passes, 2,
+            "sanity: the discard was actually honoured"
+        );
+        let change_frame_commands: Vec<egui::ViewportCommand> = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| {
+                v.commands
+                    .iter()
+                    .filter(|c| !matches!(c, egui::ViewportCommand::SetTheme(_)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            change_frame_commands.contains(&egui::ViewportCommand::MinInnerSize(floor)),
+            "sanity: MinInnerSize must still reach the final FullOutput \
+             despite the extra discard pass, got {change_frame_commands:?}"
+        );
+        assert!(
+            !change_frame_commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "the ppp-change frame must still skip the grow check even with \
+             an internal discard-and-repeat pass, got {change_frame_commands:?}"
+        );
+
+        // The actual hypothesis-3 check: at least one captured repaint
+        // request must be zero-delay AND carry a `current_cumulative_
+        // pass_nr` real eframe's own acceptance rule (`native/run.rs`,
+        // `UserEvent::RequestRepaint`) would honour rather than drop as
+        // outdated - i.e. equal to, or exactly one behind, the viewport's
+        // `cumulative_pass_nr` once this frame has fully completed. If the
+        // discard had silently swallowed the retry, either no zero-delay
+        // request would be captured at all, or the only one captured would
+        // be too old to survive this check.
+        let captured_requests = requested.lock().unwrap().clone();
+        let current = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        assert!(
+            captured_requests.iter().any(|&(delay, pass_nr)| {
+                delay == Duration::ZERO && (pass_nr == current || pass_nr + 1 == current)
+            }),
+            "expected at least one zero-delay repaint request, captured via \
+             ctx.set_request_repaint_callback, with a current_cumulative_\
+             pass_nr real eframe's own winit integration would still accept \
+             (equal to, or exactly one behind, the current cumulative_pass_\
+             nr of {current}) - otherwise the discard-and-repeat pass would \
+             have silently left nothing scheduling a follow-up frame; got \
+             {captured_requests:?}"
+        );
+
+        // The fresh pass-0 retry frame: a plain further frame, no discard
+        // of its own, with inner_rect now caught up to the shrunk size.
+        let shrunk = floor / 1.1;
+        let retry_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(shrunk)));
+        assert!(
+            retry_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "expected the next frame to still grow the window to the floor \
+             with InnerSize({floor:?}) after the discard-laden ppp-change \
+             frame, got {retry_frame:?}"
+        );
+    }
+
+    /// Required test (b): `inner_rect` lagging *two* frames behind
+    /// `pixels_per_point` (not just the usual one the long comment on the
+    /// grow check documents and `logic_grows_a_window_one_pass_after_
+    /// pixels_per_point_changes` above exercises) - simulating a slower-
+    /// than-usual window manager report - must still eventually grow the
+    /// window to the floor, with no further user input of any kind.
+    ///
+    /// Drives this the same way `logic_requests_a_repaint_on_the_ppp_
+    /// change_skip_frame_so_the_retry_is_not_left_to_chance` above proves
+    /// the one-frame-lag case: by observing the actual `ctx.
+    /// set_request_repaint_callback` invocation (the mechanism eframe's
+    /// real integration acts on), not just the final `InnerSize` command,
+    /// since the real bug this task investigates is a *missing* repaint
+    /// request leaving a correctly-lagging `inner_rect` with no further
+    /// frame ever scheduled to re-check it - a window stuck exactly as
+    /// Finding 45 describes, not a wrong computation once a frame does run.
+    ///
+    /// Needs *three* consecutive stale-reading frames after the zoom
+    /// change, not two, to actually distinguish a fix from no fix at all:
+    /// confirmed directly against egui 0.36.2's own `Context::request_
+    /// repaint_after` / `begin_pass_repaint_logic` (`context.rs`) that any
+    /// zero-delay repaint request unconditionally arms one *free*,
+    /// unrelated extra repaint of its own ("Each request results in two
+    /// repaints, just to give some things time to settle" - `outstanding`
+    /// bookkeeping) - so the frame immediately after the ppp-change skip
+    /// frame always sees a zero-delay callback fire regardless of whether
+    /// this task's own fix exists at all. A mutation test run while
+    /// implementing this task (manually disabling the new retry-request
+    /// call below) confirmed a version of this test with only one
+    /// follow-up stale frame still passed even with the fix removed,
+    /// entirely because of that unrelated free extra repaint - this
+    /// version's extra (third) stale frame is what actually depends on the
+    /// fix: only the fix's own explicit `ctx.request_repaint()` call on the
+    /// *second* stale frame arms the credit the *third* stale frame's own
+    /// `begin_pass` then consumes.
+    #[test]
+    fn logic_keeps_requesting_a_repaint_while_inner_rect_lags_two_frames_behind_a_ppp_change() {
+        let (_l, _r, _s, _loc, mut app) = app_with_location();
+        let ctx = egui::Context::default();
+        let floor = app.min_size_floor;
+
+        for _ in 0..5 {
+            let _ = commands_from_a_real_pass_with_info(
+                &ctx,
+                &mut app,
+                Some(info_with_inner_size(floor)),
+            );
+        }
+
+        let requested_delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+        let captured_delay = Arc::clone(&requested_delay);
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            *captured_delay.lock().unwrap() = Some(info.delay);
+        });
+
+        // FRAME 1: the ppp-change frame itself - inner_rect lags one frame
+        // behind, still reporting the old (sufficient) size.
+        ctx.set_zoom_factor(1.1);
+        let change_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+        assert!(
+            !change_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "sanity: the ppp-change frame itself must skip the grow check, \
+             got {change_frame:?}"
+        );
+        assert_eq!(
+            *requested_delay.lock().unwrap(),
+            Some(Duration::ZERO),
+            "sanity: T146's own one-shot repaint must still fire on the \
+             ppp-change frame itself"
+        );
+
+        // FRAME 2: pixels_per_point has now been stable for a whole frame,
+        // but inner_rect is STILL reporting the old, stale size - a second
+        // frame of lag, which looks, from this one frame's own reading
+        // alone, identical to "the window genuinely never needed to grow".
+        // This frame's own zero-delay callback fire is *not* yet proof of
+        // anything beyond egui's own unrelated "free extra repaint" (see
+        // this test's own doc comment) - it is the frame *after* this one
+        // that actually proves the fix.
+        *requested_delay.lock().unwrap() = None;
+        let still_lagging_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+        assert!(
+            !still_lagging_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "sanity: still reporting the old, sufficient size, so there is \
+             nothing to grow yet, got {still_lagging_frame:?}"
+        );
+
+        // FRAME 3: a *third* consecutive stale reading. By now egui's own
+        // one-shot "free extra repaint" credit (armed by FRAME 1's zero-
+        // delay request) has already been spent on FRAME 2's own
+        // `begin_pass` - the only thing that can still arm a repaint
+        // request observable here is this task's own fix, requesting one
+        // explicitly on FRAME 2 because `below_floor` still read `false`
+        // with retries left armed.
+        *requested_delay.lock().unwrap() = None;
+        let second_still_lagging_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(floor)));
+        assert!(
+            !second_still_lagging_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+            "sanity: still reporting the old, sufficient size, so there is \
+             nothing to grow yet, got {second_still_lagging_frame:?}"
+        );
+        let delay_after_third_stale_frame = *requested_delay.lock().unwrap();
+        assert_eq!(
+            delay_after_third_stale_frame,
+            Some(Duration::ZERO),
+            "T166: expected logic to keep requesting an immediate repaint \
+             while a grow could still be pending (inner_rect not yet \
+             caught up after two full lagging frames beyond the usual \
+             one), rather than leaving the window stuck with no further \
+             frame ever scheduled to recheck it - exactly Finding 45's \
+             live symptom - got {delay_after_third_stale_frame:?}"
+        );
+
+        // FRAME 4: inner_rect finally catches up to the real, already-
+        // shrunk size, with no further input of any kind beyond the
+        // repaint FRAME 3 was just confirmed to have requested.
+        let shrunk = floor / 1.1;
+        let catch_up_frame =
+            commands_from_a_real_pass_with_info(&ctx, &mut app, Some(info_with_inner_size(shrunk)));
+        assert!(
+            catch_up_frame
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(size) if *size == floor)),
+            "expected the window to finally grow to the floor with \
+             InnerSize({floor:?}) once inner_rect caught up, got \
+             {catch_up_frame:?}"
         );
     }
 }

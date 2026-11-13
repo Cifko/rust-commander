@@ -1880,7 +1880,7 @@ gap, the robust fix is to keep requesting repaints (bounded, for example up to ~
 floor. Do not depend on exactly one follow-up frame. A live reproduction with tracing on is a
 real-window investigation, so it needs the user's explicit permission per CLAUDE.md.
 
-- [ ] T166 (F1): Investigate Finding 45's still-unexplained live symptom (window left one zoom
+- [x] T166 (F1): Investigate Finding 45's still-unexplained live symptom (window left one zoom
   step below the grown floor for 5+ seconds after Ctrl+=), which T146's repaint did not fix
   (that repaint was already guaranteed). Add opt-in, env-var-gated per-frame tracing in
   `CommanderApp::logic`'s grow check (pass index, ppp, `inner_rect`, `ppp_changed_this_frame`,
@@ -1890,6 +1890,22 @@ real-window investigation, so it needs the user's explicit permission per CLAUDE
   further input. If either fails, keep requesting a bounded repaint while below the floor / a
   grow is pending, instead of relying on exactly one follow-up frame. Any live reproduction needs
   the user's explicit up-front permission.
+  *(Done, headlessly only - no live reproduction was attempted, per the note above. Hypothesis 3
+  (test a) did not reproduce: egui/eframe's own "repeat twice to settle" credit already keeps a
+  follow-up frame alive across a discard-and-repeat pass, independent of the app's own repeat
+  request. Hypothesis 1 (test b) did reproduce - a 2+ frame `inner_rect` lag left nothing
+  scheduling a further repaint under the old one-shot mechanism - fixed with a bounded,
+  3-retry-max repaint request. Tracing added behind `COMMANDER_TRACE_GROW_CHECK`, logging
+  timestamp, pass index, ppp, inner_rect, ppp_changed_this_frame, below_floor, min_size_floor,
+  the actual sent MinInnerSize/InnerSize values, and retries_remaining - see docs/DESIGN.md's
+  T166 entry for the fix-round history. Both reviewers, after reading egui-winit/winit's actual
+  Windows resize path, concluded this fix likely does NOT explain Finding 45's real "5+ second"
+  symptom (hypothesis 1's lag is a one-frame-level egui-internal timing gap, not a plausible
+  multi-frame async OS resize lag on Windows) - hypotheses 2 and 4 (the `MinInnerSize` ->
+  `SetWindowPos` -> `WM_GETMINMAXINFO` clamp path, or command ordering) remain the more likely
+  real cause. Finding 45/this Finding 55 should stay open for a follow-up live-trace
+  investigation using the new `COMMANDER_TRACE_GROW_CHECK` env var - that investigation needs
+  the user's explicit up-front permission before any live reproduction, same as noted above.)*
 
 ### 56. Keystrokes typed after a deferred command-line Enter in the same input batch are thrown away, so typing two commands quickly loses the second one (Low, by design in T123/T148; found during T148's UX review)
 
