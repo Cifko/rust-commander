@@ -12912,7 +12912,7 @@ earlier one landing differently than planned.
   as a candidate follow-up rather than a new backlog task since it's low-priority and affects
   only rare characters.)*
 
-- [ ] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
+- [x] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
   `deferred_dialog_focus_move_events` on the frame right after a split if the split-off key's
   focus move hasn't landed yet (egui doesn't always apply a focus move within the frame it
   arrives - a Shift+Tab back onto a text field, or a Tab that wraps around to the first field,
@@ -12924,6 +12924,33 @@ earlier one landing differently than planned.
   starts no transfer (this one is the unsafe-direction case - a transfer currently starts
   batched even though the same keys one at a time end on Cancel); Credentials (user `bob`,
   Password focused) `[Shift+Tab, Tab, Tab, Enter]` connects as bob.
+  *(Done, with one deviation from the task's literal rule - verified against egui 0.36.2's own
+  `Memory::Focus` source. The literal "hold whenever focus still equals the pre-key id" rule is
+  insufficient (misses the wrapping-Tab case, which reads focus as `None` for one extra call,
+  not the pre-key id) AND over-corrects (a plain Shift+Tab leaves focus unchanged but queues the
+  real move in `id_next_frame`, applied at the very top of the next pass - already safe to
+  splice into with no extra grace - so holding grace there regressed two pre-existing T124
+  tests). Implemented condition: hold one-shot grace when `focus_before_batch.is_none()` OR
+  (`focus_before_batch == pre_split_focus` AND the next held event is itself a focus-move key) -
+  the latter covers a forward Tab immediately behind a Shift+Tab, which needs the grace because
+  `had_focus_last_frame` is keyed off focus from one pass too far back to recognize the widget
+  `id_next_frame` just handed focus to. New `AppState` fields `dialog_focus_move_split_pre_focus`
+  and `dialog_focus_move_split_grace_used` (`src/app.rs`) track this; cleared alongside
+  `deferred_dialog_focus_move_events` in `replace_dialog`/`confirm_dialog`/`cancel_dialog`. A fix
+  round closed a MAJOR bug the code reviewer found and verified: the grace branch was letting
+  that frame's own new input (e.g. a same-frame Enter) jump ahead of the already-held queue
+  instead of being queued behind it, which could reproduce the exact unsafe-transfer bug this
+  task targets (Copy: batch split into the grace, then Enter arrives on the grace frame itself -
+  before the fix this started a transfer). Fixed by appending the grace frame's new events onto
+  the held queue before returning, instead of processing them immediately; both reviewers
+  independently verified via their own probes/mutation tests that this closes the gap without
+  adding visible lag to ordinary (non-racing) typing. Two code-review rounds (round 1
+  CHANGES_REQUESTED on the reorder bug, round 2 APPROVE) and two ux-review rounds (round 1
+  APPROVE with 2 minor test notes plus 2 out-of-scope follow-up bugs found and filed separately
+  as T170/Finding 58 and T171/Finding 59, round 2 APPROVE) before testing; tester added an
+  independent integration-test file (`tests/dialog_focus_move_grace.rs`) built directly on the
+  public API, mutation-tested against both the grace condition and the reorder fix to confirm
+  each catches its own specific bug precisely. RESULT: PASS.)*
 - [ ] T168 (F12, Finding 56): Instead of dropping every event that follows a deferred
   command-line or path-edit Enter in the same batch (`handle_command_line_keyboard`,
   `handle_path_edit_keyboard`, and T148's `handle_panel_keyboard` `after_deferred_enter`), queue
@@ -13010,6 +13037,23 @@ earlier one landing differently than planned.
   `"F2 Text"`) to the app's own `Key: action · Key: action` format, matching T136's viewer fix:
   `F2: Hex · Esc: close` / `F2: Text · Esc: close`, plus the Prev/Next hints in the same style.
   Update every test asserting on the old literal hint strings.
+- [ ] T170 (F32, Finding 58): In `apply_dialog_focus_move_hook`, split the held queue again
+  before any focus-move key that follows text in that same held batch, instead of only granting
+  T169's grace when the *first* held event is itself a focus-move key. Measured: Copy
+  `[Tab, Shift+Tab, x, Tab, Tab, Enter]` batched still runs a copy to the wrong destination
+  (`...destx`) where one-key-per-frame ends on Cancel - the same unsafe-direction shape T169 set
+  out to close, just one step further down the queue. Headless test, batched must match one key
+  per frame: the Copy sequence above ends on Cancel with no transfer; Create directory
+  `[Tab, Shift+Tab, z, Tab, Enter]` creates `abz`; Credentials `[Shift+Tab, x, Tab, p, Enter]`
+  connects as `bobx`/`p`.
+- [ ] T171 (F32, Finding 59): Investigate whether `apply_dialog_focus_move_hook`'s grace/split
+  mechanism (T169) generalizes to strict one-key-per-frame delivery (a key arriving every frame,
+  with no frame ever idle in between) - a delivery pattern distinct from both the existing
+  one-frame-batch and one-idle-frame-between-keys cases, not covered by any existing test.
+  Measured: Copy `[Tab, Shift+Tab, Tab, Tab, Enter]` delivered strictly runs the copy, matching
+  neither the idle-frame reference nor the post-T169 batched result (both end on Cancel). Needs a
+  new headless test-harness delivery mode (one key per frame, zero idle frames) to pin down the
+  exact mismatches before deciding on a fix.
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt

@@ -1018,6 +1018,66 @@ pub struct AppState {
     /// dialog's lifetime can never leak into a later, unrelated one, or into no
     /// dialog at all. `AppState::new`/`new_with_repaint` leave this empty.
     pub deferred_dialog_focus_move_events: Vec<egui::Event>,
+    /// Finding 57/T169 (F32): the focus id `ui/mod.rs::apply_dialog_focus_
+    /// move_hook` saw right before the key that triggered the split now held
+    /// in `deferred_dialog_focus_move_events`, i.e. the focus as of the top
+    /// of that same call, before its own frame's `begin_pass` had a chance
+    /// to act on anything.
+    ///
+    /// egui does not always apply a focus move within the very frame it is
+    /// requested, or even always the same way. A Tab that wraps around to
+    /// the dialog's first control settles mid-build, the *next* time that
+    /// pass runs (egui 0.36.2's `Memory::Focus::interested_in_focus`,
+    /// `memory/mod.rs`, has nothing left to hand its own `give_to_next` flag
+    /// to within the wrapping key's own pass - the widget it wraps *to* was
+    /// already built *earlier* in that same pass) - `ui/mod.rs`'s own hook
+    /// catches that case without even needing this field, since `ctx.
+    /// memory(|m| m.focused())` reads back `None` for that one extra call
+    /// (never the real answer for a dialog that always focuses something).
+    /// A Shift+Tab is different again: `focused_widget` itself does not
+    /// move at all - it still reads exactly as it did right before the key
+    /// ran - and the real move is instead queued in `Memory::Focus::
+    /// id_next_frame`, applied at the very top of the *next* pass's own
+    /// `begin_pass`, before that pass's widgets (and so a replayed plain
+    /// text edit) are built, so splicing into that exact next call is
+    /// already safe with no grace at all. This field is what lets the hook
+    /// tell that settled case apart from a *further* focus-move key queued
+    /// directly behind the Shift+Tab, which is not safe yet: resolving a
+    /// forward Tab needs its own `give_to_next` handed to the *next* widget
+    /// in build order, gated by `!had_focus_last_frame` - keyed off whatever
+    /// was focused *two* passes back, one pass too stale to recognize the
+    /// widget `id_next_frame` just (in that very same `begin_pass`) handed
+    /// focus to, so it wrongly refuses that widget and the move lands one
+    /// control further along than it should (confirmed live: the Copy
+    /// dialog's own `[Tab, Shift+Tab, Tab, Tab, Enter]` - this task's own
+    /// "unsafe-direction" case - started a transfer instead of ending on
+    /// Cancel without this check). Comparing this field against `ctx.
+    /// memory(|m| m.focused())` is what recognizes that specific case: focus
+    /// still reading exactly as it did right before the Shift+Tab ran, with
+    /// another focus-move key next in the held queue, means the pass that
+    /// would let `id_previous_frame` catch up has not happened yet.
+    ///
+    /// Only meaningful together with `dialog_focus_move_split_grace_used`
+    /// below and a non-empty `deferred_dialog_focus_move_events`; cleared
+    /// alongside both by the same sites that clear that queue (`raw_input_
+    /// hook`'s own two early-return cases, `confirm_dialog`, `cancel_dialog`
+    /// and `replace_dialog`), so it can never leak from one split, or one
+    /// dialog's lifetime, into another's. `AppState::new`/`new_with_repaint`
+    /// leave this `None`.
+    pub dialog_focus_move_split_pre_focus: Option<egui::Id>,
+    /// Finding 57/T169 (F32): one-shot grace, mirroring `dialog_enter_focus_
+    /// grace_used`/`resolve_dialog_enter_with_grace` (T114) exactly - the
+    /// first time `apply_dialog_focus_move_hook` finds focus not yet safely
+    /// landed (see `dialog_focus_move_split_pre_focus`'s own doc comment for
+    /// the two different ways that can be true) on the call that would
+    /// otherwise replay `deferred_dialog_focus_move_events`, this is set and
+    /// the replay is held back for exactly one more frame instead of
+    /// happening right away. A second call in a row still finding the same
+    /// condition (nothing ever actually took the move) replays anyway
+    /// rather than waiting forever. Cleared everywhere `dialog_focus_move_
+    /// split_pre_focus` is. `AppState::new`/`new_with_repaint` leave this
+    /// `false`.
+    pub dialog_focus_move_split_grace_used: bool,
     /// 3rd T109 fix round (F32.7): the Settings window's own equivalent of
     /// `pending_dialog_enter` above - same reason (a Tab/Shift+Tab in the
     /// same input batch as an Enter, before egui has applied the move) and
@@ -1342,6 +1402,8 @@ impl AppState {
             pending_dialog_enter: false,
             dialog_enter_focus_grace_used: false,
             deferred_dialog_focus_move_events: Vec::new(),
+            dialog_focus_move_split_pre_focus: None,
+            dialog_focus_move_split_grace_used: false,
             settings_pending_enter: false,
             launcher: Box::new(NoLauncher),
             net_backend: Arc::new(NoNetBackend),
@@ -3562,6 +3624,8 @@ impl AppState {
         self.pending_dialog_enter = false;
         self.dialog_enter_focus_grace_used = false;
         self.deferred_dialog_focus_move_events.clear();
+        self.dialog_focus_move_split_pre_focus = None;
+        self.dialog_focus_move_split_grace_used = false;
         self.dialog = Some(dialog);
     }
 
@@ -3596,6 +3660,8 @@ impl AppState {
         self.pending_dialog_enter = false;
         self.dialog_enter_focus_grace_used = false;
         self.deferred_dialog_focus_move_events.clear();
+        self.dialog_focus_move_split_pre_focus = None;
+        self.dialog_focus_move_split_grace_used = false;
         match &self.dialog {
             Some(Dialog::MkDir { text, .. }) => {
                 if !mkdir_ok_enabled(text) {
@@ -3846,6 +3912,8 @@ impl AppState {
         self.pending_dialog_enter = false;
         self.dialog_enter_focus_grace_used = false;
         self.deferred_dialog_focus_move_events.clear();
+        self.dialog_focus_move_split_pre_focus = None;
+        self.dialog_focus_move_split_grace_used = false;
         self.dialog = None;
         // See the matching comment in `confirm_dialog` (5.4 "Errors from
         // windows", F10.6).

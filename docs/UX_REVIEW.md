@@ -1981,7 +1981,7 @@ exactly one more frame (with `request_repaint()`) before replaying it. Stop afte
 frame, so a key that really moves nothing (for example a Tab in a dialog with one focusable
 widget) cannot stall input.
 
-- [ ] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
+- [x] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
   `deferred_dialog_focus_move_events` on the frame right after a split if the split-off key's
   focus move hasn't landed yet. Keep the focus id seen before that key, and while focus still
   equals it, hold the queue one more frame (one-shot, with `request_repaint()`), like
@@ -1989,4 +1989,55 @@ widget) cannot stall input.
   frame: Create directory (`ab`, field focused) `[Tab, Shift+Tab, Tab, Enter]` creates `ab`;
   `[Tab, Tab, Tab, z, Enter]` creates `abz`; Copy `[Tab, Shift+Tab, Tab, Tab, Enter]` starts no
   transfer; Credentials (user `bob`, Password focused) `[Shift+Tab, Tab, Tab, Enter]` connects as
-  bob.
+  bob. *(Done - see docs/DESIGN.md's T169 entry for the implemented condition (which differs
+  from the literal task wording, verified against egui's own source), the fix round that closed
+  a MAJOR grace-frame reordering bug, and the two follow-up findings filed below as Finding 58
+  and Finding 59.)*
+
+### 58. A focus-move key queued behind text that follows a Shift+Tab still slips past T169's grace, and can still start a copy to the wrong destination (High, pre-existing, not caused by T169; found during T169's UX review)
+
+**What's wrong:** T169's grace (Finding 57/above) only triggers when the *first* event still in
+the held queue is itself a focus-move key. If a Shift+Tab is immediately followed by ordinary
+text and only then another focus-move key, in the same batch, the grace never engages for that
+later key, and the same stale-focus problem Finding 57 described reappears. Measured headlessly,
+batch vs. the same keys one-per-frame (both via `CommanderApp::frame`/`raw_input_hook`, no real
+window):
+- Copy `[Tab, Shift+Tab, x, Tab, Tab, Enter]`: batched, a job actually runs and finishes, copying
+  to the wrong destination (`...destx`); one key per frame ends on Cancel. This is the same
+  "unsafe direction" shape as Finding 57's own worst case - a transfer starts when the user's own
+  keystrokes, delivered naturally, would not have started one.
+- Create directory `[Tab, Shift+Tab, z, Tab, Enter]`: batched creates nothing; one key per frame
+  creates `abz`.
+- Credentials `[Shift+Tab, x, Tab, p, Enter]`: batched connects as `bobx` with an empty password;
+  one key per frame connects as `bobx`/`p`.
+
+**Why it matters:** the Copy case is a real, if narrow, unintended-transfer bug, the same class of
+problem T169 was written to close - the grace's trigger condition (focus-move key immediately
+next in queue) is too narrow to catch every case the underlying mechanism was meant to cover.
+
+**Proposed fix:** in the frame where held events are replayed after a Shift+Tab split, split
+again before any focus-move key that follows text in that same held batch, rather than only
+checking whether the *very first* held event is a focus-move key.
+
+### 59. Strict one-key-per-frame delivery (no idle frame between keys) can diverge from both "one key, then an idle frame" and the batched result (Medium, pre-existing, not caused by T169; found during T169's UX review)
+
+**What's wrong:** every test in this project's "one key per frame" reference delivery (the
+baseline every batched-input test compares against) inserts one idle frame between each key. A
+stricter delivery - one key per frame, back-to-back, with no idle frame in between - was not
+covered by any existing test and was found to diverge from both the idle-frame reference and the
+single-frame batch. Measured headlessly: Copy `[Tab, Shift+Tab, Tab, Tab, Enter]` delivered
+strictly (no idle frames) **runs the copy**, matching neither the idle-frame reference (ends on
+Cancel) nor, after T169, the single-frame batch (also ends on Cancel). Create directory
+`[Tab, Shift+Tab, Tab, Enter]` strict creates nothing; `[Tab, Tab, Tab, z, Enter]` strict creates
+`ab`, not `abz`; Credentials `[Shift+Tab, Tab, Tab, Enter]` strict closes without connecting.
+
+**Why it matters:** this delivery pattern (a key arriving every frame, with no frame ever idle in
+between) is plausible whenever keystrokes arrive faster than the frame rate, which is a realistic
+condition on a slow machine or under load - not just a same-frame-batch edge case. It currently
+produces the same class of unsafe-direction result (Copy actually running) that Findings 50 and
+57 both targeted via the batched case specifically.
+
+**Proposed fix:** needs its own investigation into whether `apply_dialog_focus_move_hook`'s
+grace/split mechanism generalizes to this delivery pattern, or needs a distinct fix; a new
+headless test harness mode delivering one key per frame with zero idle frames (vs. the existing
+one-idle-frame-between-keys reference) would be needed to pin down the exact mismatches first.

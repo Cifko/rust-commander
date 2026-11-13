@@ -2883,23 +2883,113 @@ fn apply_dialog_focus_move_hook(
 ) {
     let Some(dialog) = state.dialog.as_ref() else {
         state.deferred_dialog_focus_move_events.clear();
+        state.dialog_focus_move_split_pre_focus = None;
+        state.dialog_focus_move_split_grace_used = false;
         return;
     };
     if !dialogs::has_live_text_field(dialog) {
         state.deferred_dialog_focus_move_events.clear();
+        state.dialog_focus_move_split_pre_focus = None;
+        state.dialog_focus_move_split_grace_used = false;
         return;
     }
 
+    let focus_before_batch = ctx.memory(|m| m.focused());
+
     if !state.deferred_dialog_focus_move_events.is_empty() {
+        // Finding 57/T169: egui does not always apply the split-off key's
+        // own focus move within the very frame it arrived in, and not
+        // always the same way - this hook runs *before* `begin_pass`
+        // (`CommanderApp::raw_input_hook`'s own doc comment), so by the
+        // time it reads `ctx.memory(|m| m.focused())` here, it is seeing
+        // whatever the *previous* pass left behind, before this call's own
+        // `begin_pass` (which runs afterwards, inside `ctx.run_ui`) gets a
+        // chance to touch it at all.
+        //
+        // A wrapping plain Tab (pressed while the dialog's last focusable
+        // control is focused) leaves egui's own `Memory::Focus::
+        // interested_in_focus` (`memory/mod.rs`) with nothing to give its
+        // `give_to_next` flag to within that same pass (the widget it
+        // wraps *to* is built *first*, earlier in the very same pass, not
+        // after) - so focus reads `None` for one whole extra call, only
+        // actually landing on the wrapped-to widget *mid-build*, the next
+        // time that pass runs. Splicing in this exact state is never safe:
+        // `None` is never the real answer for a dialog that always has
+        // something focused, so holding one more frame whenever it reads
+        // back `None` catches this case outright.
+        //
+        // A Shift+Tab is different again: it leaves `focused_widget`
+        // completely unchanged (still reading exactly as it did right
+        // before the key ran) and instead queues the real move in `Memory::
+        // Focus::id_next_frame`, applied at the very *top* of the next
+        // pass's own `begin_pass` - i.e. by the time that pass's widgets
+        // (and so a replayed text edit's own `TextEdit`) are built, it has
+        // already landed, same timing as every other focus move this hook
+        // splits for. Splicing a plain text edit into that exact next call
+        // is therefore already safe with no grace at all (confirmed live:
+        // adding one here regressed `same_batch_shift_tab_then_text_then_
+        // enter_on_mkdir_dialog_fills_the_field_moved_to` and `same_batch_
+        // multi_tab_text_on_mkdir_dialog_resolves_deterministically`, both
+        // already passing before this task). A *further* focus-move key
+        // right behind it is not, though: resolving it needs a forward
+        // Tab's own `give_to_next` to be handed to the *next* widget in
+        // build order, gated by `!had_focus_last_frame` - a check keyed off
+        // whatever was focused *two* passes back, still the Shift+Tab's own
+        // pre-move target, one pass too stale to recognize the widget
+        // `id_next_frame` just (in the very same `begin_pass`) handed focus
+        // to, so it wrongly refuses that widget and the move lands one
+        // control further along than it should (confirmed live: the Copy
+        // dialog's own `[Tab, Shift+Tab, Tab, Tab, Enter]` test below, this
+        // task's own "unsafe-direction" case, started a transfer with this
+        // check removed instead of ending on Cancel). Giving the Shift+
+        // Tab's own move one full, uncontested pass first - this queue's
+        // one-shot grace, exactly as a wrapping Tab gets - lets `id_
+        // previous_frame` catch up before a further move is even attempted.
+        //
+        // Both only matter for a *second* move still queued directly behind
+        // the first (`is_dialog_focus_move_key`, passed `false` the same
+        // way the trailing scan below does, for the same reason: over-
+        // triggering here is harmless, since the queue is simply replayed
+        // and re-checked next call either way) - a text edit or Enter right
+        // behind a Shift+Tab is not. Mirrors `resolve_dialog_enter_with_
+        // grace` (T114): a one-shot extra frame, so a move that genuinely
+        // never lands still replays instead of waiting forever.
+        let next_queued_is_also_a_focus_move = state
+            .deferred_dialog_focus_move_events
+            .first()
+            .is_some_and(|event| is_dialog_focus_move_key(event, false));
+        if !state.dialog_focus_move_split_grace_used
+            && (focus_before_batch.is_none()
+                || (next_queued_is_also_a_focus_move
+                    && focus_before_batch == state.dialog_focus_move_split_pre_focus))
+        {
+            state.dialog_focus_move_split_grace_used = true;
+            // Finding 57 fix round 1: this grace frame must not let the
+            // current frame's own *new* input jump ahead of the already-held
+            // queue - appending it behind the held events (instead of
+            // leaving it in `raw_input.events` to be processed this frame,
+            // before the held queue even replays) keeps the ordering
+            // guarantee this whole hook exists to provide. Without this, a
+            // key arriving on the grace frame itself (e.g. a deferred Enter)
+            // resolves against whatever `begin_pass` just did with the held
+            // queue still unreplayed, which can reproduce the exact unsafe-
+            // transfer bug this task set out to fix.
+            state
+                .deferred_dialog_focus_move_events
+                .append(&mut raw_input.events);
+            ctx.request_repaint();
+            return;
+        }
+        state.dialog_focus_move_split_grace_used = false;
+
         let held = std::mem::take(&mut state.deferred_dialog_focus_move_events);
         let rest = std::mem::take(&mut raw_input.events);
         raw_input.events = held;
         raw_input.events.extend(rest);
     }
 
-    let text_field_has_focus = ctx
-        .memory(|m| m.focused())
-        .is_some_and(|id| dialogs::is_live_text_field(dialog, id));
+    let text_field_has_focus =
+        focus_before_batch.is_some_and(|id| dialogs::is_live_text_field(dialog, id));
 
     if let Some(move_at) = raw_input
         .events
@@ -2956,6 +3046,8 @@ fn apply_dialog_focus_move_hook(
             .any(|event| is_text_field_edit_event(event) || is_dialog_focus_move_key(event, false));
         if needs_split {
             state.deferred_dialog_focus_move_events = raw_input.events.split_off(move_at + 1);
+            state.dialog_focus_move_split_pre_focus = focus_before_batch;
+            state.dialog_focus_move_split_grace_used = false;
             ctx.request_repaint();
         }
     }
@@ -5374,6 +5466,31 @@ mod dialog_tab_order_tests {
         };
         let _ = frame(app, ctx, vec![key_event(egui::Key::Tab, modifiers)]);
         idle(app, ctx)
+    }
+
+    /// Finding 57/T169's own comparison helper: runs idle frames until every
+    /// mechanism that can still be holding part of a dialog's input batch
+    /// for a later frame - `AppState::deferred_dialog_focus_move_events`
+    /// itself, T169's own one-shot `dialog_focus_move_split_grace_used`, and
+    /// the pre-existing deferred-Enter one-shot `pending_dialog_enter` - has
+    /// gone quiet, so a batched test can compare its end state against a
+    /// one-key-per-frame run without having to predict exactly how many
+    /// frames T169's new grace adds. Panics instead of looping forever if
+    /// something never settles, so a real regression fails loudly rather
+    /// than hanging the test binary.
+    fn drain_dialog_input_queues(app: &mut CommanderApp, ctx: &egui::Context) {
+        let mut frames = 0;
+        while !app.state.deferred_dialog_focus_move_events.is_empty()
+            || app.state.dialog_focus_move_split_grace_used
+            || app.state.pending_dialog_enter
+        {
+            frames += 1;
+            assert!(
+                frames < 20,
+                "a dialog's deferred input queue never settled after 20 idle frames"
+            );
+            let _ = idle(app, ctx);
+        }
     }
 
     fn enter(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
@@ -8496,6 +8613,452 @@ mod dialog_tab_order_tests {
             "the held-back event must not be spliced into a frame whose \
              dialog has no live text field - the live-text-field check \
              must run before any splice"
+        );
+    }
+
+    /// Finding 57/T169 (F32): `ab` typed and the field focused, one batch
+    /// `[Tab, Shift+Tab, Tab, Enter]`. Typed one key at a time (via `tab`'s
+    /// own built-in settle idle for each), the same four keys move focus
+    /// field -> OK (Tab) -> field (Shift+Tab, landing one frame late per
+    /// `AppState::dialog_focus_move_split_pre_focus`'s own doc comment,
+    /// since *every* Shift+Tab, not only a wrap-around, defers to egui's own
+    /// `id_next_frame`) -> OK (Tab) and Enter confirms OK, creating `ab`.
+    /// Finding 57 lists this batch as a mismatch, and it is: with the grace
+    /// frame disabled, this test fails (confirmed by both reviewers via
+    /// mutation testing). Before this fix, the hook split the batch after
+    /// the first Tab (a later focus-move key follows it, Finding 50/T151)
+    /// and replayed the held-back `[Shift+Tab, Tab, Enter]` on the very next
+    /// frame with no grace at all - splicing a forward Tab in right behind a
+    /// Shift+Tab that has not had an uncontested pass to land yet. That
+    /// forward Tab's own traversal reads a stale `had_focus_last_frame`
+    /// (gated on whatever was focused *two* passes back, still OK, the
+    /// Shift+Tab's own pre-move target - see this hook's own big comment
+    /// above), so it wrongly refuses the field `id_next_frame` had in fact
+    /// just handed focus to and lands one control further along than it
+    /// should: straight on Cancel instead of OK. Enter then confirmed
+    /// Cancel, creating nothing at all instead of `ab`. This test pins that
+    /// mismatch down: with the grace frame now in place, the Shift+Tab gets
+    /// one full, uncontested pass to land before the trailing `[Tab,
+    /// Enter]` are replayed, correctly landing on OK.
+    #[test]
+    fn same_batch_tab_shift_tab_tab_enter_on_mkdir_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "ab".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("ab").is_dir(),
+            "sanity: one key per frame should create `ab`"
+        );
+
+        // The same four keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_dir.path().join("ab").is_dir(),
+            "the batch must match one-key-per-frame delivery and create `ab`"
+        );
+    }
+
+    /// Finding 57/T169 (F32): `ab` typed and the field focused, one batch
+    /// `[Tab, Tab, Tab, z, Enter]`. Typed one key at a time, the same keys
+    /// move focus field -> OK -> Cancel -> field (the third Tab wraps
+    /// around, landing one frame late, per `AppState::dialog_focus_move_
+    /// split_pre_focus`'s own doc comment), `z` then extends the field to
+    /// `abz`, and Enter confirms OK, creating `abz`. Finding 57 lists this
+    /// batch as a mismatch too, and it is: with the grace frame disabled,
+    /// this test fails (confirmed by both reviewers via mutation testing).
+    /// Before this fix, the wrap-around Tab's own held-back tail (`[z,
+    /// Enter]`) was spliced into the very next frame with no grace at all -
+    /// but the wrap's own return to the field only actually lands mid-build,
+    /// the *next* time that dialog's `Ui` is built (this hook's own big
+    /// comment above), and that next build is the very same frame `z` and
+    /// Enter are replayed into, not an uncontested one. Denied that
+    /// uncontested pass, the field never actually receives the `z`
+    /// keystroke that frame, so Enter confirms OK with the field's original
+    /// text untouched, creating `ab` instead of `abz`. This test pins that
+    /// mismatch down: with the grace frame now in place, the wrap gets one
+    /// full, uncontested idle pass to land before `[z, Enter]` are replayed,
+    /// so `z` correctly reaches the now-focused field.
+    #[test]
+    fn same_batch_tab_tab_tab_z_enter_on_mkdir_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "ab".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("z".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("abz").is_dir(),
+            "sanity: one key per frame should create `abz`"
+        );
+
+        // The same five keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("z".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_dir.path().join("abz").is_dir(),
+            "the batch must match one-key-per-frame delivery and create `abz`"
+        );
+    }
+
+    /// Finding 57/T169 (F32) - "the unsafe-direction case": Copy's target
+    /// field focused with `dest` (an existing directory) typed, one batch
+    /// `[Tab, Shift+Tab, Tab, Tab, Enter]`. Typed one key at a time, the
+    /// same five keys move focus field -> OK (Tab) -> field (Shift+Tab, one
+    /// frame late) -> OK (Tab) -> Cancel (Tab) and Enter confirms Cancel -
+    /// no transfer starts. Before this fix, the hook replayed the held-back
+    /// tail too early: the Shift+Tab's own move back to the field had only
+    /// queued itself (egui's own `id_next_frame`) by the end of the frame
+    /// that ran it, not landed yet, when the first of the two trailing
+    /// forward Tabs was spliced in right behind it with no grace at all.
+    /// That Tab's own traversal reads a stale `had_focus_last_frame` (gated
+    /// on whatever was focused *two* passes back, still OK, the Shift+Tab's
+    /// own pre-move target - see this hook's own big comment above), so it
+    /// wrongly refuses the field `id_next_frame` had in fact just handed
+    /// focus to and lands one control further along than it should: on
+    /// Cancel instead of OK. The *second* trailing Tab then lands on field
+    /// instead of Cancel, and the deferred Enter resolves against the
+    /// field, submitting a copy job even though the same keys, delivered
+    /// naturally, never would have.
+    #[test]
+    fn same_batch_tab_shift_tab_tab_tab_enter_on_transfer_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context, dir: &std::path::Path) -> egui::Id {
+            std::fs::create_dir(dir.join("dest")).unwrap();
+            app.state.dialog = Some(Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![dir.join("readme")],
+                text: "dest".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("transfer_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused when Copy opens"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx, seq_dir.path());
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_app.state.dialog.is_none(),
+            "sanity: one key per frame should land on Cancel and close the \
+             dialog"
+        );
+        // UX review (Finding 57 fix round 1, MINOR 2): a few more idle
+        // frames, so a job that did wrongly start has time to actually run
+        // and finish - checking `finished` too, and that the destination
+        // file was never created, rules out the check above passing "by
+        // luck" of a short drain catching the wrong job mid-flight rather
+        // than genuinely never having run at all.
+        for _ in 0..5 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+        }
+        assert!(
+            seq_app.state.ops.queued.is_empty()
+                && seq_app.state.ops.running.is_none()
+                && seq_app.state.ops.finished.is_none(),
+            "sanity: one key per frame must start no transfer"
+        );
+        assert!(
+            !seq_dir.path().join("dest").join("readme").exists(),
+            "sanity: one key per frame must never copy `readme` into `dest`"
+        );
+
+        // The same five keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx, batch_dir.path());
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_app.state.dialog.is_none(),
+            "the batch must match one-key-per-frame delivery and land on \
+             Cancel, closing the dialog"
+        );
+        // UX review (Finding 57 fix round 1, MINOR 2): see the sanity
+        // block's own comment above - a few more idle frames and a
+        // `finished`/on-disk check, not just `queued`/`running`, so this
+        // does not pass "by luck" of the wrong job having already finished
+        // by the time of a shorter check.
+        for _ in 0..5 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+        }
+        assert!(
+            batch_app.state.ops.queued.is_empty()
+                && batch_app.state.ops.running.is_none()
+                && batch_app.state.ops.finished.is_none(),
+            "the batch must not start a transfer the same keys, delivered \
+             naturally, never would have"
+        );
+        assert!(
+            !batch_dir.path().join("dest").join("readme").exists(),
+            "the batch must never copy `readme` into `dest`"
+        );
+    }
+
+    /// Finding 57 fix round 1 (MAJOR): the grace frame this fix added must
+    /// not let the *current* frame's own new input jump ahead of the
+    /// already-held queue. Copy's target field focused with `dest` (an
+    /// existing directory) typed, the batch `[Tab, Shift+Tab, Tab, Tab]`
+    /// delivered together in one frame, then one idle frame (which replays
+    /// the held Shift+Tab and, per `apply_dialog_focus_move_hook`'s own big
+    /// comment, leaves the next hook call reading the same pre-split focus
+    /// back, the exact state that triggers this fix's one-shot grace), then
+    /// Enter delivered on that very next (grace) frame - the reviewer's
+    /// exact repro. Before the fix in this round, a grace frame returned
+    /// early without touching `raw_input.events`, so that frame's own Enter
+    /// was left to be processed immediately, this same frame, against
+    /// whatever focus `begin_pass` had left in place with the held `[Tab,
+    /// Tab]` tail still unreplayed - still OK, not yet moved on to Cancel -
+    /// confirming OK and submitting a copy job (verified live: `ops.
+    /// running` became `Some` before this round's fix). Appending the grace
+    /// frame's new events onto the held queue instead - this round's fix -
+    /// keeps arrival order: the held `[Tab, Tab]` replay first, `Enter`
+    /// only after, matching one-key-per-frame delivery's own Cancel result
+    /// (`same_batch_tab_shift_tab_tab_tab_enter_on_transfer_dialog_matches_
+    /// one_key_per_frame` above) - no transfer ever starts.
+    #[test]
+    fn grace_frame_does_not_let_its_own_new_enter_jump_ahead_of_the_held_queue_on_transfer_dialog()
+    {
+        let (dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        std::fs::create_dir(dir.path().join("dest")).unwrap();
+        app.state.dialog = Some(Dialog::Transfer {
+            kind: OpKind::Copy,
+            sources: vec![dir.path().join("readme")],
+            text: "dest".to_string(),
+            error: None,
+        });
+        open_and_settle(&mut app, &ctx);
+        let field_id = egui::Id::new("transfer_dialog").with("text_field");
+        assert_eq!(
+            focused(&ctx),
+            Some(field_id),
+            "sanity: the field should be focused when Copy opens"
+        );
+
+        // The batch, in one frame.
+        let _ = frame(
+            &mut app,
+            &ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+            ],
+        );
+        // One idle frame - replays the held Shift+Tab.
+        let _ = idle(&mut app, &ctx);
+        assert!(
+            !app.state.deferred_dialog_focus_move_events.is_empty(),
+            "sanity: the held queue must still have events to replay going \
+             into the grace frame"
+        );
+        assert!(
+            !app.state.dialog_focus_move_split_grace_used,
+            "sanity: the grace must not have fired yet going into this frame"
+        );
+        // Enter, delivered on the very frame the grace fires.
+        let _ = enter(&mut app, &ctx);
+        assert!(
+            app.state.ops.queued.is_empty()
+                && app.state.ops.running.is_none()
+                && app.state.ops.finished.is_none(),
+            "the grace-frame Enter must not jump ahead of the held queue \
+             and start a transfer"
+        );
+
+        drain_dialog_input_queues(&mut app, &ctx);
+        assert!(
+            app.state.dialog.is_none(),
+            "once drained, the batch must match one-key-per-frame delivery \
+             and land on Cancel, closing the dialog"
+        );
+        // A few more idle frames, so a job that did wrongly start has time
+        // to actually run and finish (MINOR 2 above).
+        for _ in 0..5 {
+            let _ = idle(&mut app, &ctx);
+        }
+        assert!(
+            app.state.ops.queued.is_empty()
+                && app.state.ops.running.is_none()
+                && app.state.ops.finished.is_none(),
+            "no transfer must ever have started"
+        );
+        assert!(
+            !dir.path().join("dest").join("readme").exists(),
+            "`readme` must never be copied into `dest`"
+        );
+    }
+
+    /// Finding 57/T169 (F32): Credentials with `bob` typed as the user name
+    /// and Password focused, one batch `[Shift+Tab, Tab, Tab, Enter]`.
+    /// Typed one key at a time, the same four keys move focus Password ->
+    /// User name (Shift+Tab, one frame late) -> Password (Tab) -> OK (Tab)
+    /// and Enter confirms OK, connecting as `bob`.
+    #[test]
+    fn same_batch_shift_tab_tab_tab_enter_on_credentials_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::Credentials {
+                side: Side::Left,
+                target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+                user: "bob".to_string(),
+                password: String::new(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let password_id = egui::Id::new("credentials_dialog").with("password");
+            assert_eq!(
+                focused(ctx),
+                Some(password_id),
+                "sanity: Password should be focused while User name is non-empty"
+            );
+            password_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (_seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        let seq_recorder = CredentialsRecorder::default();
+        seq_app.state.net_backend = Arc::new(seq_recorder.clone());
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        // T124's own Credentials test (`same_batch_text_tab_text_enter_on_
+        // credentials_dialog_fills_both_fields`) uses the same retry-with-
+        // sleep pattern: `confirm_dialog`'s `start_open` attempts the
+        // connection on a background thread, so a few idle frames with a
+        // short sleep between them give it a real chance to run before this
+        // asserts what it was called with.
+        for _ in 0..20 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            seq_recorder.last().map(|c| c.user),
+            Some("bob".to_string()),
+            "sanity: one key per frame should connect as bob"
+        );
+
+        // The same four keys, in one batch.
+        let (_batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        let batch_recorder = CredentialsRecorder::default();
+        batch_app.state.net_backend = Arc::new(batch_recorder.clone());
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            batch_recorder.last().map(|c| c.user),
+            Some("bob".to_string()),
+            "the batch must match one-key-per-frame delivery and connect as bob"
         );
     }
 }
