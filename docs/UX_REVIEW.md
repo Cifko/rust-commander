@@ -1691,13 +1691,17 @@ at all.
 - (c) Apply the same single-copy loading to the viewer's own install (T134,
   `install_viewer_fonts_from`).
 
-- [ ] T161 (new): Hold each system fallback font in memory once, not twice: install it from a
+- [x] T161 (new): Hold each system fallback font in memory once, not twice: install it from a
   `'static` buffer (a leaked `Vec`, or a leaked memory map), in both
   `install_main_window_fonts_from` and `install_viewer_fonts_from`. Also remove `YuGothR.ttc`
   from `main_window_fallback_font_files`, or move it ahead of `msyh.ttc`; it is never used where
   it is now. Test: the T129 glyph-coverage tests still pass. Measure the process's private memory
   after startup before and after the change (the target is at most about 55 MB above the
   no-fallback baseline, and well under that with a memory map).
+  *(Done - see docs/DESIGN.md's T161 entry. `YuGothR.ttc` was kept rather than removed, after a
+  full glyph-coverage sweep during review disproved the "never used" premise - see that entry
+  for the measured codepoints and the memory figure achieved instead via leak-once +
+  cross-function dedup.)*
 
 ### 52. The compare window's (F37) key hints still use the old `F2 Hex`/`Esc Close` style T136 just retired elsewhere (Low, non-blocking; noticed during T136's implementation)
 

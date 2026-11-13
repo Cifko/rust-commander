@@ -92,12 +92,37 @@ pub fn fallback_font_files(dir: &Path) -> Vec<(PathBuf, u32)> {
 /// - No `seguisym.ttf`: a file *name* is far less likely than arbitrary file
 ///   *content* (what the viewer's own Monospace list is for) to need the
 ///   Symbols block, and Finding 36/T129's own text never mentions it.
-/// - `YuGothR.ttc` (Yu Gothic) *is* included, even though T134's own
-///   Monospace list dropped it in favor of relying on `msyh.ttc` (Microsoft
-///   YaHei) alone for CJK: YaHei is a Simplified-Chinese-first font and is
-///   not guaranteed to cover Hiragana/Katakana the way a dedicated Japanese
-///   UI font does, and T129's own live acceptance check specifically
-///   exercises a Japanese file name (`日本語.txt`).
+/// - Has `YuGothR.ttc`, which [`fallback_font_files`] above does not - see
+///   the "T161 fix round 1" paragraph below for why it's back.
+///
+/// *T161 (UX review Finding 51) round 1:* dropped `YuGothR.ttc` (Yu Gothic,
+/// T129's original text above, ~13.8MB on this machine) from this list
+/// entirely, reasoning that `msyh.ttc` alone already had real glyphs for
+/// Hiragana, Katakana *and* Kanji
+/// (`ui/mod.rs::install_main_window_fonts_tests::
+/// msyh_alone_covers_hiragana_katakana_and_kanji`) and so Yu Gothic never
+/// added any coverage `msyh.ttc` didn't already have.
+///
+/// *T161 fix round 1 (ux review MAJOR):* that premise only held for the
+/// handful of basic Hiragana/Katakana/Kanji samples it was actually checked
+/// against - a full `egui::Fonts::has_glyphs` sweep of every codepoint
+/// U+0020-U+3FFFF against the real font chain found 1,087 codepoints in the
+/// Proportional family (1,022 in Monospace) that `msyh.ttc` does *not*
+/// cover but `YuGothR.ttc` does, including everyday-use kanji encoded only
+/// in CJK Extension B (e.g. 𠮟 U+20B9F, 𠮷 U+20BB7 - as in 𠮷野家 and many
+/// real surnames), 80 CJK
+/// Compatibility Ideographs used in real Japanese person/place names (e.g.
+/// 塚 U+FA10, 神 U+FA19, 福 U+FA1B), and 226 Enclosed CJK/Compatibility
+/// characters including business-name marks (㈲ U+3232), era signs (㍻
+/// U+337B) and circled katakana (㋐-㋾). Filenames exercising these
+/// (`𠮷野家メニュー.txt`, `㈲山田商店.txt`, `塚本.txt`) rendered with tofu
+/// boxes in the main-window listing with Yu Gothic dropped, at every ppp, in
+/// both panels, restored to zero missing glyphs with it back. `YuGothR.ttc`
+/// is therefore restored here, right after `msyh.ttc` - the same relative
+/// order T129 originally had it in - so `msyh.ttc` still wins for every
+/// glyph it does cover (per T129's original priority intent) and Yu Gothic
+/// only fills the real gaps it doesn't, rather than being dead weight for
+/// the handful of samples a narrow check happened to look at.
 pub fn main_window_fallback_font_files(dir: &Path) -> Vec<(PathBuf, u32)> {
     resolve_fallback_fonts(
         dir,
@@ -197,7 +222,7 @@ mod tests {
     #[test]
     fn main_window_fallback_font_files_includes_a_fallback_that_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("YuGothR.ttc"), b"fake yugoth").expect("write");
+        std::fs::write(dir.path().join("YuGothR.ttc"), b"fake yu gothic").expect("write");
 
         let files = main_window_fallback_font_files(dir.path());
 
@@ -226,8 +251,10 @@ mod tests {
     }
 
     /// Every file present gives back the whole T129 list, in order -
-    /// `YuGothR.ttc` included, `seguisym.ttf` (present here too, but not
-    /// part of this list) left out.
+    /// `seguisym.ttf` (present here too, but not part of this list) left
+    /// out, `YuGothR.ttc` (restored by T161 fix round 1/Finding 51 - see
+    /// this module's own doc comment on [`main_window_fallback_font_files`])
+    /// included, right after `msyh.ttc`.
     #[test]
     fn main_window_fallback_font_files_with_every_file_present_returns_the_whole_t129_list_in_order(
     ) {
@@ -257,13 +284,18 @@ mod tests {
         );
     }
 
-    /// The two Findings' own reconciled disagreement (this module's own doc
-    /// comment has the full reasoning): `fallback_font_files` (T134,
-    /// Monospace) never includes Yu Gothic even when its file exists, and
-    /// `main_window_fallback_font_files` (T129, Proportional) never includes
-    /// the Symbols font even when *its* file exists.
+    /// T161 fix round 1 (ux review MAJOR, Finding 51): `YuGothR.ttc` is
+    /// restored to [`main_window_fallback_font_files`] (right after
+    /// `msyh.ttc`, same relative order T129 originally had it in) once a
+    /// full codepoint sweep showed dropping it lost real glyph coverage
+    /// `msyh.ttc` doesn't have on its own - see this module's own doc
+    /// comment on [`main_window_fallback_font_files`] for the measurement.
+    /// The two lists' remaining, deliberate disagreement is now two-way:
+    /// `fallback_font_files` (T134, Monospace) picks up `seguisym.ttf` but
+    /// not `YuGothR.ttc`; `main_window_fallback_font_files` (T129,
+    /// Proportional) picks up `YuGothR.ttc` but not `seguisym.ttf`.
     #[test]
-    fn the_two_lists_deliberately_disagree_on_yu_gothic_and_symbols() {
+    fn the_two_lists_disagree_on_symbols_and_yu_gothic_in_opposite_directions() {
         let dir = tempfile::tempdir().expect("tempdir");
         for name in ["seguisym.ttf", "YuGothR.ttc"] {
             std::fs::write(dir.path().join(name), b"fake").expect("write");
@@ -282,7 +314,8 @@ mod tests {
         );
         assert!(
             main_window_list.contains(&(dir.path().join("YuGothR.ttc"), 0)),
-            "the main window's Proportional list must pick up Yu Gothic"
+            "the main window's Proportional list must pick up Yu Gothic, \
+             restored by T161 fix round 1"
         );
         assert!(
             !main_window_list.contains(&(dir.path().join("seguisym.ttf"), 0)),

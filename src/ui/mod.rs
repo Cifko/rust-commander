@@ -386,9 +386,14 @@ mod min_inner_size_floor_tests {
 /// taller than the base font's ends up with its glyphs sitting visibly below
 /// the surrounding Latin text's baseline. Measured live: `segoeui.ttf`
 /// (Hebrew/Arabic/extended Latin) sits about 2px low at this app's default
-/// sizes; the other fallback fonts (`msyh.ttc`, `YuGothR.ttc`, `malgun.ttf`,
-/// `Nirmala.ttc`/`.ttf`) measured within ~1px and keep the default (zero)
-/// tweak.
+/// sizes; the other fallback fonts measured at the time (`msyh.ttc`,
+/// `YuGothR.ttc`, `malgun.ttf`, `Nirmala.ttc`/`.ttf`) measured within ~1px
+/// and keep the default (zero) tweak. (`YuGothR.ttc` was briefly dropped
+/// from [`crate::viewer::fonts::main_window_fallback_font_files`] entirely
+/// by T161/Finding 51's first round, then restored - in the same relative
+/// position - by that task's own fix round 1 once dropping it was found to
+/// regress real glyph coverage; this measurement predates both and is
+/// otherwise unaffected by either.)
 ///
 /// *Narrowed by code review round 2 (Finding 43's own follow-up, "Finding
 /// 42" numbering collision aside - see `viewer_view.rs`'s test doc comment
@@ -485,6 +490,51 @@ pub(crate) fn baseline_aligned_font_tweak(file_name: &str) -> egui::FontTweak {
     }
 }
 
+/// T161 (UX review Finding 51): leaks `bytes` into a process-lifetime
+/// `&'static [u8]`, shared by [`install_main_window_fonts_from`] and
+/// `viewer_view.rs::install_viewer_fonts_from` so a system fallback font's
+/// bytes are held in memory once, not twice.
+///
+/// Before this task, both call sites built `egui::FontData` with
+/// `font: bytes.into()`, i.e. `Cow::Owned(Vec<u8>)`. `egui::Context::
+/// add_font`'s own font construction (`epaint-0.36.2`'s
+/// `text/fonts.rs::blob_from_font_data`, called from `FontsImpl::new` every
+/// time a font is added) does `data.clone().font` to build the parser's
+/// `Blob`: cloning a `Cow::Owned` *clones the whole `Vec` a second time* -
+/// one copy lives in `FontDefinitions::font_data` (via the `Arc<FontData>`
+/// `update_fonts_mut` inserts), a second, independent copy lives in the
+/// `Blob` every `FontFace`/atlas rebuild (`Fonts::begin_pass`'s
+/// `needs_recreate` path) creates afresh. Leaking the bytes once and handing
+/// `egui::FontData` a `Cow::Borrowed(&'static [u8])` instead makes that same
+/// clone free: cloning a `Cow::Borrowed` only copies a fat pointer, never the
+/// bytes themselves, so there is exactly one real copy of the font's content
+/// in memory for the rest of the process's life - UX_REVIEW.md Finding 51's
+/// own measurement (five fallback files, ~53MB total, ~111MB actually used)
+/// matches this "held twice" shape almost exactly.
+///
+/// Leaking is intentional, not a bug, here specifically: every font this is
+/// used for is read exactly once, by [`install_main_window_fonts_from`] at
+/// startup or `install_viewer_fonts_from` on a viewer's first open, and kept
+/// installed in the shared `egui::Context` for as long as the process runs -
+/// there is no "later free" moment to give the memory back to even if this
+/// used an `Arc` instead, since `egui::FontData`'s own `font` field is a
+/// plain `Cow<'static, [u8]>`, not a reference-counted handle, and widening
+/// that is out of this task's scope (it would mean carrying a patched/
+/// wrapped `egui`, not working within its existing 0.36.2 API).
+///
+/// That "read exactly once" guarantee depends on `install_viewer_fonts_
+/// from`'s own dedup check (its doc comment above the check has the detail)
+/// actually catching a name already registered under `ctx` *before* calling
+/// this function - a call made for a duplicate name is still a real leak:
+/// `egui::Context::add_font` silently no-ops the resulting insert, but only
+/// *after* this function has already leaked the bytes for good, so skipping
+/// that check (or calling this function ahead of it) quietly doubles a
+/// font's memory cost rather than erroring.
+#[cfg(windows)]
+pub(crate) fn leak_font_bytes(bytes: Vec<u8>) -> &'static [u8] {
+    Vec::leak(bytes)
+}
+
 /// T129 (UX review Finding 36): installs the system's own fallback fonts as
 /// lowest-priority fallbacks of *both* egui's Proportional and Monospace
 /// families - Proportional for the main window's panel listing and every
@@ -568,6 +618,12 @@ fn read_main_window_font_file(path: &std::path::Path) -> std::io::Result<Vec<u8>
 /// to set and no repaint to request: this always runs exactly once, before
 /// `eframe` has painted a single frame, so there is nothing yet on screen
 /// to force a repaint of.
+///
+/// *Changed by T161 (UX review Finding 51):* each file's bytes are leaked
+/// into a `&'static [u8]` ([`leak_font_bytes`]) and handed to `egui::FontData`
+/// as a `Cow::Borrowed`, instead of an owned `Vec` (`Cow::Owned`) - see
+/// [`leak_font_bytes`]'s own doc comment for why that halves this function's
+/// real memory cost.
 #[cfg(windows)]
 fn install_main_window_fonts_from(
     ctx: &egui::Context,
@@ -586,7 +642,7 @@ fn install_main_window_fonts_from(
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
             egui::FontData {
-                font: bytes.into(),
+                font: std::borrow::Cow::Borrowed(leak_font_bytes(bytes)),
                 index: *index,
                 tweak: baseline_aligned_font_tweak(&name),
             },
@@ -710,7 +766,20 @@ mod install_main_window_fonts_tests {
     /// bundled fonts (Latin/Greek/Cyrillic/emoji only) do not cover CJK at
     /// all in either family. Mirrors `ui/viewer_view.rs::
     /// installing_real_system_fonts_adds_glyph_coverage_for_available_scripts`,
-    /// with Yu Gothic standing in for Japanese rather than Microsoft YaHei.
+    /// with either `msyh.ttc` (Microsoft YaHei) or `YuGothR.ttc` (Yu Gothic)
+    /// covering the basic Japanese sample below (the sample's own candidate
+    /// file list below accepts either, since either one installed alone is
+    /// enough to cover it). This list also installs `YuGothR.ttc` right
+    /// after `msyh.ttc` (T161/Finding 51, restored in fix round 1 after a
+    /// full codepoint sweep found real Japanese glyphs `msyh.ttc` alone does
+    /// not cover - see `crate::viewer::fonts::main_window_fallback_font_
+    /// files`'s own doc comment for the measurement); this test's own
+    /// sample list below is deliberately only the basics (same ones
+    /// `msyh_alone_covers_hiragana_katakana_and_kanji` checks) and does not
+    /// repeat that broader sweep - [`msyh_alone_covers_hiragana_katakana_
+    /// and_kanji`] and [`proportional_family_covers_real_kanji_yu_gothic_
+    /// adds_over_msyh_alone`] below are where the broader, Yu-Gothic-specific
+    /// coverage is pinned.
     #[test]
     fn installing_real_system_fonts_adds_glyph_coverage_for_available_scripts() {
         let ctx = egui::Context::default();
@@ -761,6 +830,112 @@ mod install_main_window_fonts_tests {
             "none of T129's fallback font files exist under {dir:?} - this \
              test cannot verify anything on this machine"
         );
+    }
+
+    /// T161 (UX review Finding 51) round 1: measured, directly against the
+    /// real `msyh.ttc` file (not just "the file exists" - real `egui::Fonts::
+    /// has_glyphs` coverage, installed completely on its own with no Yu
+    /// Gothic anywhere in the font set) and used at the time to justify
+    /// dropping `YuGothR.ttc` (Yu Gothic) from [`crate::viewer::fonts::
+    /// main_window_fallback_font_files`] entirely, that `msyh.ttc` alone
+    /// already has real glyphs for basic Hiragana, Katakana *and* Kanji.
+    ///
+    /// *Narrowed by T161 fix round 1 (ux review MAJOR):* that was true as
+    /// far as it went, but the eight basic
+    /// characters sampled below are not remotely a full script sweep, and a
+    /// full one (U+0020-U+3FFFF) showed `msyh.ttc` alone is missing over a
+    /// thousand real-world Japanese codepoints `YuGothR.ttc` does cover - see
+    /// [`main_window_fallback_font_files`]'s own doc comment and
+    /// [`proportional_family_covers_real_kanji_yu_gothic_adds_over_msyh_alone`]
+    /// below for the restored font and its regression test. This test is
+    /// kept, narrowed to the true claim its own name makes - "msyh.ttc alone
+    /// covers the basics" - and is no longer cited as justification for
+    /// dropping Yu Gothic from anywhere.
+    #[test]
+    fn msyh_alone_covers_hiragana_katakana_and_kanji() {
+        let dir = crate::viewer::fonts::fonts_dir();
+        let msyh = dir.join("msyh.ttc");
+        if !msyh.is_file() {
+            eprintln!("msyh.ttc does not exist under {dir:?} - skipping, nothing to verify here");
+            return;
+        }
+        let bytes = std::fs::read(&msyh).expect("read msyh.ttc");
+
+        let ctx = egui::Context::default();
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "msyh.ttc",
+            egui::FontData {
+                font: bytes.into(),
+                index: 0,
+                tweak: egui::FontTweak::default(),
+            },
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: egui::epaint::text::FontPriority::Lowest,
+            }],
+        ));
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        let font_id = egui::FontId::monospace(14.0);
+        for (script, sample) in [
+            ("Hiragana", "ひらがな"),
+            ("Katakana", "カタカナ"),
+            ("Kanji", "漢字"),
+        ] {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, sample)),
+                "msyh.ttc alone should already cover {script} ({sample:?})"
+            );
+        }
+    }
+
+    /// T161 fix round 1 (ux review MAJOR, Finding 51): regression test for
+    /// the real Japanese glyph coverage round 1's "drop `YuGothR.ttc`
+    /// entirely" change lost - a full `egui::Fonts::has_glyphs` sweep of
+    /// every codepoint U+0020-U+3FFFF against the real post-round-1 font
+    /// chain (with `YuGothR.ttc` missing) found 1,087 codepoints the
+    /// Proportional family lost that the same chain with Yu Gothic restored
+    /// does not; pins four representative, real-world ones directly against
+    /// [`install_main_window_fonts`]'s own install rather than the narrower,
+    /// basics-only sample [`msyh_alone_covers_hiragana_katakana_and_kanji`]
+    /// above checks: `𠮷` (U+20BB7, CJK Extension B - as in 𠮷野家 and many
+    /// real surnames), `𠮟` (U+20B9F, CJK Extension B, standard everyday-use
+    /// kanji since 2010), `㈲` (U+3232, Enclosed CJK - a real company-type
+    /// mark used in business names) and U+FA10 (塚, a CJK Compatibility
+    /// Ideograph used in real Japanese person/place names).
+    #[test]
+    fn proportional_family_covers_real_kanji_yu_gothic_adds_over_msyh_alone() {
+        let dir = crate::viewer::fonts::fonts_dir();
+        if !dir.join("YuGothR.ttc").is_file() {
+            eprintln!(
+                "YuGothR.ttc does not exist under {dir:?} - skipping, nothing to verify here"
+            );
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        install_main_window_fonts(&ctx);
+
+        let mut after_install = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        after_install.textures_delta.clear();
+
+        let font_id = egui::FontId::proportional(14.0);
+        for (name, sample) in [
+            ("𠮷 (U+20BB7)", "\u{20BB7}"),
+            ("𠮟 (U+20B9F)", "\u{20B9F}"),
+            ("㈲ (U+3232)", "\u{3232}"),
+            ("塚 (U+FA10)", "\u{FA10}"),
+        ] {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, sample)),
+                "{name} should have Proportional glyph coverage once \
+                 install_main_window_fonts has installed YuGothR.ttc"
+            );
+        }
     }
 
     /// Code review round 2 MAJOR, both findings at once: [`install_main_

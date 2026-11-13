@@ -6085,6 +6085,101 @@ mod tests {
         shapes
     }
 
+    /// Tester follow-up for T161 (UX review Finding 51): an integration-level
+    /// sanity check, run through the *real* panel-listing render pipeline
+    /// rather than a synthetic `FontId` built by hand, that a file/directory
+    /// name needing Yu Gothic specifically - not covered by `msyh.ttc` alone,
+    /// see `viewer::fonts::main_window_fallback_font_files`'s own doc comment
+    /// and `ui::install_main_window_fonts_tests::proportional_family_covers_
+    /// real_kanji_yu_gothic_adds_over_msyh_alone` - renders with real glyphs,
+    /// not missing-glyph boxes, once `crate::ui::install_main_window_fonts`
+    /// (the exact call `main.rs` makes at startup) has run. Uses a directory
+    /// named with `𠮷` (U+20BB7, the task's own "a filename using 𠮷 or 塚"
+    /// example) and a file whose stem contains U+FA10 (塚, a CJK
+    /// Compatibility Ideograph - the other representative codepoint the
+    /// T161 regression test above pins). Checks the font actually resolved
+    /// for the painted Name cell - not one this test constructs itself -
+    /// really has glyphs for that text, via `egui::Fonts::has_glyphs` on the
+    /// painted `TextShape`'s own `FontId`.
+    #[cfg(windows)]
+    #[test]
+    fn panel_listing_renders_real_yu_gothic_only_names_with_no_missing_glyphs() {
+        let fonts_dir = crate::viewer::fonts::fonts_dir();
+        if !fonts_dir.join("YuGothR.ttc").is_file() {
+            eprintln!(
+                "YuGothR.ttc does not exist under {fonts_dir:?} - skipping, \
+                 nothing to verify here"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("\u{20BB7}\u{91CE}\u{5BB6}")).expect("mkdir");
+        std::fs::write(dir.path().join("test\u{FA10}.txt"), b"x").expect("write");
+
+        let ctx = egui::Context::default();
+        crate::ui::install_main_window_fonts(&ctx);
+
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let palette = test_palette();
+        let shapes = show_until_scroll_settles(&ctx, &panel, &palette);
+
+        fn find_text_shape<'a>(
+            shapes: &'a [egui::epaint::ClippedShape],
+            text: &str,
+        ) -> Option<&'a egui::epaint::TextShape> {
+            fn walk<'a>(
+                shape: &'a egui::Shape,
+                text: &str,
+                out: &mut Option<&'a egui::epaint::TextShape>,
+            ) {
+                match shape {
+                    egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                        *out = Some(text_shape);
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+                    _ => {}
+                }
+            }
+            let mut out = None;
+            for clipped in shapes {
+                walk(&clipped.shape, text, &mut out);
+            }
+            out
+        }
+
+        for (label, painted_name, sample) in [
+            (
+                "directory named with U+20BB7 (𠮷)",
+                "[\u{20BB7}\u{91CE}\u{5BB6}]",
+                "\u{20BB7}\u{91CE}\u{5BB6}",
+            ),
+            (
+                "file stem containing U+FA10 (塚)",
+                "test\u{FA10}",
+                "test\u{FA10}",
+            ),
+        ] {
+            let text_shape = find_text_shape(&shapes, painted_name)
+                .unwrap_or_else(|| panic!("{label}'s own Name cell should have been painted"));
+            let font_id = text_shape
+                .galley
+                .job
+                .sections
+                .first()
+                .expect("a painted row's text job should have at least one section")
+                .format
+                .font_id
+                .clone();
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&font_id, sample)),
+                "{label} should render with real glyphs, not missing-glyph \
+                 boxes, once install_main_window_fonts has run - painted \
+                 with {font_id:?}"
+            );
+        }
+    }
+
     /// F1.7 table rows, vertical centring: every cell's text in a row must sit
     /// centred on the row's own vertical middle, not pinned to its top edge.
     /// Real-rendering check on `f001.txt`: row 2 (`..` is row 0), which

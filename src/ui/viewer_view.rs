@@ -128,12 +128,25 @@ use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 /// that *isn't* already claimed by the main window - that is the only font
 /// this call ever actually adds to Monospace.
 ///
+/// *Changed by T161 (UX review Finding 51):* for every file name already
+/// registered under `ctx` (in practice, every name this shares with
+/// `ui/mod.rs::install_main_window_fonts_from`'s own list, since that runs
+/// first at startup), this function now skips reading and leaking the file's
+/// bytes entirely rather than doing so only for `egui::Context::add_font` to
+/// silently no-op the resulting insert - see the loop's own comment for the
+/// one exception (`segoeui.ttf`, whose bytes are still needed for
+/// [`fffd_marker_family`] below even when its *shared* Monospace entry is
+/// already registered). What *is* read is leaked into a `&'static [u8]`
+/// (`crate::ui::leak_font_bytes`) instead of handed to `egui::FontData` as an
+/// owned `Vec`, for the same reason `ui/mod.rs::install_main_window_fonts_
+/// from` does - see that function's own doc comment.
+///
 /// *Changed by T165 (F36, UX review Finding 54):* also installs a second,
-/// wholly independent copy of `segoeui.ttf`'s own bytes, under a different
-/// font *name* ([`FFFD_MARKER_FONT_NAME`]) so it is a separate `FontData`
-/// entry with its own `FontTweak` rather than the shared `segoeui.ttf` entry
-/// Hebrew/Arabic/extended Latin read from, as the sole font of a brand-new,
-/// dedicated family ([`fffd_marker_family`]) nothing else ever reads from.
+/// wholly independent `FontData` entry over `segoeui.ttf`'s own bytes, under
+/// a different font *name* ([`FFFD_MARKER_FONT_NAME`]) with its own
+/// `FontTweak`, rather than the shared `segoeui.ttf` entry Hebrew/Arabic/
+/// extended Latin read from, as the sole font of a brand-new, dedicated
+/// family ([`fffd_marker_family`]) nothing else ever reads from.
 /// `layout_text_page`'s own `text_line_layout_job` call (not this function)
 /// is what actually routes a display line's U+FFFD characters to that family
 /// instead of the shared Monospace one; this is just where that family's one
@@ -142,7 +155,12 @@ use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
 /// untouched (T144/T165's own task text: Hebrew/Arabic/extended Latin still
 /// need exactly that value) - [`fffd_marker_font_tweak`] is this second
 /// entry's own, independently-tuned value, free to differ because U+FFFD and
-/// Hebrew are now two different `FontData` entries instead of one shared one.
+/// Hebrew are two different `FontData` entries, even though (since T161,
+/// UX review Finding 51) they now share one leaked `&'static [u8]` buffer
+/// rather than each holding their own copy of the bytes - `egui::FontData`'s
+/// `font: Cow<'static, [u8]>` field only needs to *borrow* the same bytes
+/// twice, not own two separate copies of them, for the two entries to stay
+/// fully independent in every way that matters (tweak, name, family).
 #[cfg(windows)]
 fn install_viewer_fonts_from(
     ctx: &egui::Context,
@@ -156,25 +174,60 @@ fn install_viewer_fonts_from(
     }
     *installed = true;
     for (path, index) in files {
-        let Ok(bytes) = load(path) else {
-            continue;
-        };
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("viewer-fallback-font")
             .to_string();
         let is_segoeui = name.eq_ignore_ascii_case("segoeui.ttf");
-        // T165 (F36, UX review Finding 54): always cloned, not moved, even
-        // though only the `is_segoeui` branch below ever reads `bytes`
-        // again - the borrow checker cannot see that the two `is_segoeui`
-        // checks (this one and the one below) always agree, so a move here
-        // would make the later, real use of `bytes` an error on every
-        // iteration, not just the non-`segoeui.ttf` ones.
+        // T161 (UX review Finding 51): if `ui/mod.rs::install_main_window_
+        // fonts_from` already registered this bare file name under `ctx` -
+        // true for every name the two functions' file lists share
+        // (`segoeui.ttf`, `msyh.ttc`, `malgun.ttf`, `Nirmala.ttc`/`.ttf`) in
+        // the ordinary startup-then-first-viewer-open sequence - reading and
+        // leaking this file's bytes here too would be a second, wholly
+        // wasted copy: `egui::Context::add_font` already no-ops a second
+        // insert under an already-registered name (`ui/mod.rs::
+        // install_main_window_fonts`'s own doc comment explains why that
+        // function installs into Monospace too), but only *after* paying the
+        // cost of reading the file and leaking a buffer for it, which this
+        // check skips instead. `segoeui.ttf` is the one exception: even when
+        // its *shared* Monospace entry is already registered, its bytes are
+        // still needed below for [`fffd_marker_family`]'s own, differently
+        // named `FontData` entry, which is never already registered
+        // ([`FFFD_MARKER_FONT_NAME`] is never a real file name any other
+        // code could have claimed first).
+        //
+        // Fix round 1 (code review MINOR, Finding 51): `ctx.fonts_mut`
+        // panics ("No fonts available until first call to Context::run()")
+        // before `ctx`'s first `run_ui`/`run` pass - never true in
+        // production, since this always runs mid-frame, but a hidden
+        // foot-gun in a `pub(crate)` fn all the same. `ctx.cumulative_pass_
+        // nr() > 0` (zero until the first pass completes) short-circuits the
+        // lookup before that first pass, and `ctx.fonts` - the read-only
+        // twin of `ctx.fonts_mut`, all this check ever needed - never panics
+        // at all once that guard is satisfied.
+        if !is_segoeui
+            && ctx.cumulative_pass_nr() > 0
+            && ctx.fonts(|f| f.definitions().font_data.contains_key(&name))
+        {
+            continue;
+        }
+        let Ok(bytes) = load(path) else {
+            continue;
+        };
+        // T161 (UX review Finding 51): leaked once into a `&'static [u8]`
+        // rather than handed to `egui::FontData` as an owned `Vec` - see
+        // `crate::ui::leak_font_bytes`'s own doc comment for why egui would
+        // otherwise clone the whole `Vec` a second time internally. `&'static
+        // [u8]` is `Copy`, so - unlike the owned `Vec` this replaces - sharing
+        // it with the `is_segoeui` branch below needs no explicit `.clone()`
+        // and allocates no second copy of the bytes.
+        let font = crate::ui::leak_font_bytes(bytes);
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
             egui::FontData {
-                font: bytes.clone().into(),
+                font: std::borrow::Cow::Borrowed(font),
                 index: *index,
                 tweak: crate::ui::baseline_aligned_font_tweak(&name),
             },
@@ -183,17 +236,17 @@ fn install_viewer_fonts_from(
                 priority: egui::epaint::text::FontPriority::Lowest,
             }],
         ));
-        // T165 (F36, UX review Finding 54): a second, independent copy of
-        // `segoeui.ttf`'s own bytes - only reached when `is_segoeui`, so
-        // `bytes` was deliberately cloned, not moved, by the insert above.
-        // See `fffd_marker_family`'s own doc comment for why this needs to
-        // be a wholly separate `FontData` entry rather than reusing the one
-        // above.
+        // T165 (F36, UX review Finding 54): a second, independent `FontData`
+        // entry over the very same leaked `segoeui.ttf` bytes - only reached
+        // when `is_segoeui`. See `fffd_marker_family`'s own doc comment for
+        // why this needs to be a wholly separate `FontData` entry rather than
+        // reusing the one above; T161's leak means this no longer needs its
+        // own copy of the bytes to do that, just its own `FontTweak`.
         if is_segoeui {
             ctx.add_font(egui::epaint::text::FontInsert::new(
                 FFFD_MARKER_FONT_NAME,
                 egui::FontData {
-                    font: bytes.into(),
+                    font: std::borrow::Cow::Borrowed(font),
                     index: *index,
                     tweak: fffd_marker_font_tweak(),
                 },
@@ -4540,6 +4593,72 @@ mod tests {
 
         assert!(!installed);
         assert_eq!(FONT_LOAD_COUNT.with(|count| count.get()), 0);
+    }
+
+    /// T161 (UX review Finding 51) round 2 (code review MINOR): the gap the
+    /// second-round reviewer flagged directly - nothing above exercises the
+    /// actual memory-saving `continue` this function's own doc comment
+    /// describes, which skips re-reading a font file whose bare name
+    /// `ui/mod.rs::install_main_window_fonts` already registered under `ctx`
+    /// before any viewer ever opened. This registers a font under
+    /// `msyh.ttc`'s own name directly (standing in for that earlier install,
+    /// without needing `install_main_window_fonts` itself here), runs one
+    /// `run_ui` pass (the skip check's own `ctx.cumulative_pass_nr() > 0`
+    /// guard needs at least one completed pass), then calls
+    /// `install_viewer_fonts_from` with that same name plus `segoeui.ttf` in
+    /// its file list - `counting_font_loader` must be invoked for
+    /// `segoeui.ttf` only, never for the already-registered `msyh.ttc`.
+    #[cfg(windows)]
+    #[test]
+    fn install_viewer_fonts_from_skips_a_name_already_registered_under_ctx() {
+        // Real font bytes, not synthetic ones - matching every other test in
+        // this module that runs `ctx.run_ui` after installing a font (see
+        // `install_viewer_fonts_from_installs_the_fffd_marker_family_only_
+        // alongside_segoeui`'s own doc comment for why).
+        let dir = crate::viewer::fonts::fonts_dir();
+        let real_font = dir.join("segoeui.ttf");
+        if !real_font.is_file() {
+            eprintln!(
+                "segoeui.ttf does not exist under {dir:?} - this test cannot \
+                 verify anything on this machine"
+            );
+            return;
+        }
+        let bytes = std::fs::read(&real_font).expect("read segoeui.ttf");
+
+        let ctx = egui::Context::default();
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            "msyh.ttc",
+            egui::FontData {
+                font: std::borrow::Cow::Owned(bytes),
+                index: 0,
+                tweak: egui::FontTweak::default(),
+            },
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: egui::epaint::text::FontPriority::Lowest,
+            }],
+        ));
+        let mut warm_up = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        warm_up.textures_delta.clear();
+
+        FONT_LOAD_COUNT.with(|count| count.set(0));
+        let mut installed = false;
+        let files = vec![
+            (PathBuf::from(r"D:\x\msyh.ttc"), 0),
+            (PathBuf::from(r"D:\x\segoeui.ttf"), 0),
+        ];
+
+        install_viewer_fonts_from(&ctx, &mut installed, true, &files, counting_font_loader);
+
+        assert!(installed);
+        assert_eq!(
+            FONT_LOAD_COUNT.with(|count| count.get()),
+            1,
+            "msyh.ttc's own name was already registered under ctx and must \
+             be skipped without reading it again - only segoeui.ttf should \
+             have reached the loader"
+        );
     }
 
     /// Code review round 1 MAJOR: unlike [`install_viewer_fonts_from`] above

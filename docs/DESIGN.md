@@ -12871,7 +12871,7 @@ earlier one landing differently than planned.
   some focus moves land one frame later than the key that caused them - and are tracked
   separately as Finding 57/T169, not part of this task; all but one already fail safe.)*
 
-- [ ] T161 (new, Finding 51): Hold each system fallback font in memory once, not twice: install
+- [x] T161 (new, Finding 51): Hold each system fallback font in memory once, not twice: install
   it from a `'static` buffer (a leaked `Vec`, or a leaked memory map) in both
   `install_main_window_fonts_from` and `install_viewer_fonts_from`, instead of handing egui an
   owned `Vec` it then clones internally. Also remove `YuGothR.ttc` from
@@ -12879,6 +12879,38 @@ earlier one landing differently than planned.
   already covers Hiragana/Katakana/Kanji, so Yu Gothic is currently dead weight (~28MB for no
   glyphs). Test: existing T129 glyph-coverage tests still pass. Measure process private memory at
   startup before/after (target: at most ~55MB above the no-fallback baseline).
+  *(Done, with one deviation from the task text - `YuGothR.ttc` was kept, not removed. A new
+  `leak_font_bytes` helper (`src/ui/mod.rs`, `Vec::leak`) now backs every system fallback font
+  with a `'static` buffer, and both `install_main_window_fonts_from` and
+  `install_viewer_fonts_from` store `Cow::Borrowed(leak_font_bytes(bytes))` instead of an owned
+  `Vec`, avoiding the full-buffer clone epaint otherwise does on every font-atlas rebuild.
+  `install_viewer_fonts_from` additionally skips re-reading any font file name already registered
+  under the `egui::Context` (checked via `ctx.cumulative_pass_nr() > 0 && ctx.fonts(...)`, except
+  `segoeui.ttf`, still re-read for T165's separate FFFD-marker family). The first attempt also
+  removed `YuGothR.ttc` entirely, on the premise that `msyh.ttc` already covered its glyphs - the
+  ux-reviewer disproved this with a full U+0020-U+3FFFF `has_glyph` sweep, finding 1,087 lost
+  codepoints in Proportional (422 in CJK Ext B including real-use kanji like 𠮟/𠮷, 80 CJK
+  Compatibility Ideographs used in real names, 226 enclosed CJK/compat symbols), visually
+  confirmed as tofu in filenames like `𠮷野家メニュー.txt`/`㈲山田商店.txt`. Fixed by restoring
+  `YuGothR.ttc` right after `msyh.ttc` (same relative order as before this task), pinned by a new
+  regression test (`proportional_family_covers_real_kanji_yu_gothic_adds_over_msyh_alone`) and
+  correcting the doc comments/test names that had claimed no coverage was lost. With Yu Gothic
+  kept but now leaked only once (not twice), measured process-private-memory delta above baseline
+  was ~51.36MB across three independent measurement methods (programmer, both reviewers) -
+  comfortably under the ~55MB target despite keeping the font the task's text suggested dropping.
+  Two code-review rounds (round 1 APPROVE on the memory mechanism with 3 minor notes, round 2
+  APPROVE after the Yu Gothic fix) and two ux-review rounds (round 1 CHANGES_REQUESTED on the Yu
+  Gothic coverage regression - the only real blocker found in this task - round 2 APPROVE); a
+  small polish pass then addressed 4 further minor comment/test-gap notes (a stale "disagree on
+  one entry" comment, a garbled coverage-claim phrase, a narrowed Japanese-coverage test gate
+  restored to accept either `YuGothR.ttc` or `msyh.ttc`, and a new test directly exercising the
+  dedup skip via the existing `counting_font_loader` helper) before testing. Tester added one
+  further integration test rendering a real Yu-Gothic-only filename through the production panel
+  pipeline and confirming no missing glyphs. RESULT: PASS. Known cosmetic residual, not part of
+  this task and not blocking: Yu Gothic's fallback glyphs sit ~4-5pt high relative to msyh
+  neighbors at the default (untweaked) `FontTweak` - pre-existing, unchanged by this task, filed
+  as a candidate follow-up rather than a new backlog task since it's low-priority and affects
+  only rare characters.)*
 
 - [ ] T169 (F32, Finding 57): In `apply_dialog_focus_move_hook`, don't replay
   `deferred_dialog_focus_move_events` on the frame right after a split if the split-off key's
