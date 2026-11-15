@@ -5,7 +5,11 @@
 //! no-op defaults (`NoDragSource`/`NoPointerProbe`). Nothing here depends on
 //! `egui` or touches the file system - `ui/mod.rs`/`ui/panel_view.rs` (T175,
 //! T177) are the only places that read egui's own drag/drop state, and
-//! `windows.rs` (T176) is the only place that calls a real Windows API.
+//! `windows.rs` (T175's `WinPointerProbe`, T176's `ShellDragSource`) is the
+//! only place that calls a real Windows API.
+
+#[cfg(windows)]
+pub mod windows;
 
 use std::path::{Path, PathBuf};
 

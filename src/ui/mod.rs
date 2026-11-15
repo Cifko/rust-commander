@@ -267,6 +267,34 @@ pub struct CommanderApp {
     /// startup: these files are large, and most sessions may never open a
     /// viewer at all).
     viewer_fonts_installed: bool,
+    /// F39.1-F39.5/T175 (5.19 "Drag in"): the main window's own raw HWND, as
+    /// read once at creation by `main.rs`'s `main_window_hwnd` (Windows
+    /// only) - `None` in `new`, so every test and every non-Windows build
+    /// hands `pointer_probe` a `None` `hwnd` every frame, which
+    /// `NoPointerProbe` (the matching default just below) already always
+    /// answers `None` to regardless.
+    main_hwnd: Option<isize>,
+    /// F39.1-F39.5/T175: finds the OS pointer position during a drag in
+    /// (Q195) - `NoPointerProbe` (always `None`) in `new`, so every test and
+    /// every non-Windows build falls back to the active panel for every
+    /// drop (F39.12); `main.rs` installs the real `WinPointerProbe`
+    /// (Windows only, T175).
+    pointer_probe: Box<dyn crate::dnd::PointerProbe>,
+    /// F39.1/F39.2/T175 (5.19 "Outline"): each panel's own rectangle, from
+    /// the path header through the status line, as of the *last* frame
+    /// `ui/panel_view.rs::show` rendered it (`[Side::Left, Side::Right]`
+    /// order) - `frame` hit-tests the OS pointer position against this
+    /// frame's start against *last* frame's rects (Q195: "hit-test against
+    /// the previous frame's panel rectangles"), then overwrites it with this
+    /// frame's own rects once both panels are built. `[None, None]` in
+    /// `new`, before either panel has ever been drawn.
+    panel_rects: [Option<egui::Rect>; 2],
+    /// F39.1/F39.2/T175: the panel (if any) the OS drag pointer is currently
+    /// over, while files are being dragged over the main window and no
+    /// modal dialog is open - `None` whenever nothing is being dragged, the
+    /// pointer is over neither panel, or a dialog is open (F39.4). `ui/
+    /// panel_view.rs::show` paints the 2 px outline on the side this names.
+    drop_hover: Option<Side>,
 }
 
 /// T118/F1 (UX review finding 27): the narrowest the main window's content
@@ -1330,7 +1358,27 @@ impl CommanderApp {
             #[cfg(windows)]
             uncloak_window: real_uncloak_window,
             viewer_fonts_installed: false,
+            main_hwnd: None,
+            pointer_probe: Box::new(crate::dnd::NoPointerProbe),
+            panel_rects: [None, None],
+            drop_hover: None,
         }
+    }
+
+    /// F39.1-F39.5/T175: installs the main window's own HWND, read once at
+    /// creation (`main.rs::main_window_hwnd`, Windows only). `None` in `new`,
+    /// matching `pointer_probe`'s own default of always answering `None`
+    /// regardless.
+    pub fn set_main_hwnd(&mut self, hwnd: Option<isize>) {
+        self.main_hwnd = hwnd;
+    }
+
+    /// F39.1-F39.5/T175: installs the real pointer probe (`main.rs`, Windows
+    /// only, `dnd::windows::WinPointerProbe`). `NoPointerProbe` in `new`, so
+    /// every test and every non-Windows build falls back to the active
+    /// panel for every drop (F39.12).
+    pub fn set_pointer_probe(&mut self, probe: Box<dyn crate::dnd::PointerProbe>) {
+        self.pointer_probe = probe;
     }
 
     /// F33/T110 (5.18 "Window geometry"): installs a [`window_geometry::
@@ -2081,6 +2129,39 @@ impl CommanderApp {
             self.drives_seen = self.state.drives.clone();
         }
 
+        // F39.1-F39.5/T175 (5.19 "Drag in, per frame"): read before the
+        // panels are built below, so `handle_drag_in`'s hit test uses *last*
+        // frame's `panel_rects` - overwritten with this frame's own, once
+        // both panels are actually drawn, right after `panel_view::show`
+        // returns them below (Q195: "hit-test against the previous frame's
+        // panel rectangles"). Other viewports (Settings, Queue, a viewer or
+        // a compare window) never read their own dropped files (F39.4) -
+        // only `frame` itself, the root viewport's own `App::ui` body, ever
+        // runs this.
+        //
+        // Run before `left_active`/`right_active` below (not after, as an
+        // earlier round had it): a drop can change `self.state.active`
+        // (F39.3 activates the drop's own panel), and computing those two
+        // first would render this same frame with the *old* panel still
+        // shown as active - a one-frame stale-active glitch that self-
+        // corrects next frame (`repaint_delay` is 0) but is still visible
+        // for that one frame.
+        let (hovered_files, dropped_files) =
+            ctx.input(|i| (i.raw.hovered_files.clone(), i.raw.dropped_files.clone()));
+        let dropped_paths: Vec<PathBuf> = dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect();
+        self.drop_hover = handle_drag_in(
+            &ctx,
+            &mut self.state,
+            self.pointer_probe.as_ref(),
+            self.main_hwnd,
+            &self.panel_rects,
+            &hovered_files,
+            dropped_paths,
+        );
+
         let left_active = self.state.active == Side::Left;
         let right_active = self.state.active == Side::Right;
 
@@ -2202,6 +2283,10 @@ impl CommanderApp {
                             // just a plain, sequential reborrow of
                             // `self.icons`, not two live mutable references.
                             icons: Some(&mut self.icons),
+                            // F39.1/F39.2/T175: this side's own outline, from
+                            // `drop_hover` computed above, before the panels
+                            // were built.
+                            drop_target: self.drop_hover == Some(Side::Left),
                         },
                     );
                     let right_out = panel_view::show(
@@ -2234,6 +2319,7 @@ impl CommanderApp {
                                 focus_pending: edit_focus_pending,
                             }),
                             icons: Some(&mut self.icons),
+                            drop_target: self.drop_hover == Some(Side::Right),
                         },
                     );
                     (left_out, right_out)
@@ -2263,6 +2349,13 @@ impl CommanderApp {
         } else {
             right_out.page_rows
         };
+
+        // F39.1/F39.2/T175 (5.19 "Outline"): this frame's own panel
+        // rectangles, for the *next* frame's `handle_drag_in` hit test
+        // (Q195) - `panel_rects` held last frame's until now, which is what
+        // the hit test just above (before these panels were built) actually
+        // used.
+        self.panel_rects = [Some(left_out.panel_rect), Some(right_out.panel_rect)];
 
         // F20.4/F20.5 (T61): the drive menu's own clicks. Applied before the
         // row clicks below, so a click on a row outside the menu closes the
@@ -2978,6 +3071,1235 @@ impl eframe::App for CommanderApp {
     fn on_exit(&mut self) {
         if let Some(tracker) = &self.window_tracker {
             self.state.save_window_settings(tracker.current());
+        }
+    }
+}
+
+/// F39.1/T175: which panel (if any) `pos` (in points, the main viewport's
+/// own coordinate space) lands on, among `panel_rects`' `[left, right]`
+/// rectangles - `None` over neither (F39.1: "the pointer is over neither
+/// panel" - the menu bar, the operations strip, the command line, or the
+/// gap between the panels).
+fn hit_test_panel(pos: egui::Pos2, panel_rects: &[Option<egui::Rect>; 2]) -> Option<Side> {
+    if panel_rects[0].is_some_and(|r| r.contains(pos)) {
+        Some(Side::Left)
+    } else if panel_rects[1].is_some_and(|r| r.contains(pos)) {
+        Some(Side::Right)
+    } else {
+        None
+    }
+}
+
+/// F39.1-F39.5/T175 (5.19 "Drag in, per frame"): the drag-in half of
+/// `CommanderApp::frame`, called before the panels are built so `panel_rects`
+/// still holds *last* frame's rectangles (Q195: "hit-test against the
+/// previous frame's panel rectangles"). Returns the new `drop_hover` value;
+/// an actual drop is applied straight to `state` (`AppState::drop_files`,
+/// already F39.3-F39.5, including its own "ignored while a dialog is open"
+/// check, F39.4).
+///
+/// - A modal dialog open: `None`, and - since this never even looks at
+///   `dropped` in that case - any drop this frame is discarded outright
+///   (F39.4's "the drop is not kept for later").
+/// - Otherwise, `dropped` non-empty (a drop happened this frame): the
+///   pointer is asked for once; the side it hits (if any) gets the drop.
+///   A `None` hit together with a `None` pointer position (the position
+///   could not be read at all) falls back to the active panel (Q195); a
+///   `None` hit together with a *known* position (over neither panel) is
+///   simply ignored - `target` tells the two apart. Always returns `None`
+///   afterwards (F39.2: "the outline goes away ... when it is dropped").
+/// - Otherwise, `hovered` non-empty (still just hovering, no drop this
+///   frame): the pointer is asked for once, the result becomes the new
+///   `drop_hover`, and `ctx.request_repaint_after(50 ms)` is called so the
+///   outline keeps following the pointer even though no input event arrives
+///   while the OS drag loop holds mouse capture (Q195).
+/// - Otherwise (no drag activity this frame at all, including
+///   `HoveredFileCancelled`'s empty `hovered_files`): `None` - no outline.
+fn handle_drag_in(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    pointer_probe: &dyn crate::dnd::PointerProbe,
+    main_hwnd: Option<isize>,
+    panel_rects: &[Option<egui::Rect>; 2],
+    hovered: &[egui::HoveredFile],
+    dropped: Vec<PathBuf>,
+) -> Option<Side> {
+    if state.dialog.is_some() {
+        return None;
+    }
+    if !dropped.is_empty() {
+        let probe_pos = pointer_probe.client_pos(main_hwnd);
+        let hit = probe_pos
+            .map(|(x, y)| egui::pos2(x, y) / ctx.pixels_per_point())
+            .and_then(|p| hit_test_panel(p, panel_rects));
+        let target = hit.or(if probe_pos.is_none() {
+            Some(state.active)
+        } else {
+            None
+        });
+        if let Some(side) = target {
+            state.drop_files(side, dropped);
+        }
+        return None;
+    }
+    let hovered_present = hovered.iter().any(|f| f.path.is_some());
+    if hovered_present {
+        let probe_pos = pointer_probe.client_pos(main_hwnd);
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        return probe_pos
+            .map(|(x, y)| egui::pos2(x, y) / ctx.pixels_per_point())
+            .and_then(|p| hit_test_panel(p, panel_rects));
+    }
+    None
+}
+
+#[cfg(test)]
+mod drag_in_tests {
+    use super::*;
+    use crate::dnd::PointerProbe;
+    use crate::ops::OpKind;
+    use crate::panel::PanelState;
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// A tempdir with one real file, two panels open on it, and a fresh
+    /// `CommanderApp` - `app_rig`'s own standard shape, repeated here (each
+    /// test module in this file keeps its own copy, per the project's
+    /// existing convention).
+    fn app_rig() -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("readme"), b"hi").unwrap();
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// Two fresh `CommanderApp`s, each with its own left/right panel pair,
+    /// but both opened on the *same* directory with `file_count` files in
+    /// it (plus the F19.7/UX review Finding 62 tests' shared need: since
+    /// these tests compare actual painted shapes - including row/header
+    /// text - between the two apps, both must show identical content, not
+    /// just two directories that happen to look alike).
+    fn apps_sharing_dir(file_count: usize) -> (tempfile::TempDir, CommanderApp, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..file_count {
+            std::fs::write(dir.path().join(format!("file_{i:03}")), b"x").unwrap();
+        }
+        let app_on_dir = || {
+            let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+            let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+            CommanderApp::new(AppState::new(left, right))
+        };
+        let app_a = app_on_dir();
+        let app_b = app_on_dir();
+        (dir, app_a, app_b)
+    }
+
+    /// A fake [`PointerProbe`] returning a chosen, settable point (in
+    /// physical pixels) or `None`, regardless of `hwnd` - `Rc<Cell<..>>` so
+    /// a test can keep a handle to change it between frames after the fake
+    /// has already been boxed into `CommanderApp::pointer_probe`.
+    #[derive(Clone)]
+    struct FakeProbe(Rc<Cell<Option<(f32, f32)>>>);
+
+    impl FakeProbe {
+        fn new(pos: Option<(f32, f32)>) -> Self {
+            Self(Rc::new(Cell::new(pos)))
+        }
+
+        fn set(&self, pos: Option<(f32, f32)>) {
+            self.0.set(pos);
+        }
+    }
+
+    impl PointerProbe for FakeProbe {
+        fn client_pos(&self, _hwnd: Option<isize>) -> Option<(f32, f32)> {
+            self.0.get()
+        }
+    }
+
+    /// A fake `egui::DroppedFile`: just a path, with no real bytes to read
+    /// (`AppState::drop_files`, like the rest of F39, never reads a dropped
+    /// file's contents - only its path).
+    #[derive(Debug)]
+    struct FakeDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for FakeDroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("FakeDroppedFile has no bytes".to_string())
+        }
+    }
+
+    fn dropped(paths: &[PathBuf]) -> Vec<egui::DroppedFileHandle> {
+        paths
+            .iter()
+            .map(|p| Arc::new(FakeDroppedFile(p.clone())) as egui::DroppedFileHandle)
+            .collect()
+    }
+
+    fn hovered(paths: &[PathBuf]) -> Vec<egui::HoveredFile> {
+        paths
+            .iter()
+            .map(|p| egui::HoveredFile {
+                path: Some(p.clone()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// One whole frame of `app` with `input`, discarding its texture delta
+    /// (as every other `frame`-driven test in this file does).
+    fn run_frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Every `Shape::Rect` (walking into `Shape::Vec` nesting, the same
+    /// technique `panel_view.rs`'s own `stroked_rects` test helper uses)
+    /// that matches F39.2's exact outline: a 2 px `accent` stroke, drawn
+    /// `Outside` the rect (UX review Finding 62/T178: so it never overlaps
+    /// real panel content), with a square (`CornerRadius::ZERO`) corner -
+    /// code review round 2 MAJOR: a rounded `CONTAINER_RADIUS` corner was
+    /// measured to overpaint the drive combo's smaller `CONTROL_RADIUS`
+    /// corner at every scale/theme tested, where a zero radius overpaints
+    /// nothing (5.19 "Outline") - narrow enough that this can't be confused
+    /// with some other widget's own focus/selection stroke.
+    fn outline_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        accent: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, accent: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.color == accent
+                        && r.stroke.width == 2.0
+                        && r.stroke_kind == egui::StrokeKind::Outside
+                        && r.corner_radius == egui::CornerRadius::ZERO =>
+                {
+                    out.push(r.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, accent, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, accent, &mut out);
+        }
+        out
+    }
+
+    /// Every `Shape` this frame painted, walking into `Shape::Vec` nesting,
+    /// excluding the F39.2 outline rect itself (so two frames that differ
+    /// only in whether the outline is showing can be compared directly) -
+    /// the F19.7/code-review MINOR 4 test's own helper: unlike comparing
+    /// `panel_rects` (captured *before* anything is drawn, so it structurally
+    /// can never reflect a later paint-only change), this can actually catch
+    /// a regression that makes painting the outline move or recolour
+    /// anything else.
+    fn non_outline_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        accent: egui::Color32,
+    ) -> Vec<egui::Shape> {
+        fn is_outline(r: &egui::epaint::RectShape, accent: egui::Color32) -> bool {
+            r.stroke.color == accent
+                && r.stroke.width == 2.0
+                && r.stroke_kind == egui::StrokeKind::Outside
+                && r.corner_radius == egui::CornerRadius::ZERO
+        }
+        fn walk(shape: &egui::Shape, accent: egui::Color32, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Rect(r) if is_outline(r, accent) => {}
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, accent, out)),
+                other => out.push(other.clone()),
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, accent, &mut out);
+        }
+        out
+    }
+
+    /// The single `Shape::Rect` this frame paints whose stroke is the F39.2
+    /// outline's 2 px `accent` stroke, matched *only* by colour and width -
+    /// unlike [`outline_rects`] above, this does not also filter on
+    /// `stroke_kind`/`corner_radius`/`rect`, so a test can assert those
+    /// fields itself and actually pin the outline's exact geometry down,
+    /// rather than have a filter predicate assume it (code review round 2
+    /// MINOR).
+    fn outline_shape(
+        shapes: &[egui::epaint::ClippedShape],
+        accent: egui::Color32,
+    ) -> Option<egui::epaint::RectShape> {
+        fn walk(
+            shape: &egui::Shape,
+            accent: egui::Color32,
+            out: &mut Vec<egui::epaint::RectShape>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) if r.stroke.color == accent && r.stroke.width == 2.0 => {
+                    out.push(r.clone());
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, accent, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, accent, &mut out);
+        }
+        out.into_iter().next()
+    }
+
+    /// Every non-outline shape's *visible* bounds - its own
+    /// `visual_bounding_rect()` (which, for a `Shape::Rect`, already
+    /// includes its own stroke width per its `StrokeKind` - see
+    /// `epaint::RectShape::visual_bounding_rect`) intersected with the
+    /// `ClippedShape::clip_rect` epaint will actually confine it to when
+    /// rendering - not the shape's raw, unclipped geometry.
+    ///
+    /// This distinction is not academic: `panel_view::show`'s own comment
+    /// at `ui.shrink_clip_rect(list_rect)` explains that `egui_extras`
+    /// "paints each row's stripe/cursor fill a few px wider than its column
+    /// rect on both sides", and that very overhang is exactly what this
+    /// test observed (the Name column's row background's own `rect` field
+    /// starting a few px left of `panel_rect`) before this helper accounted
+    /// for clipping - a false positive, since that overhang's clip rect
+    /// already confines every pixel of it inside the table area, well
+    /// inside `panel_rect`, before it ever reaches the screen.
+    ///
+    /// Only the bounds that actually overlap `panel_rect` (expanded by
+    /// `slack`, meant to absorb float rounding, not to reach for anything
+    /// genuinely elsewhere) are kept, *except* a shape that spans both
+    /// columns at once - from at or before `left_rect`'s own left edge to
+    /// at or after `panel_rect`'s right edge - which is excluded as the
+    /// `CentralPanel`'s own single, shared `panel_fill` background rect
+    /// (the only shape this codebase actually paints that wide), not
+    /// painted *for* either panel individually.
+    ///
+    /// Tester fix (T175, final review round): an earlier version of this
+    /// helper excluded by a generic width cap (`bounds.width() <=
+    /// panel_rect.width() + slack`) instead. That was too loose: a
+    /// hypothetical per-panel shape painted at `panel_rect.expand(3.0)` -
+    /// i.e. one that actually overlaps the outline's own margin, exactly
+    /// the bug class this test exists to catch - is *also* wider than
+    /// `panel_rect`, so it would have slipped past that filter too, and
+    /// this test would have wrongly passed despite the overlap. Excluding
+    /// only a shape that spans *both* columns (this one does not: it only
+    /// reaches a few px past `panel_rect`'s own edges, nowhere near
+    /// `left_rect`) closes that gap - see `width_cap_would_miss_an_
+    /// overlapping_per_panel_shape_the_span_check_catches` below for a
+    /// worked example proving the difference.
+    fn non_outline_visible_bounds_near(
+        shapes: &[egui::epaint::ClippedShape],
+        accent: egui::Color32,
+        left_rect: egui::Rect,
+        panel_rect: egui::Rect,
+        slack: f32,
+    ) -> Vec<egui::Rect> {
+        fn is_outline(r: &egui::epaint::RectShape, accent: egui::Color32) -> bool {
+            r.stroke.color == accent
+                && r.stroke.width == 2.0
+                && r.stroke_kind == egui::StrokeKind::Outside
+                && r.corner_radius == egui::CornerRadius::ZERO
+        }
+        fn walk(
+            shape: &egui::Shape,
+            accent: egui::Color32,
+            clip_rect: egui::Rect,
+            out: &mut Vec<egui::Rect>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) if is_outline(r, accent) => {}
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|s| walk(s, accent, clip_rect, out))
+                }
+                other => {
+                    let visible = clip_rect.intersect(other.visual_bounding_rect());
+                    if visible.is_positive() {
+                        out.push(visible);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, accent, clipped.clip_rect, &mut out);
+        }
+        out.into_iter()
+            .filter(|bounds| {
+                bounds.intersects(panel_rect.expand(slack))
+                    && !(bounds.min.x <= left_rect.min.x + slack
+                        && bounds.max.x >= panel_rect.max.x - slack)
+            })
+            .collect()
+    }
+
+    /// Tester addition (T175, final review round): proves the fix just
+    /// above is a real strengthening, not a refactor with the same
+    /// coverage. A per-panel shape painted at `panel_rect.expand(3.0)` -
+    /// wide enough to overlap the outline's own margin, exactly what
+    /// `outline_is_pinned_strictly_outside_panel_rect_and_content_never_
+    /// reaches_it` exists to catch - must *not* be excluded by the span
+    /// check (unlike the old width cap, which excluded it: its width,
+    /// `panel_rect.width() + 6.0`, exceeds `panel_rect.width() + slack` for
+    /// any `slack` under 6.0, the value every real test here uses). A
+    /// genuine shared background spanning from the left panel's own left
+    /// edge to the right panel's right edge, by contrast, must still be
+    /// excluded.
+    #[test]
+    fn width_cap_would_miss_an_overlapping_per_panel_shape_the_span_check_catches() {
+        let left_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(90.0, 400.0));
+        let panel_rect =
+            egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(200.0, 400.0));
+        let accent = egui::Color32::from_rgb(10, 20, 30);
+        let slack = 0.5;
+
+        // Filled, not stroked: a stroke's own width pads `visual_bounding_
+        // rect()` beyond `rect` itself (half the stroke width per side),
+        // which would make the exact-bounds assertion below fragile for no
+        // real reason - this test only cares about the filter's own
+        // inclusion/exclusion decision, not stroke geometry.
+        let overlapping_shape = |rect: egui::Rect| egui::epaint::ClippedShape {
+            clip_rect: egui::Rect::EVERYTHING,
+            shape: egui::Shape::Rect(egui::epaint::RectShape::filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_rgb(4, 5, 6),
+            )),
+        };
+
+        // A per-panel shape that overlaps the outline's own margin - the
+        // real bug class - must be kept (not excluded), so a caller can
+        // catch the overlap.
+        let overlapping = vec![overlapping_shape(panel_rect.expand(3.0))];
+        let old_width_cap_excluded = panel_rect.expand(3.0).width() > panel_rect.width() + slack;
+        assert!(
+            old_width_cap_excluded,
+            "sanity: the old width-cap filter would have excluded this shape, \
+             which is exactly the gap the final review round found"
+        );
+        let kept =
+            non_outline_visible_bounds_near(&overlapping, accent, left_rect, panel_rect, slack);
+        assert_eq!(
+            kept,
+            vec![panel_rect.expand(3.0)],
+            "a per-panel shape that overlaps the outline's margin must be kept, \
+             not filtered out as if it were the shared background"
+        );
+
+        // A genuine shared background, spanning from the left panel's own
+        // left edge to the right (hovered) panel's right edge, must still
+        // be excluded.
+        let shared_background_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 400.0));
+        let shared = vec![egui::epaint::ClippedShape {
+            clip_rect: egui::Rect::EVERYTHING,
+            shape: egui::Shape::Rect(egui::epaint::RectShape::filled(
+                shared_background_rect,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_rgb(1, 2, 3),
+            )),
+        }];
+        let kept = non_outline_visible_bounds_near(&shared, accent, left_rect, panel_rect, slack);
+        assert!(
+            kept.is_empty(),
+            "the shared CentralPanel background, spanning both columns, must \
+             still be excluded: got {kept:?}"
+        );
+    }
+
+    fn assert_rects_match(a: egui::Rect, b: egui::Rect, msg: &str) {
+        assert!(
+            (a.min - b.min).length() < 0.5 && (a.max - b.max).length() < 0.5,
+            "{msg}: {a:?} vs {b:?}"
+        );
+    }
+
+    /// F39.1/F39.2: hovering over the right panel paints exactly one 2 px
+    /// `accent` outline, inside the right panel's own rectangle. The first
+    /// frame learns `panel_rects` (Q195: the hit test always uses the
+    /// *previous* frame's rects) with no drag activity at all; the second
+    /// frame is the one that actually hovers.
+    #[test]
+    fn hovering_over_the_right_panel_paints_exactly_one_outline_inside_its_rect() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+
+        let input = egui::RawInput {
+            hovered_files: hovered(&[hovered_path]),
+            ..windowed_input()
+        };
+        let out = run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.drop_hover, Some(Side::Right));
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let outlines = outline_rects(&out.shapes, palette.accent);
+        assert_eq!(
+            outlines.len(),
+            1,
+            "expected exactly one outline, got {outlines:?}"
+        );
+        assert_rects_match(
+            outlines[0],
+            right_rect,
+            "the outline should exactly match the right panel's rect",
+        );
+    }
+
+    /// F39.2: when the pointer crosses to the other panel, the outline
+    /// follows.
+    #[test]
+    fn moving_the_probe_to_the_left_panel_moves_the_outline_there() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let left_rect = app.panel_rects[0].expect("left rect learned on frame 1");
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+        let hover_input = || egui::RawInput {
+            hovered_files: hovered(std::slice::from_ref(&hovered_path)),
+            ..windowed_input()
+        };
+
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        run_frame(&ctx, &mut app, hover_input());
+        assert_eq!(
+            app.drop_hover,
+            Some(Side::Right),
+            "sanity: starts on the right"
+        );
+
+        let p = left_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        let out = run_frame(&ctx, &mut app, hover_input());
+
+        assert_eq!(app.drop_hover, Some(Side::Left));
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let outlines = outline_rects(&out.shapes, palette.accent);
+        assert_eq!(
+            outlines.len(),
+            1,
+            "expected exactly one outline, got {outlines:?}"
+        );
+        assert_rects_match(
+            outlines[0],
+            left_rect,
+            "the outline should have followed the pointer to the left panel",
+        );
+    }
+
+    /// F39.1/F39.2: a point over neither panel (here, the gap between them)
+    /// paints no outline at all.
+    #[test]
+    fn a_point_over_the_gap_between_panels_paints_no_outline() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let left_rect = app.panel_rects[0].expect("left rect learned on frame 1");
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let gap_x = (left_rect.right() + right_rect.left()) / 2.0;
+        let gap_y = left_rect.center().y;
+        probe.set(Some((gap_x * ppp, gap_y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+        let input = egui::RawInput {
+            hovered_files: hovered(&[hovered_path]),
+            ..windowed_input()
+        };
+        let out = run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.drop_hover, None);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "no outline should be painted over the gap between panels"
+        );
+    }
+
+    /// F39.1/F39.2: a point below both panels (over the operations strip/
+    /// command line area at the window's bottom) paints no outline either -
+    /// the original task text's own "operations strip" case, alongside the
+    /// gap-between-panels case just above.
+    #[test]
+    fn a_point_below_the_panels_over_the_operations_strip_paints_no_outline() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let strip_x = right_rect.center().x;
+        let strip_y = right_rect.bottom() + 10.0;
+        probe.set(Some((strip_x * ppp, strip_y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+        let input = egui::RawInput {
+            hovered_files: hovered(&[hovered_path]),
+            ..windowed_input()
+        };
+        let out = run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.drop_hover, None);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "no outline should be painted over the operations strip below the panels"
+        );
+    }
+
+    /// F39.2: `HoveredFileCancelled` (egui-winit reports it as an empty
+    /// `hovered_files`, Q195's own source note) clears the outline.
+    #[test]
+    fn hovered_file_cancelled_clears_the_outline() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+        let hover_input = egui::RawInput {
+            hovered_files: hovered(&[hovered_path]),
+            ..windowed_input()
+        };
+        run_frame(&ctx, &mut app, hover_input);
+        assert_eq!(
+            app.drop_hover,
+            Some(Side::Right),
+            "sanity: the outline is showing before the cancel"
+        );
+
+        let out = run_frame(&ctx, &mut app, windowed_input());
+
+        assert_eq!(app.drop_hover, None);
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "the outline should be gone once hovered_files goes empty"
+        );
+    }
+
+    /// F39.3: a drop over the right panel opens the Copy dialog with the
+    /// right panel active, with the dropped path as its one source.
+    #[test]
+    fn a_drop_over_the_right_panel_opens_the_copy_dialog_with_the_right_panel_active() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dropped_path = src_dir.path().join("drop_me.txt");
+        std::fs::write(&dropped_path, b"x").unwrap();
+
+        let input = egui::RawInput {
+            dropped_files: dropped(std::slice::from_ref(&dropped_path)),
+            ..windowed_input()
+        };
+        run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.drop_hover, None, "the outline is gone once dropped");
+        assert_eq!(app.state.active, Side::Right);
+        match &app.state.dialog {
+            Some(Dialog::Transfer {
+                kind,
+                sources,
+                text,
+                ..
+            }) => {
+                assert_eq!(*kind, OpKind::Copy);
+                assert_eq!(sources, &vec![dropped_path]);
+                assert!(
+                    text.starts_with(&app.state.display_path(&app.state.right.path)),
+                    "the target field should be prefilled with the right panel's folder, got {text:?}"
+                );
+            }
+            other => panic!("expected Dialog::Transfer, got {other:?}"),
+        }
+    }
+
+    /// F39.4: a drop over neither panel changes nothing - no dialog, no
+    /// active-panel change.
+    #[test]
+    fn a_drop_outside_both_panels_changes_nothing() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let left_rect = app.panel_rects[0].expect("left rect learned on frame 1");
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let gap_x = (left_rect.right() + right_rect.left()) / 2.0;
+        let gap_y = left_rect.center().y;
+        probe.set(Some((gap_x * ppp, gap_y * ppp)));
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dropped_path = src_dir.path().join("drop_me.txt");
+        std::fs::write(&dropped_path, b"x").unwrap();
+
+        let input = egui::RawInput {
+            dropped_files: dropped(&[dropped_path]),
+            ..windowed_input()
+        };
+        run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.state.dialog, None);
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "the active side must be untouched"
+        );
+    }
+
+    /// F39.4: a drop while a modal dialog is open changes nothing - the
+    /// drop is discarded outright, not kept for later.
+    #[test]
+    fn a_drop_while_a_dialog_is_open_changes_nothing() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dropped_path = src_dir.path().join("drop_me.txt");
+        std::fs::write(&dropped_path, b"x").unwrap();
+
+        let input = egui::RawInput {
+            dropped_files: dropped(&[dropped_path]),
+            ..windowed_input()
+        };
+        run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.drop_hover, None);
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "the active side must be untouched"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::MkDir { .. })),
+            "the MkDir dialog must still be open, got {:?}",
+            app.state.dialog
+        );
+    }
+
+    /// Code review round 2: the "no outline/drop while a dialog is open"
+    /// rule (F39.4) must hold for the *hover* path too, not just for an
+    /// actual drop - the dialog test above only feeds `dropped_files`,
+    /// which can't catch a missing check in `handle_drag_in` itself because
+    /// `AppState::drop_files` already independently no-ops while a dialog
+    /// is open. This test's own `hovered_files`, fed while a dialog is
+    /// open, is the only thing here that exercises `handle_drag_in`'s own
+    /// `state.dialog.is_some()` early return.
+    #[test]
+    fn hovering_while_a_dialog_is_open_shows_no_outline() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+        let input = egui::RawInput {
+            hovered_files: hovered(&[hovered_path]),
+            ..windowed_input()
+        };
+        let out = run_frame(&ctx, &mut app, input);
+
+        assert_eq!(
+            app.drop_hover, None,
+            "no outline tracking while a dialog is open"
+        );
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "no outline should be painted while a dialog is open"
+        );
+    }
+
+    /// Q195: a probe that cannot read the pointer position at all (`None`)
+    /// sends the drop to the active panel, rather than ignoring it.
+    #[test]
+    fn a_probe_returning_none_sends_the_drop_to_the_active_panel() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe));
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dropped_path = src_dir.path().join("drop_me.txt");
+        std::fs::write(&dropped_path, b"x").unwrap();
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            dropped_files: dropped(std::slice::from_ref(&dropped_path)),
+            ..windowed_input()
+        };
+        run_frame(&ctx, &mut app, input);
+
+        assert_eq!(app.state.active, Side::Left, "the default active panel");
+        match &app.state.dialog {
+            Some(Dialog::Transfer { sources, .. }) => {
+                assert_eq!(sources, &vec![dropped_path]);
+            }
+            other => panic!("expected Dialog::Transfer, got {other:?}"),
+        }
+    }
+
+    /// Tester addition (T175): the outline is driven by `hovered_files`
+    /// being present, not merely by the pointer sitting over a panel -
+    /// hovering with the pointer squarely over the right panel, but with
+    /// no `hovered_files` at all this frame (nothing is being dragged),
+    /// paints no outline. Distinct from `hovered_file_cancelled_clears_
+    /// the_outline` above, which proves a *transition* out of an already-
+    /// active hover; this proves the outline never appears in the first
+    /// place when nothing was ever being dragged.
+    #[test]
+    fn hovering_with_pointer_over_a_panel_but_no_dragged_files_paints_no_outline() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        // No `hovered_files` at all this frame.
+        let out = run_frame(&ctx, &mut app, windowed_input());
+
+        assert_eq!(
+            app.drop_hover, None,
+            "no outline tracking when nothing is being dragged, even \
+             though the pointer sits over a panel"
+        );
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "no outline should be painted when hovered_files is empty"
+        );
+    }
+
+    /// Tester addition (T175, 5.19 "Drag in, per frame" step 1): an
+    /// `egui::HoveredFile` entry with `path: None` - non-file drag data
+    /// (text, a link, a mail attachment with no file path) - does not
+    /// count as a dragged file, even positioned squarely over a panel.
+    #[test]
+    fn a_hovered_entry_with_no_path_is_not_treated_as_a_dragged_file() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        let input = egui::RawInput {
+            hovered_files: vec![egui::HoveredFile {
+                path: None,
+                ..Default::default()
+            }],
+            ..windowed_input()
+        };
+        let out = run_frame(&ctx, &mut app, input);
+
+        assert_eq!(
+            app.drop_hover, None,
+            "a hovered entry with no path must not count as a dragged file"
+        );
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "no outline should be painted for non-file drag data"
+        );
+    }
+
+    /// Tester addition (T175, final review round): several rapid
+    /// hover-then-drop cycles in one test run, proving `drop_hover` never
+    /// leaks a stale side from a previous cycle into the next one's hover
+    /// or drop - something no single-scenario test can catch, since each
+    /// of those starts fresh from `CommanderApp::new`'s own `None`
+    /// default. Each drop's dialog is immediately cleared (`app.state.
+    /// dialog = None`), standing in for the user cancelling it, so the
+    /// next cycle's own hover/drop is not itself discarded by F39.4's
+    /// "ignored while a dialog is open" rule.
+    #[test]
+    fn rapid_hover_then_drop_sequences_do_not_leak_drop_hover_state() {
+        let (_dir, mut app) = app_rig();
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+        let left_rect = app.panel_rects[0].expect("left rect learned on frame 1");
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+
+        // Cycle 1: hover right, then drop on right.
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                hovered_files: hovered(std::slice::from_ref(&hovered_path)),
+                ..windowed_input()
+            },
+        );
+        assert_eq!(app.drop_hover, Some(Side::Right), "cycle 1: hover right");
+
+        let src_dir_1 = tempfile::tempdir().unwrap();
+        let dropped_path_1 = src_dir_1.path().join("one.txt");
+        std::fs::write(&dropped_path_1, b"x").unwrap();
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                dropped_files: dropped(&[dropped_path_1]),
+                ..windowed_input()
+            },
+        );
+        assert_eq!(app.drop_hover, None, "cycle 1: cleared after the drop");
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "cycle 1: right became active"
+        );
+        assert!(matches!(app.state.dialog, Some(Dialog::Transfer { .. })));
+        app.state.dialog = None; // stand in for the user cancelling it
+
+        // Cycle 2: hover left, then drop on left - must not still be stuck
+        // on Right from cycle 1.
+        let p = left_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                hovered_files: hovered(std::slice::from_ref(&hovered_path)),
+                ..windowed_input()
+            },
+        );
+        assert_eq!(
+            app.drop_hover,
+            Some(Side::Left),
+            "cycle 2: hover must move to the left panel, not stay stuck on \
+             the right from cycle 1"
+        );
+
+        let src_dir_2 = tempfile::tempdir().unwrap();
+        let dropped_path_2 = src_dir_2.path().join("two.txt");
+        std::fs::write(&dropped_path_2, b"x").unwrap();
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                dropped_files: dropped(&[dropped_path_2]),
+                ..windowed_input()
+            },
+        );
+        assert_eq!(app.drop_hover, None, "cycle 2: cleared after the drop");
+        assert_eq!(app.state.active, Side::Left, "cycle 2: left became active");
+        assert!(matches!(app.state.dialog, Some(Dialog::Transfer { .. })));
+        app.state.dialog = None;
+
+        // Cycle 3: hover the gap between panels - `drop_hover` must be
+        // `None`, not leaking `Left` from cycle 2.
+        let gap_x = (left_rect.right() + right_rect.left()) / 2.0;
+        let gap_y = left_rect.center().y;
+        probe.set(Some((gap_x * ppp, gap_y * ppp)));
+        let out = run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                hovered_files: hovered(std::slice::from_ref(&hovered_path)),
+                ..windowed_input()
+            },
+        );
+        assert_eq!(
+            app.drop_hover, None,
+            "cycle 3: the gap must never show an outline, and must not \
+             leak the left side from cycle 2"
+        );
+        let palette = palette::Palette::from(&app.state.current_theme());
+        assert!(
+            outline_rects(&out.shapes, palette.accent).is_empty(),
+            "cycle 3: no outline over the gap"
+        );
+    }
+
+    /// F19.7/code-review round 2 MINOR 4: every other shape this frame
+    /// paints is pixel-identical between a frame with the hover outline
+    /// present and one without it - painting the outline must change
+    /// nothing else. (The previous version of this test compared
+    /// `panel_rects`, which is `ui.max_rect()` captured *before* anything
+    /// is drawn - a value that structurally cannot depend on whether the
+    /// outline is painted afterwards, so it could never fail.) Two
+    /// separate `egui::Context`s, one per app, so neither frame's own
+    /// widget/animation memory can bleed into the other's; both apps open
+    /// on the same directory (`apps_sharing_dir`) so their painted content,
+    /// not just their rects, is directly comparable. Both run the same two
+    /// frames (an initial plain one, to reach the same "second frame" state
+    /// as the hover case, since `startup_frames`/scroll-key tracking could
+    /// otherwise differ between a first and second frame).
+    #[test]
+    fn every_non_outline_shape_is_identical_with_and_without_the_outline() {
+        let (_dir, mut app_a, mut app_b) = apps_sharing_dir(1);
+        let probe_b = FakeProbe::new(None);
+        app_b.set_pointer_probe(Box::new(probe_b.clone()));
+        let ctx_a = egui::Context::default();
+        let ctx_b = egui::Context::default();
+
+        run_frame(&ctx_a, &mut app_a, windowed_input());
+        run_frame(&ctx_b, &mut app_b, windowed_input());
+
+        let right_rect_b = app_b.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx_b.pixels_per_point();
+        let p = right_rect_b.center();
+        probe_b.set(Some((p.x * ppp, p.y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+
+        let out_a = run_frame(&ctx_a, &mut app_a, windowed_input());
+        let out_b = run_frame(
+            &ctx_b,
+            &mut app_b,
+            egui::RawInput {
+                hovered_files: hovered(&[hovered_path]),
+                ..windowed_input()
+            },
+        );
+
+        assert_eq!(
+            app_b.drop_hover,
+            Some(Side::Right),
+            "sanity: outline present"
+        );
+        let palette = palette::Palette::from(&app_b.state.current_theme());
+        assert!(
+            !outline_rects(&out_b.shapes, palette.accent).is_empty(),
+            "sanity: the outline was actually painted this frame"
+        );
+
+        assert_eq!(
+            non_outline_shapes(&out_a.shapes, palette.accent),
+            non_outline_shapes(&out_b.shapes, palette.accent),
+            "painting the outline must not change any other shape this frame paints"
+        );
+    }
+
+    /// UX review Finding 62/T178, code review round 2 MINOR: the outline
+    /// must not overlap any of the panel's own content - not the first
+    /// pixels of a row's text, not the scroll-bar thumb, not the drive
+    /// combo's rounded corner.
+    ///
+    /// This is proved two ways, both from the shapes egui actually
+    /// produced, not just a before/after diff (a regression that overlaps
+    /// content without moving or recolouring it - reverting
+    /// `panel_view.rs`'s corner radius back to the rounder
+    /// `CONTAINER_RADIUS`, or its `StrokeKind` back to `Inside` - would pass
+    /// right through that, as round 2's review showed by hand):
+    ///
+    /// 1. the outline shape itself is pinned down exactly: `StrokeKind::
+    ///    Outside`, `CornerRadius::ZERO`, and `rect == panel_rect`, so it can
+    ///    only ever occupy the margin strictly outside the panel, never any
+    ///    part of the panel itself;
+    /// 2. every shape `non_outline_visible_bounds_near` reports near the
+    ///    hovered panel - that is, every non-outline shape whose clipped
+    ///    *visible* bounds (`visual_bounding_rect()` intersected with its
+    ///    own `ClippedShape::clip_rect`) overlap `panel_rect`'s own margin,
+    ///    except a shape that spans *both* columns at once (the
+    ///    `CentralPanel`'s own single shared background, not painted *for*
+    ///    this panel - see that helper's own doc comment for exactly which
+    ///    shapes this excludes and why) - has those visible bounds entirely
+    ///    inside `panel_rect`, i.e. none of this panel's *own* content
+    ///    reaches into the margin either. This does not, by construction,
+    ///    reason about shapes it filters out as shared background; it is
+    ///    (1) and the single-column-wide filter in `non_outline_visible_
+    ///    bounds_near`, not an exhaustive check of literally every shape
+    ///    painted anywhere near the panel, that rule out an overlap.
+    ///
+    /// Together, (1) and (2) rule out any per-panel overlap by construction:
+    /// two regions that are each other's complement (strictly outside vs.
+    /// entirely inside the same `panel_rect`) cannot intersect, without this
+    /// test needing to rasterize actual pixels to show it.
+    ///
+    /// Enough rows are created to force a scroll bar, so the thumb - the
+    /// content historically closest to the margin - is actually present for
+    /// (2) to cover.
+    #[test]
+    fn outline_is_pinned_strictly_outside_panel_rect_and_content_never_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            std::fs::write(dir.path().join(format!("file_{i:03}")), b"x").unwrap();
+        }
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let probe = FakeProbe::new(None);
+        app.set_pointer_probe(Box::new(probe.clone()));
+        let ctx = egui::Context::default();
+
+        run_frame(&ctx, &mut app, windowed_input());
+
+        let right_rect = app.panel_rects[1].expect("right rect learned on frame 1");
+        let ppp = ctx.pixels_per_point();
+        let p = right_rect.center();
+        probe.set(Some((p.x * ppp, p.y * ppp)));
+
+        let hover_dir = tempfile::tempdir().unwrap();
+        let hovered_path = hover_dir.path().join("x.txt");
+
+        let out = run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                hovered_files: hovered(&[hovered_path]),
+                ..windowed_input()
+            },
+        );
+
+        assert_eq!(app.drop_hover, Some(Side::Right), "sanity: outline present");
+        let palette = palette::Palette::from(&app.state.current_theme());
+
+        // (1) the outline's own geometry is pinned down exactly.
+        let outline = outline_shape(&out.shapes, palette.accent)
+            .expect("sanity: the outline was actually painted this frame");
+        assert_eq!(
+            outline.stroke_kind,
+            egui::StrokeKind::Outside,
+            "the outline must be drawn strictly outside its rect"
+        );
+        assert_eq!(
+            outline.corner_radius,
+            egui::CornerRadius::ZERO,
+            "the outline's own corner must be square (code review round 2 \
+             MAJOR): a rounded corner was measured to overpaint the drive \
+             combo's smaller rounded corner at every scale/theme tested"
+        );
+        assert_rects_match(
+            outline.rect,
+            right_rect,
+            "the outline must be drawn at exactly panel_rect, not some \
+             other, already-inset rect",
+        );
+
+        // (2) none of the panel's own content reaches into the margin where
+        // that outline now lives.
+        let left_rect = app.panel_rects[0].expect("left rect learned on frame 1");
+        let slack = 0.5; // float rounding only - anything genuinely outside doesn't qualify.
+        let near = non_outline_visible_bounds_near(
+            &out.shapes,
+            palette.accent,
+            left_rect,
+            right_rect,
+            slack,
+        );
+        assert!(
+            near.len() > 2,
+            "sanity: the hovered panel should have painted several shapes \
+             (header, rows, scrollbar, status) near its own margin, got {}",
+            near.len()
+        );
+        let panel_bounds = right_rect.expand(0.5); // float rounding slack
+        for bounds in &near {
+            assert!(
+                panel_bounds.contains_rect(*bounds),
+                "panel content visible at {bounds:?} extends outside \
+                 panel_rect {right_rect:?}, into the margin the outline \
+                 now occupies"
+            );
         }
     }
 }

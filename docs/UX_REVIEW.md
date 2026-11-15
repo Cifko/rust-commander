@@ -2136,3 +2136,74 @@ Ctrl+PageUp's `Command::GoUp` arm already uses, so all four ways agree.
 - [x] T173 (F23, Finding 61): see `docs/DESIGN.md`'s T173 entry for the full implementation and
   review history (round-1 CHANGES_REQUESTED caught a real-UNC-vs-tempdir-fixture gap; round-2
   APPROVE; tester RESULT: PASS).
+
+### 62. The drag-in drop-target outline (F39.2) is painted on top of the panel's own content and erases the first glyph stem of every row name, the drive combo's left edge and the scroll bar's right edge (Medium; measured headlessly during T175's UX review)
+
+**What's wrong:** 5.19 "Outline" says to paint `rect_stroke(panel_rect, CONTAINER_RADIUS,
+Stroke::new(2.0, accent), StrokeKind::Inside)` on top of the panel, after its content. But the
+panel's content starts exactly at `panel_rect`'s edges: the drive combo, the column header, the
+row text and the list background all begin at `panel_rect.left()`, and the table's scroll bar
+ends at `panel_rect.right()`. So the 2 pt band lands on top of real content. Measured headlessly
+(`CommanderApp::frame` with a fake `PointerProbe` and synthetic `hovered_files`, software-
+rasterized to PNG), at 1200x800 and ppp 1.0, with the right panel's rect at x 604..1192:
+- Row text: the glyph ink at x 604-605 is overpainted with `accent` on every row. In Dark, the
+  `f` stem of every `file_NN` row disappears completely, so it reads `ile_NN` with a hanging
+  crossbar. In Light, the left stems of `[` in `[..]`/`[alpha]` and of the `N` in `Name` go
+  (x=605 was ink, luminance about 79-106, and is now `accent`). At ppp 1.5 the band is 3 physical
+  px and covers the whole `[` stem.
+- The scroll bar thumb (x 1185-1191) loses its rightmost 2 px (about 25% of its width).
+- The drive combo loses its left 2 px of fill and its rounded corner.
+The same happens in all three built-in themes and on both sides, at 700x420 too.
+
+**Why it matters:** F39.2 says that while hovering "nothing else changes", but the target panel's
+names visibly lose their first letter at the moment the user is looking at that panel to check
+where the drop will go. It looks like a rendering glitch, not a deliberate highlight, and it
+breaks the "no clipped glyphs" polish rule the rest of the app follows.
+
+**Proposed fix:** draw the same outline *outside* the panel, in the margin that already exists
+around both panels. That margin is 8 pt on every side, measured: x 0..8, the 596..604 gap between
+the panels, 1192..1200, y 23..31 under the menu bar, and 792..800 (or the 8 pt above the
+operations strip or command line when they are shown). The painter's clip rect for the panel is
+the whole central panel (`[0,23]-[1200,800]`), so this is not clipped. Use `StrokeKind::Outside`
+on `panel_rect` (or `panel_rect.expand(2.0)` with `Inside`). Keep the same `CONTAINER_RADIUS`, the
+same 2 pt `accent` stroke and the same hit-test rect. Layout still does not change (F19.7). With
+both sides' outlines 2 pt outside, the 8 pt gap still leaves 4 pt between them, and only one is
+ever shown at a time. 5.19 "Outline" and F39.2 ("drawn just inside the panel's edge") need their
+wording changed to "just outside the panel's edge, in the existing panel margin".
+
+- [x] T178 (F39, Finding 62): *(Folded into T175's own fix round rather than built separately -
+  see `docs/DESIGN.md`'s T175 entry and its F39.2/5.19 "Outline" wording, both amended to
+  `StrokeKind::Outside` in the existing panel margin. No separate task needed.)*
+
+### 63. The drop-target outline's rounded inner corner still cuts a thin sliver off the drive combo's top-left corner (Low; measured headlessly during T175's fix-round re-review)
+
+**What's wrong:** After the Finding 62 fix, the outline is `rect_stroke(panel_rect,
+CONTAINER_RADIUS (8), 2px accent, StrokeKind::Outside)`. Its inner edge follows `panel_rect` with
+an 8 pt radius. Along the straight edges it stays fully outside the panel: a pixel diff against
+the same frame with no outline shows zero changed content pixels inside the rounded panel rect
+(only anti-aliasing within 0.5 px of the edge). That holds in Light, Dark and Warm Paper, at
+1200x800 ppp 1.0 and 1.5, and at 700x420. But the drive combo sits in the panel's top-left
+corner with a 4 pt radius (`CONTROL_RADIUS`). That corner sticks out past the outline's
+8 pt-radius inner arc, so the outline paints over the combo's corner fill. At ppp 1.0 that is
+about 15 px. Along the diagonal it is (8-4)*(sqrt(2)-1) ≈ 1.7 pt deep. For example, in Dark,
+x 8..12, y 31..35 change from the combo fill (luminance 44) to accent (164). At ppp 1.5 it is
+about 2.5 physical px deep. The other three corners of the outline cover only margin background,
+in all themes.
+
+**Why it matters:** This is cosmetic only. No text or affordance is lost, and the combo just
+looks like it has an 8 pt corner that is flush with the outline. Still, it is the one place where
+the outline touches panel content, and the fix is one constant.
+
+**Proposed fix:** In `src/ui/panel_view.rs` (the `drop_target` `rect_stroke` near the end of
+`show`), pass `CONTROL_RADIUS` instead of `CONTAINER_RADIUS`. The inner edge is then a 4 pt arc
+that contains the combo's own 4 pt corner, and the outer edge is about 6 pt. Update the
+`outline_rects`/`non_outline_shapes` test matchers and the 5.19 "Outline" radius wording to
+match. Acceptance: diff the hover frame against the no-hover frame. No pixel that is combo fill
+in the no-hover frame should change in the hover frame, at ppp 1.0 or 1.5.
+
+- [x] T179 (F39, Finding 63): *(Folded into T175's own fix round rather than built separately.
+  The code reviewer's round-2 pass measured `CONTROL_RADIUS` empirically too, by rendering, and
+  found a *zero* corner radius is what actually gets to 0 overpainted content pixels at every
+  scale/theme tested (a rounded corner - `CONTROL_RADIUS` included - still crosses some of the
+  drive combo's smaller curve); `CornerRadius::ZERO` is what landed, in `docs/DESIGN.md`'s T175
+  entry and its 5.19 "Outline" wording. No separate task needed.)*

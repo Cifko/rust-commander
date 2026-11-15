@@ -857,28 +857,43 @@ pub fn primary_monitor_work_area() -> Option<MonitorWorkArea> {
 /// this function, not this function itself).
 #[cfg(windows)]
 pub fn set_window_cloaked<H: raw_window_handle::HasWindowHandle>(handle: H, cloaked: bool) -> bool {
-    use raw_window_handle::RawWindowHandle;
-
-    let Ok(window_handle) = handle.window_handle() else {
-        return false;
-    };
-    let RawWindowHandle::Win32(win32) = window_handle.as_raw() else {
+    let Some(hwnd) = win32_hwnd(&handle) else {
         return false;
     };
     let value: i32 = i32::from(cloaked);
-    // SAFETY: `win32.hwnd` names the real window `handle` is attached to,
+    // SAFETY: `hwnd` names the real window `handle` is attached to,
     // guaranteed valid for this call by `WindowHandle`'s own safety
-    // contract; `value` is a live local for the duration of the call, and
+    // contract (`win32_hwnd` only reads it, never outlives this call);
+    // `value` is a live local for the duration of the call, and
     // `DwmSetWindowAttribute` only reads through the pointer to it.
     let hr = unsafe {
         win::DwmSetWindowAttribute(
-            win32.hwnd.get() as *mut std::ffi::c_void,
+            hwnd as *mut std::ffi::c_void,
             win::DWMWA_CLOAK,
             &value as *const i32 as *const std::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         )
     };
     hr >= 0
+}
+
+/// Code review round 2/T175: the `raw_window_handle::HasWindowHandle`/
+/// `RawWindowHandle::Win32` extraction [`set_window_cloaked`] above and
+/// `main.rs`'s `main_window_hwnd` (F39.1-F39.5/T175, `WinPointerProbe`'s own
+/// HWND) both need, factored into one place rather than copied twice.
+/// `None` when `handle` cannot produce a `Win32WindowHandle` at all (not a
+/// Win32 backend, or the handle is temporarily unavailable) - the same
+/// "fail open" shape every other handle-dependent function in this file
+/// uses.
+#[cfg(windows)]
+pub fn win32_hwnd<H: raw_window_handle::HasWindowHandle>(handle: &H) -> Option<isize> {
+    use raw_window_handle::RawWindowHandle;
+
+    let window_handle = handle.window_handle().ok()?;
+    match window_handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2295,5 +2310,90 @@ mod tests {
             (48..=960).contains(&wa.dpi),
             "dpi must be in WindowSettings::normal()'s own range: {wa:?}"
         );
+    }
+
+    // ---- win32_hwnd / set_window_cloaked's fail-open path (Windows only,
+    // T175's `win32_hwnd` extraction) ------------------------------------
+
+    /// Tester addition (T175): a fake [`raw_window_handle::HasWindowHandle`]
+    /// that hands back a `RawWindowHandle::Win32` wrapping a given, made-up
+    /// `isize` - no real window behind it at all. Constructing the
+    /// `WindowHandle` is `unsafe` only because of `raw_window_handle`'s own
+    /// lifetime/validity contract on *pointer* fields (`WindowHandle::
+    /// borrow_raw`'s own doc comment); [`win32_hwnd`] itself never
+    /// dereferences the value (it only reads the wrapped `isize` back out,
+    /// see its own body), so this is sound even for a value that never
+    /// names a real window, and makes no real Win32 call of any kind.
+    #[cfg(windows)]
+    struct FakeWin32Handle(std::num::NonZeroIsize);
+
+    #[cfg(windows)]
+    impl raw_window_handle::HasWindowHandle for FakeWin32Handle {
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            let raw = raw_window_handle::RawWindowHandle::Win32(
+                raw_window_handle::Win32WindowHandle::new(self.0),
+            );
+            // SAFETY: test-only fake handle - `win32_hwnd` only reads the
+            // wrapped `isize` back out of `raw` (see its own body); it
+            // never dereferences it as a real window, so there is no real
+            // window this borrow needs to outlive.
+            Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+        }
+    }
+
+    /// Tester addition (T175): a fake [`raw_window_handle::HasWindowHandle`]
+    /// that always fails to produce a handle at all - the "not a Win32
+    /// backend, or the handle is temporarily unavailable" case both
+    /// [`win32_hwnd`] and [`set_window_cloaked`] document as their own
+    /// fail-open path.
+    #[cfg(windows)]
+    struct ErrHandle;
+
+    #[cfg(windows)]
+    impl raw_window_handle::HasWindowHandle for ErrHandle {
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    /// T175 code review round 2's `win32_hwnd` extraction, factored out of
+    /// [`set_window_cloaked`]: the happy path actually extracts the
+    /// wrapped `isize` back out of a `Win32WindowHandle`, unchanged by the
+    /// refactor.
+    #[cfg(windows)]
+    #[test]
+    fn win32_hwnd_extracts_the_wrapped_value_from_a_win32_handle() {
+        let handle = FakeWin32Handle(std::num::NonZeroIsize::new(0x1234).unwrap());
+        assert_eq!(win32_hwnd(&handle), Some(0x1234));
+    }
+
+    /// T175: `win32_hwnd` is `None` when the handle cannot produce a
+    /// `Win32WindowHandle` at all (not a Win32 backend, or temporarily
+    /// unavailable) - the same "fail open" shape every other
+    /// handle-dependent function in this file uses.
+    #[cfg(windows)]
+    #[test]
+    fn win32_hwnd_is_none_when_the_handle_cannot_produce_one() {
+        assert_eq!(win32_hwnd(&ErrHandle), None);
+    }
+
+    /// T175 review (final round): confirms `set_window_cloaked`'s own
+    /// pre-existing "fail open" behavior survived being refactored to
+    /// delegate its extraction to `win32_hwnd` - for the one case this can
+    /// prove without a real OS window (this function's own doc comment:
+    /// "needs a real OS window, so this cannot be unit-tested headlessly"
+    /// applies to the real-call success path, not to this early-return
+    /// one). A handle that cannot produce a `Win32WindowHandle` must still
+    /// make `set_window_cloaked` return `false` *before* ever reaching
+    /// `DwmSetWindowAttribute` - so this test, like the fake handle above,
+    /// makes no real Win32 call either.
+    #[cfg(windows)]
+    #[test]
+    fn set_window_cloaked_fails_closed_without_a_real_win32_call_for_a_non_win32_handle() {
+        assert!(!set_window_cloaked(ErrHandle, true));
     }
 }

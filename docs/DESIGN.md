@@ -117,6 +117,15 @@ files to copy. Dragging from one panel onto the other opens the same Copy dialog
 this pass (Q81). This reverses Q3's "no drag-and-drop" for the panels. Q99 (the bookmark popup)
 does not change.
 
+**Beyond SPEC.md (user request, F40):** browsing Zip and 7z archives like folders, read-only.
+Enter or a double-click on a `.zip` or `.7z` file opens it in the panel the way a folder opens. Its
+folders can be entered, and `[..]` at its root goes back to the real folder, with the cursor on the
+archive. Inside an archive you can list, sort, mark, quick-search, view a file (F3), open a file
+(Enter, F38) and copy files and folders out (F5). Nothing ever writes to an archive: F4, F6, F7, F8
+and copying into an archive are refused with a message. The user chose the formats (Zip and 7z, not
+RAR) and the read-only scope. This changes F38 for these two extensions only: Enter on `pack.zip`
+browses it instead of opening it with its associated program (Q204).
+
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
   *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
@@ -350,6 +359,30 @@ does not change.
 - A drag image or mouse pointer of our own. Windows draws them.
 - Tracking or refreshing a copy that another program makes from a drag out (Q16 stands).
 - Drag out on macOS and Linux, and testing drag in there (Q81).
+
+**Non-goals added with F40 (archive browsing):**
+- Writing to an archive in any way: creating archives, adding, replacing, deleting or renaming
+  members, creating folders inside one, moving out of one (F6), or editing a member (F4) and
+  writing it back. The user's decision: read-only.
+- Every format except Zip and 7z: RAR (the user's decision), TAR, GZ, BZ2, XZ, ZST, CAB, ISO and
+  the rest.
+- Recognising archives by their content, and other Zip-based extensions (`.jar`, `.docx`, `.xlsx`,
+  `.apk`, `.epub`, `.nupkg`). These still open with their association (F38) (Q203).
+- Nested archives: browsing a `.zip` or `.7z` that is itself inside an archive (Q214).
+- Encrypted (password-protected) members and archives, and any password prompt (Q213).
+- Split or multi-volume archives (`.zip` + `.z01`, `.zip.001`, `.7z.001`) and self-extracting
+  `.exe` archives (Q213).
+- Comparing members (F37), and dragging members out of an archive panel (F39) (Q216).
+- Compressed size, ratio, CRC, method, archive comments, or any "archive properties" view.
+- Choosing a code page for old Zip files whose names are not UTF-8 (Q212).
+- Noticing that an open archive changed on disk. Refreshing the panel does not re-read the archive
+  file (Q209).
+- Restoring Unix permissions, symbolic links, or Windows attributes (read-only, hidden) on extracted
+  files (Q217).
+- Removing temporary files that earlier sessions left behind, or that are still locked when the
+  app exits (Q208).
+- A key that opens a `.zip` or `.7z` with its associated program instead of browsing it (Q204,
+  pending the user's answer).
 
 ## 2. Reference analysis
 
@@ -1353,6 +1386,32 @@ Not observed: the wording for several items or for directories, a permanent-dele
 - **History.** Q3's original "no drag-and-drop" assumption is reversed, for the panels only. Q99
   is not affected: it is about the bookmark popup's mouse controls.
 
+### 2.33 Browsing Zip and 7z archives (F40). Source: the user's request only
+- **Nothing in SPEC.md or `reference/` covers it.** There is no screenshot, note or sample archive.
+  The request was "add a possibility to browse common archive files like zip". The user then
+  answered two scoping questions:
+  - formats: Zip and 7z. RAR was declined: it is a proprietary format with weak Rust crate support,
+    which is too much dependency and design risk;
+  - read-only: browse and extract (copy out with the existing F5 Copy flow) only. No creating,
+    adding, deleting or modifying.
+- **Inputs and outputs.**
+  - Input: an archive file that is already on disk, either local or in an open share (F23). The
+    user enters it with Enter or a double-click, as Total Commander does, or types its path.
+  - Output: the panel lists the archive's folders and files as rows, with the existing columns. F5
+    then writes real files and folders into the other panel's folder, through the existing Copy
+    dialog and job machinery.
+- **Our own choices.** Everything else is decided by us and recorded as Q203-Q217. That covers which
+  files count as archives, how the location is shown and typed, how `[..]` leaves an archive, how
+  F3 and Enter open a member, what is refused and how, background reading, the crates, name safety,
+  encryption, nested archives and shares.
+- **Not copied.** The reference app's own archive behaviour (its packer plugins, its dialogs, its
+  `*.*` path suffix) is unknown beyond common knowledge, and none of it is imitated. Only the
+  general idea "an archive opens like a folder" is taken from the request.
+- **Architectural parallel.** F23 lets a panel show a folder that is not a plain local directory,
+  with `floor`, a display path and background reads. F40 follows the same shape (5.20). The
+  differences: an archive is a static, local-or-share file that is read once into memory. It has
+  no connect, credentials, disconnect or timeout, and it is never written.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1585,6 +1644,29 @@ them, and nothing in this pass depends on them.
   - hand-written `IDataObject`/`IDropSource` COM objects. That is the most `unsafe` code of the
     three options, and it would offer fewer clipboard formats than Explorer's own data object.
 
+**F40 adds two crates (Q210, Q211).** Both are pure Rust. Neither needs `unsafe` code of ours, and
+both read from any `Read + Seek`, so a local path and a UNC path work the same way.
+
+| Crate | Purpose / reason |
+|---|---|
+| `zip` | (F40) Reads Zip archives: the central directory for listing, and member streams for extraction. It is the de-facto Rust Zip crate, widely used, with Zip64 and UTF-8-flag/CP437 name decoding. Use `default-features = false` plus only pure-Rust decoders: Stored, Deflate and Deflate64 at least (Q210). |
+| `sevenz-rust2` *(to be verified, Q211)* | (F40) Reads 7z archives: headers for listing (including compressed headers), and streams solid blocks in archive order for extraction. A maintained, pure-Rust continuation of `sevenz-rust`. Use `default-features = false` plus only the pure-Rust decoders: Copy, LZMA, LZMA2, PPMd, BZip2, Deflate, the BCJ filters and Delta (Q211). |
+
+- The current versions, feature names, MSRVs and maintenance status of both crates could not be
+  checked in this design pass (no network access). T181 and T182 must verify them with
+  `cargo info` and `cargo tree` before adding them, using the checklists in Q210 and Q211.
+- If the 7z crate fails its checklist, T182 stops and reports. It must not substitute a C-binding
+  crate (`compress-tools`/libarchive, `7z.dll`), and it must not shell out to `7z.exe`, which
+  Windows does not ship. The user then decides (Q211).
+- The test-only writer side of either crate (to build fixture archives) may be enabled in
+  `[dev-dependencies]` only. The app itself never writes an archive.
+- Timestamps reuse `chrono`: a Zip DOS date-time is taken as local time. 7z times are UTC
+  FILETIMEs (Q217).
+- `ArchiveError` uses `thiserror`.
+- Background work uses `std::thread` and `std::sync::mpsc`, as `net/worker.rs` does.
+- Temporary files go under `std::env::temp_dir()`, so no `tempfile` crate is added to the normal
+  dependencies.
+
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
 
@@ -1665,6 +1747,9 @@ Acceptance criteria:
   (and so double-click) on a file no longer does nothing - it opens the file, see F38.)*
   *(F39: pressing on a row and moving at least 6 points with the button held starts an OS drag
   of that row, or of the marked rows. A press that moves less is still a click. See F39.6.)*
+  *(F40: Enter, double-click and Ctrl+PageDown on a `.zip` or `.7z` file open it as a folder
+  instead, see F40.2. Inside an archive, `[..]` at its root goes back to the folder that holds
+  it.)*
 - F1.11 If a directory cannot be read (for example, access denied), the panel stays on its
   previous directory and an error message is shown in the app.
 - F1.12 Marking: Insert toggles the mark on the cursor row and moves the cursor down one row.
@@ -5228,6 +5313,10 @@ Acceptance criteria:
   file: a program (`.exe`, `.bat`, …) runs, anything else (`.png`, `.pdf`, `.docx`, …) opens in
   its default application. There is no `Viewer`/`Editor` setting for this and no F22.3
   program-file check - unlike F3/F4, a program running is the intended outcome, not a mistake.
+  *(Changed by F40 (user request): a file whose name ends in `.zip` or `.7z` (ignoring case) is
+  opened as a folder instead of with its association (F40.2, Q204). Every other file is
+  unchanged. Inside an archive, Enter on a member file extracts it to a temporary file and then
+  opens that file exactly as F38.1 says (F40.8).)*
 - F38.2 Unchanged from F1.10: Enter on a directory still opens it, and on `[..]` still goes to the
   parent. On an empty panel, nothing happens. Marks are ignored - Enter always acts on the cursor
   row, never the marked set (as F3/F4 already do, F22.1/Q77).
@@ -5281,8 +5370,10 @@ Acceptance criteria:
     folder, not into `sub` (Q194).
 - F39.2 **Feedback while dragging in.**
   - While files are dragged over the main window and no modal dialog is open, the panel under the
-    pointer gets a 2 px `accent` outline, drawn just inside the panel's edge. The other panel gets
-    none.
+    pointer gets a 2 px `accent` outline, drawn just outside the panel's edge, in the existing
+    margin around it (not on top of the panel's own content - a T175 code/UX review round found
+    an inside-drawn outline clips glyph stems and the scroll-bar thumb, Finding 62/T175). The
+    other panel gets none.
   - When the pointer crosses to the other panel, the outline follows within about 50 ms.
   - Over neither panel (the menu bar, the operations strip, the command line or the gap between
     the panels) there is no outline.
@@ -5571,6 +5662,382 @@ Acceptance criteria:
     does nothing (F39.4).
   - *Assumption:* this is accepted. The missing outline is the only hint.
   *Alternative:* Q195's own drop target, which answers "no drop" outside the panels.
+
+### F40 - Browsing Zip and 7z archives, read-only (user request, not in SPEC.md)
+Source: the user's request and their answers on formats and scope (2.33). Nothing in `reference/`
+shows archives, so every other choice below is ours (Q203-Q217, after the criteria). The mechanism
+is in 5.20. The tasks are T180-T187.
+
+The examples use `C:\dl\pack.zip` (and `C:\dl\pack.7z` with the same content) holding these
+members:
+
+| Member name | Kind | Size |
+|---|---|---|
+| `readme.txt` | file | 120 |
+| `docs/` | directory entry | |
+| `docs/a.txt` | file | 2,048 |
+| `docs/b.md` | file | 300 |
+| `docs/img/logo.png` | file | 5,000 |
+| `tools/run.bat` | file (no `tools/` directory entry) | 40 |
+
+The right panel shows `D:\out`, an empty local folder.
+
+Acceptance criteria:
+- F40.1 **Which files are archives.** A file row is an archive when its name ends in `.zip` or
+  `.7z`, ignoring ASCII case, and has at least one character before the dot (`pack.ZIP` yes,
+  `.zip` alone no). Nothing else counts: not the content, and not other Zip-based extensions
+  (`.jar`, `.docx`). These still open with their association (F38) (Q203). A directory named
+  `x.zip` is an ordinary directory.
+- F40.2 **Entering an archive.** Enter, double-click or Ctrl+PageDown on an archive row (F40.1)
+  opens it as a folder instead of running F38 (Q204).
+  - The archive is read on a background thread (Q209). While it is read, the panel keeps its old
+    listing, and its status line shows `Reading C:\dl\pack.zip...` in `muted_text`, the F23.3
+    mechanism. Any new navigation of that panel drops the read, and its late result is ignored
+    (F23.9). There is no timeout.
+  - Success: the panel shows the archive's root. Its path is `C:\dl\pack.zip`, and the cursor is on
+    row 0. The marks are cleared.
+  - Failure: an Error dialog opens and the panel stays where it was (F1.11). The texts are in
+    F40.12.
+  - F3 (view) and F4 (edit) on the archive row itself, outside any archive, are unchanged. F3 shows
+    the archive file's own bytes, and F4 opens the archive file in the editor (F22, F36).
+  - Example: Enter on `pack.zip` in `C:\dl` lists `[..]`, `[docs]`, `[tools]`, `readme.txt`, in
+    that order.
+- F40.3 **The listing inside an archive.** Rows use the existing columns and rules:
+  - Name/Ext split (F1.4), `<DIR>` (F1.5), and the uncompressed size with thousands separators.
+  - The Date column shows the member's time (F1.6, Q217). It is empty for a folder that has no
+    entry of its own (`tools` above).
+  - Every folder level has a `[..]` row, the archive's root included.
+  - A folder that only appears inside member names (`tools/run.bat`) is listed like one with its
+    own entry.
+  - Sorting (F1.2, F28), the status line (F1.14), marking (F1.12, F7), quick search (F8) and file
+    icons (F25, by extension) work as in a local folder.
+  - Example: `C:\dl\pack.zip\docs` lists `[..]`, `[img]`, `a.txt`, `b.md`, and its status line is
+    `0 k / 2 k in 0 / 2 file(s), 0 / 1 dir(s)`.
+- F40.4 **Moving around inside.** These are instant, because the archive is already in memory:
+  - Enter or a double-click on a folder row opens it, with the cursor on row 0.
+  - Enter on `[..]`, Backspace and Ctrl+PageUp go up one level, with the cursor on the folder just
+    left (F1.10).
+  - Ctrl+PageDown acts like Enter (F11).
+  - `cd` (F12) and the path field (F23.2) resolve relative text against the archive path:
+    - `cd img` in `docs` goes to `C:\dl\pack.zip\docs\img`;
+    - `cd ..` in `docs` goes to the root, with the cursor on `[docs]`;
+    - `cd ..` at the root goes to `C:\dl`, with the cursor on `pack.zip`.
+  - Folder names are matched exactly first, then ignoring case (`cd DOCS` opens `docs`). The panel
+    then shows the name as the archive spells it.
+  - Ctrl+\ and `cd \` go to the root of the drive or share that holds the archive (`C:\`), not to
+    the archive's root (Q206).
+- F40.5 **Leaving an archive.**
+  - Enter on `[..]`, Backspace or Ctrl+PageUp at the archive's root goes to the folder that holds
+    the archive file, with the cursor on the archive's row: `C:\dl`, cursor on `pack.zip`.
+  - Any other navigation leaves it too: a drive, a bookmark, `cd` to elsewhere, or F35.
+  - Entering the same archive again reads it again from disk (F40.16).
+- F40.6 **How an archive location is shown and typed** (Q205).
+  - A location inside an archive is the archive file's path followed by the folders inside it:
+    `C:\dl\pack.zip\docs\img`.
+  - The root is shown with a trailing `\` (`C:\dl\pack.zip\`), as a share root is (F23.6).
+  - This text is used everywhere a panel's path is shown or prefilled: the path header, the
+    command-line prompt, the path field's prefill, the Copy/Move target prefill of the other
+    panel, a bookmark added with Insert (F24.5), and Ctrl+Shift+C's copied path (F34).
+  - Typed paths that go through an archive work in `cd`, the path field and bookmarks (F24.4),
+    with the usual quoting (F12.6): `cd "C:\dl\pack.zip\docs"` from anywhere opens that folder in
+    the background (F40.2), with the cursor on row 0.
+  - `cd C:\dl\pack.zip` opens its root. Before F40, this gave `"C:\dl\pack.zip" is not a
+    directory.`
+  - A typed path inside an archive that does not exist gives F12.8's texts with the full path:
+    `The directory "C:\dl\pack.zip\nope" does not exist.` or `"C:\dl\pack.zip\readme.txt" is not
+    a directory.`
+  - The drive combo highlights the drive that holds the archive (`C:`).
+- F40.7 **Copying out (F5).** Inside an archive, F5 works on the targets (F1.13) as F3 does.
+  - The dialog has the F3.1 title, text and prefill: one file gives `D:\out\a.txt`, and otherwise
+    `D:\out\`. OK queues one Copy job (F3.5).
+  - The job's progress, conflict prompt (F3.8), cancel (F3.9), per-file error list (F3.10),
+    Queue window and the refresh at the end (F3.11, F1.16) are F3's own.
+  - The job extracts the members: folders recursively, with their structure and empty folders
+    (F3.7). File contents are identical to the archived data. Each extracted file's modification
+    time is the member's (Q217).
+  - Files may be extracted in the archive's own order rather than the panel's (Q209). Progress
+    bytes are uncompressed bytes.
+  - The archive file is never opened for writing. Its size and modification time are unchanged
+    afterwards.
+  - The target text is resolved as in F3.3. A target inside an archive is refused (F40.9).
+  - `Cannot copy a file onto itself` and `Cannot copy a directory into itself` cannot happen,
+    because the sources are not real paths.
+  - Example: in `C:\dl\pack.zip\docs`, mark `a.txt` and `[img]` and press F5. The dialog shows
+    `Copy 2 item(s) to` with `D:\out\`. OK creates `D:\out\a.txt` (2,048 bytes) and
+    `D:\out\img\logo.png` (5,000 bytes), and the marks on `a.txt` and `[img]` are cleared (F1.16).
+  - Example: F5 on `readme.txt` alone, with the field changed to `D:\out\notes.txt`, creates
+    `D:\out\notes.txt`.
+- F40.8 **Viewing (F3) and opening (Enter) a member file.** The member is first extracted to a new
+  temporary file with the member's own name (Q208), on a background thread.
+  - Meanwhile the panel's status line shows `Unpacking readme.txt...` in `muted_text`. A new
+    navigation of that panel, or another F3/Enter there, cancels the extraction and drops it.
+  - Then:
+    - F3 with the `Viewer` setting empty: the built-in viewer opens the temporary file. Its window
+      title uses the member's path inside the archive, not the temporary path
+      (`readme.txt - C:\dl\pack.zip - Viewer`, Q178's format).
+    - F3 with a `Viewer` program set: that program is started with the temporary file's path
+      (F22.4).
+    - Enter, double-click or Ctrl+PageDown on a member file opens the temporary file with its
+      association, exactly as F38.1 does. A program extracted this way runs, as in Explorer.
+  - Errors: an Error dialog `Cannot open "C:\dl\pack.zip\readme.txt": <reason>`, where `<reason>`
+    is from F40.12. No viewer opens and nothing is launched. A launcher failure is reported as
+    F22.6 reports it.
+  - Marks are ignored, as for F3 and F38. F3 or Enter on a folder row behaves as F22.1 and F40.4
+    say.
+- F40.9 **Read-only: what is refused.** Nothing ever writes to an archive. These open an Error
+  dialog and change nothing (Q207):
+  - In a panel inside an archive, F4 (edit), F6 (move), F7 (create directory), and F8/Delete (with
+    or without targets) show:
+    `The archive "C:\dl\pack.zip" is read-only. Inside an archive you can only view files (F3) and copy them out (F5).`
+  - F5 or F6 from a real folder while the other panel is inside an archive show
+    `Cannot copy into "C:\dl\pack.zip\docs": the archive is read-only.`, or `Cannot move into
+    ...` for F6. Here the shown location is the other panel's.
+  - A Copy/Move target typed in the dialog that points inside an archive is refused the same way
+    inside the dialog, which stays open (the F3.4 pattern). Examples are
+    `C:\dl\pack.zip\docs\` and a relative `sub\` typed while the active panel is inside an
+    archive.
+  - Marking, quick search, sorting, F3, F5, Enter and every navigation key keep working.
+- F40.10 **Other commands inside an archive.**
+  - Shift+F2 (F37) with either panel's cursor on a member shows
+    `Files inside an archive cannot be compared. Copy them out first (F5).` (Q216).
+  - A command-line command (F21) runs in the folder that holds the archive (`C:\dl`).
+  - Bookmarks (F24), Ctrl+Shift+C (F34) and F35's path sync use the location of F40.6. A
+    bookmark to `C:\dl\pack.zip\docs` reopens it later through F40.6's typed-path rule.
+  - Drag and drop (F39) is decided in Q216 and built by T187, after T177:
+    - a drop on a panel inside an archive shows F40.9's `Cannot copy into ...` error;
+    - rows inside an archive are not draggable, like share-list rows.
+- F40.11 **Names inside an archive** (Q212).
+  - `/` and `\` both separate folders. Empty and `.` parts are dropped, and leading separators
+    are ignored.
+  - A member with a `..` part, or whose first part is a drive (`C:`), is not listed at all and is
+    never extracted. This guards against writing outside the target folder ("zip slip").
+  - A name with a character Windows does not allow (`< > : " | ? *`, or a control character) is
+    listed. Extracting it gives the per-file error `the name is not valid on Windows`, and it is
+    never written, so `a:b` cannot create an NTFS alternate stream.
+  - If two members have the same path, the first one in the archive wins. If a file and a folder
+    have the same path, the folder wins and the file is not listed.
+  - Names are decoded by the crate: UTF-8 when the archive says so, otherwise CP437 for Zip.
+- F40.12 **Error texts.**
+  - Opening (F40.2, F40.6) gives an Error dialog `Cannot open "C:\dl\pack.zip": <reason>`, where
+    `<reason>` is one of:
+    - the OS text for an I/O failure (the file is gone, locked, or access is denied);
+    - `the file is not a valid ZIP archive, or it is damaged` (or `... 7z archive ...`);
+    - `the archive is encrypted. Encrypted archives are not supported` (a 7z archive with
+      encrypted names);
+    - `split (multi-volume) archives are not supported`, when the crate reports it.
+  - Per file, in the job's error list (F3.10) as `<path inside the archive>: <reason>`, or in
+    F40.8's dialog:
+    - `the file is encrypted. Encrypted archives are not supported`;
+    - `the file is compressed with a method that is not supported (<method>)`;
+    - `the file is damaged in the archive (checksum mismatch)`;
+    - `the name is not valid on Windows`;
+    - the OS text for write failures such as a full disk or access denied.
+  - A failure the reader cannot recover from (a damaged 7z solid block) gives that same error to
+    every remaining file of the job.
+- F40.13 **Nested archives** (Q214). Inside an archive, Enter on a member named `inner.zip` or
+  `inner.7z` shows `"inner.zip" is inside another archive. Copy it out first (F5) to open it.`
+  F3 still views its bytes, and F5 copies it out.
+- F40.14 **Archives on network shares** (Q215).
+  - An archive in an open share (`\\srv\share\pack.zip`) works exactly like a local one, read over
+    the share. It is shown as `\\srv\share\pack.zip\docs`.
+  - Inside it, Ctrl+\ goes to the share root (F40.4, F23.4).
+  - Typing `cd \\srv\share\pack.zip\docs` for a share that is not open yet first connects as F23.3
+    does, credentials included, and then opens the archive.
+- F40.15 **Large archives.** The UI never waits for an archive.
+  - Reading the archive on Enter, and extracting for F3/Enter, happen on background threads.
+    Copying out is a job.
+  - Example: a Zip with 20,000 members: right after Enter, the panel still shows its old folder
+    with `Reading ...` in the status line. Once the read has finished, moving between its folders
+    applies at once, with no further disk access.
+- F40.16 **An archive is read once per entry** (Q209). The listing comes from the copy read when
+  the archive was entered.
+  - The refresh after a job (F1.16) re-sorts and keeps the cursor and marks, but does not read the
+    archive file again.
+  - If the file changes on disk meanwhile, the panel shows the old contents until the archive is
+    left and entered again. Extracting from a changed file may give F40.12's per-file errors.
+  - The app never keeps the archive file open between operations, so other programs can replace
+    or delete it.
+- F40.17 **Platforms.** The archive code is pure Rust with no OS-specific calls. It is built and
+  tested on Windows in this pass (Q81).
+
+- **Q203 - Which files count as archives.** *Assumption:* only `.zip` and `.7z`, by extension,
+  ignoring ASCII case. These are the formats the user chose, and an extension check needs no file
+  read on the UI thread.
+  - Zip-based document formats (`.docx`, `.jar`) must keep opening in their programs with Enter
+    (F38).
+  - *Alternatives:*
+    - also sniff the content (the `PK\x03\x04` or `7z\xBC\xAF\x27\x1C` signature), which costs a
+      read per Enter;
+    - a configurable extension list in Settings;
+    - Ctrl+PageDown browses any Zip-format file while Enter keeps F38 (Total Commander has
+      something similar).
+- **Q204 - Enter on an archive browses it, which changes F38.** *Assumption:* Enter, double-click
+  and Ctrl+PageDown on a `.zip` or `.7z` browse it. This is what the user asked for ("navigate into
+  an archive the same way they navigate into a folder"), and it is Total Commander's behaviour.
+  - Before F40, F38 opened such a file with its association (Explorer's zip folder or 7-Zip).
+    That is no longer reachable from the app.
+  - F3 and F4 on the archive file itself are unchanged, because they act on "the file" and the
+    user asked for nothing else.
+  - *Alternatives:* a separate key (for example Shift+Enter) that keeps F38's association open
+    for archives. **This one needs the user's answer** (see the report). Until then, no such key
+    is built.
+- **Q205 - How a location inside an archive is written.** *Assumption:* the archive file's real
+  path followed by the inner folders, `C:\dl\pack.zip\docs`, with a trailing `\` at the root (the
+  F23.6 share-root pattern).
+  - It is what Total Commander shows (minus its `*.*`), it can be typed and bookmarked, and every
+    existing path-joining helper works on it unchanged (`Path::join`, `parent`, `file_name`).
+  - Typed paths are recognised lexically: any path component with an F40.1 name is a candidate.
+    A background step then checks which candidate is really a file (5.20 "Locating"). A real
+    directory named `x.zip` therefore still works as a directory.
+  - *Alternatives:* a scheme prefix (`zip:C:\dl\pack.zip!\docs`, as some Java tools write it).
+    It cannot be typed naturally and would break every path helper.
+- **Q206 - `[..]` and the roots.** *Assumption:*
+  - the archive's root has a `[..]` row. That row, Backspace and Ctrl+PageUp go to the folder
+    holding the archive, with the cursor on it. This mirrors F23.15/T173's "the share root has a
+    `[..]` that goes up a level, landing on what you left";
+  - an archive is not a "floor" (F23.4). So Ctrl+\ and `cd \` mean the drive or share root, as
+    F11.6 defines them ("exactly as `cd \` does"). This needs no special case.
+  - *Alternative:* Ctrl+\ goes to the archive's root, which is quicker in deep archives but breaks
+    F11.6's "same as `cd \`" rule.
+- **Q207 - How refused operations are reported.** *Assumption:* an Error dialog with one fixed
+  text. The share list's silent no-op (F23.14) is not used.
+  - In a share list nobody expects F8 to work. In an archive, users of other tools reasonably
+    expect F8 or F7 to change the archive, and silence would look like a bug.
+  - *Alternatives:*
+    - a silent no-op, as F23.14 does;
+    - greying out the keys, but there is no button bar or menu to grey.
+- **Q208 - How F3 and Enter reach a member's bytes.** *Assumption:* extract the one member to
+  `<temp>\Commander\<process id>\<n>\<member name>` on a background thread, then hand that file
+  to the existing F36, F22 or F38 code.
+  - Every viewer and launcher already takes a real path. The external programs need one anyway,
+    and a 7z solid block cannot be read at an offset without decompressing what comes before it.
+  - `<n>` is a new number per request, so an external program that still holds an older copy is
+    never overwritten.
+  - `main.rs` deletes `<temp>\Commander\<process id>` after the window closes, best effort. Files
+    still locked by another program, and leftovers of crashed sessions, stay (non-goal).
+  - The temporary file is a copy. Editing it in an external viewer changes nothing in the archive
+    (read-only).
+  - *Alternatives:*
+    - a `FileSource` for the built-in viewer that reads straight from the archive (in memory, or
+      by re-decompressing on seek). This is much more code for one viewer only;
+    - extraction as a queued job with progress and Cancel in the operations strip. It is more
+      visible for huge members, but it would wait behind any running copy (F3.12 is FIFO).
+- **Q209 - When the archive is read.** *Assumption:* once, on a background thread, when the
+  archive is entered. The whole index of names, kinds, sizes and times is kept in memory
+  (`Arc<ArchiveIndex>`) by each panel that is inside it.
+  - Moving between its folders, and the F1.16 refresh, are in-memory and instant. Leaving and
+    re-entering reads again.
+  - The background read reuses the panel's existing pending-read slot (F23.9: one pending read per
+    panel, dropped by any new navigation, results ignored when stale). It is exempt from F23's
+    network timeout, because a large local 7z header or a 100,000-entry central directory can
+    legitimately take a while. Navigating away is the way out.
+  - A Zip's central directory is fast to read, but not on a slow share. A 7z header is usually
+    compressed and must be decoded. Doing both on the UI thread would break the Q90 rule ("never
+    block the UI thread on slow I/O"). Background for everything keeps one code path. The cost is
+    one frame of `Reading ...` for a small local archive.
+  - Extraction streams members in archive order. For solid 7z archives this is far cheaper than
+    one-by-one random access.
+  - *Alternatives:*
+    - read small local archives synchronously, under a size threshold;
+    - re-check the archive's size and modification time on refresh and re-read when they changed
+      (a stat on the UI thread, not acceptable for shares under Q90).
+- **Q210 - The Zip crate.** *Assumption:* `zip` (crates.io `zip`, repository `zip-rs/zip2`). It is
+  mature, pure Rust, widely used, and has Zip64, CP437/UTF-8 names and a raw-metadata API, so
+  encrypted entries can be listed without a password.
+  - Confidence: high that it is the right crate. Medium on the exact current major version and
+    feature names: its major version moved quickly in 2024-2025.
+  - T181's checklist, before adding it:
+    1. `cargo info zip` shows a release from the last 12 months, the MIT license, and a
+       `rust-version` our stable toolchain meets.
+    2. With `default-features = false` and the chosen features, `cargo tree -e normal -i zip`
+       pulls in no `-sys` crate and no `cc` build (pure Rust).
+    3. Stored, Deflate and Deflate64 decode.
+    4. The API gives, per entry: the name, a directory flag, the uncompressed size, the DOS
+       modification time, and an encrypted flag that can be read without decrypting.
+    5. Opening an entry of an unsupported method gives an error the code can tell apart.
+  - The bzip2, LZMA, Zstd and AES features are enabled only if they are also pure Rust.
+    Otherwise those members give F40.12's "not supported" error.
+  - The chosen version and features are reported so this Q can be updated.
+  - *Alternatives:* `rc-zip` (sans-I/O, younger); `async_zip` (needs an async runtime, which the
+    app does not have).
+- **Q211 - The 7z crate.** *Assumption:* `sevenz-rust2`, the actively maintained, pure-Rust
+  continuation of `sevenz-rust` (Apache-2.0). It reads compressed headers and solid blocks, and
+  has LZMA, LZMA2, PPMd, BZip2, Deflate, BCJ and Delta decoders.
+  - Confidence: medium. The crate is known up to this design pass's knowledge, but its current
+    version, API names (`ArchiveReader`, `ArchiveEntry`, `Password`, `for_each_entries` are
+    expected) and maintenance could not be checked live.
+  - T182's checklist, before adding it:
+    1. `cargo info sevenz-rust2` (and `cargo info sevenz-rust`, for comparison) shows a release
+       from the last 12 months, a permissive license, and an MSRV we meet. Using a newer
+       dependency edition is fine.
+    2. With `default-features = false` and the chosen features, `cargo tree` shows no `-sys` or
+       `cc` build.
+    3. Listing works without decompressing any member: name, directory flag, size, modification
+       time, has-stream and anti-item flags.
+    4. Streaming extraction runs in archive order, skips unwanted entries inside a solid block,
+       and can stop early.
+    5. Encrypted entries, and an encrypted header, give errors that can be told apart from
+       "damaged".
+    6. Copy, LZMA, LZMA2, PPMd, BZip2, Deflate, BCJ (x86) and Delta are present. BCJ2 is
+       desirable, because older 7-Zip used it for `.exe` files.
+  - If `sevenz-rust2` fails points 1-2, `sevenz-rust` is the fallback, if it passes them. If both
+    fail, T182 stops and reports, and the user chooses: drop 7z from this pass, or accept a C
+    dependency.
+  - *Alternatives, rejected:* `compress-tools` (libarchive, a C library the user must install);
+    loading `7z.dll` (not on a stock Windows, and FFI); running `7z.exe` (not installed by
+    default).
+- **Q212 - Member names.** *Assumption:* as F40.11.
+  - Skipping `..` and drive-prefixed members, instead of "sanitising" them into a new place, is
+    the simplest guard that can never write outside the target.
+  - Refusing Windows-invalid names per file avoids NTFS alternate streams (`a:b`) and device names
+    becoming real writes.
+  - CP437 is the Zip specification's default. Archives made with another OEM code page (Cyrillic,
+    Central European) show wrong characters, as in many tools.
+  - *Alternatives:*
+    - list `..` members under a sanitised name;
+    - offer a code-page setting;
+    - honour the Info-ZIP Unicode Path extra field (0x7075), if `zip` does not already.
+- **Q213 - Encryption, split archives and unsupported methods.** *Assumption:*
+  - All three are errors with fixed texts (F40.12), routed through the existing Error dialog and
+    the per-file job error list.
+  - Encrypted members are still listed, because their names are not encrypted in Zip. A 7z
+    archive whose names are encrypted cannot be listed at all.
+  - No password prompt is built.
+  - Split archives are not recognised by extension at all (`.zip.001` is not `.zip`). A split
+    `.zip` gives the crate's error.
+  - *Alternative:* a password dialog modelled on F23.5's Credentials dialog, with the password kept
+    for the session only.
+- **Q214 - Nested archives.** *Assumption:* out of scope, with a clear message (F40.13), not a
+  silent F38 open. Enter on an archive meaning "browse it" in one place and "launch 7-Zip" in
+  another would be confusing.
+  - *Alternative* (a later pass): extract the inner archive to a temporary file (Q208) and open
+    that as a nested archive, with a two-level location.
+- **Q215 - Archives on shares.** *Assumption:* in scope, because nothing special is needed.
+  - Both crates read from a `File` opened on any path, UNC included. The background read already
+    covers slow networks (Q209).
+  - The only extra rule is for a typed UNC path through an archive in a share that is not open
+    yet. The share's own Open job lists the archive file as if it were a folder and fails with
+    "not a directory". In that case `poll_net` retries the same target through `navigate`, which
+    now finds the share open and starts the archive read (5.20).
+  - *Alternative:* refuse archives on shares in this pass.
+- **Q216 - Compare and drag-and-drop.** *Assumption:*
+  - F37 on a member is refused with a message. Extracting two members to temporary files would
+    work, but it was not asked for;
+  - for F39, a drop on an archive panel is refused like a share list (F39.5's pattern), and rows
+    inside an archive are not draggable (F39.6's share-list rule). Dragging members out would need
+    virtual-file drag support (`CFSTR_FILEDESCRIPTOR`), which F39 explicitly left out.
+  - T187 waits for T177, so F39's in-review code is not touched before it is finished.
+  - *Alternatives:* compare through temporary copies; drag out through temporary copies.
+- **Q217 - Times and attributes.** *Assumption:*
+  - a Zip member's time is its DOS date-time taken as local time. An invalid or zero DOS time
+    gives no time (an empty Date cell);
+  - a 7z member's time is its UTC modification FILETIME, when present;
+  - extracted files get that time (F3.7's rule). Extracted folders keep their creation time;
+  - read-only and hidden attributes, Unix modes and symbolic links are not restored. A symbolic
+    link member is extracted as a small file holding the link text, as most Windows tools do;
+  - `Entry::hidden` is always `false` inside an archive.
+  - *Alternatives:* use the Zip extended-timestamp extra field (UTC) when present, which is more
+    precise and timezone-safe; restore the DOS read-only attribute, as F3.7 does for copies.
 
 ## 5. Architecture
 
@@ -9808,9 +10275,16 @@ impl AppState {
 
 Rules:
 - **Drag in, per frame (`ui/mod.rs`, root viewport only, before the panels are built).**
-  1. Read `i.raw.hovered_files` and `i.raw.dropped_files`. Only entries with `path: Some(..)`
-     count, and all dropped paths in one frame are one drop (winit delivers one OLE drop as
-     consecutive `DroppedFile` events that egui-winit gathers into one frame).
+  1. Read `i.raw.hovered_files` and `i.raw.dropped_files`. `hovered_files` entries are
+     `egui::HoveredFile { path: Option<PathBuf>, .. }`; only those with `path: Some(..)` count.
+     `dropped_files` entries are `egui::DroppedFileHandle` (egui 0.36.2): each has a plain,
+     non-optional `path(&self) -> &Path`, so every native dropped file is used unconditionally -
+     non-file data (text, a link) never reaches `dropped_files` at all, consistent with F39.2's
+     "no drop" pointer for that case. (This corrects an earlier draft of this rule, which assumed
+     `dropped_files` had the same `path: Option<..>` shape as `hovered_files`; confirmed against
+     the pinned egui/egui-winit 0.36.2 source in T175's review.) All dropped paths in one frame
+     are one drop (winit delivers one OLE drop as consecutive `DroppedFile` events that
+     egui-winit gathers into one frame).
   2. If a modal dialog is open: `drop_hover = None`, and the drop is discarded (F39.4).
   3. Otherwise ask `pointer_probe.client_pos(main_hwnd)`, divide by `ctx.pixels_per_point()`, and
      hit-test the result against `panel_rects` (the rectangles from the previous frame).
@@ -9832,9 +10306,18 @@ Rules:
 - **Outline (`ui/panel_view.rs`).**
   - Each panel records its whole rectangle, from the path header through the status line, into
     `panel_rects`.
-  - When `drop_hover == Some(side)`, it paints `rect_stroke(rect, <the panel's existing F19
-    corner radius>, Stroke::new(2.0, palette.accent), StrokeKind::Inside)` on top of the panel
-    with the panel's painter, after the panel's own content.
+  - When `drop_hover == Some(side)`, it paints `rect_stroke(rect, CornerRadius::ZERO,
+    Stroke::new(2.0, palette.accent), StrokeKind::Outside)` with the panel's painter, after the
+    panel's own content. A rounded `CONTAINER_RADIUS` corner was tried and measured (by rendering)
+    to still overpaint 20-42 px of the drive combo's smaller `CONTROL_RADIUS` corner at every
+    scale/theme tested, because the outline's inner arc is wider than that corner curves; a zero
+    radius was measured to overpaint zero content pixels at every scale/theme tested, so the
+    outline's own corner is square even though the panel's isn't - this is a deliberate, verified
+    choice, not an oversight. `StrokeKind::Outside` puts the 2 px band in the 8 pt margin that
+    already surrounds each panel, not on top of its content (an inside-drawn version clipped glyph
+    stems
+    and the scroll-bar thumb - Finding 62/T175's own fix round). The clip rect for a panel's
+    painter is the whole central panel, so the outside band is never clipped.
   - No layout changes (F19.7 spacing invariant), and no new colour role.
 - **Drag out.**
   - Rows sense `Sense::CLICK | Sense::DRAG` and must not add `FOCUSABLE` (5.x note at
@@ -9893,6 +10376,285 @@ Rules:
   - No test may call `SHDoDragDrop`: it would take the real mouse.
   - Real drags (Q196's check, drag out to Explorer, panel to panel) are manual checks, and need
     the user's explicit permission first, each time.
+
+### 5.20 Additions and rules for F40 (archive browsing)
+
+New and changed files:
+
+```
+src/
+  archive/
+    mod.rs        # egui-free: ArchiveFormat, format_of_name, archive_candidates, RawMember,
+                  # ArchiveError (+ reason texts), ArchiveIndex (tree), PlannedMember, ExtractItem,
+                  # read_index, extract_members (dispatch to zip.rs / sevenz.rs), message helpers
+    zip.rs        # read_members, extract_members via the `zip` crate
+    sevenz.rs     # read_members, extract_members via the 7z crate (Q211)
+    extract.rs    # write_member (chunked, cancel, partial cleanup, mtime), extract_job -> JobRun,
+                  # unpack_member (for F40.8)
+    temp.rs       # TempFiles: <temp>\Commander\<pid>\<n>\<name>; session_dir(); cleanup_session()
+    worker.rs     # ArchiveJob, ArchiveOutcome, ArchiveResult, spawn (the net/worker.rs pattern)
+  panel.rs        # PanelState::archive: Option<Arc<ArchiveIndex>>
+  app.rs          # navigate/refresh_side/open_typed_path/poll_net/enter_row/dispatch/confirm_dialog
+                  # hooks, PendingKind::{Archive, Unpack}, archive_rx, is_blocked_in_archive
+  ops/mod.rs      # resolve_destination_with (the existing resolve_destination delegates to it)
+  net/worker.rs   # `list` becomes pub(crate) so the archive worker can reuse it unchanged
+  viewer/mod.rs   # Viewer::shown_path (the title path), Viewer::open_shown
+  ui/viewer_view.rs # viewer_title uses shown_path (the only src/ui/** change, T186)
+  main.rs         # archive::temp::cleanup_session() after run_native returns
+  lib.rs          # pub mod archive;
+tests/
+  archive.rs      # backend + extraction integration tests (fixtures built in tempdirs)
+```
+
+```rust
+// archive/mod.rs (egui-free, unit-testable; no file-system calls except read_index/extract_members)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat { Zip, SevenZ }
+/// F40.1: ".zip" / ".7z", ASCII-case-insensitive, with a non-empty stem.
+pub fn format_of_name(name: &str) -> Option<ArchiveFormat>;
+/// Lexical only (Q205): every prefix of `path` whose last component passes `format_of_name`,
+/// shortest first, each paired with the remaining components. `C:\a.zip\b.7z\c` gives
+/// [(C:\a.zip, ["b.7z","c"]), (C:\a.zip\b.7z, ["c"])]. Empty when no component qualifies.
+pub fn archive_candidates(path: &Path) -> Vec<(PathBuf, Vec<String>)>;
+
+pub struct RawMember {                 // what a backend reports, one per archive entry
+    pub index: usize,                  // the backend's own entry index (archive order)
+    pub name: String,                  // as stored; '/' or '\' separators
+    pub is_dir: bool,
+    pub size: u64,                     // uncompressed
+    pub modified: Option<SystemTime>,  // Q217
+    pub encrypted: bool,
+    pub skip: bool,                    // 7z anti-items etc.: never listed
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    Io(std::io::Error), Invalid(ArchiveFormat), EncryptedHeader, Encrypted,
+    Unsupported(String), Damaged, InvalidName, Split, Cancelled,
+}
+impl ArchiveError { pub fn reason(&self) -> String; }   // F40.12's exact texts (Io: OS text)
+
+pub enum InnerError { NotFound, NotDir }
+pub struct PlannedMember { pub member: usize, pub rel: PathBuf, pub size: u64,
+                           pub modified: Option<SystemTime>, pub encrypted: bool, pub name_ok: bool }
+pub struct ExtractItem {               // one marked row (F1.13 target)
+    pub source: PathBuf,               // its location as shown in the panel (F40.6), for errors/meta
+    pub is_dir: bool,
+    pub dirs: Vec<PathBuf>,            // relative folders to create, parents first ("" = the item)
+    pub files: Vec<PlannedMember>,     // rel = "" for a single-file item
+}
+pub struct ArchiveIndex { pub file: PathBuf, pub format: ArchiveFormat, /* tree, private */ }
+impl ArchiveIndex {
+    /// Builds the tree with F40.11's rules (implied folders, `..`/drive members dropped,
+    /// first-wins duplicates, folder-wins clashes, `name_ok` = Windows-valid name).
+    pub fn from_members(file: PathBuf, format: ArchiveFormat, members: Vec<RawMember>) -> Self;
+    /// `inner` matched exactly per part, then ignoring case (F40.4). Ok gives the parts in the
+    /// archive's own spelling.
+    pub fn resolve(&self, inner: &[String]) -> Result<Vec<String>, InnerError>;
+    /// Rows of a folder, Parent row first (always, F40.3); unsorted (apply_listing sorts).
+    pub fn list(&self, inner: &[String]) -> Result<Vec<Entry>, InnerError>;
+    pub fn plan(&self, inner: &[String], source: PathBuf) -> Option<ExtractItem>;
+    pub fn member(&self, inner: &[String]) -> Option<PlannedMember>;   // a file only
+}
+/// Opens `file` read-only, reads the whole index, closes the file.
+pub fn read_index(file: &Path) -> Result<ArchiveIndex, ArchiveError>;
+/// Opens `file` read-only and streams the `wanted` members in archive order. `visit` gets each
+/// one's reader and returns Ok(true) to continue or Ok(false) to stop. A per-member failure
+/// (unsupported method, CRC) is passed to `on_error` and the stream continues when the backend can.
+pub fn extract_members(
+    file: &Path, format: ArchiveFormat, wanted: &BTreeSet<usize>,
+    visit: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, ArchiveError>,
+    on_error: &mut dyn FnMut(usize, ArchiveError),
+) -> Result<(), ArchiveError>;
+
+// message helpers (F40.9, F40.10, F40.13), each returning the exact text
+pub fn read_only_message(archive_shown: &str) -> String;
+pub fn copy_into_message(kind: OpKind, target_shown: &str) -> String;
+pub fn nested_message(name: &str) -> String;
+pub const COMPARE_IN_ARCHIVE_ERROR: &str;
+
+// archive/extract.rs
+pub fn extract_job(index: Arc<ArchiveIndex>, items: Vec<ExtractItem>, dest: Destination) -> JobRun;
+pub fn unpack_member(index: &ArchiveIndex, m: &PlannedMember, dest_file: &Path,
+                     cancel: &AtomicBool) -> Result<(), ArchiveError>;
+
+// archive/temp.rs
+pub fn session_dir() -> PathBuf;                   // <temp_dir>\Commander\<process id>
+pub struct TempFiles { root: PathBuf, next: u64 }  // AppState field; tests pass their own root
+impl TempFiles { pub fn new(root: PathBuf) -> Self; pub fn alloc(&mut self, name: &str) -> PathBuf; }
+pub fn cleanup_session();                          // remove_dir_all(session_dir()), errors ignored
+
+// archive/worker.rs
+pub enum ArchiveJob {
+    /// Locate the archive in `target` (5.20 "Locating") and read it, or list `target` as a
+    /// plain folder when it is not inside an archive.
+    Open { target: PathBuf, has_parent: bool },
+    Unpack { index: Arc<ArchiveIndex>, member: PlannedMember, dest: PathBuf, cancel: Arc<AtomicBool> },
+}
+pub enum ArchiveOutcome {
+    Opened { index: Arc<ArchiveIndex>, inner: Vec<String>, listing: Result<Vec<Entry>, InnerError> },
+    Plain(Result<(PathBuf, Vec<Entry>), NetFailure>),   // exactly a NetJob::List outcome
+    OpenFailed { file: PathBuf, error: ArchiveError },
+    Unpacked(Result<PathBuf, ArchiveError>),
+}
+pub struct ArchiveResult { pub id: u64, pub side: Side, pub outcome: ArchiveOutcome }
+pub fn spawn(id: u64, side: Side, job: ArchiveJob, tx: Sender<ArchiveResult>,
+             repaint: Arc<dyn Fn() + Send + Sync>);
+
+// panel.rs (addition)
+pub struct PanelState { /* ... */ pub archive: Option<Arc<ArchiveIndex>> }  // None outside
+
+// ops/mod.rs (addition; resolve_destination keeps its signature and behaviour exactly)
+pub fn resolve_destination_with(base: &Path, target_text: &str, source_count: usize,
+                                single_source_is_dir: bool) -> Result<Destination, OpError>;
+
+// viewer/mod.rs (addition)
+impl Viewer { pub fn open_shown(id: u64, file: PathBuf, shown: PathBuf) -> io::Result<Self>; }
+// Viewer::open(id, path) == open_shown(id, path.clone(), path)
+```
+
+Rules:
+- **Where "inside an archive" lives.** `PanelState::archive` is the parallel of F23's `floor`:
+  - it is `Some` exactly while the panel shows a folder inside an archive;
+  - the app sets it whenever it applies a listing. It is `Some(index)` for archive listings, and
+    `None` for every other listing (local, network, share list);
+  - `PanelState::go_to` (the local helper) also sets it to `None`;
+  - while it is `Some`, `panel.path` is `index.file` joined with the inner parts, in the archive's
+    own spelling;
+  - `floor` is set to `mounts.share_root_of(&index.file)`: `None` for a local archive, the share
+    root for one in a share. So F23.4's floor rules keep working inside such an archive, and Q206
+    holds.
+  - There is no separate registry. "Is `target` inside an open archive" means one of the two
+    panels has `archive: Some(ix)` and `target` is `ix.file` or below it. The comparison is
+    component-wise and ignores case, the same `paths_equal`-style comparison `ops` uses.
+- **Order of checks.** Every archive check comes before every `mounts.is_network` check:
+  `navigate`, `refresh_side`, `open_typed_path` and `confirm_dialog`. A path below
+  `\\srv\share\pack.zip` is "network" too, but it must never reach `NetJob::List`.
+- **`navigate(side, target, landing)`.**
+  1. Drop the panel's pending read (unchanged).
+  2. If `target` is inside an open archive (either panel's), do it synchronously. Call
+     `ix.list(inner)`:
+     - Ok: apply with `archive = Some(ix)` and `floor` as above, at the archive's spelling of the
+       path;
+     - `NotFound`: `Err("The directory \"<shown>\" does not exist.")`;
+     - `NotDir`: `Err("\"<shown>\" is not a directory.")`.
+  3. Else, if `archive_candidates(&target)` is non-empty, start `ArchiveJob::Open { target,
+     has_parent: has_parent_row(&target) }` in the panel's pending slot.
+     - The kind is `PendingKind::Archive`, and the status text is `Reading <shown archive
+       file>...`, where the file is the first candidate's shown path.
+     - Return `Ok(())`.
+  4. Else everything is as before.
+  This alone covers Enter on a folder row, `[..]`, Backspace, Ctrl+PageUp, Ctrl+\, the drive
+  selector, F35's sync and the F1.16 refresh path (through `refresh_side`).
+- **Locating (`ArchiveJob::Open` on the worker).**
+  1. If `metadata(target)` is a directory, the outcome is `Plain(list(target, has_parent))`, the
+     reused `net::worker::list`. A real directory named `x.zip` stays a directory.
+  2. Otherwise walk `archive_candidates(target)` shortest first:
+     - a candidate that is a file is the archive. `read_index` it, then `list(inner)`, giving
+       `Opened`. A read failure gives `OpenFailed`;
+     - a candidate that is a directory is skipped;
+     - a candidate that does not exist stops the walk.
+  3. If no candidate is a file, the outcome is `Plain(list(target, has_parent))`. Its NotFound,
+     NotDir and Read failures already carry F12.8/F23.8's texts.
+- **`open_typed_path`.** Right after `resolve_cd_target` and the floor clamp, and before the
+  `is_network` and local `metadata` checks: if `target` is inside an open archive, or
+  `archive_candidates(&target)` is non-empty, `return self.navigate(side, target,
+  cd_landing(&current, &target))`. `cd_landing` already gives `Focus("pack.zip")` for `cd ..` at
+  an archive root, and `Focus("docs")` for `cd ..` in `docs`. Everything else is unchanged.
+- **`poll_net`.** It also drains `archive_rx`, under the same rules: nothing while a dialog is
+  open, and a result whose id is not the panel's pending id is dropped.
+  - `Opened` with `Ok(entries)`: apply as in `navigate` step 2.
+  - `Opened` with `Err`: F12.8's texts, at the shown target.
+  - `Plain`: apply exactly as a `NetJob::List` result is applied today, including its error
+    texts, with `archive = None`.
+  - `OpenFailed`: `Cannot open "<shown file>": <reason>`.
+  - `Unpacked`: see "Unpack" below.
+  - Q215's retry: when a `PendingKind::Open` (share connect) result recorded its mount but its
+    listing failed with `NotFound` or `NotDir`, and `archive_candidates(path)` is non-empty, call
+    `navigate(side, path, landing)` instead of showing the error.
+  - The F23.9 timeout and `net_repaint_after` skip `PendingKind::Archive` and
+    `PendingKind::Unpack` (Q209).
+- **`refresh_side`.** For a panel with `archive: Some(ix)`, re-apply `ix.list(inner)` with
+  `Landing::Keep` (and the `focus` name, if any) synchronously. This happens before the
+  share-list and `is_network` branches, and never touches the pending slot. Q209: the archive
+  file is not read again.
+- **`enter_row`.** In the existing file branch, before `open_entered_file`, when the cursor
+  entry's name passes `format_of_name`:
+  - in a panel inside an archive, show `nested_message(name)` (F40.13);
+  - otherwise call `navigate(side, panel.path.join(name), Landing::Top)` (F40.2).
+  A non-archive file in a panel inside an archive starts an Unpack for `UnpackFor::Open` instead
+  of `open_entered_file`. Everything else is unchanged.
+- **Dispatch guards.**
+  - After the share-list guard: `is_blocked_in_archive(&cmd)` is `MkDir`, `Move`, `Delete` and
+    `Edit`. When the active panel has `archive: Some(ix)`, show
+    `read_only_message(<shown ix.file>)` and return.
+  - In the `Copy` and `Move` arms: when the inactive panel is inside an archive, show
+    `copy_into_message(kind, <its shown path>)`. This mirrors the existing share-list check right
+    there.
+  - `View` in an archive panel starts an Unpack for `UnpackFor::View`. A folder row, `[..]` or an
+    empty panel does nothing, as F22.1 says.
+  - `open_compare`: if either side's panel is inside an archive and its cursor is on a file, show
+    `COMPARE_IN_ARCHIVE_ERROR`.
+  - `run_command_line`'s terminal case uses `ix.file.parent()` as the folder (F40.10).
+- **`confirm_dialog`, `Dialog::Transfer`.**
+  - For every Transfer, after `map_transfer_target`: normalise `base.join(text)` lexically. If it
+    is inside an open archive, or any of its `archive_candidates` is an existing file (a stat on
+    the UI thread, like `resolve_destination`'s own stats), set the dialog's `error` to
+    `copy_into_message(kind, <shown target>)`.
+  - Then, when the active panel is inside an archive and every source is below `ix.file` (always
+    true for an F5 opened there, because the dialog is modal):
+    - call `resolve_destination_with(base, &mapped, sources.len(), <single source is a folder,
+      from ix.resolve>)`;
+    - skip `validate` (F40.7: the sources are not real paths);
+    - build one `ExtractItem` per source with `ix.plan`;
+    - submit `extract_job(ix, items, dest)` with `JobMeta { kind: OpKind::Copy, sources,
+      destination }`. The strip, the Queue window, conflicts and the F1.16 mark clearing then
+      work unchanged.
+  - Every other Transfer is exactly as before.
+- **Extraction (`extract_job`).**
+  - For each item, create the item's destination root and its `dirs` (merging into existing
+    folders, F3.8). `IntoDir(d)` maps the item to `d\<item name>`, and `As(p)` maps it to `p`.
+  - Members with `encrypted` or `!name_ok` get their F40.12 error at once, and are not read.
+  - Then one `extract_members` pass over every remaining member, in archive order. For each
+    member:
+    - if the destination file exists, call `ctx.ask_conflict(dest)` (F3.8; Overwrite-all and
+      Skip-all are remembered for the job);
+    - write through a 1 MiB buffer to a new file, checking `ctx.is_cancelled()` between chunks;
+    - on cancel or error, remove the partial file (F3.9);
+    - on success, `File::set_modified(modified)` when known.
+  - Progress: `current` is the member's shown path, with files and uncompressed bytes counted
+    against the plan's totals. Errors are `(<shown member path>, reason)`.
+  - `completed` holds every item's `source` whose files and folders all succeeded.
+  - The archive is opened with `File::open` only (read-only), once per job.
+- **Unpack (F40.8).**
+  - `PendingKind::Unpack { for_: UnpackFor::{View, Open}, shown: PathBuf }`, with status
+    `Unpacking <name>...`.
+  - The pending entry owns a guard that sets `cancel` when dropped, so any navigation, or a new
+    F3 or Enter on that panel, stops the worker at its next chunk.
+  - The destination is `temp_files.alloc(<member file name>)`.
+  - `Unpacked(Ok(file))` with `View`: the `Viewer` setting empty gives
+    `Viewer::open_shown(id, file, shown)`. Otherwise use F22's launcher request with `file` and
+    its folder as `cwd`.
+  - `Unpacked(Ok(file))` with `Open`: F38's `open_entered_file(file, <its folder>)`.
+  - `Unpacked(Err(e))`: `Cannot open "<shown>": <e.reason()>`.
+- **The viewer's title.** `viewer_title(&viewer.shown_path)` instead of `&viewer.path`. For every
+  existing caller, `shown_path == path`, so their titles do not change.
+- **Temporary files.** `AppState` holds `TempFiles::new(archive::temp::session_dir())`. Tests
+  construct their own root under a tempdir. `main.rs` calls `archive::temp::cleanup_session()`
+  after `eframe::run_native` returns, so `src/ui/mod.rs` needs no exit change.
+- **What must never happen.** No code path opens an archive file for writing, renames it, or
+  passes it to `trash` or `PermanentDelete` as part of an archive operation. A
+  test opens a fixture archive, runs every F40.9 command and an extraction, and asserts the file's
+  bytes and modification time are unchanged.
+- **Testing (headless, CLAUDE.md).**
+  - Fixture archives are built in tempdirs at test time, using the crates' writers enabled only in
+    `[dev-dependencies]`. Small checked-in fixtures under `tests/fixtures/archive/` are allowed if
+    a writer is missing (for example a 7z with encrypted names). They are never taken from
+    `reference/`.
+  - App tests drive `dispatch`, `double_click_row`, `run_command_line` and `confirm_dialog`, then
+    wait on `poll_net` (the existing `wait_until` helpers).
+  - External launches use the existing fake launcher, which records the request.
+  - No test opens a real external program.
 
 ## 6. Tasks
 
@@ -13824,6 +14586,37 @@ earlier one landing differently than planned.
     permission first (CLAUDE.md).
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   Deps: T174.
+  *(Implemented, reviewed and tested, committed uncommitted-pending-Q196 - everything except the
+  one manual check is done. `src/dnd/windows.rs`'s `WinPointerProbe` (`GetCursorPos` +
+  `ScreenToClient`), `main.rs`'s HWND capture (factored into `window_geometry::win32_hwnd`, shared
+  with `set_window_cloaked`, code review MINOR), `ui/mod.rs`'s per-frame `handle_drag_in` (wired
+  before `left_active`/`right_active` are computed, fixing a one-frame stale-active-panel glitch a
+  review round caught), and the hover outline in `ui/panel_view.rs`. Three review rounds: round 1
+  CHANGES_REQUESTED from both the code reviewer (the dialog-open-while-hovering bypass was
+  untested, and a mutation proved it uncaught) and the ux-reviewer (the outline, painted
+  `StrokeKind::Inside`, clipped real content - row-text glyph stems, ~25% of the scroll-bar thumb,
+  the drive combo's corner - measured by rendering); fixed to `StrokeKind::Outside` plus closed
+  every test gap. Round 2: the code reviewer, by rendering it themself, found `StrokeKind::Outside`
+  with `CONTAINER_RADIUS` still overpainted the drive combo's smaller corner (20-42 px depending on
+  scale/theme - the same spot the ux-reviewer separately flagged as a non-blocking MINOR, Finding
+  63/T179, folded in here); fixed to `CornerRadius::ZERO`, measured to overpaint zero content
+  pixels at every scale/theme tried, and the test strengthened from shape-equality (which the
+  reviewer showed couldn't actually detect the bug) to a real geometric containment check. Round 3:
+  code reviewer APPROVE, re-verified by rendering the fix directly rather than trusting the report;
+  ux-reviewer APPROVE (round 2) after independently re-rendering and confirming no pixel overlap.
+  Tester closed a remaining test-strength gap the final review flagged (an exclusion filter in the
+  containment test was too loose and could have let a real future regression hide behind it;
+  tightened and proved the strengthening with a synthetic shape the old filter would have missed)
+  plus independent coverage: rapid hover/drop cycles don't leak `drop_hover` state, hovering with
+  no dragged files paints nothing, a path-less `HoveredFile` is never treated as a drag, and new
+  direct tests for `win32_hwnd`/`set_window_cloaked`'s fail-closed path (previously only covered
+  indirectly). A real `WinPointerProbe` round-trip test was considered and rejected: it would need
+  either real OS mouse automation or a real window, both against CLAUDE.md's headless-testing
+  rule. RESULT: PASS.
+
+  **Remaining before `[x]`:** Q196's manual check (drag from Explorer onto a panel with Shift
+  held and with Ctrl held, confirm the source files survive either way) - needs the user's
+  explicit permission, not yet given.)*
 - [ ] T176 (F39): The Windows drag source (F39.8, F39.9, Q198, 5.19 "`ShellDragSource::run`").
   - First confirm, against Microsoft's current documentation, that `SHDoDragDrop` accepts a null
     `IDropSource`. If it does not, build the minimal `IDropSource` described in Q198 and record
@@ -13866,6 +14659,168 @@ earlier one landing differently than planned.
     - drag from a share panel works.
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   Deps: T174, T175 (F39.10 goes through drag in), T176.
+
+### Archive browsing (F40)
+
+Only T186 touches `src/ui/**` (`ui/viewer_view.rs`'s title), so only T186 needs the ux-reviewer's
+APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-review code.
+
+- [ ] T180 (F40): The egui-free archive core, with no crate added (5.20 `archive/mod.rs`).
+  - `ArchiveFormat`, `format_of_name`, `archive_candidates`, `RawMember`, `ArchiveError` with
+    `reason()` (F40.12's exact texts), `InnerError`, `PlannedMember`, `ExtractItem`, and
+    `ArchiveIndex::{from_members, resolve, list, plan, member}`.
+  - The message helpers `read_only_message`, `copy_into_message`, `nested_message` and
+    `COMPARE_IN_ARCHIVE_ERROR`.
+  - `read_index` and `extract_members` are declared here, but their bodies dispatch to backends
+    that T181/T182 add. Until then they return `Invalid(format)`.
+  - Unit tests with synthetic `RawMember`s only:
+    - F40.3's example: root `[..]`, `[docs]`, `[tools]`, `readme.txt`. `tools` is implied, with
+      `modified: None`. `docs` lists `[..]`, `[img]`, `a.txt`, `b.md`;
+    - `resolve(["DOCS"])` gives `["docs"]`; `list(["nope"])` gives NotFound;
+      `list(["readme.txt"])` gives NotDir;
+    - F40.11: `../x`, `a/../../x` and `C:/x` are dropped; `/lead/x.txt` and `a\b\c.txt` are
+      accepted; `a:b` is listed with `name_ok == false`; duplicates (first wins); file-vs-folder
+      clash (folder wins); `.` and empty parts are dropped; `skip` members are never listed;
+    - `plan`: a folder item lists its empty subfolders and every file with its `rel` path, and a
+      single file has `rel == ""`;
+    - `format_of_name`: `pack.ZIP`, `x.7z`, `.zip` (None), `a.zip.001` (None), `a.jar` (None);
+    - `archive_candidates`: the 5.20 example, a path with none, and `C:\dl\pack.zip` itself.
+  - No `src/ui/**` changes.
+  Deps: none.
+- [ ] T181 (F40): The Zip backend (Q210, `archive/zip.rs`).
+  - First run Q210's checklist: `cargo info zip` and `cargo tree`. Pick the features, and report
+    the version and features chosen. Add `zip` to `[dependencies]`, with the writer only in
+    `[dev-dependencies]` if it needs a feature.
+  - `read_members`: one `RawMember` per central-directory entry, read without decrypting
+    (encrypted flag, DOS time to `SystemTime` through `chrono` local time, Q217).
+  - `extract_members`: per F40.12, with unsupported-method and CRC errors reported per member.
+  - Wire both into `read_index` and `extract_members`.
+  - Integration tests (`tests/archive.rs`), with zips written by the crate in a tempdir:
+    - F40's example archive (Stored and Deflate members, one explicit folder entry, one implied
+      folder) lists as in F40.3;
+    - a 20,000-member zip indexes correctly;
+    - a non-zip file named `x.zip` gives `Invalid(Zip)`, with F40.12's exact reason;
+    - an encrypted member is listed with `encrypted == true`. If the writer cannot encrypt, set
+      general-purpose bit 0 in both headers of a Stored entry;
+    - a corrupted byte in a Deflate member gives `Damaged` for that member only, and the next
+      member still extracts;
+    - a UTF-8-flagged non-ASCII name round-trips.
+  - No `src/ui/**` changes.
+  Deps: T180.
+- [ ] T182 (F40): The 7z backend (Q211, `archive/sevenz.rs`).
+  - First run Q211's six-point checklist on `sevenz-rust2` (and `sevenz-rust` for comparison), and
+    report the findings.
+  - If neither crate passes, stop here and report back. Do not add a C-binding crate or shell out
+    to `7z.exe`. The user decides.
+  - Otherwise add the crate (`default-features = false` plus the decoders, the writer only in
+    `[dev-dependencies]`) and implement `read_members` and `extract_members`:
+    - anti-items become `skip`;
+    - times come from the UTC FILETIME;
+    - streaming runs in archive order and skips unwanted entries;
+    - an encrypted header gives `EncryptedHeader` and an encrypted entry gives `Encrypted`.
+  - Integration tests:
+    - F40's example archive as a solid 7z lists as in F40.3;
+    - extracting only `docs/b.md` (in the middle of a solid block) gives its exact bytes;
+    - an empty file and an empty folder survive;
+    - a non-7z `x.7z` gives `Invalid(SevenZ)`;
+    - the encrypted cases, if the writer can build them; otherwise a small checked-in fixture
+      under `tests/fixtures/archive/`. If neither is possible, record the gap in the report.
+  - No `src/ui/**` changes.
+  Deps: T180.
+- [ ] T183 (F40): Extraction and temporary files (5.20 "Extraction", `archive/extract.rs`,
+  `archive/temp.rs`), plus `ops::resolve_destination_with`.
+  - `resolve_destination` now delegates to `resolve_destination_with`, with no behaviour change:
+    every existing `ops` test passes unchanged.
+  - `extract_job`, `unpack_member`, `TempFiles`, `session_dir` and `cleanup_session`.
+  - Tests, with real tempdirs and both formats:
+    - F40.7's two examples, byte-identical with the members' times;
+    - an `IntoDir` folder item merges into an existing folder;
+    - a conflict calls `ask_conflict`: Skip leaves the old file, and Overwrite replaces it;
+    - Cancel mid-file removes the partial file and keeps the finished ones;
+    - encrypted and `a:b` members give their per-file errors and are never written, while the
+      other members still extract;
+    - nothing is ever written outside the destination;
+    - the archive file's bytes and modification time are unchanged after every test;
+    - `unpack_member` with `cancel` set stops and leaves no file;
+    - `TempFiles::alloc` gives distinct folders for the same name, and `cleanup_session` removes
+      its root while ignoring a locked file.
+  - No `src/ui/**` changes.
+  Deps: T181, T182.
+- [ ] T184 (F40): Navigation wiring (F40.2-F40.6, F40.14-F40.16; 5.20 "Where inside lives",
+  "Order of checks", `navigate`, "Locating", `open_typed_path`, `poll_net`, `refresh_side`,
+  `enter_row`'s archive branch).
+  - `PanelState::archive`; `archive/worker.rs`; `net::worker::list` becomes `pub(crate)`.
+  - `PendingKind::Archive`, `archive_rx`, and the timeout exemption.
+  - `display_path` gets the trailing `\` at an archive root.
+  - The F21 terminal folder (F40.10).
+  - App tests, with zip fixtures:
+    - Enter on `pack.zip` leaves the panel unchanged at first, with `pending_status` reading
+      `Reading C:\...\pack.zip...`; after `poll_net`, it shows F40.3's root rows;
+    - Enter `[docs]`, Backspace, and `[..]` at the root give `C:\dl` with the cursor on
+      `pack.zip`;
+    - `cd img`, `cd ..` and `cd DOCS` behave as F40.4 says; Ctrl+\ goes to the drive root;
+    - typed `cd "<tmp>\pack.zip\docs"` from another folder works, `cd <tmp>\pack.zip` opens the
+      root, and `...\nope` and `...\readme.txt` give F40.6's texts;
+    - a real directory named `x.zip` still opens as a folder;
+    - a damaged `x.zip` gives F40.12's dialog, and the panel is unchanged;
+    - a navigation while `Reading` is pending drops the late result;
+    - a 20,000-member zip shows `Reading ...` before `poll_net`;
+    - the refresh after a job keeps the cursor and does not touch the disk (delete the archive
+      file after entering, then refresh, and the listing stays);
+    - an archive under a fake share mount (the existing `mounts_with_fake_share` seam) is shown
+      as `\\srv\share\pack.zip\docs`, and Ctrl+\ goes to the share root;
+    - Q215's retry from a pending `Open`;
+    - the display path in the prompt, the path-field prefill and the bookmark Insert text;
+    - Ctrl+Shift+C's text;
+    - F35 syncing to the other panel's archive folder.
+  - No `src/ui/**` changes. If a status-line rendering change turns out to be needed, it moves to
+    T186's ux gate.
+  Deps: T180, T181.
+- [ ] T185 (F40): Operations wiring (F40.7, F40.9, F40.10's compare rule, F40.13; 5.20 "Dispatch
+  guards", "`confirm_dialog`").
+  - App tests:
+    - F40.7's two examples end to end through `dispatch(Copy)`, `confirm_dialog` and the job, with
+      both panels refreshed and the marks cleared;
+    - the Queue meta shows the archive paths;
+    - a conflict prompt appears in the strip;
+    - F4, F6, F7, F8 and Delete in an archive panel show `read_only_message`'s exact text, and
+      nothing changes;
+    - F5 and F6 from a real panel into an archive panel show `copy_into_message` (Copy and Move
+      wording);
+    - typed targets `<tmp>\pack.zip\docs\` and a relative `sub\` give the in-dialog error, and
+      the dialog stays open;
+    - Shift+F2 on a member gives the compare text;
+    - Enter on `inner.zip` inside an archive gives F40.13's text;
+    - the archive file is unchanged after all of these.
+  - No `src/ui/**` changes.
+  Deps: T183, T184.
+- [ ] T186 (F40): View and open members (F40.8; 5.20 "Unpack", "The viewer's title",
+  "Temporary files").
+  - `PendingKind::Unpack` with cancel-on-drop; F3 and Enter on member files.
+  - `Viewer::open_shown` and `shown_path`; `viewer_title` in `ui/viewer_view.rs` uses it.
+  - `main.rs` calls `cleanup_session()` after `run_native`.
+  - Tests:
+    - F3 on `readme.txt` shows `Unpacking readme.txt...`, then a viewer whose file holds the exact
+      bytes under the test's temp root, titled `readme.txt - <tmp>\pack.zip - Viewer`. This is a
+      headless title check through the existing `show_one` path;
+    - F3 with a `Viewer` program set, and Enter on a member, send the fake launcher a request
+      naming the temporary file;
+    - a navigation during Unpack cancels it: no viewer opens and the cancel flag is set;
+    - an encrypted member gives `Cannot open "...": the file is encrypted. ...`;
+    - the existing viewer-title tests are unchanged.
+  - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
+  - A manual check that Enter on a member opens a real program is optional, and needs the user's
+    explicit permission first (CLAUDE.md).
+  Deps: T183, T184.
+- [ ] T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10, Q216).
+  - In `dnd/mod.rs` and `app.rs`:
+    - a drop on a panel inside an archive gives `copy_into_message(Copy, <shown path>)`, as an
+      Error dialog, and the panel still becomes active (the F39.5 share-list pattern);
+    - `drag_out_items` returns `None` for a panel inside an archive.
+  - Tests mirror T174's share-list cases.
+  - If T177's wiring makes the row-draggability check live in `ui/panel_view.rs` rather than
+    `drag_out_items`, this task touches `src/ui/**` and needs the ux-reviewer's APPROVE too.
+  Deps: T177, T184, T185.
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt

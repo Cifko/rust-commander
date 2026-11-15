@@ -122,6 +122,15 @@ pub struct PanelOutput {
     /// isn't even drawn once it is, see [`path_header_shown`]). `ui/mod.rs`
     /// applies it with `AppState::begin_path_edit`.
     pub path_clicked: bool,
+    /// F39.1/F39.2/T175 (5.19 "Outline"): this panel's whole rectangle, from
+    /// the path header through the status line - captured as `ui.max_rect()`
+    /// before anything else in [`show`] is drawn, so it is exactly the
+    /// column `ui/mod.rs`'s `Ui::columns` call handed this side, unaffected
+    /// by whatever is actually painted inside it. `ui/mod.rs` keeps this in
+    /// `panel_rects` for the *next* frame's drag-in hit test (F39.1, Q195);
+    /// `show` itself also uses it this same frame, to paint the outline
+    /// (`PanelChrome::drop_target`) just inside this exact rect.
+    pub panel_rect: egui::Rect,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -189,6 +198,13 @@ pub struct PanelChrome<'a> {
     /// level, F25.7) draws no slot either - see the Name cell's own code in
     /// [`show`].
     pub icons: Option<&'a mut IconCache>,
+    /// F39.1/F39.2/T175 (5.19 "Outline"): `true` exactly when this side is
+    /// the current OS drag-in drop target (`ui/mod.rs`'s `drop_hover`,
+    /// computed before either panel was built this frame) - `show` paints
+    /// the 2 px `accent` outline just inside [`PanelOutput::panel_rect`]
+    /// when this is `true`, and nothing extra at all otherwise. Existing
+    /// tests pass `false`.
+    pub drop_target: bool,
 }
 
 /// [`PanelChrome::path_edit`]'s payload (F23.2): the field's current text
@@ -256,7 +272,14 @@ pub fn show(
         shown_path,
         path_edit,
         mut icons,
+        drop_target,
     } = chrome;
+    // F39.1/F39.2/T175: captured before anything else below is drawn, so
+    // this is exactly the column `ui/mod.rs`'s `Ui::columns` call handed
+    // this side (F19.7: reading it here changes no layout) - "the whole
+    // rectangle, from the path header through the status line" (5.19
+    // "Outline").
+    let panel_rect = ui.max_rect();
     let header = path_header_shown(
         ui,
         panel,
@@ -811,6 +834,24 @@ pub fn show(
         None => (None, false),
     };
 
+    // F39.1/F39.2/T175 (5.19 "Outline"): drawn last, on top of everything
+    // else this panel just painted, with this panel's own painter (not a
+    // sub-`Ui`'s, which might clip it) - `rect_stroke`'s `StrokeKind::
+    // Outside` keeps the whole 2 px line outside `panel_rect`, in the 8pt
+    // margin that already surrounds every panel, so it never overlaps real
+    // content (text stems, the scroll-bar thumb, the drive combo's rounded
+    // corner - UX review Finding 62/T178). This changes no layout (F19.7):
+    // nothing below this point reads `panel_rect` to size or place anything,
+    // only to paint, and the central panel's clip rect covers the margin.
+    if drop_target {
+        ui.painter().rect_stroke(
+            panel_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(2.0, palette.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+
     PanelOutput {
         page_rows,
         click,
@@ -820,6 +861,7 @@ pub fn show(
         bookmark_choice,
         bookmark_dismissed,
         path_clicked: header.path_clicked,
+        panel_rect,
     }
 }
 
@@ -2628,6 +2670,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: icons.as_deref_mut(),
+                            drop_target: false,
                         },
                     );
                 });
@@ -3731,6 +3774,7 @@ mod tests {
                         path_edit: None,
                         palette: &test_palette(),
                         icons: None,
+                        drop_target: false,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -3803,6 +3847,7 @@ mod tests {
                         path_edit: None,
                         palette: &palette,
                         icons: None,
+                        drop_target: false,
                     },
                 );
             });
@@ -4001,6 +4046,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -4081,6 +4127,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -4159,6 +4206,7 @@ mod tests {
                             }),
                             palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -4680,6 +4728,7 @@ mod tests {
                         path_edit: None,
                         palette: &test_palette(),
                         icons: None,
+                        drop_target: false,
                     },
                 );
             });
@@ -4752,6 +4801,7 @@ mod tests {
                         path_edit: None,
                         palette: &palette,
                         icons: None,
+                        drop_target: false,
                     },
                 );
             });
@@ -4836,6 +4886,7 @@ mod tests {
                             path_edit: None,
                             palette: &test_palette(),
                             icons: None,
+                            drop_target: false,
                         },
                     );
                     page_rows = out.page_rows;
@@ -4893,6 +4944,7 @@ mod tests {
                             path_edit: None,
                             palette: &test_palette(),
                             icons: None,
+                            drop_target: false,
                         },
                     );
                     consumed_height = ui.min_rect().height();
@@ -4960,6 +5012,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -5572,6 +5625,7 @@ mod tests {
                         path_edit: None,
                         palette: &palette,
                         icons: None,
+                        drop_target: false,
                     },
                 );
                 calling_ui_color = Some(ui.visuals().selection.stroke.color);
@@ -5903,6 +5957,7 @@ mod tests {
                         path_edit: None,
                         palette: &test_palette(),
                         icons: None,
+                        drop_target: false,
                     },
                 );
                 consumed_height = ui.min_rect().height();
@@ -6075,6 +6130,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -6684,6 +6740,7 @@ mod tests {
                                 path_edit: None,
                                 palette: &palette,
                                 icons: None,
+                                drop_target: false,
                             },
                         );
                     });
@@ -6793,6 +6850,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                     calling_ui_visuals = Some(ui.visuals().clone());
@@ -6888,6 +6946,7 @@ mod tests {
                 path_edit: None,
                 palette: &palette,
                 icons: None,
+                drop_target: false,
             };
 
             let mut input = windowed_input();
@@ -6985,6 +7044,7 @@ mod tests {
                         path_edit: None,
                         palette,
                         icons: None,
+                        drop_target: false,
                     },
                 ));
             });
@@ -7323,6 +7383,7 @@ mod tests {
                         path_edit: None,
                         palette,
                         icons: Some(cache),
+                        drop_target: false,
                     },
                 ));
             });
@@ -8817,6 +8878,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: Some(cache),
+                            drop_target: false,
                         },
                     );
                     expected_fill = ui.visuals().selection.bg_fill;
@@ -8942,6 +9004,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: Some(cache),
+                            drop_target: false,
                         },
                     );
                 });
@@ -9015,6 +9078,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: icons.as_deref_mut(),
+                            drop_target: false,
                         },
                     );
                     expected_fill = ui.visuals().selection.bg_fill;
@@ -9768,6 +9832,7 @@ mod tests {
                         path_edit: None,
                         palette,
                         icons: None,
+                        drop_target: false,
                     },
                 );
             });
@@ -10049,6 +10114,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -10182,6 +10248,7 @@ mod tests {
                             path_edit: None,
                             palette,
                             icons: Some(cache),
+                            drop_target: false,
                         },
                     );
                 });
@@ -10572,6 +10639,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });
@@ -10658,6 +10726,7 @@ mod tests {
                             path_edit: None,
                             palette: &palette,
                             icons: None,
+                            drop_target: false,
                         },
                     );
                 });

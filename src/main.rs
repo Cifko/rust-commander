@@ -14,6 +14,22 @@ use commander::ui::{install_main_window_fonts, min_inner_size_floor, CommanderAp
 use commander::window_geometry;
 use std::sync::Arc;
 
+/// F39.1-F39.5/T175 (5.19 "`WinPointerProbe` (Windows)"): the main window's
+/// raw HWND, as an `isize`, read once here via
+/// `window_geometry::win32_hwnd` - the same `raw_window_handle::
+/// HasWindowHandle`/`RawWindowHandle::Win32` extraction
+/// `window_geometry::set_window_cloaked` already does on `cc` just below,
+/// factored into one place (code review round 2/T175 MINOR 6) rather than
+/// copied twice. `WinPointerProbe::client_pos` needs it on every later
+/// frame to find the OS pointer position during a drag in (Q195). `None`
+/// when `cc`'s handle isn't a Win32 one (not a Win32 backend, or
+/// temporarily unavailable) - `ui/mod.rs` then falls back to the active
+/// panel, the same as a `None` from `WinPointerProbe` itself.
+#[cfg(windows)]
+fn main_window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    window_geometry::win32_hwnd(cc)
+}
+
 fn main() -> anyhow::Result<()> {
     // Both panels start at the process's current working directory (F1.1,
     // Q17).
@@ -82,6 +98,11 @@ fn main() -> anyhow::Result<()> {
     // MINOR 3 (code reviewer): mutated only inside the `#[cfg(windows)]`
     // block below - a macOS/Linux build would otherwise get an
     // `unused_mut` clippy warning, failing this project's `-D warnings`.
+    // NEVER set `viewport.with_drag_and_drop(false)` here or on any
+    // `ViewportBuilder` built from `native_options`: F39 drag in/out depend
+    // on winit's own drop target plus `OleInitialize` (5.19 "OLE and
+    // winit") - turning it off would silently break both directions of
+    // drag-and-drop.
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut native_options = eframe::NativeOptions::default();
     // F1/T118 (UX review finding 27): the main window has no floor below
@@ -410,6 +431,13 @@ fn main() -> anyhow::Result<()> {
                 {
                     app.set_cloaked_at_creation();
                 }
+                // F39.1-F39.5/T175 (5.19 "Drag in"): the only place that
+                // installs the real pointer probe and the main window's
+                // HWND. `CommanderApp::new` defaults to `NoPointerProbe` and
+                // `None`, so every test and every non-Windows build falls
+                // back to the active panel for every drop (F39.12).
+                app.set_main_hwnd(main_window_hwnd(cc));
+                app.set_pointer_probe(Box::new(commander::dnd::windows::WinPointerProbe));
             }
             Ok(Box::new(app))
         }),
