@@ -5817,9 +5817,20 @@ Acceptance criteria:
     are ignored.
   - A member with a `..` part, or whose first part is a drive (`C:`), is not listed at all and is
     never extracted. This guards against writing outside the target folder ("zip slip").
-  - A name with a character Windows does not allow (`< > : " | ? *`, or a control character) is
-    listed. Extracting it gives the per-file error `the name is not valid on Windows`, and it is
-    never written, so `a:b` cannot create an NTFS alternate stream.
+  - A name with a character Windows does not allow (`< > : " | ? *`, or a control character), **or
+    a reserved device name** (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, with any
+    extension and ignoring a trailing dot or space - e.g. `con`, `NUL.txt` and `com1 ` all count)
+    is listed. Extracting it gives the per-file error `the name is not valid on Windows`, and it
+    is never written, so `a:b` cannot create an NTFS alternate stream and `CON`/`NUL`/etc. cannot
+    become a real device write. (T180's code review found the original wording - characters only
+    - left `CON` etc. with `name_ok == true`, contradicting Q212's own "device names becoming real
+    writes" rationale; this closes that gap rather than weakening Q212's claim.)
+  - A **folder** whose own name fails this same check is never created during extraction either
+    (T180's code review found a real zip-slip-equivalent hole here: `Path::join` on Windows
+    replaces the whole path when joined with a drive-prefixed part like `C:evil`, so a folder
+    named `C:evil` inside an archive could otherwise be created outside the target folder, not
+    just a file named that way). Its files still get `name_ok` per-file as above; the folder
+    itself, and everything nested under it, is skipped when planning an extraction.
   - If two members have the same path, the first one in the archive wins. If a file and a folder
     have the same path, the folder wins and the file is not listed.
   - Names are decoded by the crate: UTF-8 when the archive says so, otherwise CP437 for Zip.
@@ -10475,16 +10486,41 @@ pub struct PlannedMember { pub member: usize, pub rel: PathBuf, pub size: u64,
 pub struct ExtractItem {               // one marked row (F1.13 target)
     pub source: PathBuf,               // its location as shown in the panel (F40.6), for errors/meta
     pub is_dir: bool,
-    pub dirs: Vec<PathBuf>,            // relative folders to create, parents first ("" = the item)
+    pub name_ok: bool,                 // the item's own name is Windows-safe (T180 review MAJOR:
+                                        // an unsafe folder name is excluded from dirs/files below,
+                                        // not merely marked per-file, so Path::join can never turn
+                                        // it into a path outside the target - T183 must refuse the
+                                        // whole item with F40.12's text when this is false, rather
+                                        // than reading an empty dirs/files as "nothing to do")
+    pub dirs: Vec<PathBuf>,            // only the DEEPEST empty folder on each branch ("" = the
+                                        // item itself, when wholly empty) - T180's own review
+                                        // found that emitting *every* ancestor level made `dirs`
+                                        // (and the time to build it) O(depth^2) for a chain of
+                                        // empty folders, reachable from one tiny archive member
+                                        // with a long enough name; a leaf-only list is O(archive
+                                        // size) instead, and T183 must create each entry with a
+                                        // recursive create (so its missing parents come along for
+                                        // free), not a single-level create
     pub files: Vec<PlannedMember>,     // rel = "" for a single-file item
 }
 pub struct ArchiveIndex { pub file: PathBuf, pub format: ArchiveFormat, /* tree, private */ }
 impl ArchiveIndex {
     /// Builds the tree with F40.11's rules (implied folders, `..`/drive members dropped,
-    /// first-wins duplicates, folder-wins clashes, `name_ok` = Windows-valid name).
+    /// first-wins duplicates, folder-wins clashes, `name_ok` = Windows-valid name, reserved
+    /// device names included). A folder whose own name fails `name_ok` is still listed (its
+    /// `[..]`-style row and children work normally for browsing), but T183's planning must never
+    /// create it on disk - see F40.11's "a folder whose own name fails this check" bullet.
     pub fn from_members(file: PathBuf, format: ArchiveFormat, members: Vec<RawMember>) -> Self;
-    /// `inner` matched exactly per part, then ignoring case (F40.4). Ok gives the parts in the
-    /// archive's own spelling.
+    /// `inner` matched exactly per part, then ignoring case (F40.4) - the case-insensitive
+    /// fallback must pick deterministically (e.g. the first match in the archive's own member
+    /// order), never by a hash map's iteration order, since an archive can legally contain two
+    /// differently-cased "same" folder names as separate entries (F40.4 only promises
+    /// case-insensitive matching, not case-insensitive construction/merging). Ok gives the parts
+    /// in the archive's own spelling. A missing part anywhere gives `NotFound`; a part that
+    /// resolves to a file is `NotDir` only when it is the *last* part asked for - a file hit
+    /// *before* the last part gives `NotFound` instead (matching `std::fs::metadata`'s own
+    /// behaviour for a path that walks through a file on Windows, and this app's existing
+    /// `open_typed_path`'s "does not exist" wording for that same real-filesystem case).
     pub fn resolve(&self, inner: &[String]) -> Result<Vec<String>, InnerError>;
     /// Rows of a folder, Parent row first (always, F40.3); unsorted (apply_listing sorts).
     pub fn list(&self, inner: &[String]) -> Result<Vec<Entry>, InnerError>;
@@ -10648,7 +10684,11 @@ Rules:
   - Every other Transfer is exactly as before.
 - **Extraction (`extract_job`).**
   - For each item, create the item's destination root and its `dirs` (merging into existing
-    folders, F3.8). `IntoDir(d)` maps the item to `d\<item name>`, and `As(p)` maps it to `p`.
+    folders, F3.8). Since `dirs` now holds only the deepest empty folder per branch (not every
+    ancestor level - see `ExtractItem::dirs`'s own doc), each entry must be created with a
+    recursive create (e.g. `create_dir_all`, not a single-level `create_dir`), so its missing
+    parents are created along with it. `IntoDir(d)` maps the item to `d\<item name>`, and `As(p)`
+    maps it to `p`.
   - Members with `encrypted` or `!name_ok` get their F40.12 error at once, and are not read.
   - Then one `extract_members` pass over every remaining member, in archive order. For each
     member:
@@ -14764,7 +14804,7 @@ earlier one landing differently than planned.
 Only T186 touches `src/ui/**` (`ui/viewer_view.rs`'s title), so only T186 needs the ux-reviewer's
 APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-review code.
 
-- [ ] T180 (F40): The egui-free archive core, with no crate added (5.20 `archive/mod.rs`).
+- [x] T180 (F40): The egui-free archive core, with no crate added (5.20 `archive/mod.rs`).
   - `ArchiveFormat`, `format_of_name`, `archive_candidates`, `RawMember`, `ArchiveError` with
     `reason()` (F40.12's exact texts), `InnerError`, `PlannedMember`, `ExtractItem`, and
     `ArchiveIndex::{from_members, resolve, list, plan, member}`.
@@ -14786,6 +14826,73 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     - `archive_candidates`: the 5.20 example, a path with none, and `C:\dl\pack.zip` itself.
   - No `src/ui/**` changes.
   Deps: none.
+  *(Done - `src/archive/mod.rs` built: `ArchiveFormat`/`format_of_name`, `archive_candidates`,
+  `RawMember`, `ArchiveError`/`reason()`, `InnerError`, `PlannedMember`, `ExtractItem`,
+  `ArchiveIndex::{from_members, resolve, list, plan, member}`, stub `read_index`/`extract_members`
+  (T181/T182's job to fill in), and the F40.9/F40.10/F40.13 message helpers. This task went
+  through four code-review rounds, each finding a real bug - this module is the app's only
+  validator of untrusted archive-member content, so the scrutiny was deliberately heavier than
+  usual:
+  - **Round 1 (CHANGES_REQUESTED, 1 MAJOR):** a zip-slip-equivalent hole - the existing drive-
+    prefix guard only caught a member's *first* path component (`C:`), so a deeper drive-prefixed
+    *folder* name (`a/C:evil/f.txt`) wasn't dropped, and `Path::join`'s Windows quirk (it replaces
+    the whole path when joined with a drive-prefixed-but-rootless part) meant a faithful extractor
+    could write such a folder outside the target. Fixed by excluding any folder (and everything
+    nested under it) whose own name fails the same Windows-name check files already had, giving
+    `ExtractItem` a new `name_ok` field so a later task can refuse the whole item cleanly. Also
+    found, during review, a genuine design-text gap: Q212 claimed reserved device names
+    (`CON`/`NUL`/etc.) were already blocked, but F40.11's actual rule only covered special
+    characters - closed by adding the device-name check for real, matching the claim. Four more
+    MINORs (nondeterministic case-insensitive lookup via `HashMap` iteration order; an untested
+    file-then-folder member-ordering case; `NotDir` returned for a mid-path file hit where this
+    app's own real-filesystem precedent gives `NotFound`; no test confirming the `[..]` row is
+    first) all fixed. A second review round on this same diff found two further miscounting bugs
+    in the "does this folder have any files" check (one for files with unsafe own names, one
+    affecting which path a leaf-safety doc comment described) - fixed in two further quick rounds.
+  - **Round 2 (CHANGES_REQUESTED, 1 MAJOR via the tester):** testing this security-sensitive
+    module with a deliberately adversarial pass (mixed separators, Unicode lookalikes of `..`/a
+    drive prefix, smuggled drive segments, extreme lengths - none of which found a path-safety
+    bypass) also surfaced a real crash: `collect_plan`/`subtree_has_files` were plain recursive
+    functions whose stack depth equalled the archive's own folder-nesting depth, so a handful of
+    thousand nested folders - trivial to encode in one tiny archive member name - aborted the
+    whole process (`STATUS_STACK_OVERFLOW`, not even a catchable panic). Fixed by converting both
+    to iterative, explicit-worklist traversal; fixing this also surfaced an *unrelated second
+    instance of the same bug class* found while verifying it - `DirNode` had no custom `Drop`, so
+    Rust's own default drop glue recursed to the tree's depth, crashing at scope-exit instead of
+    during `plan()` - fixed with an explicit iterative `Drop` impl.
+  - **Round 3 (CHANGES_REQUESTED, 1 MAJOR):** removing the crash exposed the O(depth) cost
+    `subtree_has_files` was *re-paying per folder visited* as an O(depth²) wall-clock hang on the
+    same synchronous UI-thread call path (measured: 20,000 levels took 106-113 seconds in debug) -
+    trivially reachable, since a single Zip entry's ~64KB name limit alone encodes ~32,000 nested
+    levels. Fixed by caching "does this subtree have an extractable file" bottom-up, once, during
+    tree construction (`has_files` on `DirNode`), turning the check into an O(1) field read and
+    `plan()`'s overall cost into O(n). While implementing this the programmer found and fixed a
+    *second*, unflagged quadratic source on their own initiative - `collect_plan` was still
+    rebuilding the whole accumulated path string at every level merely visited while descending -
+    by tracking the current path as a push/pop segment stack instead. Also fixed: recursive
+    `#[derive(Debug)]` on the tree types (a second latent instance of the depth-recursion bug
+    class, this time via formatting - nothing used it yet, but a later task's `Arc<ArchiveIndex>`
+    plausibly would, replaced with a manual, non-recursive impl).
+  - **Round 4 (CHANGES_REQUESTED, 1 MAJOR, correctly escalated from a round-3 item deferred as
+    merely "optional"):** the review that approved round 3's fix also measured the one item left
+    as a documented-but-unfixed limitation (`ExtractItem::dirs` holding one entry per *every*
+    ancestor level of an empty-folder chain) and found it was the exact same class of UI-hang bug,
+    just reached through empty folders instead of files - one tiny archive dir entry with a ~65KB
+    name reproduced a 5.77s (release) / 67.6s (debug) hang and over 1GB of path data from a single
+    `plan()` call. Fixed by emitting only the deepest empty folder per branch (an induction
+    argument - verified independently by the reviewer with hand-worked examples and by the tester
+    with a dedicated multi-branch test - that no safe branch is missed and none double-counted),
+    with 5.20's "Extraction" rule amended to require a recursive directory-create so the omitted
+    ancestor levels still get created for free.
+  - **Round 5, final (APPROVE):** every fix from rounds 1-4 re-verified independently by a fourth
+    reviewer pass - re-derived the leaf-only induction argument by hand with adversarial tree
+    shapes, re-measured timing across deep/wide/comb/broom shapes (confirming genuinely linear
+    scaling, not just "fast at the one depth tested"), confirmed the lazy-scan implementation
+    choice (over a second cached field) doesn't reintroduce any hidden cost. Three small remaining
+    MINORs (a stale complexity claim in a doc comment; stale prose referencing a renamed function;
+    a depth test that checked a count but not which entry survived) closed by the tester, who also
+    ran a further independent adversarial pass (large flat archives, many separate deep chains,
+    long shared-prefix archives) and found nothing further. RESULT: PASS.)*
 - [ ] T181 (F40): The Zip backend (Q210, `archive/zip.rs`).
   - First run Q210's checklist: `cargo info zip` and `cargo tree`. Pick the features, and report
     the version and features chosen. Add `zip` to `[dependencies]`, with the writer only in

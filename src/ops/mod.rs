@@ -28,8 +28,10 @@ pub enum OpKind {
 
 impl OpKind {
     /// The verb used in `validate`'s error messages ("Cannot {verb} a file
-    /// onto itself", F3.4/F4.2).
-    fn verb(self) -> &'static str {
+    /// onto itself", F3.4/F4.2). `pub(crate)` so `archive::copy_into_message`
+    /// (F40.9) can reuse the exact same "copy"/"move" wording instead of
+    /// duplicating it.
+    pub(crate) fn verb(self) -> &'static str {
         match self {
             OpKind::Copy => "copy",
             OpKind::Move => "move",

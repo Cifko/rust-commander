@@ -10,6 +10,7 @@
 //! is implemented; this file is intentionally close to empty until then.
 
 pub mod app;
+pub mod archive;
 pub mod cmdline;
 pub mod command;
 pub mod compare;
