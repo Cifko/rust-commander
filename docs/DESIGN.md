@@ -15022,7 +15022,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   header surfaced a raw, unfiltered Rust `io::Error` instead of F40.12's documented "invalid"
   text - fixed by routing the open-time error mapper through the same source-vs-destination check
   already used elsewhere. RESULT: PASS.)*
-- [ ] T183 (F40): Extraction and temporary files (5.20 "Extraction", `archive/extract.rs`,
+- [x] T183 (F40): Extraction and temporary files (5.20 "Extraction", `archive/extract.rs`,
   `archive/temp.rs`), plus `ops::resolve_destination_with`.
   - `resolve_destination` now delegates to `resolve_destination_with`, with no behaviour change:
     every existing `ops` test passes unchanged.
@@ -15041,6 +15041,44 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
       its root while ignoring a locked file.
   - No `src/ui/**` changes.
   Deps: T181, T182.
+  *(Done - `extract_job`/`unpack_member` built on the existing F3 Copy job infrastructure
+  (`JobRun`'s real shape, `Box<dyn FnOnce(&JobContext) -> JobOutcome + Send + 'static>`, mirroring
+  `ops::copy::copy_job`'s plan-then-execute pattern rather than DESIGN.md's original pseudocode
+  literally); `ops::resolve_destination_with` added as a generalized sibling of
+  `resolve_destination` (which now just delegates, confirmed behavior-preserving against the full
+  existing `ops` suite); `archive/temp.rs`'s `TempFiles`/`session_dir`/`cleanup_session` per Q208.
+  Two full review rounds plus a small cleanup round, each catching something real in code that
+  writes real files to disk from untrusted archive content:
+  - Round 1 CHANGES_REQUESTED, 2 MAJORs: conflict handling had drifted from the existing F3 Copy
+    behavior that F40.7 explicitly requires reusing - overwriting a read-only destination failed
+    with "Access is denied" instead of clearing the attribute first (Q5), and a destination that
+    was actually a directory got a conflict *prompt* instead of the F3.4-style no-prompt per-file
+    error - both fixed by reusing F3's own exact handling precisely (a duplicated local
+    `ConflictPolicy`, which had already invited this drift, was deleted in favour of the real
+    shared type after a trivial visibility fix). The second MAJOR: the three path-safety guards
+    that prevent writing outside the destination (an unsafe item name, an unsafe file name, an
+    encrypted member) had essentially no real test coverage - mutation-testing found each guard
+    individually removable without any test failing, and a concrete exploit was demonstrated
+    (an archive member with a drive-prefixed folder name could reach a real `create_dir_all` call
+    on a drive-relative path outside the destination, the same `Path::join`-on-Windows class of
+    bug T180's own reviews found repeatedly, now in code that performs real I/O) - fixed by
+    factoring planning into a pure, independently-unit-testable function and adding tests that
+    exercise each guard in isolation (using a nonexistent drive letter so a regression is loudly
+    visible rather than silently succeeding for real).
+  - Round 2 APPROVE, with every fix re-verified by mutation (each of the three guards now caught
+    by exactly its own dedicated test) plus 4 more small findings: a real bug in the
+    rare same-member-reached-by-two-items case (missing parent-directory creation before the
+    duplicate-output copy); the same duplicate-output path's read-only-clearing had zero test
+    coverage; a "too hard to test" cleanup-failure path turned out to have an existing, reusable
+    deterministic technique already proven elsewhere in this codebase (a Windows share-mode lock);
+    and a test was quietly leaking real temporary directories on every run. All four closed in one
+    more small round, each mutation-verified where applicable.
+  - Tester's own independent adversarial pass added 7 more tests (a zero-item no-op; 5,000 rapid
+    `TempFiles::alloc` calls with no collision; an out-of-range member index handled safely by
+    both backends, which take genuinely different internal paths to the same safe outcome; a
+    30-level genuinely-empty folder chain actually created on real disk for both formats; a
+    corrupted member run through the real `extract_job` path rather than the lower-level backend
+    call T181 already tested) and found nothing further. RESULT: PASS.)*
 - [ ] T184 (F40): Navigation wiring (F40.2-F40.6, F40.14-F40.16; 5.20 "Where inside lives",
   "Order of checks", `navigate`, "Locating", `open_typed_path`, `poll_net`, `refresh_side`,
   `enter_row`'s archive branch).

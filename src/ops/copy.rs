@@ -23,11 +23,17 @@
 //! [`copy_job`]/[`execute_plan`], so T17 is free to either drive
 //! `copy_plan_file`/`copy_file_chunked` itself per item, or reuse
 //! `execute_plan`-style bookkeeping if that turns out to fit its own
-//! conflict/cancel rules (F4.5) too. `copy_plan_file`, [`ConflictPolicy`],
-//! `ensure_dir` and `execute_plan` are `pub(super)` (visible to `ops` and its
-//! submodules, including `ops::mv`) specifically so T17 can reuse them
-//! without duplicating this module's conflict-memory/directory-merge/
-//! progress-loop logic.
+//! conflict/cancel rules (F4.5) too. `copy_plan_file`, `ensure_dir` and
+//! `execute_plan` are `pub(super)` (visible to `ops` and its submodules,
+//! including `ops::mv`) specifically so T17 can reuse them without
+//! duplicating this module's conflict-memory/directory-merge/progress-loop
+//! logic. [`ConflictPolicy`] itself is `pub(crate)` instead (visible
+//! crate-wide) so `archive::extract` (T183, F40.7's "Copy out" job) can
+//! resolve its own F3.8 conflicts through this exact same policy/prompt
+//! machinery too, rather than duplicating it locally - T183's review found
+//! that an earlier local duplicate had already drifted out of sync with the
+//! real Overwrite-clears-read-only and file-vs-directory-clash rules
+//! implemented here and in [`copy_plan_file`] (that review's own MAJOR 1).
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -126,7 +132,7 @@ pub(super) struct ProgressBase {
 /// The user's answer to F3.8's conflict prompt, remembered for the rest of
 /// the job once it's "all" (`OverwriteAll`/`SkipAll`), so later conflicts in
 /// the same job don't ask again.
-pub(super) enum ConflictPolicy {
+pub(crate) enum ConflictPolicy {
     Ask,
     AlwaysOverwrite,
     AlwaysSkip,
@@ -137,11 +143,12 @@ impl ConflictPolicy {
     /// to overwrite, `Some(false)` to skip, `None` if the user cancelled the
     /// whole job at this prompt (F3.9: "Cancel ... at a conflict prompt").
     ///
-    /// `pub(super)` (not just module-private) so `ops::mv` (T17) can resolve
-    /// F3.8 conflicts for a file it is *moving* (not copying) through this
-    /// exact same policy/prompt machinery, per F4.5's "same conflict
-    /// handling as F3.8".
-    pub(super) fn resolve(&mut self, ctx: &JobContext, dest: &Path) -> Option<bool> {
+    /// `pub(crate)` (not just module-private) so `ops::mv` (T17) can resolve
+    /// F3.8 conflicts for a file it is *moving* (not copying), and
+    /// `archive::extract` (T183) can resolve them for F40.7's "Copy out" job,
+    /// through this exact same policy/prompt machinery - per F4.5's "same
+    /// conflict handling as F3.8" and T183's review (MAJOR 1).
+    pub(crate) fn resolve(&mut self, ctx: &JobContext, dest: &Path) -> Option<bool> {
         match self {
             ConflictPolicy::AlwaysOverwrite => return Some(true),
             ConflictPolicy::AlwaysSkip => return Some(false),

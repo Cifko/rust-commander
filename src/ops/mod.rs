@@ -135,10 +135,34 @@ impl OpError {
 ///    directory ([`OpError::ParentMissing`] otherwise). With more than one
 ///    source (or an existing-non-directory target, or a directory source
 ///    against an existing-file target, from rule 3) -> [`OpError::TargetDirMissing`].
+///
+/// Delegates to [`resolve_destination_with`] (T183), passing `sources.len()`
+/// and whether the single source (when there is exactly one) is a directory,
+/// the two facts rule 3 needs about `sources` without needing the real
+/// `&[PathBuf]` slice itself. No behavior change from before T183: every case
+/// above reads `sources` only through `sources.len()` and, when that is `1`,
+/// `sources[0].is_dir()`.
 pub fn resolve_destination(
     base: &Path,
     target_text: &str,
     sources: &[PathBuf],
+) -> Result<Destination, OpError> {
+    let single_source_is_dir = sources.len() == 1 && sources[0].is_dir();
+    resolve_destination_with(base, target_text, sources.len(), single_source_is_dir)
+}
+
+/// The general form of [`resolve_destination`] (T183, for F40.7): identical
+/// resolution rules, but driven by `source_count` and `single_source_is_dir`
+/// instead of a real `&[PathBuf]` slice - an archive's [`crate::archive::ExtractItem`]/
+/// [`crate::archive::PlannedMember`] sources (F40) aren't real filesystem
+/// paths, so there is nothing to pass as `sources` there. `single_source_is_dir`
+/// is only consulted when `source_count == 1`; callers with more than one
+/// source may pass either value.
+pub fn resolve_destination_with(
+    base: &Path,
+    target_text: &str,
+    source_count: usize,
+    single_source_is_dir: bool,
 ) -> Result<Destination, OpError> {
     let trimmed = target_text.trim();
     let ends_with_sep = trimmed.ends_with('\\') || trimmed.ends_with('/');
@@ -160,8 +184,8 @@ pub fn resolve_destination(
         return Err(OpError::TargetDirMissing);
     }
     if target_path.exists() {
-        return if sources.len() == 1 {
-            if sources[0].is_dir() {
+        return if source_count == 1 {
+            if single_source_is_dir {
                 // F3.3 only defines "existing file target counts as a
                 // conflict" for a *file* source; a directory source has no
                 // sensible resolution against an existing file (there is no
@@ -177,7 +201,7 @@ pub fn resolve_destination(
         };
     }
 
-    if sources.len() == 1 {
+    if source_count == 1 {
         match target_path.parent() {
             Some(parent) if parent.is_dir() => Ok(Destination::As(target_path)),
             Some(parent) => Err(OpError::ParentMissing {

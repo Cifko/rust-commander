@@ -26,10 +26,15 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use commander::archive::{self, ArchiveError, ArchiveFormat};
+use commander::archive::{self, extract, ArchiveError, ArchiveFormat};
 use commander::fs::{Entry, EntryKind};
+use commander::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobQueue};
+use commander::ops::Destination;
 use sevenz_rust2::encoder_options::{AesEncoderOptions, PpmdOptions};
 use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
@@ -1605,4 +1610,1570 @@ fn truncated_signature_header_gives_invalid_not_a_raw_io_error() {
         err.reason(),
         "the file is not a valid 7z archive, or it is damaged"
     );
+}
+
+// =====================================================================
+// T183: `archive::extract` (`extract_job`, `unpack_member`) and
+// `archive::temp` (covered separately by `src/archive/temp.rs`'s own unit
+// tests, which already use real tempdirs).
+// =====================================================================
+
+/// A display-only "shown path" (F40.6's format) built by plain string
+/// concatenation, never `Path::join` - deliberately, since some of the
+/// fixtures below use member names (`a:b`) that `Path::join` mishandles on
+/// Windows (see `PlannedMember::rel`'s own doc comment in `archive/mod.rs`):
+/// joining a drive-prefixed-but-rootless part replaces the whole base path
+/// instead of appending to it. `ExtractItem::source` is purely a label used
+/// for error/progress text, never dereferenced as a real path, so this is
+/// a safe, simple stand-in for what the real panel would show.
+fn shown(archive_path: &Path, inner: &str) -> PathBuf {
+    PathBuf::from(format!("{}\\{inner}", archive_path.display()))
+}
+
+/// A snapshot of an archive file's own bytes and modification time, taken
+/// before running some extraction against it - every test below confirms
+/// (via [`assert_archive_unchanged`]) that this is still exactly the same
+/// afterward (DESIGN.md 5.20's "What must never happen": the archive is
+/// never opened for writing).
+fn archive_snapshot(path: &Path) -> (Vec<u8>, SystemTime) {
+    let bytes = fs::read(path).expect("read archive for snapshot");
+    let modified = fs::metadata(path)
+        .expect("metadata for snapshot")
+        .modified()
+        .expect("modified for snapshot");
+    (bytes, modified)
+}
+
+fn assert_archive_unchanged(path: &Path, snapshot: &(Vec<u8>, SystemTime)) {
+    let now = archive_snapshot(path);
+    assert_eq!(
+        now.0, snapshot.0,
+        "the archive's own bytes must be unchanged"
+    );
+    assert_eq!(
+        now.1, snapshot.1,
+        "the archive's own modification time must be unchanged"
+    );
+}
+
+fn wait_for_finished(queue: &JobQueue, id: JobId) -> JobOutcome {
+    let start = Instant::now();
+    loop {
+        for event in queue.poll() {
+            if let JobEvent::Finished(fid, outcome) = event {
+                if fid == id {
+                    return outcome;
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "job did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn wait_for_conflict(queue: &JobQueue, id: JobId) -> PathBuf {
+    let start = Instant::now();
+    loop {
+        for event in queue.poll() {
+            if let JobEvent::Conflict(cid, path) = event {
+                if cid == id {
+                    return path;
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "conflict prompt never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// F40.7's first worked example, for the Zip backend: mark `a.txt` and
+/// `[img]` inside `docs` and copy them out to an empty destination folder.
+/// `D:\out\a.txt` (2,048 bytes) and `D:\out\img\logo.png` (5,000 bytes) must
+/// appear, byte-identical to the archive's own content, each carrying its
+/// member's own modification time (Q217).
+#[test]
+fn f40_7_example_one_extracts_marked_file_and_folder_zip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let a_txt = index
+        .plan(
+            &["docs".to_string(), "a.txt".to_string()],
+            shown(&path, "docs\\a.txt"),
+        )
+        .expect("a.txt must plan");
+    let img = index
+        .plan(
+            &["docs".to_string(), "img".to_string()],
+            shown(&path, "docs\\img"),
+        )
+        .expect("img must plan");
+    let a_txt_mtime = index
+        .member(&["docs".to_string(), "a.txt".to_string()])
+        .unwrap()
+        .modified;
+    let logo_mtime = index
+        .member(&[
+            "docs".to_string(),
+            "img".to_string(),
+            "logo.png".to_string(),
+        ])
+        .unwrap()
+        .modified;
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![a_txt, img],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+
+    let a_dest = out.path().join("a.txt");
+    let logo_dest = out.path().join("img").join("logo.png");
+    assert_eq!(fs::read(&a_dest).expect("a.txt extracted"), content(2_048));
+    assert_eq!(
+        fs::read(&logo_dest).expect("img/logo.png extracted"),
+        content(5_000)
+    );
+
+    if let Some(mtime) = a_txt_mtime {
+        assert_eq!(
+            fs::metadata(&a_dest).unwrap().modified().unwrap(),
+            mtime,
+            "a.txt's extracted mtime must be the member's own (Q217)"
+        );
+    }
+    if let Some(mtime) = logo_mtime {
+        assert_eq!(
+            fs::metadata(&logo_dest).unwrap().modified().unwrap(),
+            mtime,
+            "logo.png's extracted mtime must be the member's own (Q217)"
+        );
+    }
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// The same worked example, built as a solid 7z instead (the second of the
+/// two formats T183's tests must cover).
+#[test]
+fn f40_7_example_one_extracts_marked_file_and_folder_sevenz() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.7z");
+    build_worked_example_solid_7z(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let a_txt = index
+        .plan(
+            &["docs".to_string(), "a.txt".to_string()],
+            shown(&path, "docs\\a.txt"),
+        )
+        .expect("a.txt must plan");
+    let img = index
+        .plan(
+            &["docs".to_string(), "img".to_string()],
+            shown(&path, "docs\\img"),
+        )
+        .expect("img must plan");
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![a_txt, img],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+    assert_eq!(
+        fs::read(out.path().join("a.txt")).expect("a.txt extracted"),
+        content(2_048)
+    );
+    assert_eq!(
+        fs::read(out.path().join("img").join("logo.png")).expect("img/logo.png extracted"),
+        content(5_000)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// F40.7's second worked example: F5 on `readme.txt` alone, with the
+/// dialog's field changed to a different name - a single-file item resolved
+/// to `Destination::As` (copy-as/rename), not `IntoDir`.
+#[test]
+fn f40_7_example_two_copies_single_member_as_a_renamed_file() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let readme = index
+        .plan(&["readme.txt".to_string()], shown(&path, "readme.txt"))
+        .expect("readme.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let dest_path = out.path().join("notes.txt");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![readme],
+        Destination::As(dest_path.clone()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 1);
+    assert_eq!(
+        fs::read(&dest_path).expect("notes.txt extracted"),
+        content(120)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// An `IntoDir` folder item must merge into an already-existing destination
+/// folder (F3.8's "merge, no prompt" rule for directories), not fail or
+/// disturb what is already there.
+#[test]
+fn into_dir_folder_item_merges_with_an_existing_folder() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let docs = index
+        .plan(&["docs".to_string()], shown(&path, "docs"))
+        .expect("docs must plan");
+
+    let out = tempdir().expect("tempdir");
+    let existing_docs = out.path().join("docs");
+    fs::create_dir_all(&existing_docs).expect("pre-create docs");
+    fs::write(existing_docs.join("keep.txt"), b"already here").expect("pre-existing file");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![docs],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 1);
+    assert_eq!(
+        fs::read(existing_docs.join("keep.txt")).expect("pre-existing file"),
+        b"already here",
+        "merging into an existing folder must not disturb what was already there"
+    );
+    assert_eq!(
+        fs::read(existing_docs.join("a.txt")).unwrap(),
+        content(2_048)
+    );
+    assert_eq!(fs::read(existing_docs.join("b.md")).unwrap(), content(300));
+    assert_eq!(
+        fs::read(existing_docs.join("img").join("logo.png")).unwrap(),
+        content(5_000)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// A real filename conflict at the destination triggers `ask_conflict`
+/// (F3.8); answering Skip leaves the pre-existing file untouched.
+#[test]
+fn conflict_skip_leaves_the_existing_destination_file_untouched() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let readme = index
+        .plan(&["readme.txt".to_string()], shown(&path, "readme.txt"))
+        .expect("readme.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let dest_path = out.path().join("readme.txt");
+    fs::write(&dest_path, b"pre-existing content, must survive a Skip").expect("pre-create");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![readme],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let conflict_path = wait_for_conflict(&queue, id);
+    assert_eq!(conflict_path, dest_path);
+    queue.answer_conflict(id, ConflictChoice::Skip);
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(
+        outcome.completed.len(),
+        0,
+        "a skipped item must not count as completed"
+    );
+    assert_eq!(
+        fs::read(&dest_path).expect("dest must still exist"),
+        b"pre-existing content, must survive a Skip"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// The same conflict, answered with Overwrite instead: the pre-existing file
+/// is replaced with the archive member's own content.
+#[test]
+fn conflict_overwrite_replaces_the_existing_destination_file() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let readme = index
+        .plan(&["readme.txt".to_string()], shown(&path, "readme.txt"))
+        .expect("readme.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let dest_path = out.path().join("readme.txt");
+    fs::write(&dest_path, b"pre-existing content, must be replaced").expect("pre-create");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![readme],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let conflict_path = wait_for_conflict(&queue, id);
+    assert_eq!(conflict_path, dest_path);
+    queue.answer_conflict(id, ConflictChoice::Overwrite);
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors, Vec::new());
+    assert_eq!(outcome.completed.len(), 1);
+    assert_eq!(fs::read(&dest_path).expect("dest must exist"), content(120));
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// Cancelling mid-extraction removes the partial file being written, but
+/// keeps any already-finished file from the same job. Uses a large
+/// ("big.bin") member so the test thread can reliably observe it partially
+/// written (via its growing size on disk) before cancelling, since
+/// `extract_job` reports progress once per output rather than per chunk.
+#[test]
+fn cancel_mid_extraction_removes_partial_file_but_keeps_finished_ones() {
+    const SMALL_LEN: usize = 32;
+    const BIG_LEN: usize = 100 * 1024 * 1024;
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "small.bin", CompressionMethod::Stored, SMALL_LEN);
+        write_file(&mut zip, "big.bin", CompressionMethod::Stored, BIG_LEN);
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let small = index
+        .plan(&["small.bin".to_string()], shown(&path, "small.bin"))
+        .expect("small.bin must plan");
+    let big = index
+        .plan(&["big.bin".to_string()], shown(&path, "big.bin"))
+        .expect("big.bin must plan");
+
+    let out = tempdir().expect("tempdir");
+    let small_dest = out.path().join("small.bin");
+    let big_dest = out.path().join("big.bin");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![small, big],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+
+    let start = Instant::now();
+    loop {
+        if let Ok(meta) = fs::metadata(&big_dest) {
+            let len = meta.len() as usize;
+            if len > 0 && len < BIG_LEN {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "big.bin was never observed partially written - cannot exercise cancellation \
+             deterministically"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    queue.cancel(id);
+
+    let outcome = wait_for_finished(&queue, id);
+    assert!(outcome.cancelled);
+    assert!(
+        !big_dest.exists(),
+        "the partial file being written must be removed on cancel"
+    );
+    assert!(
+        small_dest.exists(),
+        "an already-finished file from the same job must survive a later cancel"
+    );
+    assert_eq!(fs::read(&small_dest).unwrap(), content(SMALL_LEN));
+    assert!(
+        outcome.completed.contains(&shown(&path, "small.bin")),
+        "small.bin's own item fully succeeded before the cancellation reached big.bin, so it \
+         must still be reported completed (mirroring ops::copy's own per-source completion \
+         rule): {:?}",
+        outcome.completed
+    );
+    assert!(
+        !outcome.completed.contains(&shown(&path, "big.bin")),
+        "big.bin was cut short by the cancellation, so its item must not be completed"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// An encrypted member and an `a:b`-style unsafe-named member each get their
+/// own F40.12 per-file error and are never written, while every other member
+/// in the same job still extracts successfully.
+#[test]
+fn encrypted_and_unsafe_members_fail_independently_while_others_extract() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("mixed.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        // `secret.txt` must be first so `patch_encrypted_flag`'s "first
+        // local/central header found" patch targets it, not one of the
+        // other members.
+        write_file(&mut zip, "secret.txt", CompressionMethod::Stored, 16);
+        write_file(&mut zip, "good1.txt", CompressionMethod::Stored, 40);
+        write_file(&mut zip, "a:b", CompressionMethod::Stored, 8);
+        write_file(&mut zip, "good2.txt", CompressionMethod::Stored, 50);
+        zip.finish().expect("finish");
+    }
+    let mut bytes = fs::read(&path).expect("read");
+    patch_encrypted_flag(&mut bytes);
+    fs::write(&path, &bytes).expect("rewrite with the encrypted flag set on secret.txt");
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let secret = index
+        .plan(&["secret.txt".to_string()], shown(&path, "secret.txt"))
+        .expect("secret.txt must plan");
+    assert!(
+        index.member(&["secret.txt".to_string()]).unwrap().encrypted,
+        "secret.txt must actually be flagged encrypted for this test to mean anything"
+    );
+    let good1 = index
+        .plan(&["good1.txt".to_string()], shown(&path, "good1.txt"))
+        .expect("good1.txt must plan");
+    let unsafe_item = index
+        .plan(&["a:b".to_string()], shown(&path, "a:b"))
+        .expect("a:b must plan");
+    assert!(
+        !unsafe_item.name_ok,
+        "a:b must be flagged name_ok == false for this test to mean anything"
+    );
+    let good2 = index
+        .plan(&["good2.txt".to_string()], shown(&path, "good2.txt"))
+        .expect("good2.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![secret, good1, unsafe_item, good2],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors.len(), 2, "{:?}", outcome.errors);
+    assert!(outcome.errors.iter().any(|(p, r)| {
+        p == &shown(&path, "secret.txt")
+            && r == "the file is encrypted. Encrypted archives are not supported"
+    }));
+    assert!(outcome
+        .errors
+        .iter()
+        .any(|(p, r)| p == &shown(&path, "a:b") && r == "the name is not valid on Windows"));
+
+    assert_eq!(fs::read(out.path().join("good1.txt")).unwrap(), content(40));
+    assert_eq!(fs::read(out.path().join("good2.txt")).unwrap(), content(50));
+    assert!(!out.path().join("secret.txt").exists());
+    let listing: Vec<_> = fs::read_dir(out.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        !listing.iter().any(|n| n == "a:b"),
+        "a:b must never be written, {listing:?}"
+    );
+
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// A direct test that nothing is ever written outside the destination
+/// folder, not just "no failure happened": a member under a folder whose own
+/// name is drive-prefixed-but-unsafe (`a/C:evil/f.txt`, T180's own
+/// zip-slip-equivalent finding) must never create anything - inside or
+/// outside the destination - and a top-level `..`-containing member must not
+/// even survive to be planned at all. The destination folder's own siblings
+/// are compared before and after: if `Path::join`'s Windows drive-prefix
+/// quirk were ever reintroduced into `extract_job`, this would show up as a
+/// brand new sibling folder appearing next to the destination.
+#[test]
+fn nothing_is_written_outside_the_destination_folder() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("evil.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "safe.txt", CompressionMethod::Stored, 16);
+        write_file(&mut zip, "a/C:evil/f.txt", CompressionMethod::Stored, 8);
+        write_file(&mut zip, "../outside.txt", CompressionMethod::Stored, 8);
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    // `../outside.txt` must not even be listed (F40.11's zip-slip guard, at
+    // the planning level already proven by T180's own tests) - confirmed
+    // here too, since a regression here would otherwise sail past this
+    // whole test.
+    assert_eq!(index.list(&[]).unwrap().len(), 3, "[.., safe.txt, a]");
+
+    let safe = index
+        .plan(&["safe.txt".to_string()], shown(&path, "safe.txt"))
+        .expect("safe.txt must plan");
+    let a_item = index
+        .plan(&["a".to_string()], shown(&path, "a"))
+        .expect("a must plan");
+    assert!(
+        a_item.dirs.is_empty() || a_item.files.is_empty(),
+        "sanity: a's only descendant (C:evil/f.txt) must never reach `files` \
+         (T180's own zip-slip-equivalent guard): {a_item:?}"
+    );
+    assert!(
+        a_item.files.is_empty(),
+        "f.txt under the unsafe C:evil folder must never be collected for extraction: {a_item:?}"
+    );
+
+    let out_parent = tempdir().expect("tempdir");
+    let out_dir = out_parent.path().join("out");
+    fs::create_dir_all(&out_dir).expect("create out_dir");
+    let before_siblings: Vec<_> = fs::read_dir(out_parent.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![safe, a_item],
+        Destination::IntoDir(out_dir.clone()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        fs::read(out_dir.join("safe.txt")).expect("safe.txt extracted"),
+        content(16)
+    );
+    assert!(
+        !out_dir.join("a").join("C:evil").exists(),
+        "the unsafe-named folder must never be created, not even inside the destination"
+    );
+
+    let after_siblings: Vec<_> = fs::read_dir(out_parent.path())
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        before_siblings, after_siblings,
+        "nothing may ever be written outside the destination folder"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// T183's review MAJOR 2's own mutation recipe, run end-to-end through a
+/// real archive and a real destination: a folder item whose own name is
+/// itself unsafe (`a/Q:evil`, using a non-existent drive letter per the
+/// reviewer's own suggestion, so a regression shows up as a loud, obviously
+/// wrong failure - trying to write to a drive that doesn't exist - rather
+/// than silently succeeding on a real one) must give exactly one F40.12
+/// error for the whole item and create nothing at all: nothing under the
+/// destination, and nothing on `Q:`.
+#[test]
+fn unsafe_item_name_creates_nothing_on_disk_or_on_a_nonexistent_drive() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("evil_item.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "a/Q:evil/f.txt", CompressionMethod::Stored, 8);
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let item = index
+        .plan(
+            &["a".to_string(), "Q:evil".to_string()],
+            shown(&path, "a\\Q:evil"),
+        )
+        .expect("a/Q:evil must plan");
+    assert!(
+        !item.name_ok,
+        "sanity: Q:evil must fail the Windows-name check for this test to mean anything"
+    );
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![item],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(
+        outcome.errors,
+        vec![(
+            shown(&path, "a\\Q:evil"),
+            "the name is not valid on Windows".to_string()
+        )]
+    );
+    assert!(outcome.completed.is_empty(), "{:?}", outcome.completed);
+    assert!(
+        fs::read_dir(out.path()).expect("read_dir").next().is_none(),
+        "nothing at all must be created under the destination"
+    );
+    assert!(
+        !Path::new(r"Q:\evil").exists(),
+        "nothing must ever be written to the Q: drive"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// The per-file sibling of the test above: a safe folder item (`a`) holding a
+/// safe file (`ok.txt`), an NTFS-alternate-data-stream-style unsafe file
+/// (`x.txt:evil`) and a drive-prefix-shaped unsafe file directly under the
+/// item's own root (`Q:x.txt`, again a non-existent drive on purpose) - each
+/// bad name must get its own distinct F40.12 error, nothing must ever be
+/// written at either bad path (not even the ADS case's own base file,
+/// `a\x.txt`, nor anything on `Q:`), and `ok.txt` must still extract
+/// correctly in the very same job.
+#[test]
+fn unsafe_and_ads_style_file_names_each_fail_independently_without_writing_anything_unsafe() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("mixed_unsafe.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "a/ok.txt", CompressionMethod::Stored, 40);
+        write_file(&mut zip, "a/x.txt:evil", CompressionMethod::Stored, 8);
+        write_file(&mut zip, "a/Q:x.txt", CompressionMethod::Stored, 8);
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let item = index
+        .plan(&["a".to_string()], shown(&path, "a"))
+        .expect("a must plan");
+    assert!(item.name_ok, "sanity: a itself is a safe name");
+    assert_eq!(item.files.len(), 3, "{item:?}");
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![item],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    let mut errors = outcome.errors.clone();
+    errors.sort();
+    let mut expected = vec![
+        (
+            shown(&path, "a\\x.txt:evil"),
+            "the name is not valid on Windows".to_string(),
+        ),
+        (
+            shown(&path, "a\\Q:x.txt"),
+            "the name is not valid on Windows".to_string(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(errors, expected);
+    assert!(outcome.completed.is_empty(), "{:?}", outcome.completed);
+
+    assert_eq!(
+        fs::read(out.path().join("a").join("ok.txt")).expect("ok.txt extracted"),
+        content(40)
+    );
+    assert!(
+        !out.path().join("a").join("x.txt").exists(),
+        "the ADS-style unsafe name must never create a plain x.txt alongside it"
+    );
+    assert!(
+        !Path::new(r"Q:\x.txt").exists(),
+        "nothing must ever be written to the Q: drive"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// T183's review MAJOR 1 (first bullet): Q5's "the Overwrite choice clears
+/// read-only first" must hold for extraction too, mirroring
+/// `ops::copy::copy_file_chunked`'s own rule - overwriting a read-only
+/// destination file must succeed, not fail with "Access is denied".
+#[test]
+fn overwrite_choice_clears_read_only_on_the_destination_file_first() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let readme = index
+        .plan(&["readme.txt".to_string()], shown(&path, "readme.txt"))
+        .expect("readme.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let dest_path = out.path().join("readme.txt");
+    fs::write(&dest_path, b"pre-existing, read-only, must be overwritten").expect("pre-create");
+    let mut perms = fs::metadata(&dest_path).expect("metadata").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&dest_path, perms).expect("set read-only");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![readme],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let conflict_path = wait_for_conflict(&queue, id);
+    assert_eq!(conflict_path, dest_path);
+    queue.answer_conflict(id, ConflictChoice::Overwrite);
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors, Vec::new(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 1);
+    assert_eq!(fs::read(&dest_path).expect("dest must exist"), content(120));
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// T183's review MAJOR 1 (second bullet): Q5's file-vs-directory clash must
+/// be a per-file error with no conflict prompt at all, mirroring
+/// `ops::copy::copy_plan_file`'s identical handling - trying to extract a
+/// file where a directory of the same name already exists must not ask
+/// Overwrite/Skip (and then fail with "Access is denied" if Overwrite is
+/// chosen), it must just fail outright and leave the directory alone.
+#[test]
+fn destination_path_that_is_a_directory_gives_a_per_file_error_without_a_conflict_prompt() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let readme = index
+        .plan(&["readme.txt".to_string()], shown(&path, "readme.txt"))
+        .expect("readme.txt must plan");
+
+    let out = tempdir().expect("tempdir");
+    let dest_path = out.path().join("readme.txt");
+    fs::create_dir_all(&dest_path).expect("pre-create readme.txt as a directory");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![readme],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    // `wait_for_finished`'s own timeout is what would catch a regression
+    // that wrongly raises a conflict prompt here instead of failing at
+    // once: nothing ever answers it, so the job would never finish.
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(
+        outcome.errors,
+        vec![(
+            shown(&path, "readme.txt"),
+            format!(
+                "\"{}\" already exists and is not a file",
+                dest_path.display()
+            )
+        )]
+    );
+    assert!(outcome.completed.is_empty(), "{:?}", outcome.completed);
+    assert!(
+        dest_path.is_dir(),
+        "the pre-existing directory must be left untouched"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// Two marked items - a folder and a file inside that same folder - that
+/// both resolve to the same underlying archive member within one extraction
+/// job: confirmed working (the second output is copied from the file the
+/// first one already wrote, rather than re-reading the archive), for the Zip
+/// backend.
+#[test]
+fn duplicate_member_across_two_items_extracts_correctly_zip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let docs = index
+        .plan(&["docs".to_string()], shown(&path, "docs"))
+        .expect("docs must plan");
+    let a_txt_alone = index
+        .plan(
+            &["docs".to_string(), "a.txt".to_string()],
+            shown(&path, "docs\\a.txt"),
+        )
+        .expect("docs/a.txt must plan");
+
+    // Sanity: both items really do resolve to the very same archive member -
+    // otherwise this test would not actually exercise the duplicate-output
+    // path at all.
+    let a_txt_member = index
+        .member(&["docs".to_string(), "a.txt".to_string()])
+        .unwrap()
+        .member;
+    assert!(docs.files.iter().any(|f| f.member == a_txt_member));
+    assert_eq!(a_txt_alone.files[0].member, a_txt_member);
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![docs, a_txt_alone],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+    assert_eq!(
+        fs::read(out.path().join("docs").join("a.txt")).expect("docs/a.txt extracted"),
+        content(2_048)
+    );
+    assert_eq!(
+        fs::read(out.path().join("a.txt")).expect("standalone a.txt extracted"),
+        content(2_048)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// Same scenario as above, for the 7z backend.
+#[test]
+fn duplicate_member_across_two_items_extracts_correctly_sevenz() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.7z");
+    build_worked_example_solid_7z(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let docs = index
+        .plan(&["docs".to_string()], shown(&path, "docs"))
+        .expect("docs must plan");
+    let a_txt_alone = index
+        .plan(
+            &["docs".to_string(), "a.txt".to_string()],
+            shown(&path, "docs\\a.txt"),
+        )
+        .expect("docs/a.txt must plan");
+
+    let a_txt_member = index
+        .member(&["docs".to_string(), "a.txt".to_string()])
+        .unwrap()
+        .member;
+    assert!(docs.files.iter().any(|f| f.member == a_txt_member));
+    assert_eq!(a_txt_alone.files[0].member, a_txt_member);
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![docs, a_txt_alone],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+    assert_eq!(
+        fs::read(out.path().join("docs").join("a.txt")).expect("docs/a.txt extracted"),
+        content(2_048)
+    );
+    assert_eq!(
+        fs::read(out.path().join("a.txt")).expect("standalone a.txt extracted"),
+        content(2_048)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// T183's review MINOR A: a real bug - the duplicate-output branch never
+/// created its destination's parent directory first (unlike the normal write
+/// path, `write_chunked`, which already does), and `item.dirs` only lists
+/// empty-folder *leaves*, not every intermediate level. Reproduced with
+/// exactly the reviewer's own item ordering: a nested file item
+/// (`docs\img\logo.png`) listed *first*, then a folder item (`docs`) that
+/// contains it, both resolving to the very same archive member. `docs`'s own
+/// `plan.dirs` only ever creates `out\docs` itself (no empty folders live
+/// under it), so `out\docs\img` is never created ahead of time either way -
+/// before the fix, the second (duplicate) output's own `fs::copy` call failed
+/// with "The system cannot find the path specified" and the nested file was
+/// never written at all.
+#[test]
+fn duplicate_member_nested_file_listed_before_its_folder_creates_missing_parent_zip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let logo_alone = index
+        .plan(
+            &[
+                "docs".to_string(),
+                "img".to_string(),
+                "logo.png".to_string(),
+            ],
+            shown(&path, "docs\\img\\logo.png"),
+        )
+        .expect("docs/img/logo.png must plan");
+    let docs = index
+        .plan(&["docs".to_string()], shown(&path, "docs"))
+        .expect("docs must plan");
+
+    // Sanity: both items really do resolve to the very same archive member -
+    // otherwise this would not actually exercise the duplicate-output path.
+    let logo_member = index
+        .member(&[
+            "docs".to_string(),
+            "img".to_string(),
+            "logo.png".to_string(),
+        ])
+        .unwrap()
+        .member;
+    assert!(docs.files.iter().any(|f| f.member == logo_member));
+    assert_eq!(logo_alone.files[0].member, logo_member);
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![logo_alone, docs],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+    assert_eq!(
+        fs::read(out.path().join("logo.png")).expect("standalone logo.png extracted"),
+        content(5_000)
+    );
+    assert_eq!(
+        fs::read(out.path().join("docs").join("img").join("logo.png"))
+            .expect("docs/img/logo.png extracted - the missing parent must be created"),
+        content(5_000)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// T183's review MINOR B: the duplicate-output branch's own `clear_readonly`
+/// call (needed for the same reason `write_chunked`'s normal path needs one -
+/// `fs::copy`, like `File::create`, fails to overwrite a read-only
+/// destination on Windows) had zero test coverage before this: deleting it
+/// entirely would not have failed any existing test. "docs" and the
+/// standalone "docs\a.txt" both resolve to the same member; `docs` is listed
+/// first, so its own copy of `a.txt` is always the one written normally
+/// (`first_written`), and the standalone item's own output always goes
+/// through the duplicate branch - whose destination here already exists,
+/// read-only, before the job runs. Answering the resulting conflict prompt
+/// with Overwrite must succeed and leave the real extracted content (2,048
+/// bytes, this fixture's own `docs/a.txt` size) behind.
+#[test]
+fn duplicate_member_overwrite_clears_read_only_on_the_duplicate_output_zip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let docs = index
+        .plan(&["docs".to_string()], shown(&path, "docs"))
+        .expect("docs must plan");
+    let a_txt_alone = index
+        .plan(
+            &["docs".to_string(), "a.txt".to_string()],
+            shown(&path, "docs\\a.txt"),
+        )
+        .expect("docs/a.txt must plan");
+
+    let a_txt_member = index
+        .member(&["docs".to_string(), "a.txt".to_string()])
+        .unwrap()
+        .member;
+    assert!(docs.files.iter().any(|f| f.member == a_txt_member));
+    assert_eq!(a_txt_alone.files[0].member, a_txt_member);
+
+    let out = tempdir().expect("tempdir");
+    let standalone_dest = out.path().join("a.txt");
+    fs::write(
+        &standalone_dest,
+        b"pre-existing, read-only, must be overwritten",
+    )
+    .expect("pre-create");
+    let mut perms = fs::metadata(&standalone_dest)
+        .expect("metadata")
+        .permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&standalone_dest, perms).expect("set read-only");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![docs, a_txt_alone],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    // The only conflict in this job: `docs`'s own copy of `a.txt` lands at a
+    // fresh path and never prompts - only the standalone item's output
+    // (`out\a.txt`, pre-existing and read-only) does.
+    let conflict_path = wait_for_conflict(&queue, id);
+    assert_eq!(conflict_path, standalone_dest);
+    queue.answer_conflict(id, ConflictChoice::Overwrite);
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors, Vec::new(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 2, "{:?}", outcome.completed);
+    assert_eq!(
+        fs::read(&standalone_dest).expect("standalone dest must exist"),
+        content(2_048)
+    );
+    assert_eq!(
+        fs::read(out.path().join("docs").join("a.txt")).expect("docs/a.txt extracted"),
+        content(2_048)
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// `unpack_member` (T186's future single-member unpack, F40.8) with `cancel`
+/// set partway through stops cleanly and leaves no partial file - the same
+/// large-member-plus-polling technique as the job-level cancel test above,
+/// since `unpack_member` has no per-chunk progress callback either.
+#[test]
+fn unpack_member_cancel_partway_leaves_no_partial_file() {
+    const BIG_LEN: usize = 100 * 1024 * 1024;
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "big.bin", CompressionMethod::Stored, BIG_LEN);
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let member = index
+        .member(&["big.bin".to_string()])
+        .expect("big.bin resolves");
+
+    let dest_dir = tempdir().expect("tempdir");
+    let dest_file = dest_dir.path().join("big.bin");
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let index_for_thread = index.clone();
+    let cancel_for_thread = cancel.clone();
+    let dest_for_thread = dest_file.clone();
+    let handle = std::thread::spawn(move || {
+        extract::unpack_member(
+            &index_for_thread,
+            &member,
+            &dest_for_thread,
+            &cancel_for_thread,
+        )
+    });
+
+    let start = Instant::now();
+    loop {
+        if let Ok(meta) = fs::metadata(&dest_file) {
+            let len = meta.len() as usize;
+            if len > 0 && len < BIG_LEN {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "big.bin was never observed partially written"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cancel.store(true, Ordering::SeqCst);
+
+    let result = handle.join().expect("unpack_member must not panic");
+    assert!(matches!(result, Err(ArchiveError::Cancelled)), "{result:?}");
+    assert!(
+        !dest_file.exists(),
+        "a cancelled unpack_member must leave no partial file on disk"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// `unpack_member` refuses an encrypted or unsafe-named member immediately,
+/// without ever reading it (F40.12), mirroring `extract_job`'s own per-file
+/// guard.
+#[test]
+fn unpack_member_refuses_encrypted_and_unsafe_members_without_reading() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("mixed.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        write_file(&mut zip, "secret.txt", CompressionMethod::Stored, 16);
+        write_file(&mut zip, "a:b", CompressionMethod::Stored, 8);
+        zip.finish().expect("finish");
+    }
+    let mut bytes = fs::read(&path).expect("read");
+    patch_encrypted_flag(&mut bytes);
+    fs::write(&path, &bytes).expect("rewrite with the encrypted flag set on secret.txt");
+    let before = archive_snapshot(&path);
+
+    let index = archive::read_index(&path).expect("read_index");
+    let secret = index
+        .member(&["secret.txt".to_string()])
+        .expect("secret.txt resolves");
+    assert!(secret.encrypted);
+    let unsafe_member = index.member(&["a:b".to_string()]).expect("a:b resolves");
+    assert!(!unsafe_member.name_ok);
+
+    let cancel = AtomicBool::new(false);
+    let out = tempdir().expect("tempdir");
+
+    let secret_dest = out.path().join("secret.txt");
+    let err = extract::unpack_member(&index, &secret, &secret_dest, &cancel)
+        .expect_err("an encrypted member must be refused");
+    assert!(matches!(err, ArchiveError::Encrypted), "{err:?}");
+    assert!(!secret_dest.exists());
+
+    let unsafe_dest = out.path().join("a_b_dest.bin");
+    let err = extract::unpack_member(&index, &unsafe_member, &unsafe_dest, &cancel)
+        .expect_err("an unsafe-named member must be refused");
+    assert!(matches!(err, ArchiveError::InvalidName), "{err:?}");
+    assert!(!unsafe_dest.exists());
+
+    assert_archive_unchanged(&path, &before);
+}
+
+// ---- Tester's own adversarial pass over T183 (independent of the review
+// rounds above): a zero-item job, `TempFiles::alloc` under sustained load,
+// `unpack_member` against an out-of-range member index (API misuse, not a
+// real UI-reachable path, but a defensive check given this module's own
+// scrutiny bar), a genuinely deep (but `MAX_PATH`-safe) nested empty-folder
+// chain actually extracted through `extract_job` for both backends, and a
+// real mid-write I/O failure (a corrupted Deflate member) surfacing through
+// `extract_job`'s own error list rather than `extract_members` directly. ----
+
+/// F40.7's job machinery with nothing marked at all: DESIGN.md's "Extraction"
+/// text never calls this out explicitly, but `dispatch`/`confirm_dialog`
+/// could only ever reach `extract_job` with an empty `items` if every marked
+/// row were somehow already gone by the time the job runs - a clean no-op
+/// (no errors, nothing cancelled, nothing created, no hang) is the only
+/// sane contract either way, exactly like a Copy job F3 would never actually
+/// submit with zero sources, but here it is cheap to pin down directly: no
+/// member is ever `wanted`, so `extract_job` never even calls into
+/// `extract_members` and must still report cleanly.
+#[test]
+fn extract_job_with_zero_items_is_a_clean_no_op() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let out = tempdir().expect("tempdir");
+
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        Vec::new(),
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors, Vec::new());
+    assert_eq!(outcome.completed, Vec::<PathBuf>::new());
+    assert!(
+        fs::read_dir(out.path()).expect("read_dir").next().is_none(),
+        "a zero-item job must create nothing at all under the destination"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// `TempFiles::alloc`'s own doc comment promises two allocations for the
+/// same member name "never collide" (Q208) - the existing unit test in
+/// `archive/temp.rs` only ever checks this for 2 calls. This drives the same
+/// name through several thousand rapid, sequential allocations (standing in
+/// for "the same file viewed over and over" - F40.8's own repeat-View case)
+/// and confirms every single path really is distinct, not just the first
+/// couple.
+#[test]
+fn temp_files_alloc_many_rapid_allocations_for_the_same_name_never_collide() {
+    let dir = tempdir().expect("tempdir");
+    let mut files = archive::temp::TempFiles::new(dir.path().to_path_buf());
+
+    const N: usize = 5_000;
+    let mut seen = std::collections::HashSet::with_capacity(N);
+    for _ in 0..N {
+        let p = files.alloc("readme.txt");
+        assert!(
+            p.starts_with(dir.path()),
+            "{p:?} must stay under the given root"
+        );
+        assert_eq!(p.file_name().unwrap(), "readme.txt");
+        assert!(
+            seen.insert(p.clone()),
+            "allocation collided with an earlier one: {p:?}"
+        );
+    }
+    assert_eq!(
+        seen.len(),
+        N,
+        "every one of the {N} allocations must be distinct"
+    );
+}
+
+/// Defensive/API-misuse robustness (not reachable through the real UI, since
+/// every real `PlannedMember` comes from `ArchiveIndex::member`/`plan`, which
+/// only ever return a member index that really exists): a hand-built
+/// `PlannedMember` whose `member` field names an entry that does not exist in
+/// the archive at all must fail safely - no panic, no file written - rather
+/// than silently "succeeding" with nothing, which would make a caller
+/// wrongly report the unpack as done. Covers the Zip backend, whose
+/// `extract_members` explicitly reports an unresolvable index via `on_error`
+/// (`zip.rs`'s own `archive.by_index_data(index)` failure branch).
+#[test]
+fn unpack_member_with_an_out_of_range_member_index_fails_safely_without_panicking_zip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.zip");
+    build_worked_example(&path);
+    let before = archive_snapshot(&path);
+
+    let index = archive::read_index(&path).expect("read_index");
+    let bogus = archive::PlannedMember {
+        member: 9_999,
+        rel: PathBuf::new(),
+        size: 0,
+        modified: None,
+        encrypted: false,
+        name_ok: true,
+    };
+
+    let cancel = AtomicBool::new(false);
+    let dest = dir.path().join("out_of_range.bin");
+    let result = extract::unpack_member(&index, &bogus, &dest, &cancel);
+    assert!(
+        result.is_err(),
+        "an out-of-range member index must fail, not silently succeed: {result:?}"
+    );
+    assert!(
+        !dest.exists(),
+        "nothing must ever be written for a bogus member index"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// Same defensive check, for the 7z backend - whose `extract_members`
+/// (`sevenz.rs`) takes the opposite route to the same safe outcome: an
+/// out-of-range index is silently filtered out of `remaining` before the
+/// main loop even starts, so neither `visit` nor `on_error` is ever called
+/// for it at all. `unpack_member`'s own fallback (`outcome.into_inner()
+/// .unwrap_or(Err(ArchiveError::Damaged))`) is what actually turns that
+/// "nothing happened" case into a real `Err` instead of panicking on
+/// `Option::unwrap` or, worse, returning `Ok(())` with no file ever written -
+/// this is the one test that exercises that fallback at all.
+#[test]
+fn unpack_member_with_an_out_of_range_member_index_fails_safely_without_panicking_sevenz() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("pack.7z");
+    build_worked_example_solid_7z(&path);
+    let before = archive_snapshot(&path);
+
+    let index = archive::read_index(&path).expect("read_index");
+    let bogus = archive::PlannedMember {
+        member: 9_999,
+        rel: PathBuf::new(),
+        size: 0,
+        modified: None,
+        encrypted: false,
+        name_ok: true,
+    };
+
+    let cancel = AtomicBool::new(false);
+    let dest = dir.path().join("out_of_range.bin");
+    let result = extract::unpack_member(&index, &bogus, &dest, &cancel);
+    assert!(
+        result.is_err(),
+        "an out-of-range member index must fail, not silently succeed: {result:?}"
+    );
+    assert!(
+        !dest.exists(),
+        "nothing must ever be written for a bogus member index"
+    );
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// An item whose own folder structure holds a long chain of nested, truly
+/// empty folders - every other T183 test only ever goes two levels deep
+/// (`docs/img`). `plan_item`'s leaf-only `dirs` rule (T180,
+/// `ExtractItem::dirs`'s own doc comment) means this whole chain is exactly
+/// one `dirs` entry, so `extract_job`'s own per-item dirs loop makes exactly
+/// one `create_dir_all` call for it - this pins down that that single call
+/// really does bring every missing ancestor level along with it when run
+/// for real, and finishes near-instantly rather than scaling badly with
+/// depth. `DEPTH` is kept well under Windows' ~260-character `MAX_PATH`
+/// (together with the two short tempdirs involved) on purpose, so this stays
+/// a deterministic correctness check rather than an environment-dependent
+/// long-path test - the pathological, much deeper case is already guarded at
+/// the planning layer itself (T180's own `very_deeply_nested_chain_plans_
+/// quickly_and_without_crashing` and "separate chains" tests in
+/// `archive/mod.rs`), which is what actually keeps this loop's own length
+/// (the number of `dirs` entries, not any one entry's depth) bounded.
+#[test]
+fn extract_job_creates_every_missing_parent_for_a_deeply_nested_empty_folder_chain_zip() {
+    const DEPTH: usize = 30;
+    let names: Vec<String> = (0..DEPTH).map(|i| format!("d{i}")).collect();
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("deep.zip");
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        zip.add_directory(names.join("/"), SimpleFileOptions::default())
+            .expect("add_directory");
+        zip.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let item = index
+        .plan(&[names[0].clone()], shown(&path, &names[0]))
+        .expect("the outermost folder must plan");
+    assert!(item.name_ok);
+    assert!(item.files.is_empty());
+    assert_eq!(
+        item.dirs.len(),
+        1,
+        "the whole chain is one all-empty branch, so plan_item must emit exactly one dirs \
+         entry for it, not one per level: {item:?}"
+    );
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let start = Instant::now();
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![item],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "a {DEPTH}-deep chain must extract near-instantly, not scale badly with depth"
+    );
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 1);
+
+    let mut built = out.path().to_path_buf();
+    for name in &names {
+        built = built.join(name);
+        assert!(built.is_dir(), "{built:?} must have been created");
+    }
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// Same scenario, for the 7z backend - confirming `extract_job`'s own dirs
+/// loop has nothing format-specific about it either.
+#[test]
+fn extract_job_creates_every_missing_parent_for_a_deeply_nested_empty_folder_chain_sevenz() {
+    const DEPTH: usize = 30;
+    let names: Vec<String> = (0..DEPTH).map(|i| format!("d{i}")).collect();
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("deep.7z");
+    {
+        let mut sz = ArchiveWriter::create(&path).expect("ArchiveWriter::create");
+        sz.push_archive_entry(
+            ArchiveEntry::new_directory(&names.join("/")),
+            None::<std::io::Empty>,
+        )
+        .expect("push the deep directory entry");
+        sz.finish().expect("finish");
+    }
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let item = index
+        .plan(&[names[0].clone()], shown(&path, &names[0]))
+        .expect("the outermost folder must plan");
+    assert!(item.name_ok);
+    assert!(item.files.is_empty());
+    assert_eq!(item.dirs.len(), 1, "{item:?}");
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let start = Instant::now();
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![item],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "a {DEPTH}-deep chain must extract near-instantly, not scale badly with depth"
+    );
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.completed.len(), 1);
+
+    let mut built = out.path().to_path_buf();
+    for name in &names {
+        built = built.join(name);
+        assert!(built.is_dir(), "{built:?} must have been created");
+    }
+
+    assert_archive_unchanged(&path, &before);
+}
+
+/// A genuine mid-write I/O failure (not a planning-time refusal, and not
+/// just `extract_members`'s own classification in isolation, which
+/// `every_corrupted_byte_in_deflate_member_is_damaged` already covers): a
+/// single-byte-corrupted Deflate member run through the real `extract_job`,
+/// so `write_chunked`'s own `reader.read()` call is what actually surfaces
+/// the error, gets turned into `WriteError::Io`, then `ArchiveError::Io` at
+/// `extract_job`'s own `visit` closure, then reclassified back to
+/// `ArchiveError::Damaged` by `zip.rs`'s own `TrackedReader`-based contract,
+/// and finally lands in `extract_job`'s `errors` list - a path no existing
+/// T183 test exercises (they only ever fail members at planning time:
+/// encrypted or unsafe-named). The other, undamaged member in the very same
+/// job must still extract correctly.
+#[test]
+fn extract_job_reports_a_genuinely_corrupted_member_as_an_error_and_still_extracts_the_rest() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("damaged_via_extract_job.zip");
+    let payload = content(600);
+    {
+        let file = File::create(&path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("broken.bin", options).expect("start_file");
+        zip.write_all(&payload).expect("write_all");
+        zip.start_file("ok.bin", options).expect("start_file");
+        zip.write_all(&payload).expect("write_all");
+        zip.finish().expect("finish");
+    }
+
+    let original = fs::read(&path).expect("read original");
+    let (data_start, _data_len) = compressed_data_region(&original, "broken.bin");
+    let mut bytes = original.clone();
+    bytes[data_start] ^= 0xFF;
+    fs::write(&path, &bytes).expect("corrupt broken.bin's compressed data");
+    let before = archive_snapshot(&path);
+
+    let index = Arc::new(archive::read_index(&path).expect("read_index"));
+    let broken = index
+        .plan(&["broken.bin".to_string()], shown(&path, "broken.bin"))
+        .expect("broken.bin must still plan - it is only the bytes that are bad");
+    let ok = index
+        .plan(&["ok.bin".to_string()], shown(&path, "ok.bin"))
+        .expect("ok.bin must plan");
+
+    let out = tempdir().expect("tempdir");
+    let queue = JobQueue::new(Box::new(|| {}));
+    let id = queue.submit(extract::extract_job(
+        index.clone(),
+        vec![broken, ok],
+        Destination::IntoDir(out.path().to_path_buf()),
+    ));
+    let outcome = wait_for_finished(&queue, id);
+
+    assert!(!outcome.cancelled);
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert_eq!(outcome.errors[0].0, shown(&path, "broken.bin"));
+    assert_eq!(
+        outcome.errors[0].1,
+        "the file is damaged in the archive (checksum mismatch)"
+    );
+    assert_eq!(outcome.completed, vec![shown(&path, "ok.bin")]);
+    assert_eq!(fs::read(out.path().join("ok.bin")).unwrap(), payload);
+    assert!(
+        !out.path().join("broken.bin").exists(),
+        "a member that fails mid-write must leave no partial file behind"
+    );
+
+    assert_archive_unchanged(&path, &before);
 }
