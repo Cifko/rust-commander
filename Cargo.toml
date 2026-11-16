@@ -20,10 +20,13 @@ egui_extras = "0.36.2"
 raw-window-handle = "0.6"
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
 similar = { version = "3.2.1", default-features = false, features = ["std"] }
 thiserror = "2.0.21"
 toml = "1.1.6"
 trash = "5.2.9"
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64"] }
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["compress"] }
 tempfile = "3.27.0"

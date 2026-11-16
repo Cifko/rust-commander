@@ -5850,7 +5850,11 @@ Acceptance criteria:
     - `the name is not valid on Windows`;
     - the OS text for write failures such as a full disk or access denied.
   - A failure the reader cannot recover from (a damaged 7z solid block) gives that same error to
-    every remaining file of the job.
+    every remaining file **still inside that one block** - not the whole job (T182's own review:
+    cascading to every remaining file of the entire job, as an earlier draft of this line said,
+    would mean one corrupted block could fail every other, unrelated, perfectly healthy member
+    forever; the fix scopes the cascade to the failing block only, and later, independent blocks
+    are still decoded normally).
 - F40.13 **Nested archives** (Q214). Inside an archive, Enter on a member named `inner.zip` or
   `inner.7z` shows `"inner.zip" is inside another archive. Copy it out first (F5) to open it.`
   F3 still views its bytes, and F5 copies it out.
@@ -5974,7 +5978,19 @@ Acceptance criteria:
     5. Opening an entry of an unsupported method gives an error the code can tell apart.
   - The bzip2, LZMA, Zstd and AES features are enabled only if they are also pure Rust.
     Otherwise those members give F40.12's "not supported" error.
-  - The chosen version and features are reported so this Q can be updated.
+  - **Chosen (T181):** `zip = "9.6.0"` (confirmed against crates.io on 2026-11-16, MIT, MSRV
+    1.88), `default-features = false`, `features = ["deflate-flate2-zlib-rs", "deflate64"]` - the
+    single `deflate` feature was deliberately avoided because it also pulls in the `zopfli` crate
+    (used only for writing at compression levels flate2 can't reach itself, never needed for
+    reading or for this task's own write-side test fixtures). `cargo tree` with this feature set:
+    no `-sys` crate, no `cc` build - confirmed pure Rust (`windows-sys` is raw bindings, not a C
+    build). bzip2/LZMA/Zstd/AES/PPMd/XZ were left off entirely (not confirmed pure-Rust, and not
+    required by F40 - those methods fall through to F40.12's per-member "not supported" error, an
+    explicitly acceptable outcome). **One checklist gap, not fixable without a different
+    dependency:** point 3's Deflate64 decoding was confirmed only by feature/source inspection,
+    not by an actual decode test - this crate's own writer can't produce a Deflate64-compressed
+    member to round-trip in a test fixture, so there is no automated proof this path actually
+    works at runtime, only that the code to run it is present and enabled.
   - *Alternatives:* `rc-zip` (sans-I/O, younger); `async_zip` (needs an async runtime, which the
     app does not have).
 - **Q211 - The 7z crate.** *Assumption:* `sevenz-rust2`, the actively maintained, pure-Rust
@@ -6003,6 +6019,29 @@ Acceptance criteria:
   - *Alternatives, rejected:* `compress-tools` (libarchive, a C library the user must install);
     loading `7z.dll` (not on a stock Windows, and FFI); running `7z.exe` (not installed by
     default).
+  - **Chosen (T182):** `sevenz-rust2 = "0.25.0"` (confirmed against crates.io on 2026-11-16,
+    Apache-2.0, MSRV 1.93), `default-features = false, features = ["aes256", "bzip2", "deflate",
+    "ppmd"]` in `[dependencies]` (`aes256` is needed only to tell `EncryptedHeader`/`Encrypted`
+    apart from "unsupported method" - without it an AES-encrypted entry is indistinguishable from
+    a genuinely unknown codec), plus `features = ["compress"]` in `[dev-dependencies]` for the
+    writer used only by test fixtures. All six checklist points confirmed against the real
+    0.25.0 source (not just crates.io metadata): Copy/LZMA/LZMA2/BCJ(all architectures)/Delta are
+    always compiled in, BCJ2 is included as a bonus beyond the checklist's minimum, and the one
+    `-sys`-named dependency pulled in (`libbz2-rs-sys`, via the `bzip2` feature) was confirmed to
+    be pure Rust with no `build.rs` despite its name (kept only for drop-in API compatibility with
+    a different, C-backed crate that is *not* pulled in here).
+  - **One load-bearing implementation detail worth flagging for anyone touching this backend
+    later:** the crate's only public whole-block streaming API doesn't expose a wanted entry's
+    true index inside a solid block. It initially recovered this by replicating the crate's own
+    internal block/file-index bookkeeping, which rested on reading the crate's internals rather
+    than a documented public guarantee - a review round's own exhaustive testing (all 16,384
+    wanted-subset combinations of a 14-entry mixed archive) confirmed it was correct, but flagged
+    the risk of a silent break on a future crate version bump. A follow-up fix round (T182's
+    MINOR 3) hardened this: the block span now comes from the crate's own public `entries()`
+    method instead of reconstructed private bookkeeping, and a `std::ptr::eq` check on the
+    recovered entry runs before it's ever handed to `visit` - so a future mismatch (from a crate
+    version bump or otherwise) now surfaces as a loud, reported `Damaged` failure for that block,
+    not silently-wrong bytes under another file's name.
 - **Q212 - Member names.** *Assumption:* as F40.11.
   - Skipping `..` and drive-prefixed members, instead of "sanitising" them into a new place, is
     the simplest guard that can never write outside the target.
@@ -14893,7 +14932,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     a depth test that checked a count but not which entry survived) closed by the tester, who also
     ran a further independent adversarial pass (large flat archives, many separate deep chains,
     long shared-prefix archives) and found nothing further. RESULT: PASS.)*
-- [ ] T181 (F40): The Zip backend (Q210, `archive/zip.rs`).
+- [x] T181 (F40): The Zip backend (Q210, `archive/zip.rs`).
   - First run Q210's checklist: `cargo info zip` and `cargo tree`. Pick the features, and report
     the version and features chosen. Add `zip` to `[dependencies]`, with the writer only in
     `[dev-dependencies]` if it needs a feature.
@@ -14913,7 +14952,29 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     - a UTF-8-flagged non-ASCII name round-trips.
   - No `src/ui/**` changes.
   Deps: T180.
-- [ ] T182 (F40): The 7z backend (Q211, `archive/sevenz.rs`).
+  *(Done - `zip = "9.6.0"` (Q210), `default-features = false, features =
+  ["deflate-flate2-zlib-rs", "deflate64"]` - the single `deflate` feature was avoided since it
+  also pulls in `zopfli`, needed only for write-side compression above flate2's own max, never
+  for reading. `src/archive/zip.rs` built: `read_members`/`extract_members` wired into T180's
+  dispatch, metadata-only listing (never touches compressed/encrypted bytes), Q217's local-time
+  DOS-date conversion by hand via `chrono::Local` (not the crate's own UTC-assuming `chrono`
+  feature). Two review rounds, each finding a real bug caught by a test that looked like it
+  proved something but didn't: round 1 found split-archive detection almost never actually fired
+  (it matched a crate error variant/message that's effectively unreachable for real split
+  archives - the crate rejects a nonzero EOCD disk number through a *different* code path first -
+  fixed by also matching that path's own message); and most corrupted Deflate members silently
+  fell through with raw decoder text instead of F40.12's "damaged" classification, because the
+  existing test searched for one byte offset that happened to trigger the single error message
+  being matched on, out of four distinct real decoder-failure shapes - fixed by classifying
+  source-side (decoder) vs. destination-side errors structurally instead of by message text, and
+  rewriting the test to iterate every byte offset rather than searching for one. Round 2 APPROVE,
+  independently re-verified against the real crate source (confirmed every reachable multi-disk
+  code path is now covered, and the byte-flip test genuinely reproduces all four decoder-failure
+  buckets, not by chance), with 2 more small MINORs (an `Interrupted` read could mask a real later
+  decoder error; a doc comment's "unreachable" claim was too broad) closed by the tester, who also
+  added its own adversarial pass (declared-size mismatches in both directions, backslash path
+  separators, a truncated central directory) finding nothing further. RESULT: PASS.)*
+- [x] T182 (F40): The 7z backend (Q211, `archive/sevenz.rs`).
   - First run Q211's six-point checklist on `sevenz-rust2` (and `sevenz-rust` for comparison), and
     report the findings.
   - If neither crate passes, stop here and report back. Do not add a C-binding crate or shell out
@@ -14933,6 +14994,34 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
       under `tests/fixtures/archive/`. If neither is possible, record the gap in the report.
   - No `src/ui/**` changes.
   Deps: T180.
+  *(Done - `sevenz-rust2 = "0.25.0"` (Q211), `default-features = false, features = ["aes256",
+  "bzip2", "deflate", "ppmd"]` (plus a dev-only `["compress"]` writer feature for fixtures) - all
+  six checklist points confirmed against the real crate source, not just metadata. One
+  load-bearing detail: the crate's only public whole-block streaming API doesn't expose a wanted
+  entry's true index inside a solid block, so this initially relied on replicating the crate's
+  own internal bookkeeping rather than a documented guarantee - a review round's own exhaustive
+  test (all 16,384 wanted-subset combinations of a 14-entry mixed archive) confirmed it correct,
+  and a later hardening pass switched the block-span lookup to the crate's own public `entries()`
+  method and added a `ptr::eq` check before ever using a recovered index, so a future crate
+  version bump now surfaces as a loud `Damaged` failure instead of silently-wrong bytes under
+  another file's name. Three review rounds, the first two each finding real bugs: round 1 found
+  unwanted blocks were still fully decoded regardless of whether they were needed - both a real
+  performance problem (696ms vs 8.7ms wanting the last vs. first of 400 blocks) and a correctness
+  bug (a corrupt but *unneeded* block could fail extraction of perfectly healthy wanted members in
+  other blocks) - fixed by skipping/stopping based on whether any wanted index actually falls in a
+  block's range; and checksum/corruption failures never reached the documented `Damaged`
+  classification and could abort the *entire* extraction call over one bad member, breaking
+  T180's own "one bad member doesn't stop the batch" contract that the Zip backend already
+  honored - fixed by classifying synthetic/library errors structurally (no real OS error code)
+  rather than by message text, reporting per-member via `on_error`, and scoping any cascade to
+  just the one block that actually failed (not the whole job - F40.12's own text was corrected to
+  match). Round 2 APPROVE with 3 more MINORs (a stale comment; `MaxMemLimited` misclassified as
+  `Damaged` instead of `Unsupported`, and worded as LZMA-specific when PPMd hits the same path;
+  streamless entries in an encrypted block wrongly flagged as encrypted) all fixed. Round 3, the
+  tester's own adversarial pass, found one more real gap on its own initiative: a truncated 7z
+  header surfaced a raw, unfiltered Rust `io::Error` instead of F40.12's documented "invalid"
+  text - fixed by routing the open-time error mapper through the same source-vs-destination check
+  already used elsewhere. RESULT: PASS.)*
 - [ ] T183 (F40): Extraction and temporary files (5.20 "Extraction", `archive/extract.rs`,
   `archive/temp.rs`), plus `ops::resolve_destination_with`.
   - `resolve_destination` now delegates to `resolve_destination_with`, with no behaviour change:

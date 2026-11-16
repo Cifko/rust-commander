@@ -19,6 +19,9 @@ use std::time::SystemTime;
 use crate::fs::{Entry, EntryKind};
 use crate::ops::OpKind;
 
+pub mod sevenz;
+pub mod zip;
+
 /// Which archive format a file is (F40.1). Also doubles as the `<reason>`
 /// placeholder's format name in [`ArchiveError::Invalid`] (via its own
 /// `Display`).
@@ -1146,17 +1149,23 @@ impl ArchiveIndex {
 
 /// Opens `file` read-only, reads the whole index, closes the file.
 ///
-/// Until T181/T182 add the real backends (`zip.rs`/`sevenz.rs`), this always
-/// fails with [`ArchiveError::Invalid`] for `file`'s own format.
+/// `format` dispatches to the real backend module: `zip.rs` (T181) or
+/// `sevenz.rs` (T182).
 pub fn read_index(file: &Path) -> Result<ArchiveIndex, ArchiveError> {
     let format = file
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(format_of_name)
         .unwrap_or(ArchiveFormat::Zip);
-    // TODO(T181/T182): dispatch to `zip::read_members`/`sevenz::read_members`
-    // and build an `ArchiveIndex` from the result via `from_members`.
-    Err(ArchiveError::Invalid(format))
+    let members = match format {
+        ArchiveFormat::Zip => zip::read_members(file)?,
+        ArchiveFormat::SevenZ => sevenz::read_members(file)?,
+    };
+    Ok(ArchiveIndex::from_members(
+        file.to_path_buf(),
+        format,
+        members,
+    ))
 }
 
 /// Opens `file` read-only and streams the `wanted` members in archive order.
@@ -1164,8 +1173,16 @@ pub fn read_index(file: &Path) -> Result<ArchiveIndex, ArchiveError> {
 /// `Ok(false)` to stop. A per-member failure (unsupported method, CRC) is
 /// passed to `on_error` and the stream continues when the backend can.
 ///
-/// Until T181/T182 add the real backends, this always fails with
-/// [`ArchiveError::Invalid`] for the given `format`.
+/// Shared backend contract for a `visit` call that itself returns `Err`
+/// (T182's review, MAJOR 2c): whatever the cause - a destination-side
+/// failure such as a full disk, a future cancellation, or anything else that
+/// is not the backend's own archive-reading problem - it is passed to
+/// `on_error` for that one member and the stream continues, exactly like any
+/// other per-member failure; it is never returned as `extract_members`'s own
+/// `Err`. Both backends (`zip.rs`, `sevenz.rs`) follow this.
+///
+/// `format` dispatches to the real backend module: `zip.rs` (T181) or
+/// `sevenz.rs` (T182).
 pub fn extract_members(
     file: &Path,
     format: ArchiveFormat,
@@ -1173,10 +1190,10 @@ pub fn extract_members(
     visit: &mut dyn FnMut(usize, &mut dyn Read) -> Result<bool, ArchiveError>,
     on_error: &mut dyn FnMut(usize, ArchiveError),
 ) -> Result<(), ArchiveError> {
-    let _ = (file, wanted, visit, on_error);
-    // TODO(T181/T182): dispatch to `zip::extract_members`/
-    // `sevenz::extract_members`.
-    Err(ArchiveError::Invalid(format))
+    match format {
+        ArchiveFormat::Zip => zip::extract_members(file, wanted, visit, on_error),
+        ArchiveFormat::SevenZ => sevenz::extract_members(file, wanted, visit, on_error),
+    }
 }
 
 /// F40.9: the fixed text shown when a write command (F4/F6/F7/F8) is tried
