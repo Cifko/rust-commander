@@ -14617,7 +14617,7 @@ earlier one landing differently than planned.
   **Remaining before `[x]`:** Q196's manual check (drag from Explorer onto a panel with Shift
   held and with Ctrl held, confirm the source files survive either way) - needs the user's
   explicit permission, not yet given.)*
-- [ ] T176 (F39): The Windows drag source (F39.8, F39.9, Q198, 5.19 "`ShellDragSource::run`").
+- [x] T176 (F39): The Windows drag source (F39.8, F39.9, Q198, 5.19 "`ShellDragSource::run`").
   - First confirm, against Microsoft's current documentation, that `SHDoDragDrop` accepts a null
     `IDropSource`. If it does not, build the minimal `IDropSource` described in Q198 and record
     that in Q198.
@@ -14631,6 +14631,34 @@ earlier one landing differently than planned.
   - Never call `SHDoDragDrop` in a test.
   - No `src/ui/**` changes.
   Deps: T174.
+  *(Done - the orchestrator confirmed `SHDoDragDrop`'s `pdsrc` parameter can be `NULL` since
+  Windows Vista (the shell then supplies its own default drop source) via a web search against
+  Microsoft's current documentation, before dispatching this task, so Q198's fallback
+  hand-written `IDropSource` was never needed. `ShellDragSource::prepare`/`run` added to
+  `src/dnd/windows.rs`: a local `shell32` extern block (`SHParseDisplayName`, `ILFindLastID`,
+  `ILFree`, `SHCreateDataObject`, `SHDoDragDrop`), a `PreparedDrag` RAII guard that releases the
+  data object and frees every PIDL on any exit path, and `hresult_reason` for error text
+  (ultimately aligned to F1.11's `io::Error`-Display convention, keeping the ` (os error N)`
+  suffix, rather than the network module's suffix-stripping `os_text` convention - a round-1
+  review MINOR). Two code-review rounds: round 1 APPROVE with 6 MINORs (a stale doc comment a
+  reviewer disproved by testing - `SHCreateDataObject`, not `SHParseDisplayName`, is what needs
+  COM initialized, so the deleted-file test was never passing vacuously as an earlier report
+  claimed; a weak assertion; a real correctness gap where any non-negative HRESULT other than the
+  two named success codes - e.g. a genuine `S_OK` - would have been misreported as a drag error,
+  fixed by deciding the outcome from the `effect` out-parameter instead; the F1.11-convention
+  mismatch above; `release_data_object` promoted to a proper `unsafe fn` with a `# Safety` section
+  instead of hiding its precondition inside a safe-looking wrapper; and three coverage gaps, two
+  closed with tests, one - OS-handle leak/double-free detection - accepted as untestable
+  headlessly); round 2 APPROVE, each fix independently re-verified (including re-deriving the
+  `hwnd == None` short-circuit's ordering-before-`prepare` as the right call, and mutation-testing
+  the two new tests in a scratch copy). Tester added 8 more unit tests from an independent angle:
+  `hresult_reason` tested directly for both its Win32-coded and raw-hex-fallback branches (neither
+  had a direct test before, only indirect coverage through real failure paths), boundary cases
+  for `prepare` (zero items - confirmed unreachable from any real caller via T174's
+  `drag_out_items`, but still probed for real against `shell32` rather than guessed; exactly one
+  item; a 1-character and a 124-character name), and the folder itself (not just a child) missing.
+  The success-HRESULT branch and the leak/double-free gap remain accepted, untestable-headlessly
+  gaps, verified instead by hand/scratch simulation rather than an in-crate test. RESULT: PASS.)*
 - [ ] T177 (F39): Drag out, the UI wiring (F39.6-F39.10, Q199, Q200, 5.19 "Drag out").
   - In `ui/panel_view.rs`, rows sense `CLICK | DRAG` without `FOCUSABLE`.
   - Explicit drag-start detection: at most once per press, at 6 points from the press origin.
