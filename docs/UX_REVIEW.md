@@ -2207,3 +2207,82 @@ in the no-hover frame should change in the hover frame, at ppp 1.0 or 1.5.
   scale/theme tested (a rounded corner - `CONTROL_RADIUS` included - still crosses some of the
   drive combo's smaller curve); `CornerRadius::ZERO` is what landed, in `docs/DESIGN.md`'s T175
   entry and its 5.19 "Outline" wording. No separate task needed.)*
+
+### 64. A drag that crosses exactly 6.0 pt in one frame is also a click, so a quick Ctrl+drag that is cancelled or dropped toggles the pressed row's mark (Low; measured headlessly during T177's UX review)
+
+**What's wrong:** F39.6 says a press is either a drag or a click. The drag-out check in
+`src/ui/panel_view.rs` (`drag_start_row`, `d >= DRAG_START_DISTANCE`) fires at a distance of
+*at least* 6.0 pt. egui decides whether the release is a click with the opposite boundary:
+`has_moved_too_much_for_a_click` is set only when the distance is *greater than*
+`max_click_dist` (6.0) (egui 0.36.2 `input_state/mod.rs`, `PointerMoved` handling). So at
+exactly 6.0 pt both are true. The drag fires, and when `raw_input_hook` adds the synthetic release
+on the next frame, egui still sees a valid click on the pressed row. It is not suppressed if the
+whole press took less than egui's `max_click_duration` (0.8 s) and no further pointer move arrived
+before the release. Exactly 6.0 is common. At 100 % scaling, pointer positions are whole pixels,
+so a horizontal or vertical drag moving 1 px at a time lands on exactly 6.0. Measured headlessly
+with a fake `DragSource` and real `CommanderApp::frame`/`raw_input_hook` frames at 1/60 s:
+- with Ctrl held, a press on `b.txt` and a move of (6, 0) starts one drag. Then `b.txt` is
+  **marked** after the synthetic release. The same gesture moved (6.5, 0) leaves no marks;
+- without Ctrl, the extra click only re-applies the cursor move the drag start already made, so
+  nothing visible happens;
+- a double-click whose second press crosses exactly 6.0 does *not* open the folder. egui's
+  double-click check uses a strict `< 6` between the two click positions, so it rejects the second
+  click by accident, not by design.
+- Headless runs cannot show whether a real `SHDoDragDrop` loop delivers buffered pointer moves
+  before the synthetic release. If it does, they would hide this. The in-app path cannot rule
+  that out, and the fix costs one character.
+
+**Why it matters:** Holding Ctrl while dragging is a common Windows habit ("force copy"). A Ctrl
+drag that is cancelled quickly with Esc, or released back over its own panel, can silently mark
+or unmark a row. That breaks F39.7's "Marks never change". The next F5/F6/F8 then acts on a
+different set than the user expects.
+
+**Proposed fix:** in `drag_start_row`, compare with `d > DRAG_START_DISTANCE`, which is the same
+boundary egui uses to rule out a click. Then a press can never be both. Change the unit test
+`drag_start_row_fires_once_distance_reaches_the_threshold` to expect `Some(6.0)` to *not* fire
+and `Some(6.01)` to fire. Change F39.6's wording to "moves more than 6 points (egui's click
+distance)". Acceptance: a headless Ctrl+press moved exactly (6, 0) then released within 0.8 s
+leaves the marks unchanged, and a move of (6.5, 0) still starts exactly one drag.
+
+- [x] T188 (F39, Finding 64): *(Folded into T177's own fix round rather than built separately -
+  see `docs/DESIGN.md`'s T177 entry and its F39.6/5.19 "Drag out" wording, both amended to "more
+  than 6 points". No separate task needed.)*
+
+### 65. During a drag out, the screen still shows the pre-press frame: the dragged row is not shown as the cursor, and an inactive source panel still looks inactive (Low; measured headlessly during T177's UX review)
+
+**What's wrong:** F39.6 activates the panel and moves its cursor to the pressed row when the drag
+starts. But 5.19 "Drag out" runs `drag_source.run` inside the same `CommanderApp::frame` call
+that applies that change. `panel_view::show` has already painted that frame with the old state,
+and nothing from it reaches the screen until the OS drag loop returns (Q200). So the whole drag
+happens over the previous frame. Measured headlessly with the right panel inactive: pressing
+`r2` and moving 8 pt paints `r2` with the plain text colour (`#2B2824`) in the drag-start
+frame. `r2` first shows the cursor colour (`#1E3A8A`), and the right panel first shows as active,
+in the frame *after* the drag. Also, plain clicks in this app commit on release, not on press
+(measured: the cursor does not move while the button is held, and moves on release). So before
+the threshold, nothing on screen shows which row was pressed either.
+
+**Why it matters:** In the commonest case, dragging the cursor row of the active panel, this is
+invisible. It misleads in exactly the F39.7 case that needs the most explanation. If `x.txt`
+and `y.txt` are marked and the user drags the unmarked `z.txt`, the screen highlights `x.txt` and
+`y.txt` for the whole drag, but only `z.txt` is being dragged. Windows' own drag image (an icon
+and a count) is the only correct cue. Then, after the drop, the cursor and the active panel
+change all at once, which looks like a side effect of the drop rather than of the press. This is
+not a blocker, because F39.8 deliberately leaves the drag image to Windows and that image does
+show the count.
+
+**Proposed fix:** delay the OS call by one presented frame. When `drag_start` fires, apply
+`start_drag_out` as now (cursor, activation, `pending_drag_out`), call `ctx.request_repaint()`,
+and do *not* call `drag_source.run` yet. On the next frame, after the panels are painted with
+the new state, call `drag_source.run` only if the primary button is still down. If it was
+released in that one frame, drop `pending_drag_out` and let the release be the ordinary end of
+the press. That frame was presented, so the screen during the drag shows the pressed row as the
+cursor of the now-active panel. The OS loop still starts with the button physically held, which
+is what Q200 requires. This needs a 5.19 "Drag out" amendment ("next frame, button still down"
+instead of "same frame"). Acceptance: in a headless run, the first frame in which the fake
+`DragSource` is called is preceded by a frame whose output paints the pressed row with the cursor
+colour and the panel as active.
+
+- [x] T189 (F39, Finding 65): *(Folded into T177's own fix round rather than built separately -
+  see `docs/DESIGN.md`'s T177 entry and its 5.19 "Drag out" wording, amended to defer
+  `drag_source.run` by one shown frame, only if the button is still down. No separate task
+  needed.)*

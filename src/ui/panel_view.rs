@@ -1,18 +1,19 @@
 //! Renders one panel: the path header, the Name/Ext/Size/Date table and the
 //! status line (F1.7, F1.9, F1.14), plus mouse interaction (click,
-//! double-click, Ctrl+click - Q3). This module never mutates [`PanelState`]
-//! or [`crate::app::AppState`] itself; [`show`] takes a read-only
-//! `&PanelState` and returns a [`PanelOutput`] describing what happened, and
-//! `ui/mod.rs` applies that to `AppState` (moving the cursor, activating a
-//! panel, toggling a mark, or opening a directory), the same way it already
-//! turns keyboard events into [`crate::command::Command`]s.
+//! double-click, Ctrl+click - Q3; the F39.6 drag-out gesture, T177). This
+//! module never mutates [`PanelState`] or [`crate::app::AppState`] itself;
+//! [`show`] takes a read-only `&PanelState` and returns a [`PanelOutput`]
+//! describing what happened, and `ui/mod.rs` applies that to `AppState`
+//! (moving the cursor, activating a panel, toggling a mark, opening a
+//! directory, or starting a drag out), the same way it already turns
+//! keyboard events into [`crate::command::Command`]s.
 //!
 //! As much of the logic as makes sense without a live `egui::Context` is
 //! kept in small, plain functions ([`column_width`], [`compute_page_rows`],
 //! [`needs_vscroll`], [`row_name_text`], [`row_size_text`], [`row_date_text`],
-//! [`click_outcome`]) so it can be unit-tested without opening a window,
-//! matching the egui-free-where-possible approach already used in
-//! `panel.rs`/`app.rs`.
+//! [`click_outcome`], [`drag_start_row`]) so it can be unit-tested without
+//! opening a window, matching the egui-free-where-possible approach already
+//! used in `panel.rs`/`app.rs`.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,7 @@ use crate::app::{BookmarkMenu, DriveMenu, QuickSearch, SearchStatus, Side};
 use crate::format::{elide_path_front, format_date, format_size, format_status, ELLIPSIS};
 use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
+use crate::net::server_of_path;
 use crate::panel::PanelState;
 use crate::settings::{DriveSelector, MatchMode};
 use crate::ui::icons::{IconCache, ICON_SIZE};
@@ -74,6 +76,17 @@ const SORT_MARK_HEIGHT: f32 = 4.0;
 /// F23.6: the drive combo's own selected text while the panel is in an open
 /// share, in place of a drive letter.
 const UNC_COMBO_LABEL: &str = r"\\";
+
+/// F39.6/Q199 (5.19 "Drag out", T177): the distance, in points, the pointer
+/// must travel from the press origin before a press-and-drag on a row starts
+/// a drag out. This is egui's own click/drag distance
+/// (`egui::InputOptions::max_click_dist`, 6.0 by default) rather than the
+/// Windows `SM_CXDRAG`/`SM_CYDRAG` drag rectangle Q199 also considered and
+/// rejected - a plain, hard-coded `6.0` here (not read from the live
+/// `InputOptions`) matches Q199's own wording ("That is egui's own click
+/// distance") and keeps the drag-start check below independent of whatever
+/// a caller's style happens to set `max_click_dist` to.
+const DRAG_START_DISTANCE: f32 = 6.0;
 
 /// What a mouse action on a row means, before it is turned into a change to
 /// `AppState` (Q3):
@@ -131,6 +144,16 @@ pub struct PanelOutput {
     /// `show` itself also uses it this same frame, to paint the outline
     /// (`PanelChrome::drop_target`) just inside this exact rect.
     pub panel_rect: egui::Rect,
+    /// F39.6/Q199/T177 (5.19 "Drag out"): the row index a press-and-drag
+    /// gesture fired on this frame, if any - the first frame in which the
+    /// press is still down and attributed to a draggable row (not `[..]`,
+    /// not a share list's rows, and not a popup painted over it -
+    /// `Response::is_pointer_button_down_on()`), and the pointer has moved
+    /// more than [`DRAG_START_DISTANCE`] from that press's origin
+    /// ([`drag_start_row`]). Reported the same way as `click` rather than
+    /// applied directly (see the module doc comment); `ui/mod.rs` turns a
+    /// `Some` into `AppState::start_drag_out(side, row)`.
+    pub drag_start: Option<usize>,
 }
 
 /// [`show`]'s per-frame rendering context beyond the panel's own state,
@@ -343,6 +366,48 @@ pub fn show(
     let ctrl_held = ui.input(|i| i.modifiers.ctrl);
     let mut click = None;
     let mut page_rows = 1;
+
+    // F39.6/Q199/T177 (5.19 "Drag out"): the raw pointer state this frame -
+    // read once, here, rather than per row, since none of it depends on
+    // which row (if any) the press landed on. `press_origin`/`interact_pos`
+    // are egui's own `PointerState` fields (`press_origin`: "where did the
+    // current click/drag originate - `None` if no mouse button is down";
+    // `interact_pos`: the position to use "if you detect a click or drag and
+    // want to know where it happened"), read directly instead of through
+    // `Response::dragged()`/`drag_started()` - those are driven by egui's
+    // own time-based `is_decidedly_dragging` (Q199 explicitly rejects that:
+    // "a long press without moving is still a click", which
+    // `is_decidedly_dragging` does not guarantee once `max_click_duration`
+    // has simply elapsed).
+    let (press_origin, interact_pos) =
+        ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
+    let drag_distance = press_origin
+        .zip(interact_pos)
+        .map(|(origin, pos)| origin.distance(pos));
+    let is_share_list = panel_is_share_list(panel);
+    // "At most once per press" (5.19): the press origin a drag has already
+    // fired for, kept in `egui`'s own temp data (shared by every `Ui` of
+    // this `ctx`, keyed per side so the two panels' presses never
+    // interfere). Keyed on the press itself, not a bare bool - a code
+    // review found a bare bool, cleared only once `press_origin` goes
+    // `None`, can stay `true` across a same-frame release-then-press and
+    // silently swallow the next drag's own, later press. Comparing against
+    // the *current* `press_origin` sidesteps that: a new press has a
+    // different origin (the only exception, a new press landing at the
+    // exact same point as the one that just fired, is accepted as the
+    // design's own `press_origin`-keyed guard still has), so `already_fired`
+    // below is naturally `false` for it, with no explicit reset needed when
+    // the button comes back up either (`press_origin` is `None` then, which
+    // can never equal a stored `Some(..)`).
+    let drag_fired_key = egui::Id::new(match side {
+        Side::Left => "panel_left_drag_fired",
+        Side::Right => "panel_right_drag_fired",
+    });
+    let fired_for_press: Option<egui::Pos2> = ui
+        .data(|d| d.get_temp::<Option<egui::Pos2>>(drag_fired_key))
+        .unwrap_or(None);
+    let already_fired = press_origin.is_some() && fired_for_press == press_origin;
+    let mut drag_start: Option<usize> = None;
     // F24.2/T78: the table area's rect, set inside the strip cell below (the
     // only place it is computed) and read again once the whole `StripBuilder`
     // has returned, so the bookmark popup below can anchor to its top-left
@@ -588,10 +653,34 @@ pub fn show(
                         Side::Right => "panel_right_table",
                     })
                     .striped(true)
-                    // `Sense::CLICK` (unlike `Sense::click()`) doesn't add
-                    // `Sense::FOCUSABLE`, so table rows never become egui
-                    // focus-traversal targets for Tab/arrow keys.
-                    .sense(egui::Sense::CLICK)
+                    // `Sense::CLICK | Sense::DRAG` (unlike `Sense::
+                    // click_and_drag()`) doesn't add `Sense::FOCUSABLE`, so
+                    // table rows never become egui focus-traversal targets
+                    // for Tab/arrow keys - the same reason plain `Sense::
+                    // CLICK` was already used here before T177/F39 added the
+                    // `DRAG` half for the drag-out gesture (5.19 "Drag out":
+                    // "rows sense `Sense::CLICK | Sense::DRAG` and must not
+                    // add `FOCUSABLE`"). This does not reintroduce the
+                    // selectable-label-steals-the-click bug `ui/mod.rs`'s
+                    // `row_click_through_label_tests` module documents
+                    // (`main.rs` turns `selectable_labels` off globally, so a
+                    // cell's own `Label` only ever senses hover now, win or
+                    // lose, regardless of what `Sense` the row around it
+                    // carries) - the drag-start gesture itself is detected
+                    // below from the raw pointer state directly, not from
+                    // any `Response::dragged()` these per-cell widgets might
+                    // otherwise compete over.
+                    .sense(egui::Sense::CLICK | egui::Sense::DRAG)
+                    // F39.6/T177 (5.19 "Drag out", "No drag-to-scroll"): a
+                    // row-drag gesture must never scroll the table (Q24
+                    // stands). `egui_extras`' own default
+                    // (`DragScroll::OnTouch`) already never scrolls for a
+                    // mouse - only a detected touch screen - but this is set
+                    // explicitly rather than relying on that default, so the
+                    // table never starts drag-scrolling regardless of what a
+                    // test or a future pointer backend reports through
+                    // `i.has_touch_screen()`.
+                    .drag_to_scroll(egui::scroll_area::DragScroll::Never)
                     // Each cell's `Ui` takes this layout (egui_extras
                     // `TableBuilder::new` otherwise inherits the enclosing
                     // `Ui`'s top-down layout, which pins every cell's text
@@ -759,8 +848,46 @@ pub fn show(
                         {
                             click = Some(outcome);
                         }
+
+                        // F39.6/Q199/T177 (5.19 "Drag out"):
+                        // `resp.is_pointer_button_down_on()` is egui's own
+                        // layer-aware hit test result from press time
+                        // onwards ("true if the pointer is pressing down or
+                        // dragging a widget, even when dragging outside the
+                        // widget" - its own doc comment), not a geometric
+                        // `resp.rect.contains(press_origin)` check - a
+                        // code-review MAJOR found the geometric check also
+                        // fires for a press that egui itself attributed to
+                        // a popup painted over this row (the bookmark
+                        // popup, the drive menu, the command-line history
+                        // popup can all sit on top of table rows, and a
+                        // geometry-only check can't tell the two apart,
+                        // since none of them is `state.dialog`). `[..]`
+                        // (`EntryKind::Parent`) and a share list's rows are
+                        // never draggable (F39.6); `drag_start_row`
+                        // additionally guards "at most once per press" and
+                        // the 6pt distance threshold.
+                        let draggable = !is_share_list && entry.kind != EntryKind::Parent;
+                        if drag_start_row(
+                            draggable,
+                            already_fired,
+                            resp.is_pointer_button_down_on(),
+                            drag_distance,
+                        ) {
+                            drag_start = Some(idx);
+                        }
                     });
                 });
+                // F39.6/Q199/T177: remember that this press already started
+                // a drag, keyed on the press's own origin (see
+                // `fired_for_press` above), so a later row in this same
+                // frame's loop (there can be at most one: a press has one
+                // origin) - or, more to the point, a later *frame* of this
+                // same still-held press - never fires `drag_start_row` a
+                // second time for this press.
+                if drag_start.is_some() {
+                    ui.data_mut(|d| d.insert_temp(drag_fired_key, press_origin));
+                }
 
                 // F19.5/5.6 "Panel table area" (T51): egui does not clip
                 // content to a rounded container, so the square corners of
@@ -862,6 +989,7 @@ pub fn show(
         bookmark_dismissed,
         path_clicked: header.path_clicked,
         panel_rect,
+        drag_start,
     }
 }
 
@@ -2423,6 +2551,58 @@ pub fn click_outcome(
     }
 }
 
+/// Whether `panel` currently shows a server's share list (F23.14) - the
+/// same two-part check `AppState::share_list_server` makes (the panel is at
+/// its own `floor`, and `net::server_of_path` names its path), reimplemented
+/// here rather than shared, since that one lives on `AppState` and takes a
+/// `Side`, while every row below only ever has `&PanelState` to ask. F39.6:
+/// none of a share list's rows are draggable.
+fn panel_is_share_list(panel: &PanelState) -> bool {
+    panel.floor.as_deref() == Some(panel.path.as_path()) && server_of_path(&panel.path).is_some()
+}
+
+/// F39.6/Q199 (5.19 "Drag out"): whether a press currently on a row should
+/// start a drag out this frame - pure and unit-testable, the same "plain
+/// function, `show` wires the live `egui`/pointer state into it" split
+/// [`click_outcome`] above already uses.
+/// - `draggable` is `false` for `[..]` and for every row of a share list
+///   (F39.6's "these are not draggable" list - `show` folds both checks
+///   together before calling this, since neither changes mid-press).
+/// - `already_fired` is the "at most once per press" guard `show` keeps in
+///   `egui::Ui` temp data, keyed on the press's own origin (see `show`'s
+///   `fired_for_press`) rather than a bare bool - a code review found a
+///   bare bool, cleared only once the button came back up, can stay `true`
+///   across a same-frame release-then-press and silently swallow the next
+///   drag.
+/// - `pointer_down_on_row` is `Response::is_pointer_button_down_on()` -
+///   egui's own layer-aware hit test result from press time onwards, true
+///   only while the button is down *and* the press that is still down was
+///   attributed to this row's own response, not a geometric
+///   `rect.contains(press_origin)` check (a code-review MAJOR found the
+///   geometric check also fires for a press that egui itself attributed to
+///   a popup painted over the row - the bookmark popup, the drive menu and
+///   the command-line history popup can all sit on top of table rows).
+/// - `drag_distance` is the distance already travelled from the press
+///   origin, when there both still is a press and a known pointer position
+///   this frame (`None` otherwise) - checked against more than (not "at
+///   least") [`DRAG_START_DISTANCE`] (Finding 64/T188: egui's own
+///   click/drag boundary is strictly `> max_click_dist`, so at exactly
+///   6.0pt a quick press-move-release both started a drag and still
+///   registered as a click, toggling a mark it shouldn't have), and not
+///   egui's own time-based "decidedly dragging" (Q199 explicitly rejects
+///   that: "a long press without moving is still a click").
+fn drag_start_row(
+    draggable: bool,
+    already_fired: bool,
+    pointer_down_on_row: bool,
+    drag_distance: Option<f32>,
+) -> bool {
+    draggable
+        && !already_fired
+        && pointer_down_on_row
+        && drag_distance.is_some_and(|d| d > DRAG_START_DISTANCE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3144,6 +3324,225 @@ mod tests {
     fn click_outcome_no_interaction_is_none() {
         assert_eq!(click_outcome(3, false, false, false), None);
         assert_eq!(click_outcome(3, false, false, true), None);
+    }
+
+    // ---- drag_start_row (F39.6/Q199) --------------------------------------
+
+    #[test]
+    fn drag_start_row_fires_once_distance_passes_the_threshold() {
+        // Finding 64/T188: strictly *more* than `DRAG_START_DISTANCE`, not
+        // "at least" - see the `exactly_6_points_does_not_fire` test below
+        // for the boundary itself.
+        assert!(drag_start_row(true, false, true, Some(6.001)));
+        assert!(drag_start_row(true, false, true, Some(8.0)));
+    }
+
+    #[test]
+    fn drag_start_row_does_not_fire_below_the_threshold() {
+        assert!(!drag_start_row(true, false, true, Some(3.0)));
+        assert!(!drag_start_row(true, false, true, Some(5.999)));
+    }
+
+    #[test]
+    fn drag_start_row_does_not_fire_at_exactly_6_points() {
+        // Finding 64/T188: at exactly `DRAG_START_DISTANCE`, egui's own
+        // click/drag boundary (`> max_click_dist`) still calls this a
+        // click, not a drag - firing here too let a quick cancelled drag
+        // also toggle a Ctrl+click mark, which F39.7 says marks must never
+        // do.
+        assert!(!drag_start_row(true, false, true, Some(6.0)));
+    }
+
+    #[test]
+    fn drag_start_row_does_not_fire_with_no_known_distance() {
+        // `None` means either the button isn't down or the pointer position
+        // is unknown this frame - either way there is nothing to measure a
+        // distance from, so this must not fire regardless of the other
+        // flags.
+        assert!(!drag_start_row(true, false, true, None));
+    }
+
+    #[test]
+    fn drag_start_row_never_fires_on_an_undraggable_row() {
+        // F39.6: `[..]` and a share list's rows (folded into `draggable`
+        // before this is called) never start a drag, however far the
+        // pointer moves.
+        assert!(!drag_start_row(false, false, true, Some(100.0)));
+    }
+
+    #[test]
+    fn drag_start_row_does_not_refire_once_already_fired_for_this_press() {
+        assert!(!drag_start_row(true, true, true, Some(100.0)));
+    }
+
+    #[test]
+    fn drag_start_row_requires_the_pointer_down_on_this_row() {
+        // Covers both the old "primary button down" and "press landed on
+        // this row" checks at once: a code-review MAJOR found that a
+        // geometric `rect.contains(press_origin)` check for the latter
+        // missed egui's own layering (a popup painted over the row would
+        // still geometrically "contain" the press, even though egui itself
+        // attributed the press to the popup, not this row) -
+        // `Response::is_pointer_button_down_on()` is `false` in both cases,
+        // so this one flag replaces both.
+        assert!(!drag_start_row(true, false, false, Some(100.0)));
+    }
+
+    // ---- panel_is_share_list ------------------------------------------------
+
+    #[test]
+    fn panel_is_share_list_true_only_at_the_share_lists_own_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(r"\\srv");
+        panel.floor = Some(PathBuf::from(r"\\srv"));
+        assert!(panel_is_share_list(&panel));
+    }
+
+    #[test]
+    fn panel_is_share_list_false_for_a_plain_local_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        assert!(!panel_is_share_list(&panel));
+    }
+
+    #[test]
+    fn panel_is_share_list_false_for_a_share_root_inside_a_share() {
+        // `floor` names the share root, but `path` is the share itself (not
+        // a server name) - `server_of_path` must reject this, same as
+        // `AppState::share_list_server` does.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(r"\\srv\share");
+        panel.floor = Some(PathBuf::from(r"\\srv\share"));
+        assert!(!panel_is_share_list(&panel));
+    }
+
+    // ---- show: "at most once per press" drag-start guard (5.19 "Drag out") -
+
+    /// 5.19 "Drag out": "a drag starts at most once per press" - holding the
+    /// button down well past `DRAG_START_DISTANCE`, across many frames, must
+    /// report `PanelOutput::drag_start` as `Some` only in the one frame that
+    /// first crosses the threshold, never again for that same press - then,
+    /// once released and pressed again (even on a different row), a new
+    /// drag starts right back up for the new press. A code review found
+    /// this guard untested at the `show` level, and a mutation that removed
+    /// it (always letting `drag_start_row` refire) passed every other test
+    /// in this module unnoticed.
+    #[test]
+    fn show_fires_drag_start_at_most_once_per_press_then_again_for_a_new_press() {
+        let (_dir, panel) = panel_with_files(3);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let render = |ctx: &egui::Context, input: egui::RawInput| {
+            show_plain(ctx, input, &panel, Side::Left, true, &palette)
+        };
+
+        let (shapes0, _) = render(&ctx, windowed_input());
+        let row0_rect = text_rect(&shapes0, "f000").expect("f000's row should be painted");
+        let row1_rect = text_rect(&shapes0, "f001").expect("f001's row should be painted");
+        let origin = row0_rect.center();
+
+        let _ = render(&ctx, press_event_input(origin));
+        let (_, out) = render(&ctx, move_event_input(origin + egui::vec2(8.0, 0.0)));
+        assert_eq!(
+            out.drag_start,
+            Some(1),
+            "crossing the threshold should fire the drag once"
+        );
+
+        // Several more frames, button still down, no new movement at all -
+        // the guard must not refire for this same press.
+        for _ in 0..5 {
+            let (_, out) = render(&ctx, windowed_input());
+            assert_eq!(
+                out.drag_start, None,
+                "the same still-held press must never fire a second drag"
+            );
+        }
+
+        let _ = render(&ctx, release_event_input(origin + egui::vec2(8.0, 0.0)));
+
+        // A fresh press, on a different row, must start its own drag once
+        // it crosses the threshold too.
+        let new_origin = row1_rect.center();
+        let _ = render(&ctx, press_event_input(new_origin));
+        let (_, out) = render(&ctx, move_event_input(new_origin + egui::vec2(8.0, 0.0)));
+        assert_eq!(
+            out.drag_start,
+            Some(2),
+            "a new press, after the old one released, must fire its own drag"
+        );
+    }
+
+    /// A code review found the "at most once per press" guard could be a
+    /// bare bool, only cleared once nothing at all is pressed - which stays
+    /// `true` across a same-frame release-then-press and silently swallows
+    /// the new press's own, later drag. Keying the guard on the press's own
+    /// origin (`drag_start_row`'s `already_fired`, set in `show` from
+    /// `fired_for_press`) fixes this structurally, since a new press almost
+    /// always has a different origin. This exercises that exact sequence: a
+    /// release and a new press, at a different point, arrive as the *same*
+    /// frame's events (egui processes events in order, so by the time `show`
+    /// reads the pointer state this frame, the button is down again, at the
+    /// new origin) - and the new press's own drag must still fire once it
+    /// crosses the threshold, same as an ordinary, not-same-frame press.
+    ///
+    /// This is `panel_view::show`'s own per-press guard only - it calls the
+    /// `show_plain` test helper directly, never `CommanderApp::
+    /// raw_input_hook`, so it says nothing about that hook's *own*
+    /// same-frame release-then-press scenario (the synthetic drag-out
+    /// release it inserts at the front of a frame's events, 5.19 "Drag
+    /// out"); `ui/mod.rs::drag_out_tests::
+    /// a_same_frame_move_and_new_press_after_a_drag_still_registers_as_down`
+    /// covers that one, through the real hook.
+    #[test]
+    fn show_a_same_frame_release_then_press_does_not_block_the_new_presss_drag() {
+        let (_dir, panel) = panel_with_files(3);
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let render = |ctx: &egui::Context, input: egui::RawInput| {
+            show_plain(ctx, input, &panel, Side::Left, true, &palette)
+        };
+
+        let (shapes0, _) = render(&ctx, windowed_input());
+        let row0_rect = text_rect(&shapes0, "f000").expect("f000's row should be painted");
+        let row1_rect = text_rect(&shapes0, "f001").expect("f001's row should be painted");
+        let old_origin = row0_rect.center();
+        let new_origin = row1_rect.center();
+
+        let _ = render(&ctx, press_event_input(old_origin));
+        let (_, out) = render(&ctx, move_event_input(old_origin + egui::vec2(8.0, 0.0)));
+        assert_eq!(
+            out.drag_start,
+            Some(1),
+            "sanity: the first press's drag should fire"
+        );
+
+        let mut same_frame = windowed_input();
+        same_frame.events.push(egui::Event::PointerButton {
+            pos: old_origin + egui::vec2(8.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        same_frame.events.push(egui::Event::PointerButton {
+            pos: new_origin,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, same_frame);
+
+        let (_, out) = render(&ctx, move_event_input(new_origin + egui::vec2(8.0, 0.0)));
+        assert_eq!(
+            out.drag_start,
+            Some(2),
+            "the new press's own drag must still fire, not be swallowed by \
+             the old press's guard"
+        );
     }
 
     #[test]
@@ -5139,6 +5538,40 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
+        input
+    }
+
+    /// F39.6/T177 (5.19 "Drag out"): one raw pointer event, as a single
+    /// frame's `RawInput` - `ui/mod.rs::drag_out_tests` keeps its own,
+    /// identical copies of this trio (each test module in this file keeps
+    /// its own copy of small fixtures like this, per the project's existing
+    /// convention), since that module drives a whole `CommanderApp` while
+    /// this one drives `show` directly.
+    fn press_event_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    fn release_event_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    fn move_event_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerMoved(pos));
         input
     }
 

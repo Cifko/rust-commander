@@ -438,6 +438,12 @@ fn main() -> anyhow::Result<()> {
                 // back to the active panel for every drop (F39.12).
                 app.set_main_hwnd(main_window_hwnd(cc));
                 app.set_pointer_probe(Box::new(commander::dnd::windows::WinPointerProbe));
+                // F39.6-F39.9/T177 (5.19 "Drag out"): the only place that
+                // installs the real drag source. `CommanderApp::new`
+                // defaults to `NoDragSource`, so every test and every
+                // non-Windows build's drag-start gesture touches nothing
+                // real (F39.12).
+                app.set_drag_source(Box::new(commander::dnd::windows::ShellDragSource));
             }
             Ok(Box::new(app))
         }),

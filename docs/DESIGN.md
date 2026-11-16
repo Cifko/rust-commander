@@ -5441,8 +5441,14 @@ Acceptance criteria:
     pointer. This is not worked around.
 - F39.6 **Starting a drag out.**
   - A drag starts when the left mouse button is pressed on a row of a panel and the pointer then
-    moves at least 6 points (egui's click distance) from the press point while the button is
-    still held. The drag carries that panel's rows.
+    moves more than 6 points (egui's click distance; T177's own code/UX review found `>= 6`
+    leaves a window, at exactly 6.0 points, where a quick cancelled/dropped Ctrl-drag both starts
+    a drag and still registers as a click, toggling a mark it shouldn't - Finding 64/T188, folded
+    into T177) from the press point while the button is still held. The drag carries that panel's
+    rows. The press must land on the row itself, not on a popup (the bookmark popup, the drive
+    menu, the command-line history popup) that happens to be painted on top of it (T177's own
+    review found a geometry-only press-origin check missed this, since it ignores egui's own
+    layering).
   - When the drag starts, the panel becomes active and the cursor moves to the pressed row,
     exactly as a plain click does (F1.10). That includes ending a Shift sweep and closing a quick
     search and any popup that a click closes.
@@ -10265,12 +10271,16 @@ impl AppState {
     pub fn start_drag_out(&mut self, side: Side, row: usize);      // F39.6 + pending_drag_out
     pub fn drag_out_failed(&mut self, e: DragError);               // F39.9 Error dialog
 }
-// AppState field: pub pending_drag_out: Option<DragOut>  (set by start_drag_out,
-// taken by ui/mod.rs in the same frame - the T126 "dispatch sets a field, ui drains it"
-// convention)
+// AppState field: pub pending_drag_out: Option<DragOut>  (set by start_drag_out, taken by
+// ui/mod.rs two frames later - see DragOutStage below; the T126 "dispatch sets a field, ui
+// drains it" convention still applies, just not in the very same frame, per Finding 65/T189)
 // CommanderApp fields: drag_source: Box<dyn DragSource>, pointer_probe: Box<dyn PointerProbe>,
 // main_hwnd: Option<isize>, panel_rects: [Option<egui::Rect>; 2] (last frame),
-// drop_hover: Option<Side>, release_pending: bool
+// drop_hover: Option<Side>, release_pending: bool,
+// drag_out_stage: DragOutStage (Idle/Armed/Shown - T177's own fix round, Finding 65/T189: a
+// drag fires the OS call only on the *second* frame after start_drag_out, once the activation
+// from that first frame has actually been painted, and only if the button is still down then -
+// see 5.19 "Drag out" for the full timing)
 ```
 
 Rules:
@@ -10323,23 +10333,48 @@ Rules:
   - Rows sense `Sense::CLICK | Sense::DRAG` and must not add `FOCUSABLE` (5.x note at
     `panel_view.rs:568`).
   - A drag starts at most once per press, in the first frame in which all of these hold:
-    - the primary button is down;
-    - `pointer.press_origin()` lies on a draggable row (F39.6);
-    - the distance from the press origin to `interact_pos()` is at least 6 points.
-    It is checked explicitly, so egui's time-based "decidedly dragging" never starts a drag.
-    Then call `state.start_drag_out(side, row)`.
+    - the row's own `Response::is_pointer_button_down_on()` is true - egui's layer-aware hit test
+      at press time, not a geometric `rect.contains(press_origin)` check, which would also fire
+      for a press that landed on a popup painted over the row (a code-review MAJOR found during
+      T177: the bookmark popup, the drive menu and the command-line history popup can all sit on
+      top of table rows, and a geometry-only check can't tell the two apart);
+    - the distance from the press origin to `interact_pos()` is more than 6 points (not "at
+      least" - Finding 64/T188, see F39.6).
+    It is checked explicitly, so egui's time-based "decidedly dragging" never starts a drag. The
+    "at most once per press" guard is keyed on the press itself (e.g. its `press_origin`), not a
+    bare bool that only clears when nothing is pressed - a code review found a bare bool can stay
+    `true` across a same-frame release-then-press and silently swallow the next drag. Then call
+    `state.start_drag_out(side, row)`.
   - The table must not drag-to-scroll. Turn it off on the table's scroll area if egui_extras
     0.36.2 exposes that; either way a headless test proves that a row drag leaves the scroll
-    offset unchanged.
-  - After both panels are built, in the same frame (the button is still down, which the OS drag
-    loop requires): if `state.pending_drag_out.take()` is `Some(d)`, call
-    `drag_source.run(main_hwnd, &d)`.
+    offset unchanged - and proves it meaningfully (a code review found the first version of this
+    test couldn't actually fail even with drag-to-scroll turned back on, because a row's own
+    `DRAG` sense already wins the hit test before the scroll area's background ever sees the
+    gesture; the test needs to demonstrate that, not just assert the setting).
+  - Two frames after the drag starts, not the same frame or one frame later (UX review Finding
+    65/T189, folded into T177) - a small `drag_out_stage: DragOutStage` state machine
+    (`Idle`/`Armed`/`Shown`) on `CommanderApp` tracks this, since `start_drag_out`'s own frame
+    (`Idle` -> `Armed`) only *mutates* the activation/cursor; it's the *next* frame (`Armed` ->
+    `Shown`) whose own paint actually shows it, because nothing is presented to the screen until
+    `frame()` returns. So the OS call can only happen on the frame after that (`Shown`'s check),
+    once the activated/cursor-moved state has genuinely been on screen for one frame - calling it
+    any earlier means the user starts dragging while still looking at the *previous* frame's
+    cursor/marks, which can look like the wrong row is being dragged. On that `Shown` frame: if
+    the primary button is still down, take `state.pending_drag_out` (`Some(d)`) and call
+    `drag_source.run(main_hwnd, &d)`. If the button is no longer down by then (a very quick
+    press-release that never reached the delayed frame), treat it as a cancelled drag instead:
+    clear `pending_drag_out`, make no OS call, and don't set `release_pending` (nothing needs
+    releasing, since the button already came up for real).
     - `Err(e)` -> `state.drag_out_failed(e)`.
-    - In every case, set `release_pending = true` and call `ctx.request_repaint()`.
-  - `CommanderApp::raw_input_hook`: if `release_pending` is set, append
+    - In every case a real drag was attempted, set `release_pending = true` and call
+      `ctx.request_repaint()`.
+  - `CommanderApp::raw_input_hook`: if `release_pending` is set, insert
     `egui::Event::PointerButton { pos: <egui's last pointer position>, button: Primary,
-    pressed: false, modifiers: Default::default() }` to the frame's events and clear the flag.
-    This goes before the existing F32 hook logic, which never looks at pointer events.
+    pressed: false, modifiers: Default::default() }` at the *front* of the frame's events (not
+    appended at the end - a code review found appending risks the synthetic release following a
+    real new press in the same input batch, which would release that new press immediately) and
+    clear the flag. This still goes before the existing F32 hook logic, which never looks at
+    pointer events.
 - **`ShellDragSource::run` (Windows).**
   - It is split into `prepare(folder, names) -> Result<PreparedDrag, DragError>` and the drag
     itself, so that tests can call `prepare` without ever starting a real drag.
@@ -14687,6 +14722,42 @@ earlier one landing differently than planned.
     - drag from a share panel works.
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   Deps: T174, T175 (F39.10 goes through drag in), T176.
+  *(Implemented, reviewed and tested, committed uncommitted-pending-its-own-manual-checks -
+  everything except those checks is done. `ui/panel_view.rs` senses `CLICK | DRAG` on rows,
+  explicitly turns off `egui_extras`' drag-to-scroll, and detects the drag-start gesture from raw
+  pointer state (never egui's time-based `dragged()`/`drag_started()`, per Q199); `ui/mod.rs` adds
+  a 3-state `DragOutStage` (`Idle`/`Armed`/`Shown`) that defers the actual OS call by two frames
+  so the cursor-move/activation from `start_drag_out` is genuinely visible on screen before the OS
+  drag loop freezes everything (UX review Finding 65/T189, folded in); `main.rs` wires in the real
+  `ShellDragSource`. Two review rounds: round 1, the code reviewer found a MAJOR - the row-press
+  check was pure geometry (`rect.contains(press_origin)`), so a popup painted over a table row
+  (the bookmark popup, the drive menu, the command-line history popup) could start a drag of the
+  *row underneath* it, reproduced with a test - fixed to egui's own layer-aware
+  `is_pointer_button_down_on()`. Also 4 MINORs (a drag-to-scroll test that couldn't actually
+  fail, since a row's own `DRAG` sense already wins the hit test before the scroll area ever sees
+  the gesture - reframed to prove what's actually true instead; the "at most once per press"
+  guard untested, and found to use a bare bool that could get stuck across a same-frame
+  release-then-press - fixed by keying it on the press's own identity instead; the synthetic
+  release risked colliding with a same-frame new press because it was appended rather than
+  inserted first). The ux-reviewer separately gave APPROVE but flagged two findings folded into
+  this same round rather than built as separate tasks: Finding 64/T188 (the `>=`-vs-`>` boundary
+  at exactly 6.0 points let a quick gesture register as both a drag and a click, wrongly toggling
+  a mark - fixed to strictly `>`) and Finding 65/T189 (the OS call fired before the activation was
+  ever painted, described above). Round 2: code reviewer APPROVE (every fix independently
+  mutation-tested - except one gap it caught itself: nothing actually proved the insert-vs-append
+  fix, since the test meant to cover it only drove `panel_view::show` directly and never touched
+  `raw_input_hook` at all); ux-reviewer APPROVE, re-confirmed both fixes by rendering/tracing
+  frame-by-frame rather than trusting the description. Tester closed the one real gap (added a
+  test that genuinely runs `raw_input_hook` on a same-frame move-then-new-press and confirms the
+  new press registers as down, mutation-verified against reverting to `push`), fixed two
+  off-by-one stage-transition comments, and added independent coverage: a press-and-drag gesture
+  while a modal dialog is open never fires (F39.6, previously only drag-*in*'s dialog-open case
+  was tested), and dragging a marked row through the real UI wiring carries every marked row with
+  marks left unchanged (F39.7's rule was unit-tested at the egui-free T174 level but never driven
+  through the actual gesture-detection code until now). RESULT: PASS.
+
+  **Remaining before `[x]`:** the four manual checks above, each needing the user's explicit
+  permission, not yet given.)*
 
 ### Archive browsing (F40)
 

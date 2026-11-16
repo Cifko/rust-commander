@@ -295,6 +295,63 @@ pub struct CommanderApp {
     /// pointer is over neither panel, or a dialog is open (F39.4). `ui/
     /// panel_view.rs::show` paints the 2 px outline on the side this names.
     drop_hover: Option<Side>,
+    /// F39.6-F39.9/T177 (5.19 "Drag out"): runs the real OS drag-out loop
+    /// once `panel_view::show`'s gesture detection has set `state.
+    /// pending_drag_out` and `drag_out_stage` (below) says that drag has now
+    /// had one whole frame to actually paint the cursor-move/activation
+    /// change `AppState::start_drag_out` made (UX review Finding 65/T189) -
+    /// the OS drag loop this blocks on needs the mouse button that started
+    /// the gesture to still be physically down, which holds for every
+    /// ordinary (non-cancelled) drag across that one extra frame, since
+    /// nothing between them can release it on its own. `NoDragSource`
+    /// (always `Cancelled`, touches nothing) in `new`, so every test and
+    /// every non-Windows build never starts a real drag (F39.12); `main.rs`
+    /// installs the real `dnd::windows::ShellDragSource` (Windows only,
+    /// T177).
+    drag_source: Box<dyn crate::dnd::DragSource>,
+    /// F39.6-F39.9/T177 (5.19 "Drag out", Q200): set to `true` right after a
+    /// `drag_source.run` call returns (`Ok` or `Err` alike), cleared by
+    /// `raw_input_hook` the very next frame, after it has added the
+    /// synthetic primary-button-release event the real OS drag loop's own
+    /// modal message loop swallowed. `false` in `new`.
+    release_pending: bool,
+    /// UX review Finding 65/T189 (5.19 "Drag out"): how long `state.
+    /// pending_drag_out` has been sitting there, waiting for one whole shown
+    /// frame to pass before `frame` is allowed to call `drag_source.run` -
+    /// see [`DragOutStage`]'s own doc comment for the full state machine.
+    /// `Idle` in `new`.
+    drag_out_stage: DragOutStage,
+}
+
+/// UX review Finding 65/T189 (5.19 "Drag out"): `CommanderApp::frame` calling
+/// `drag_source.run` in the very same frame `pending_drag_out` was set froze
+/// the screen (the OS drag loop's own modal message loop, Q200) before the
+/// cursor-move/panel-activation `AppState::start_drag_out` just made had ever
+/// actually been painted - that mutation only affects what the *next* call to
+/// `frame` paints, since this frame's own panels were already built, using
+/// the old state, before `start_drag_out` ran. So one `frame` call of delay
+/// is not enough either: that next call's own panels (which do paint the
+/// mutation) still cannot reach the screen until *that* call returns, and a
+/// blocking call made anywhere inside it - even at its very end - prevents
+/// that return just as surely as calling it immediately did. Two full
+/// `frame` calls must therefore elapse between the frame that sets
+/// `pending_drag_out` and the frame that may call `drag_source.run`:
+/// - `Idle`: no drag is pending.
+/// - `Armed`: `pending_drag_out` became `Some` *this* frame (set by this
+///   frame's own `apply_drag_start`, after this frame's panels were already
+///   built with the old, pre-mutation state) - advances to `Shown` next
+///   frame, once this frame has returned (and so, in a real run, been
+///   presented).
+/// - `Shown`: the frame after that has now built and returned its own
+///   panels, this time with the mutated state (the activation is now
+///   visible in *that* frame's own paint output) - `frame` may call
+///   `drag_source.run` the next time it is entered, and resets to `Idle`
+///   either way (a completed call or a cancelled one, button already up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragOutStage {
+    Idle,
+    Armed,
+    Shown,
 }
 
 /// T118/F1 (UX review finding 27): the narrowest the main window's content
@@ -1362,6 +1419,9 @@ impl CommanderApp {
             pointer_probe: Box::new(crate::dnd::NoPointerProbe),
             panel_rects: [None, None],
             drop_hover: None,
+            drag_source: Box::new(crate::dnd::NoDragSource),
+            release_pending: false,
+            drag_out_stage: DragOutStage::Idle,
         }
     }
 
@@ -1379,6 +1439,14 @@ impl CommanderApp {
     /// panel for every drop (F39.12).
     pub fn set_pointer_probe(&mut self, probe: Box<dyn crate::dnd::PointerProbe>) {
         self.pointer_probe = probe;
+    }
+
+    /// F39.6-F39.9/T177: installs the real drag source (`main.rs`, Windows
+    /// only, `dnd::windows::ShellDragSource`). `NoDragSource` in `new`, so
+    /// every test and every non-Windows build's drag-start gesture touches
+    /// nothing real (F39.12).
+    pub fn set_drag_source(&mut self, source: Box<dyn crate::dnd::DragSource>) {
+        self.drag_source = source;
     }
 
     /// F33/T110 (5.18 "Window geometry"): installs a [`window_geometry::
@@ -2420,6 +2488,58 @@ impl CommanderApp {
             }
         }
 
+        // F39.6/T177 (5.19 "Drag out"): the drag-start gesture `panel_view::
+        // show` detected this frame (if any) - `apply_click` above is
+        // `PanelOutput::click`'s own analogous application, this is
+        // `drag_start`'s. `AppState::start_drag_out` activates the panel and
+        // moves its cursor exactly like a plain click (F39.6), then sets
+        // `pending_drag_out` for the real drag-out call, two `frame` calls
+        // from now (`DragOutStage`, below).
+        apply_drag_start(&mut self.state, Side::Left, left_out.drag_start);
+        apply_drag_start(&mut self.state, Side::Right, right_out.drag_start);
+
+        // F39.6-F39.9/T177 (5.19 "Drag out", Q200, UX review Finding
+        // 65/T189): advances `drag_out_stage` by one step per `frame` call
+        // while a drag is pending, firing `drag_source.run` only once it
+        // reaches `Shown` - see `DragOutStage`'s own doc comment for why
+        // that is two whole `frame` calls after the one that set `state.
+        // pending_drag_out`, not the very same one.
+        self.drag_out_stage = match self.drag_out_stage {
+            DragOutStage::Idle => {
+                if self.state.pending_drag_out.is_some() {
+                    DragOutStage::Armed
+                } else {
+                    DragOutStage::Idle
+                }
+            }
+            DragOutStage::Armed => DragOutStage::Shown,
+            DragOutStage::Shown => {
+                if let Some(drag) = self.state.pending_drag_out.take() {
+                    // The mouse button is still down for every ordinary
+                    // (non-cancelled) drag, since nothing between the frame
+                    // that set `pending_drag_out` and this one can release
+                    // it on its own - but a very quick release, before the
+                    // OS loop could even start, cancels the drag instead
+                    // (UX review Finding 65/T189): no OS call, and no
+                    // `release_pending`, since the button already came up
+                    // for real.
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        if let Err(e) = self.drag_source.run(self.main_hwnd, &drag) {
+                            self.state.drag_out_failed(e);
+                        }
+                        // The OS drag loop's own modal message loop
+                        // swallows the real button-up event (Q200) -
+                        // `raw_input_hook` adds a synthetic one the very
+                        // next frame, once this one's `request_repaint`
+                        // below actually gets it painted.
+                        self.release_pending = true;
+                        ctx.request_repaint();
+                    }
+                }
+                DragOutStage::Idle
+            }
+        };
+
         // Rendered last, so the dialog paints on top of the panels above
         // (`egui::Modal`'s foreground ordering already guarantees this
         // regardless of call order, but keeping it last here matches the
@@ -3059,6 +3179,33 @@ impl eframe::App for CommanderApp {
     /// directly, immediately before `run_ui`, to exercise exactly the same
     /// sequence a real run gets.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // F39.6-F39.9/T177 (5.19 "Drag out", Q200): the synthetic primary-
+        // button release the real OS drag loop's own modal message loop
+        // swallows - `frame` set `release_pending` right after its
+        // `drag_source.run` call returned, last frame. Inserted at index 0
+        // of this frame's events, not appended at the end - a code review
+        // found that appending risks this synthetic release landing *after*
+        // a real new press in the same input batch (egui delivers more than
+        // one input event per frame when several arrive between frames), in
+        // which case egui would see [press(new), release(synthetic)] in
+        // that order and immediately release the new press. This is about
+        // event order within the list only, not about which hook function
+        // runs first - it still goes before the existing F32 hook logic
+        // below, which never looks at pointer events at all (5.19's own
+        // ordering), so inserting it first here costs nothing either way.
+        if self.release_pending {
+            let pos = ctx.pointer_latest_pos().unwrap_or(egui::Pos2::ZERO);
+            raw_input.events.insert(
+                0,
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            );
+            self.release_pending = false;
+        }
         apply_deferred_post_enter_replay(&mut self.state, raw_input);
         apply_dialog_focus_move_hook(ctx, &mut self.state, raw_input);
     }
@@ -4313,6 +4460,16 @@ fn apply_click(state: &mut AppState, side: Side, click: Option<panel_view::Panel
         Some(panel_view::PanelClick::CtrlMark(row)) => state.ctrl_click_row(side, row),
         Some(panel_view::PanelClick::Open(row)) => state.double_click_row(side, row),
         None => {}
+    }
+}
+
+/// Applies a panel's drag-start gesture (if any) to `state` (F39.6, 5.19
+/// "Drag out"): `ui/panel_view.rs` only reports which row the gesture fired
+/// on this frame, the same "report, don't touch `AppState`" split
+/// `apply_click` above already follows for `PanelOutput::click`.
+fn apply_drag_start(state: &mut AppState, side: Side, row: Option<usize>) {
+    if let Some(row) = row {
+        state.start_drag_out(side, row);
     }
 }
 
@@ -33367,6 +33524,1284 @@ mod modal_width_tests {
             Some(field_id),
             "the closed dialog's own field must not be left dangling as \
              focused"
+        );
+    }
+}
+
+/// F39.6-F39.9/T177 (5.19 "Drag out"): the drag-start gesture, with a fake
+/// [`crate::dnd::DragSource`] - `drag_in_tests` above is the parallel module
+/// for drag *in* (T175); this is drag *out*'s own, kept separate since the
+/// two share almost no test infrastructure (drag in needs a fake
+/// `PointerProbe` and dropped/hovered files, drag out needs a real
+/// press-and-move gesture and `CommanderApp::raw_input_hook`).
+#[cfg(test)]
+mod drag_out_tests {
+    use super::*;
+    use crate::dnd::{DragError, DragOut, DragOutcome, DragSource};
+    use crate::fs::{Entry, EntryKind};
+    use crate::panel::PanelState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events = events;
+        input
+    }
+
+    fn press_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn release_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn move_event(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    /// One whole frame, through `CommanderApp::raw_input_hook` first - the
+    /// `eframe::App` step a real run always takes before `egui::Context::
+    /// run_ui` (see `dialog_tab_order_tests::frame`'s own doc comment for
+    /// the full explanation) - so every test here also exercises the real
+    /// synthetic-release mechanism (5.19 "Drag out", Q200), not a shortcut
+    /// around it.
+    fn run_frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        mut input: egui::RawInput,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+        app.raw_input_hook(ctx, &mut input);
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// UX review Finding 65/T189 (5.19 "Drag out"): the two extra, otherwise
+    /// uneventful `run_frame` calls every ordinary drag now needs between
+    /// the frame that crosses `DRAG_START_DISTANCE` (which only *arms* the
+    /// pending drag - see `ui/mod.rs::DragOutStage`'s own doc comment for
+    /// why two whole frames, not one) and the frame that actually calls
+    /// `drag_source.run`. Every test below that used to assert the call had
+    /// happened right after the move event now calls this first - with no
+    /// new input, so the button stays down exactly as a real held drag
+    /// would leave it. Returns the last of the two frames' own paint output,
+    /// which is the frame the call itself happens in.
+    fn settle_pending_drag_out(ctx: &egui::Context, app: &mut CommanderApp) -> egui::FullOutput {
+        run_frame(ctx, app, windowed_input());
+        run_frame(ctx, app, windowed_input())
+    }
+
+    /// Tempdir with `names` files, two panels both open on it, a fresh
+    /// `CommanderApp` - this module's own version of `drag_in_tests::
+    /// app_rig` (each test module in this file keeps its own copy, per the
+    /// project's existing convention).
+    fn app_rig_with_files(names: &[&str]) -> (tempfile::TempDir, CommanderApp) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let left = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        (dir, CommanderApp::new(AppState::new(left, right)))
+    }
+
+    /// Like [`app_rig_with_files`], but the two panels open on two
+    /// *different* tempdirs with different names - needed by the one test
+    /// below that must tell the two panels' own rows apart by their painted
+    /// text alone.
+    fn app_rig_with_distinct_dirs(
+        left_names: &[&str],
+        right_names: &[&str],
+    ) -> (tempfile::TempDir, tempfile::TempDir, CommanderApp) {
+        let left_dir = tempfile::tempdir().unwrap();
+        for name in left_names {
+            std::fs::write(left_dir.path().join(name), b"x").unwrap();
+        }
+        let right_dir = tempfile::tempdir().unwrap();
+        for name in right_names {
+            std::fs::write(right_dir.path().join(name), b"x").unwrap();
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        (
+            left_dir,
+            right_dir,
+            CommanderApp::new(AppState::new(left, right)),
+        )
+    }
+
+    /// The painted rect of the first `Shape::Text` whose text is exactly
+    /// `text` (walking into `Shape::Vec` nesting - the same walk every other
+    /// test module in this file uses, e.g. `drag_in_tests`'s own helpers
+    /// above).
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Every painted text shape, in paint order (walking into `Shape::Vec`
+    /// nesting) - this module's own copy of the same small helper every
+    /// other test module in this file keeps (e.g. `bookmark_popup_tests`'s
+    /// own `text_shapes`), used here to read a path header's text colour.
+    fn text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::epaint::TextShape> {
+        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Text(text_shape) => out.push(text_shape),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Every `Shape::Rect` filled with exactly `fill` (walking into
+    /// `Shape::Vec` nesting) - this module's own copy of the same small
+    /// helper every other test module in this file keeps (e.g.
+    /// `drag_in_tests`'s own `rects_filled_with`).
+    fn rects_filled_with(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect_shape) if rect_shape.fill == fill => {
+                    out.push(rect_shape.rect);
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, fill, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
+    /// A fake [`DragSource`] recording every [`DragOut`] it was asked to
+    /// run, and returning a scripted result - `Rc<RefCell<..>>` so a test
+    /// can keep a handle to read the calls after `run` has already been
+    /// boxed into `CommanderApp::drag_source` (the same shape
+    /// `drag_in_tests::FakeProbe` already uses for its own fake).
+    #[derive(Clone)]
+    struct FakeDragSource {
+        calls: Rc<RefCell<Vec<DragOut>>>,
+        result: Rc<RefCell<Result<DragOutcome, DragError>>>,
+    }
+
+    impl FakeDragSource {
+        fn new(result: Result<DragOutcome, DragError>) -> Self {
+            Self {
+                calls: Rc::new(RefCell::new(Vec::new())),
+                result: Rc::new(RefCell::new(result)),
+            }
+        }
+
+        fn calls(&self) -> Vec<DragOut> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl DragSource for FakeDragSource {
+        fn run(&mut self, _hwnd: Option<isize>, drag: &DragOut) -> Result<DragOutcome, DragError> {
+            self.calls.borrow_mut().push(drag.clone());
+            self.result.borrow().clone()
+        }
+    }
+
+    /// A press that moves only 3 points - well under `DRAG_START_DISTANCE`
+    /// (6.0) - must not start a drag, and the eventual release must still
+    /// be an entirely ordinary click (the cursor moves to the pressed row).
+    #[test]
+    fn press_moved_3_points_does_not_drag_and_is_an_ordinary_click() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt", "c.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        let moved = origin + egui::vec2(3.0, 0.0);
+        run_frame(&ctx, &mut app, input_with(vec![move_event(moved)]));
+        run_frame(&ctx, &mut app, input_with(vec![release_event(moved)]));
+
+        assert!(fake.calls().is_empty(), "a 3pt move must not start a drag");
+        let b_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt is listed");
+        assert_eq!(
+            app.state.left.cursor, b_idx,
+            "the release should still land an ordinary click on row b"
+        );
+    }
+
+    /// UX review Finding 64/T188 (F39.6/F39.7): the `>` (not `>=`) boundary
+    /// at exactly `DRAG_START_DISTANCE`. A quick Ctrl+press-move-release,
+    /// moving *exactly* 6.0 points, must be an entirely ordinary Ctrl+click
+    /// (the mark toggles, and no drag starts at all), while 6.5 points
+    /// starts exactly one drag instead, with the mark left exactly as the
+    /// Ctrl+click above it left it (F39.7: "marks never change" once a drag
+    /// starts).
+    #[test]
+    fn exactly_6_points_is_a_click_6_5_points_starts_a_drag() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt", "c.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+        let b_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt is listed");
+        let cursor_before = app.state.left.cursor;
+
+        // `RawInput` has no top-level "current modifiers" field in this
+        // egui version - `InputState::begin_pass` instead carries the
+        // previous frame's `modifiers` forward and updates it only on an
+        // explicit `Event::ModifiersChanged`, so one such event (held in
+        // every frame below, same as a real Ctrl key held down the whole
+        // gesture would) is enough.
+        let ctrl_input = |event: egui::Event| {
+            let mut input = windowed_input();
+            input
+                .events
+                .push(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+            input.events.push(event);
+            input
+        };
+
+        run_frame(&ctx, &mut app, ctrl_input(press_event(origin)));
+        run_frame(
+            &ctx,
+            &mut app,
+            ctrl_input(move_event(origin + egui::vec2(6.0, 0.0))),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            ctrl_input(release_event(origin + egui::vec2(6.0, 0.0))),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+        assert!(
+            fake.calls().is_empty(),
+            "exactly 6.0pt must not start a drag - it is still an ordinary \
+             click"
+        );
+        assert!(
+            app.state.left.is_marked(b_idx),
+            "exactly 6.0pt should still be an ordinary Ctrl+click, marking \
+             the row"
+        );
+        // The real, mutation-sensitive half of this check: `fake.calls()`
+        // alone can stay empty even under the `>=` bug, since the quick
+        // release here cancels the OS call either way (`DragOutStage`'s own
+        // "button no longer down" case) - that is not what the bug actually
+        // does wrong. What it does wrong is call `AppState::start_drag_out`
+        // at all, which activates like a plain *click* (`click_row`, F39.6)
+        // and so moves the cursor - something an ordinary Ctrl+click
+        // (`ctrl_click_row`) never does. So the cursor staying exactly where
+        // it was is what actually distinguishes the fix from the bug here.
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "exactly 6.0pt must be an ordinary Ctrl+click, which never \
+             moves the cursor - if this moved, a drag was wrongly started \
+             too"
+        );
+
+        // A fresh press on the same (now marked) row, moving 6.5pt instead,
+        // starts exactly one drag - and must not touch the mark the first
+        // half of this test just set (F39.7).
+        run_frame(&ctx, &mut app, ctrl_input(press_event(origin)));
+        run_frame(
+            &ctx,
+            &mut app,
+            ctrl_input(move_event(origin + egui::vec2(6.5, 0.0))),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+        assert_eq!(fake.calls().len(), 1, "6.5pt should start exactly one drag");
+        assert!(
+            app.state.left.is_marked(b_idx),
+            "F39.7: starting a drag must never change marks"
+        );
+    }
+
+    /// A press that moves 8 points - past `DRAG_START_DISTANCE` - calls the
+    /// drag source exactly once, with F39.7's `DragOut` for the pressed row,
+    /// and activates the (initially inactive) panel with its cursor on that
+    /// row (F39.6's click-like activation).
+    #[test]
+    fn press_moved_8_points_calls_the_drag_source_once_and_activates_the_panel() {
+        let (_left_dir, _right_dir, mut app) =
+            app_rig_with_distinct_dirs(&["l.txt"], &["r1.txt", "r2.txt", "r3.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "r2").expect("r2's row should be painted");
+        let origin = row_rect.center();
+        assert_eq!(
+            app.state.active,
+            Side::Left,
+            "sanity: the right panel starts inactive"
+        );
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "the OS call must not happen in the very same frame the drag starts \
+             (UX review Finding 65/T189)"
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "exactly one drag-out call");
+        assert_eq!(
+            calls[0],
+            DragOut {
+                folder: app.state.right.path.clone(),
+                names: vec!["r2.txt".to_string()],
+            }
+        );
+        assert_eq!(
+            app.state.active,
+            Side::Right,
+            "F39.6: the panel becomes active"
+        );
+        let r2_idx = app
+            .state
+            .right
+            .entries
+            .iter()
+            .position(|e| e.name == "r2.txt")
+            .expect("r2.txt is listed");
+        assert_eq!(
+            app.state.right.cursor, r2_idx,
+            "F39.6: the cursor moves to the pressed row, like a plain click"
+        );
+    }
+
+    /// F39.7: if the pressed row is marked, every marked row of that panel
+    /// is dragged, not just the one under the pointer - and marks never
+    /// change. The egui-free core (`dnd::drag_out_items`, T174) already
+    /// proves this logic in isolation from `PanelState` alone; nothing in
+    /// this module drives it through a real press-and-move gesture with
+    /// real marks set by real Ctrl+click events first, so this is a
+    /// genuinely different angle on the same rule, through the actual UI
+    /// wiring (`AppState::start_drag_out` calling `drag_out_items` with the
+    /// live panel's own marks).
+    #[test]
+    fn dragging_a_marked_row_drags_every_marked_row_and_leaves_marks_unchanged() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt", "c.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let a_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let b_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+
+        // Mark `a` and `b` with real Ctrl+click events (held for the whole
+        // gesture, same as `exactly_6_points_is_a_click_6_5_points_starts_
+        // a_drag` above does - ambient modifiers persist across frames
+        // until explicitly changed, per `InputState::begin_pass`), then
+        // explicitly drop Ctrl again before the plain drag gesture below,
+        // so that gesture is not itself mistaken for a Ctrl+drag.
+        let ctrl_click = |pos: egui::Pos2| {
+            input_with(vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                press_event(pos),
+                release_event(pos),
+            ])
+        };
+        run_frame(&ctx, &mut app, ctrl_click(a_rect.center()));
+        run_frame(&ctx, &mut app, ctrl_click(b_rect.center()));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]),
+        );
+
+        let a_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .expect("a.txt is listed");
+        let b_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "b.txt")
+            .expect("b.txt is listed");
+        let c_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "c.txt")
+            .expect("c.txt is listed");
+        assert!(
+            app.state.left.is_marked(a_idx),
+            "sanity: a should be marked"
+        );
+        assert!(
+            app.state.left.is_marked(b_idx),
+            "sanity: b should be marked"
+        );
+        assert!(
+            !app.state.left.is_marked(c_idx),
+            "sanity: c should not be marked"
+        );
+
+        // Dragging the marked row `a` must carry every marked row, not
+        // just `a` itself.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![press_event(a_rect.center())]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(a_rect.center() + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "exactly one drag-out call");
+        let mut names = calls[0].names.clone();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["a.txt".to_string(), "b.txt".to_string()],
+            "F39.7: dragging a marked row drags every marked row of that panel"
+        );
+        assert!(app.state.left.is_marked(a_idx), "F39.7: marks never change");
+        assert!(app.state.left.is_marked(b_idx), "F39.7: marks never change");
+        assert!(
+            !app.state.left.is_marked(c_idx),
+            "F39.7: marks never change"
+        );
+    }
+
+    /// UX review Finding 65/T189 (5.19 "Drag out"): the activation
+    /// `AppState::start_drag_out` makes (cursor on the pressed row, panel
+    /// active) must actually be *visible* - in a frame's own paint output -
+    /// before the frame that calls `drag_source.run`, not just one `frame`
+    /// call later for its own sake (which the state-only assertions in
+    /// `press_moved_8_points_calls_the_drag_source_once_and_activates_the_
+    /// panel` above cannot tell apart from this, since `AppState` is
+    /// already updated in the very same frame the gesture crosses the
+    /// threshold - only the *painted* frame lags by one). Checks the
+    /// `Armed -> Shown` frame's own paint: the pressed row filled with
+    /// `palette.cursor_background`, and the right panel's path text in
+    /// `palette.active_header` (F1.9) - then the *next* frame (`Shown` ->
+    /// fire) is the one that actually calls the fake `DragSource`.
+    #[test]
+    fn the_activation_paints_before_the_os_call_happens() {
+        let (_left_dir, right_dir, mut app) =
+            app_rig_with_distinct_dirs(&["l.txt"], &["r1.txt", "r2.txt", "r3.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let palette = palette::Palette::from(&app.state.current_theme());
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "r2").expect("r2's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "sanity: not fired on the frame the gesture crosses the threshold"
+        );
+
+        // `Armed` -> `Shown`: not fired yet, but this frame's own paint
+        // must already show the activation.
+        let shown = run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            fake.calls().is_empty(),
+            "sanity: still not fired on the Armed -> Shown frame"
+        );
+        let cursor_fills = rects_filled_with(&shown.shapes, palette.cursor_background);
+        assert!(
+            cursor_fills
+                .iter()
+                .any(|r| (r.center().y - row_rect.center().y).abs() <= 3.0),
+            "the pressed row should already be painted with the cursor \
+             colour by the frame before the OS call, not after"
+        );
+        let header_color = text_shapes(&shown.shapes)
+            .into_iter()
+            .find(|t| t.galley.job.text == right_dir.path().display().to_string())
+            .and_then(|t| t.galley.job.sections.first())
+            .map(|s| s.format.color);
+        assert_eq!(
+            header_color,
+            Some(palette.active_header),
+            "the right panel's path header should already show it as active \
+             by the frame before the OS call, not after"
+        );
+
+        // `Shown` -> fires `drag_source.run` this frame.
+        run_frame(&ctx, &mut app, windowed_input());
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the OS call happens the very next frame after the one that \
+             showed the activation"
+        );
+    }
+
+    /// UX review Finding 65/T189 (5.19 "Drag out"): if the button comes back
+    /// up before the delayed frame, the drag is cancelled outright - no OS
+    /// call at all, and `release_pending` is never set (nothing needs
+    /// releasing, since the button already came up for real).
+    #[test]
+    fn releasing_before_the_delayed_frame_cancels_the_drag_with_no_os_call() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        // `Idle` -> `Armed` on that move frame. One more frame (`Armed` ->
+        // `Shown`), but with the button released in the meantime - very
+        // quickly, before the OS loop could ever start.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![release_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        // `Shown` -> would fire, but the button is no longer down.
+        run_frame(&ctx, &mut app, windowed_input());
+
+        assert!(
+            fake.calls().is_empty(),
+            "a drag cancelled before the delayed frame must never reach the \
+             OS call"
+        );
+        assert!(
+            app.state.pending_drag_out.is_none(),
+            "the cancelled drag must be cleared, not left pending forever"
+        );
+
+        // The ordinary click/release mechanics must still work normally
+        // afterwards - no leftover state from the cancelled drag.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![press_event(origin), release_event(origin)]),
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "an ordinary click afterwards must not itself start a drag"
+        );
+    }
+
+    /// F39.6: `[..]` is never draggable, however far the pointer moves.
+    #[test]
+    fn press_on_the_parent_row_never_drags() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let left = PanelState::open(sub).unwrap();
+        let right = PanelState::open(dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "[..]").expect("the parent row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(100.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "[..] must never start a drag, however far the pointer moves"
+        );
+    }
+
+    /// F39.6: the empty space below the last row is never draggable.
+    #[test]
+    fn press_below_the_last_row_never_drags() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let last_row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = last_row_rect.center() + egui::vec2(0.0, 80.0);
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(100.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "the empty space below the last row must never start a drag"
+        );
+    }
+
+    /// F39.6/F23.14: a server's share list's own rows are never draggable.
+    #[test]
+    fn press_on_a_share_list_row_never_drags() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        app.state.left.path = PathBuf::from(r"\\srv");
+        app.state.left.floor = Some(PathBuf::from(r"\\srv"));
+        app.state.left.entries = vec![Entry {
+            name: "share1".to_string(),
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+        }];
+        app.state.left.cursor = 0;
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect =
+            text_rect(&out0.shapes, "[share1]").expect("the share1 row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(100.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "a share list's rows must never start a drag"
+        );
+    }
+
+    /// F39.6: "anything while a modal dialog is open" is never draggable -
+    /// including a press-and-move that would otherwise cross
+    /// `DRAG_START_DISTANCE` cleanly. Not directly required by this task's
+    /// own headless-test list, but explicitly named by F39.6's rule and
+    /// genuinely untested elsewhere in this module - unlike the bookmark-
+    /// popup MAJOR fix below, which exercises the same layer-aware
+    /// `is_pointer_button_down_on()` check, a modal's own backdrop (`ui/
+    /// dialogs.rs::show`'s own doc comment: "`egui::Modal`'s foreground
+    /// ordering and click/drag-sensing backdrop already block interaction
+    /// with everything behind it") had no test proving it actually holds
+    /// for a *drag* gesture rather than just an ordinary click/drop
+    /// (F39.4's own dialog test above covers drag *in*, not drag *out*).
+    /// `AppState::start_drag_out`'s own `dialog.is_some()` early return is a
+    /// second line of defence either way.
+    #[test]
+    fn press_while_a_dialog_is_open_never_drags() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: String::new(),
+            error: None,
+        });
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "a press-and-move while a modal dialog is open must never start \
+             a drag"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(Dialog::MkDir { .. })),
+            "the dialog must still be open, got {:?}",
+            app.state.dialog
+        );
+    }
+
+    /// Code review MAJOR (T177): a geometry-only `resp.rect.contains(
+    /// press_origin)` check for "did the press land on this row" missed
+    /// egui's own layering - the bookmark popup (Ctrl+D, F24.1) is drawn
+    /// `Order::Foreground`, with its own `Area` anchored at exactly
+    /// `list_rect.min` (`panel_view.rs::bookmark_menu_popup`'s own doc
+    /// comment), i.e. the panel's own table's top-left corner, so its first
+    /// bookmark row sits squarely on top of the panel's own first row. A
+    /// press on that bookmark entry, followed by enough movement to cross
+    /// `DRAG_START_DISTANCE`, must start nothing at all - not a drag of the
+    /// bookmark (that is an ordinary popup click, F24's own job, untouched
+    /// by this task) and not a drag of the row underneath either, which the
+    /// reviewer found the old geometric check got wrong.
+    /// `Response::is_pointer_button_down_on()` (the fix) gets this right
+    /// because it is egui's own hit test, which already knows the press
+    /// landed on the popup's own, higher layer.
+    #[test]
+    fn a_press_on_the_bookmark_popup_never_drags_the_row_underneath() {
+        let (_left_dir, _right_dir, mut app) =
+            app_rig_with_distinct_dirs(&["a.txt", "b.txt", "c.txt"], &["r.txt"]);
+        // Several bookmarks, short enough none is front-elided - `list_rect`
+        // (`panel_view.rs::show`) the popup anchors at is the whole table
+        // cell *including* the header band above row 0 (`ui.available_rect_
+        // before_wrap()`, before the header is built), so only the popup's
+        // later entries - not its very first one - actually reach down far
+        // enough to sit on top of a real file row, matching the reviewer's
+        // own repro ("a bookmark entry that happens to sit over a file
+        // row").
+        for i in 0..5 {
+            app.state.settings.bookmarks.paths.push(format!("entry{i}"));
+        }
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let b_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+
+        // Ctrl+D opens the active panel's bookmark popup (F24.1) -
+        // `app.state.active` starts `Side::Left` (`AppState::new`'s own
+        // default), so this is the left popup, over the left panel's table.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }]),
+        );
+        assert!(
+            app.state.bookmark_menu.is_some(),
+            "sanity: Ctrl+D should have opened the bookmark popup"
+        );
+        // One more, otherwise idle frame: `bookmark_menu_popup`'s own
+        // `sizing_pass(just_opened)` means the popup's first frame measures
+        // its own size rather than painting final content at its final
+        // position - the same one-frame-behind pattern this file's other
+        // popup tests already account for.
+        let settled = run_frame(&ctx, &mut app, windowed_input());
+
+        // The bookmark entry whose own row band (its text's y-range) falls
+        // within `b`'s row band too - the exact scenario the reviewer
+        // reproduced (only the y-band is compared, not x: the popup's own
+        // text sits at a different x than the table's, behind a left
+        // margin/button padding the row's text has none of, but both still
+        // span the *row's* full clickable width once painted, which this
+        // text-glyph-only rect comparison can't see directly - the y-band
+        // alone is enough to prove the two rows overlap at all).
+        let press_pos = (0..5)
+            .find_map(|i| {
+                let rect = text_rect(&settled.shapes, &format!("entry{i}"))?;
+                (rect.center().y >= b_rect.top() && rect.center().y <= b_rect.bottom())
+                    .then_some(rect.center())
+            })
+            .expect(
+                "at least one bookmark entry should overlap row b - if this \
+                 fails, the popup's own layout changed and this test's own \
+                 setup (bookmark count, row count) needs adjusting",
+            );
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(press_pos)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(press_pos + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert!(
+            fake.calls().is_empty(),
+            "a press on the bookmark popup must never start a drag of the \
+             row underneath it, however far the pointer then moves"
+        );
+    }
+
+    /// Q199: a long press without moving is still a click - holding the
+    /// button down, motionless, for well over egui's own
+    /// `max_click_duration` (0.3s default) must never start a drag, unlike
+    /// egui's own time-based `is_decidedly_dragging` (which this task's own
+    /// drag-start check deliberately does not use - see `panel_view.rs`'s
+    /// own comment on `drag_start_row`). `RawInput::time` is advanced across
+    /// many frames the same way `tab_press_while_a_dialog_is_open_requests_
+    /// an_immediate_repaint` (above, this file) already does.
+    #[test]
+    fn holding_still_for_many_frames_never_drags() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+
+        // 40 frames at a 50ms step = 2s, button held down, pointer not
+        // moved at all. `start_time` is read back from `ctx` (rather than
+        // starting a fresh explicit clock at 0.0) so these synthetic times
+        // stay strictly after whatever real wall-clock time the frames
+        // above already advanced `ctx`'s own clock to (egui's own `time`
+        // monotonicity check panics otherwise).
+        let start_time = ctx.input(|i| i.time);
+        for i in 1..=40 {
+            let mut input = windowed_input();
+            input.time = Some(start_time + f64::from(i) * 0.05);
+            run_frame(&ctx, &mut app, input);
+        }
+
+        assert!(
+            fake.calls().is_empty(),
+            "holding still must never start a drag, however long"
+        );
+    }
+
+    /// Q200: the frame right after a drag completes must report the
+    /// primary button released (the real OS drag loop's own modal message
+    /// loop swallows the real button-up event, so `raw_input_hook` adds a
+    /// synthetic one) - and the very next press-and-release must be an
+    /// entirely ordinary click, with no leftover "button still down" state.
+    #[test]
+    fn the_frame_after_a_drag_reports_the_button_released_and_the_next_click_is_ordinary() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let b_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+        let a_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![press_event(b_rect.center())]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(b_rect.center() + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+        assert_eq!(fake.calls().len(), 1, "sanity: the drag should have fired");
+
+        // The very next frame, with no new input at all.
+        run_frame(&ctx, &mut app, windowed_input());
+        assert!(
+            !ctx.input(|i| i.pointer.primary_down()),
+            "the frame after a drag must report the primary button released"
+        );
+
+        // A plain press-and-release on a *different* row must still work
+        // as an entirely ordinary click - proving there is no leftover
+        // "button still down" state from the drag.
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![press_event(a_rect.center())]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![release_event(a_rect.center())]),
+        );
+        let a_idx = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "a.txt")
+            .expect("a.txt is listed");
+        assert_eq!(
+            app.state.left.cursor, a_idx,
+            "the next press-and-release should be an ordinary click"
+        );
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the ordinary click must not start a second drag"
+        );
+    }
+
+    /// Q200/5.19 "Drag out": `CommanderApp::raw_input_hook` must insert the
+    /// synthetic drag-out release at the *front* of the frame's events, not
+    /// append it. A code review mutation-tested this by reverting that
+    /// `insert(0, ..)` back to a bare `push(..)` in a scratch copy and found
+    /// every test in this file still passed - including
+    /// `panel_view::tests::
+    /// show_a_same_frame_release_then_press_does_not_block_the_new_presss_drag`,
+    /// whose own doc comment now says plainly that it drives `panel_view::
+    /// show` directly and never goes through this hook at all, so it can't
+    /// catch this. This test does go through the real hook (`run_frame`
+    /// always calls `raw_input_hook` first, same as every other test in
+    /// this module) and feeds the next frame a `PointerMoved` immediately
+    /// followed by a new `PointerButton { pressed: true, .. }` in the *same*
+    /// `RawInput` - the exact frame `raw_input_hook` injects the synthetic
+    /// release into. With `insert(0, ..)`, egui sees
+    /// `[release(synthetic), move, press(new)]`, so the new press ends the
+    /// frame genuinely down. With a `push(..)` mutation it would instead see
+    /// `[move, press(new), release(synthetic)]`, and the synthetic release
+    /// would immediately end it - confirmed by hand in a scratch copy, then
+    /// restored.
+    #[test]
+    fn a_same_frame_move_and_new_press_after_a_drag_still_registers_as_down() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt", "b.txt"]);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let b_rect = text_rect(&out0.shapes, "b").expect("b's row should be painted");
+
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![press_event(b_rect.center())]),
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(b_rect.center() + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+        assert_eq!(fake.calls().len(), 1, "sanity: the drag should have fired");
+
+        // The very next frame: a move followed immediately by a new press,
+        // both in the same `RawInput` - the frame `raw_input_hook` injects
+        // the synthetic release into, ahead of these two events.
+        let a = b_rect.center() + egui::vec2(8.0, 0.0);
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(a), press_event(a)]),
+        );
+
+        assert!(
+            ctx.input(|i| i.pointer.primary_down()),
+            "the new press must register as genuinely down, not \
+             immediately released by the previous drag's synthetic release"
+        );
+    }
+
+    /// F39.9: a `DragSource::run` call that fails outright gives the exact
+    /// Error dialog text.
+    #[test]
+    fn drag_source_returning_err_gives_the_exact_error_dialog() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        let err = DragError {
+            path: PathBuf::from(r"C:\gone.txt"),
+            reason: "the system cannot find the file specified. (os error 2)".to_string(),
+        };
+        let fake = FakeDragSource::new(Err(err.clone()));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let row_rect = text_rect(&out0.shapes, "a").expect("a's row should be painted");
+        let origin = row_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(8.0, 0.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+
+        assert_eq!(
+            app.state.dialog,
+            Some(Dialog::Error {
+                message: format!("Cannot drag \"{}\": {}", err.path.display(), err.reason),
+            })
+        );
+    }
+
+    /// 5.19 "Drag out": a row-drag gesture must not visibly scroll the
+    /// table - a row comfortably inside the visible window, away from the
+    /// pressed row, must stay painted at exactly the same screen position
+    /// through every frame of the gesture, including the two frames the
+    /// drag now waits through before actually calling `drag_source.run`
+    /// (`DragOutStage`, UX review Finding 65/T189).
+    ///
+    /// This does *not* prove `.drag_to_scroll(DragScroll::Never)` is still
+    /// set on the table (named `row_drag_does_not_change_the_table_scroll_
+    /// offset` before this fix round, which claimed exactly that) - a code
+    /// review on this task proved it couldn't: flipping that setting to
+    /// `DragScroll::Always` in a scratch copy left this test passing
+    /// regardless, because a row's own `Sense::DRAG` - set uniformly on
+    /// *every* row of the table, draggable or not, by the one `.sense(..)`
+    /// call on the whole `TableBuilder` (see `panel_view.rs`'s own comment
+    /// there) - already wins the hit test before the scroll area's own
+    /// background would ever see the gesture, regardless of what that
+    /// setting says. What this test *does* prove, honestly: nothing else in
+    /// the table visibly moves while a row is being dragged - a real,
+    /// meaningful guarantee in its own right (a table that scrolled or
+    /// jumped underneath a drag the user is mid-gesture on would be a
+    /// jarring visual bug even if it were somehow otherwise harmless) - just
+    /// not a proof of that particular setting.
+    #[test]
+    fn dragging_a_row_leaves_the_rest_of_the_table_painted_in_place() {
+        let names: Vec<String> = (0..60).map(|i| format!("f{i:03}.txt")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_dir, mut app) = app_rig_with_files(&name_refs);
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let watched_before =
+            text_rect(&out0.shapes, "f003").expect("f003 should be visible before the drag");
+        let press_rect =
+            text_rect(&out0.shapes, "f008").expect("f008 should be visible before the drag");
+        let origin = press_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(0.0, 80.0))]),
+        );
+
+        // `Armed` -> `Shown` this frame (not fired yet) - still must not
+        // have moved anything. (The move event above already crossed the
+        // drag-start threshold and so already drove `Idle` -> `Armed` in
+        // that same frame, via `apply_drag_start` setting `pending_drag_out`
+        // before the stage match runs.)
+        let armed = run_frame(&ctx, &mut app, windowed_input());
+        let watched_armed =
+            text_rect(&armed.shapes, "f003").expect("f003 should still be visible once armed");
+        assert_eq!(
+            watched_before, watched_armed,
+            "a row drag must not scroll the table while its own OS call is \
+             still pending"
+        );
+
+        // `Shown` -> fires `drag_source.run` this frame.
+        let fired = run_frame(&ctx, &mut app, windowed_input());
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "sanity: the drag should have fired by now"
+        );
+        let watched_fired =
+            text_rect(&fired.shapes, "f003").expect("f003 should still be visible once fired");
+        assert_eq!(
+            watched_before, watched_fired,
+            "a row drag must not scroll the table once it actually fires either"
+        );
+    }
+
+    /// 5.19 "Drag out"/F23.14: a drag gesture over a row that is never
+    /// draggable at all - a server's share list's own rows - must not
+    /// scroll the table either (F39.6's "dragging never scrolls the table"
+    /// is not limited to draggable rows), from an already-scrolled-down
+    /// position, moving back *upward* - the opposite direction and a
+    /// different kind of row from the test above, "a different gesture"
+    /// per the code review that asked for this.
+    ///
+    /// Structurally, this cannot be a meaningfully different mutation-catch
+    /// for `.drag_to_scroll(DragScroll::Never)` than the test above either,
+    /// for the same reason (every row, draggable or not, shares the same
+    /// `Sense::DRAG`) - and separately, egui's own default (`DragScroll::
+    /// OnTouch`) never triggers from a synthetic mouse pointer in a
+    /// headless test regardless of touch-vs-mouse, so neither test can ever
+    /// catch that particular line being removed outright. What it *does*
+    /// prove, meaningfully: a share list's own rows, which this task's own
+    /// `press_on_a_share_list_row_never_drags` above already shows never
+    /// start a drag at all, also never scroll the table on the same
+    /// gesture.
+    #[test]
+    fn dragging_a_share_list_row_from_a_scrolled_position_does_not_scroll_further() {
+        let (_dir, mut app) = app_rig_with_files(&["a.txt"]);
+        app.state.left.path = PathBuf::from(r"\\srv");
+        app.state.left.floor = Some(PathBuf::from(r"\\srv"));
+        app.state.left.entries = (0..60)
+            .map(|i| Entry {
+                name: format!("share{i:03}"),
+                kind: EntryKind::Dir,
+                size: 0,
+                modified: None,
+                hidden: false,
+            })
+            .collect();
+        app.state.left.cursor = 0;
+        let fake = FakeDragSource::new(Ok(DragOutcome::Dropped));
+        app.set_drag_source(Box::new(fake.clone()));
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+
+        let out0 = run_frame(&ctx, &mut app, windowed_input());
+        let hover_pos = text_rect(&out0.shapes, "[share010]")
+            .expect("share010 should be visible before scrolling")
+            .center();
+
+        // Scroll the table well down past its own visible window - a wheel
+        // event only scrolls whatever is under the pointer, with a
+        // *negative* delta_y (egui's own convention: positive scrolls
+        // toward the start of the content, already clamped at the top here,
+        // and so does nothing on its own). A few frames, not just one, so
+        // any scroll animation has settled (the same reason
+        // `panel_view.rs`'s own `show_until_scroll_settles` repeats its
+        // render pass).
+        let mut scrolled = out0.clone();
+        for _ in 0..5 {
+            scrolled = run_frame(
+                &ctx,
+                &mut app,
+                input_with(vec![
+                    egui::Event::PointerMoved(hover_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -2000.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]),
+            );
+        }
+        assert_ne!(
+            text_rect(&scrolled.shapes, "[share010]"),
+            Some(
+                text_rect(&out0.shapes, "[share010]")
+                    .expect("share010 should still be findable before the assertion")
+            ),
+            "sanity: the wheel event should actually have scrolled the table"
+        );
+        let press_rect = text_rect(&scrolled.shapes, "[share040]")
+            .expect("share040 should be visible after scrolling down");
+        let watched_rect = text_rect(&scrolled.shapes, "[share035]")
+            .expect("share035 should be visible after scrolling down, away from the pressed row");
+        let origin = press_rect.center();
+
+        run_frame(&ctx, &mut app, input_with(vec![press_event(origin)]));
+        run_frame(
+            &ctx,
+            &mut app,
+            input_with(vec![move_event(origin + egui::vec2(0.0, -80.0))]),
+        );
+        settle_pending_drag_out(&ctx, &mut app);
+        assert!(
+            fake.calls().is_empty(),
+            "a share list's rows must never start a drag"
+        );
+
+        let after = run_frame(&ctx, &mut app, windowed_input());
+        let watched_after = text_rect(&after.shapes, "[share035]")
+            .expect("share035 should still be visible after the drag gesture");
+        assert_eq!(
+            watched_rect, watched_after,
+            "a drag gesture on a non-draggable row must not scroll the \
+             table back up either"
         );
     }
 }

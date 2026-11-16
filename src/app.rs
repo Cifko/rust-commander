@@ -1199,12 +1199,16 @@ pub struct AppState {
     pub pending_clipboard_text: Option<String>,
     /// F39.6 (T174): set by `start_drag_out` to what that press-and-drag
     /// carries (`drag_out_items`, F39.7), for `ui/mod.rs` (T177) to take
-    /// (`Option::take`) and hand to a `DragSource`, later in the same frame
-    /// (the "`dispatch` sets a field, `ui/mod.rs` drains it" convention
-    /// `pending_clipboard_text` above already uses). `None` means no drag
-    /// is pending - either nothing has started one yet, or a previous frame
-    /// already took it. `AppState::new`/`new_with_repaint` leave this
-    /// `None`. T174 itself never drains this; there is no UI wiring yet.
+    /// (`Option::take`) and hand to a `DragSource` - the "`dispatch` sets a
+    /// field, `ui/mod.rs` drains it" convention `pending_clipboard_text`
+    /// above already uses, except this one is drained two whole `frame`
+    /// calls later, not the same one (`ui/mod.rs::DragOutStage`, UX review
+    /// Finding 65/T189: the OS drag loop blocks the screen from repainting,
+    /// so the cursor-move/activation `start_drag_out` just made needs a
+    /// shown frame of its own first). `None` means no drag is pending -
+    /// either nothing has started one yet, or a previous frame already took
+    /// it. `AppState::new`/`new_with_repaint` leave this `None`. T174 itself
+    /// never drains this; there is no UI wiring yet.
     pub pending_drag_out: Option<DragOut>,
     /// The pending background read of each panel, by [`net_slot`] (F23.9).
     net_pending: [Option<PendingNav>; 2],
@@ -2747,15 +2751,17 @@ impl AppState {
     }
 
     /// F39.6 (T174): starts a drag out of `side`'s panel row `row`. The
-    /// gesture detection itself (a press plus 6 points of movement) is
-    /// `ui/panel_view.rs`'s job (T177) - this is only what firing that
-    /// gesture does: activate `side` and move its cursor to `row` exactly
-    /// like a plain click (F39.6: "the panel becomes active and the cursor
-    /// moves to the pressed row, exactly as a plain click does" - so, unlike
-    /// `drop_files`, this reuses `click_row` itself), then records what is
-    /// dragged (`drag_out_items`, F39.7) in `pending_drag_out` for `ui/
-    /// mod.rs` (T177) to take and hand to a `DragSource`, later in the same
-    /// frame. Ignored while a dialog is open, like `click_row`.
+    /// gesture detection itself (a press plus more than 6 points of
+    /// movement) is `ui/panel_view.rs`'s job (T177) - this is only what
+    /// firing that gesture does: activate `side` and move its cursor to
+    /// `row` exactly like a plain click (F39.6: "the panel becomes active
+    /// and the cursor moves to the pressed row, exactly as a plain click
+    /// does" - so, unlike `drop_files`, this reuses `click_row` itself),
+    /// then records what is dragged (`drag_out_items`, F39.7) in
+    /// `pending_drag_out` for `ui/mod.rs` (T177) to take and hand to a
+    /// `DragSource`, two whole `frame` calls later (`ui/mod.rs::
+    /// DragOutStage`, UX review Finding 65/T189). Ignored while a dialog is
+    /// open, like `click_row`.
     pub fn start_drag_out(&mut self, side: Side, row: usize) {
         if self.dialog.is_some() {
             return;
