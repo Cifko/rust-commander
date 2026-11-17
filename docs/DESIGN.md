@@ -15079,7 +15079,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     30-level genuinely-empty folder chain actually created on real disk for both formats; a
     corrupted member run through the real `extract_job` path rather than the lower-level backend
     call T181 already tested) and found nothing further. RESULT: PASS.)*
-- [ ] T184 (F40): Navigation wiring (F40.2-F40.6, F40.14-F40.16; 5.20 "Where inside lives",
+- [x] T184 (F40): Navigation wiring (F40.2-F40.6, F40.14-F40.16; 5.20 "Where inside lives",
   "Order of checks", `navigate`, "Locating", `open_typed_path`, `poll_net`, `refresh_side`,
   `enter_row`'s archive branch).
   - `PanelState::archive`; `archive/worker.rs`; `net::worker::list` becomes `pub(crate)`.
@@ -15109,6 +15109,39 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   - No `src/ui/**` changes. If a status-line rendering change turns out to be needed, it moves to
     T186's ux gate.
   Deps: T180, T181.
+  *(Done - `PanelState::archive`, a new `src/archive/worker.rs` (mirroring `net/worker.rs`'s
+  background-read pattern for the "Locating" logic, so a large archive header never blocks the UI
+  thread), and the full `navigate`/`refresh_side`/`open_typed_path`/`poll_net`/`enter_row` wiring,
+  all landing the archive-navigation case ahead of every network check per 5.20's "Order of
+  checks". This task found and fixed a MAJOR - the same drive-prefixed-member-name
+  `Path::join`-escape bug class T180 (planning) and T183 (extraction) had already each found and
+  fixed once, now found a *third* time here, in navigation: `Path::join` on Windows doesn't append
+  a drive-prefixed name like `C:calc.exe`, it replaces the whole path, so Enter on such a (still-
+  browsable, `name_ok: false`) member could silently open a real file elsewhere on the C: drive
+  with its real association, or navigate the panel clean out of the archive into a real folder -
+  reachable from `enter_row`'s file fall-through, `plan_enter`'s folder-entering arm, and
+  Ctrl+Shift+C. Fixed with a new `PanelState::child_path` helper that builds a child path as text
+  (reusing `archive_path`) instead of via `Path::join` whenever the panel is inside an archive,
+  applied not just at the three reported sites but - after the programmer's own crate-wide grep -
+  at every other reachable call site too (`targets`, `single_source_kind`,
+  `compare_cursor_path`, `open_cursor_file`). Fixing this surfaced a fourth live instance in
+  already-shipped F39 code: `drag_out_items` had no exclusion for a panel inside an archive, so a
+  user could today drag a maliciously-named row out and have T176's `ShellDragSource` resolve it
+  via the identical quirk - closed immediately as a small hotfix (mirroring the existing
+  share-list exclusion) rather than waiting for T187, which already planned this same exclusion.
+  Two more MINORs: the F23.9 timeout exemption for archive reads was untested, and a mutation
+  showed removing it crashes the app via an `unreachable!()` panic, not just a silent misbehavior
+  (fixed with a direct test); Ctrl+Shift+C on `[..]` one level inside an archive was missing
+  F40.6's trailing `\` (fixed). Two review rounds (round 1 CHANGES_REQUESTED on the MAJOR+2
+  MINORs; round 2 APPROVE after an exhaustive crate-wide re-grep found no further instance of the
+  bug class, with two merely-advisory, currently-safe-only-because-of-other-guards spots flagged
+  for T185/T186's own awareness, now noted in their task entries below) plus a tester's own
+  adversarial hunt for a fifth instance (F35 sync's other branch, a bookmark added on a
+  drive-prefixed row and used after fully leaving the archive, the drive-selector command, and a
+  parity check that the new `child_path` helper behaves identically to plain `Path::join` outside
+  an archive) found nothing further, plus one genuine, unrelated coverage gap closed (F40.16's
+  "leaving and re-entering rereads the file" claim had never actually been proven, only its
+  complement "a refresh doesn't reread" had). RESULT: PASS.)*
 - [ ] T185 (F40): Operations wiring (F40.7, F40.9, F40.10's compare rule, F40.13; 5.20 "Dispatch
   guards", "`confirm_dialog`").
   - App tests:
@@ -15126,6 +15159,15 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     - Enter on `inner.zip` inside an archive gives F40.13's text;
     - the archive file is unchanged after all of these.
   - No `src/ui/**` changes.
+  - **Advisory from T184's own review** (not a bug today, since other guards currently cover it -
+    keep them in place): `ops::mkdir`/`resolve_destination` and `ops/scan.rs`'s `dir.join(...)`
+    calls would rebuild a drive-relative path for a source whose name is drive-prefixed, the same
+    `Path::join` quirk fixed elsewhere in F40. This task is safe only because an archive source
+    never actually exists on disk at its joined path, so `ops`'s own file-open fails first (per
+    F40.9, a real Copy/Move into an archive is refused anyway, and a real Copy/Move *from* an
+    archive must go through T183's `extract_job`, never through plain `ops`, which this task
+    should confirm/preserve rather than accidentally routing an archive source through `ops`
+    directly).
   Deps: T183, T184.
 - [ ] T186 (F40): View and open members (F40.8; 5.20 "Unpack", "The viewer's title",
   "Temporary files").
@@ -15144,6 +15186,13 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   - A manual check that Enter on a member opens a real program is optional, and needs the user's
     explicit permission first (CLAUDE.md).
+  - **Advisory from T184's own review** (not a bug today, only because `unpack_member` already
+    rejects any `!name_ok` member before writing anything): `TempFiles::alloc` (`root.join(n).
+    join(name)`) would itself rebuild a drive-relative path for a drive-prefixed member name, the
+    same `Path::join` quirk fixed elsewhere in F40. Keep the `unpack_member`-rejects-first-
+    before-`alloc`'s-result-is-ever-used ordering intact; consider (cheap extra safety, not
+    required) building `alloc`'s own path as text instead of via `Path::join`, matching the
+    pattern this task's own `child_path`/`archive_path` helpers already established.
   Deps: T183, T184.
 - [ ] T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10, Q216).
   - In `dnd/mod.rs` and `app.rs`:

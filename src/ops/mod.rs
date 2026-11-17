@@ -495,8 +495,11 @@ fn component_key(component: Component<'_>) -> String {
 }
 
 /// True if `path` and `ancestor` are the same path, or `path` is anywhere
-/// inside `ancestor` (component-prefix match, case-insensitive).
-fn is_same_or_within(path: &Path, ancestor: &Path) -> bool {
+/// inside `ancestor` (component-prefix match, case-insensitive). `pub(crate)`
+/// (T184, 5.20 "Where \"inside an archive\" lives") so `app.rs` can reuse it
+/// unchanged to decide whether a path is at or below an open archive's own
+/// file, rather than writing a second copy of the same comparison.
+pub(crate) fn is_same_or_within(path: &Path, ancestor: &Path) -> bool {
     let path_components = normalize_components(path);
     let ancestor_components = normalize_components(ancestor);
     ancestor_components.len() <= path_components.len()

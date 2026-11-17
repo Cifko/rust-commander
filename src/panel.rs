@@ -4,7 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::archive::ArchiveIndex;
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
 
@@ -34,6 +36,15 @@ pub struct PanelState {
     /// The share root this panel may not leave (F23.4), or `None` for a
     /// local folder. Set by the app when a network listing is applied.
     pub floor: Option<PathBuf>,
+    /// `Some` exactly while this panel shows a folder inside an archive
+    /// (F40, 5.20 "Where \"inside an archive\" lives"), the parallel of
+    /// `floor` above: an archive listing sets this to `Some(index)`, every
+    /// other listing (local, network, share list) sets it back to `None`.
+    /// While it is `Some`, `path` is `index.file` joined with the inner
+    /// parts, in the archive's own spelling. Set by the app, except for
+    /// `go_to` below, which clears it for every local navigation the same
+    /// way it clears `floor`.
+    pub archive: Option<Arc<ArchiveIndex>>,
     /// This panel's own sort order (F28.1): a column and a direction, kept
     /// for the rest of the session and never read from or written to the
     /// settings file (Q135). `apply_listing` sorts every incoming listing by
@@ -52,6 +63,7 @@ impl PanelState {
             cursor: 0,
             marked: BTreeSet::new(),
             floor: None,
+            archive: None,
             sort_order: SortOrder::default(),
         })
     }
@@ -118,8 +130,30 @@ impl PanelState {
         let entry = self.entries.get(self.cursor)?;
         match entry.kind {
             EntryKind::Parent => self.plan_up(),
-            EntryKind::Dir => Some((self.path.join(&entry.name), Landing::Top)),
+            EntryKind::Dir => Some((self.child_path(&entry.name), Landing::Top)),
             EntryKind::File => None,
+        }
+    }
+
+    /// `name`'s path under this panel's current folder (T184 review MAJOR):
+    /// built through `archive_path` as text when the panel is inside an
+    /// archive (`self.archive.is_some()`), never through `Path::join` on a
+    /// name that came from an archive member - a drive-prefixed member name
+    /// such as `C:calc.exe` makes `Path::join` discard `self.path` entirely
+    /// and return the drive-relative name on its own, which could navigate
+    /// (or, for a file, open) a real path outside the archive. Resolving
+    /// that name back through the archive's own tree (`archive_target`/
+    /// `ArchiveIndex::list`) turns a mid-path drive-prefixed part into a
+    /// plain `Normal` component instead, so it can never escape. Outside an
+    /// archive, this is exactly `self.path.join(name)` as before.
+    pub fn child_path(&self, name: &str) -> PathBuf {
+        match &self.archive {
+            Some(ix) => {
+                let mut inner = crate::app::relative_parts(&self.path, &ix.file);
+                inner.push(name.to_string());
+                crate::app::archive_path(&ix.file, &inner)
+            }
+            None => self.path.join(name),
         }
     }
 
@@ -186,8 +220,10 @@ impl PanelState {
     /// is left untouched.
     fn go_to(&mut self, path: PathBuf, landing: Landing) -> Result<(), ListError> {
         let entries = read_dir(&path)?;
-        // A local folder has no share root (F23.4).
+        // A local folder has no share root (F23.4) and is never inside an
+        // archive (F40, 5.20).
         self.floor = None;
+        self.archive = None;
         self.apply_listing(path, entries, landing);
         Ok(())
     }
@@ -402,17 +438,22 @@ impl PanelState {
     /// Operation targets (F1.13): every marked item's full path if the panel
     /// has at least one mark, otherwise the cursor item, unless the cursor is
     /// on `..` or the panel is empty, in which case there is no target.
+    ///
+    /// T184 review MAJOR: built through `child_path` (never a bare
+    /// `Path::join`), so a target inside an archive never risks the
+    /// drive-prefixed-member-name escape, even though the archive-specific
+    /// handling of these targets (F40.7/F40.9/F40.10) is T185's own job.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.marked.is_empty() {
             return self
                 .entries
                 .iter()
                 .filter(|e| self.marked.contains(&e.name))
-                .map(|e| self.path.join(&e.name))
+                .map(|e| self.child_path(&e.name))
                 .collect();
         }
         match self.entries.get(self.cursor) {
-            Some(entry) if entry.kind != EntryKind::Parent => vec![self.path.join(&entry.name)],
+            Some(entry) if entry.kind != EntryKind::Parent => vec![self.child_path(&entry.name)],
             _ => Vec::new(),
         }
     }

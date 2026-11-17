@@ -35,8 +35,19 @@ pub struct DragOut {
 /// is not - marks themselves are never read here other than through
 /// `PanelState::is_marked`, and are never changed (this takes `&PanelState`,
 /// not `&mut`).
+///
+/// `panel.archive.is_some()` is excluded the same way: an F40 archive row
+/// (T180) can carry a deliberately unsafe, drive-prefixed `name` (`name_ok:
+/// false`, still listed for browsing) that `ShellDragSource::prepare`
+/// (T176) would resolve via `folder.join(name)` into a real shell item
+/// outside the archive, through the same `Path::join`-drive-prefix quirk
+/// already found and fixed elsewhere (T180/T183/T184). This is a stopgap
+/// ahead of T187 ("Drag-and-drop rules for archive panels"), which will
+/// build the complete archive-drag-and-drop behavior; this early exclusion
+/// already satisfies that task's own planned "`drag_out_items` returns
+/// `None` for a panel inside an archive" requirement.
 pub fn drag_out_items(panel: &PanelState, row: usize, is_share_list: bool) -> Option<DragOut> {
-    if is_share_list {
+    if is_share_list || panel.archive.is_some() {
         return None;
     }
     let entry = panel.entries.get(row)?;
@@ -257,6 +268,41 @@ mod tests {
         let (_dir, panel) = open_panel_with_files(&["x.txt"]);
         let row = row_of(&panel, "x.txt");
         assert_eq!(drag_out_items(&panel, row, true), None);
+    }
+
+    /// A row inside an archive panel must never be draggable, even marked
+    /// and even with `is_share_list: false` - mirroring
+    /// `share_list_row_is_not_draggable` above. Without this, a row whose
+    /// name is drive-prefixed (F40's `name_ok: false`, still listed for
+    /// browsing) could be dragged out, and `ShellDragSource::prepare`
+    /// (T176) would then resolve `folder.join(name)` into a real shell item
+    /// outside the archive instead of the intended, nonexistent
+    /// archive-internal path (the same `Path::join`-drive-prefix quirk
+    /// T180/T183/T184 already found and fixed elsewhere). This is a
+    /// stopgap ahead of T187, which will own the complete archive-aware
+    /// drag-and-drop behavior.
+    #[test]
+    fn archive_row_is_not_draggable() {
+        let (_dir, mut panel) = open_panel_with_files(&["x.txt"]);
+        let row = row_of(&panel, "x.txt");
+        panel.toggle_mark_at(row);
+        panel.archive = Some(std::sync::Arc::new(
+            crate::archive::ArchiveIndex::from_members(
+                PathBuf::from(r"C:\dl\pack.zip"),
+                crate::archive::ArchiveFormat::Zip,
+                vec![crate::archive::RawMember {
+                    index: 0,
+                    name: "C:evil.exe".to_string(),
+                    is_dir: false,
+                    size: 1,
+                    modified: None,
+                    encrypted: false,
+                    skip: false,
+                }],
+            ),
+        ));
+
+        assert_eq!(drag_out_items(&panel, row, false), None);
     }
 
     /// F39.6's "These are not draggable" list names `[..]`, empty space, the

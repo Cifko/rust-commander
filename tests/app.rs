@@ -16507,3 +16507,1082 @@ fn drop_during_a_pending_share_open_still_targets_the_still_shown_share_list() {
     // into a later test.
     await_result(&mut net, 2);
 }
+
+// ---- T184 (F40): navigation wiring ----------------------------------------
+//
+// Zip fixtures are built with the `zip` crate's own writer in a tempdir,
+// never taken from `reference/` (CLAUDE.md, DESIGN.md 5.20 "Testing") - the
+// same rule `tests/archive.rs`'s own `build_worked_example` follows; this is
+// a separate test binary, so that helper can't be reused directly and is
+// rebuilt here instead.
+
+use std::io::Write as _;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+/// F40's own worked example (DESIGN.md 5.20's table): `readme.txt` (120
+/// bytes), an explicit `docs/` directory entry, `docs/a.txt` (2,048),
+/// `docs/b.md` (300), `docs/img/logo.png` (5,000, no explicit `docs/img/`
+/// entry) and `tools/run.bat` (40, no explicit `tools/` entry).
+fn build_f40_example_zip(path: &Path) {
+    let file = File::create(path).expect("create");
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file("readme.txt", opts).expect("start_file");
+    zip.write_all(&[b'r'; 120]).expect("write_all");
+    zip.add_directory("docs", opts).expect("add_directory");
+    zip.start_file("docs/a.txt", opts).expect("start_file");
+    zip.write_all(&[b'a'; 2_048]).expect("write_all");
+    zip.start_file("docs/b.md", opts).expect("start_file");
+    zip.write_all(&[b'b'; 300]).expect("write_all");
+    zip.start_file("docs/img/logo.png", opts)
+        .expect("start_file");
+    zip.write_all(&[b'c'; 5_000]).expect("write_all");
+    zip.start_file("tools/run.bat", opts).expect("start_file");
+    zip.write_all(&[b'd'; 40]).expect("write_all");
+    zip.finish().expect("finish");
+}
+
+/// A left/right panel pair like `two_panel_state`, but with a repaint
+/// counter wired in (`AppState::new_with_repaint`) so a test can wait for an
+/// archive worker's result the same way `await_result`/
+/// `wait_until_repaint_count` already wait for a network one - T184's own
+/// background read shares the very same `repaint` plumbing. The left panel
+/// starts in a fresh tempdir holding `pack.zip` (F40's worked example);
+/// `two_panel_state`'s own two/three-file dirs are not needed here.
+fn archive_rig() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    AppState,
+    Arc<AtomicUsize>,
+    PathBuf,
+) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("pack.zip");
+    build_f40_example_zip(&zip_path);
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    (left_dir, right_dir, state, count, zip_path)
+}
+
+/// Drives `state`'s left panel into the row named `name` (an archive file)
+/// and waits for its background read to land - the common first step of
+/// most of the tests below. `count` must be the repaint counter
+/// `archive_rig` returned (or an equivalent one), already at 0 uses so far.
+fn enter_archive(state: &mut AppState, count: &Arc<AtomicUsize>, name: &str) {
+    state.left.cursor = row_named(state, Side::Left, name);
+    state.dispatch(Command::Enter);
+    wait_until_repaint_count(count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+}
+
+/// F40.2: Enter on `pack.zip` leaves the panel showing its old listing at
+/// first, with `pending_status` reading `Reading <shown pack.zip>...`; after
+/// `poll_net` it shows F40.3's root rows, the cursor on row 0, and the panel
+/// is now `archive: Some`.
+#[test]
+fn enter_on_pack_zip_reads_in_the_background_then_shows_f40_3s_root() {
+    let (left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let holding = left_dir.path().to_path_buf();
+
+    state.left.cursor = row_named(&state, Side::Left, "pack.zip");
+    state.dispatch(Command::Enter);
+
+    assert_eq!(
+        state.left.path, holding,
+        "the panel keeps its old listing while the archive is read (F40.2)"
+    );
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some(format!("Reading {}...", zip_path.display()).as_str())
+    );
+
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.left.path, zip_path);
+    assert_eq!(
+        names_of(&state, Side::Left),
+        ["..", "docs", "tools", "readme.txt"]
+    );
+    assert_eq!(state.left.cursor, 0);
+    assert!(state.left.archive.is_some());
+    assert_eq!(state.pending_status(Side::Left), None);
+}
+
+/// F40.4/F40.5: Enter on `[docs]`, then Backspace (`GoUp`), then Enter on
+/// `[..]` at the root, returns to the real folder that holds the archive,
+/// with the cursor on `pack.zip`'s own row, and `archive` back to `None`.
+#[test]
+fn entering_docs_then_backspace_then_dotdot_at_root_returns_to_the_holding_folder() {
+    let (left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let holding = left_dir.path().to_path_buf();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    state.left.cursor = row_named(&state, Side::Left, "docs");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    state.dispatch(Command::GoUp);
+    assert_eq!(state.left.path, zip_path);
+    assert_eq!(state.left.entries[state.left.cursor].name, "docs");
+
+    state.left.cursor = row_named(&state, Side::Left, "..");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, holding);
+    assert_eq!(state.left.entries[state.left.cursor].name, "pack.zip");
+    assert!(state.left.archive.is_none());
+}
+
+/// F40.4: `cd img`, `cd ..` and `cd DOCS` (case-insensitive) move around
+/// inside the archive instantly (no `Reading` status, since it is already in
+/// memory), and the panel shows the archive's own spelling of the matched
+/// name. Ctrl+\\ goes to the real drive root, not the archive's own root
+/// (Q206).
+#[test]
+fn cd_commands_and_ctrl_backslash_behave_as_f40_4_inside_a_local_archive() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert_eq!(state.pending_status(Side::Left), None, "instant, no read");
+
+    state.command_line = "cd img".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs").join("img"));
+
+    state.command_line = "cd ..".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert_eq!(
+        state.left.entries[state.left.cursor].name, "img",
+        "lands on the folder just left"
+    );
+
+    state.command_line = "cd ..".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path);
+    assert_eq!(state.left.entries[state.left.cursor].name, "docs");
+
+    state.command_line = "cd DOCS".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert_eq!(
+        state.display_path(&state.left.path),
+        format!(r"{}\docs", zip_path.display()),
+        "the archive's own spelling is shown, not the typed case"
+    );
+
+    state.dispatch(Command::GoRoot);
+    let drive_root = zip_path
+        .ancestors()
+        .last()
+        .expect("a drive root")
+        .to_path_buf();
+    assert_eq!(state.left.path, drive_root);
+    assert!(state.left.archive.is_none());
+}
+
+/// F40.6: a typed `cd "<tmp>\pack.zip\docs"` from a totally different
+/// starting folder opens that folder in the background; `cd <tmp>\pack.zip`
+/// (no trailing path) opens the archive's root with the cursor on row 0; and
+/// a typed `...\nope`/`...\readme.txt` give F40.6's exact error texts,
+/// resolved synchronously since the panel is already inside that archive.
+#[test]
+fn typed_cd_into_and_to_the_archive_root_and_f40_6_error_texts() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let other_dir = tempfile::tempdir().expect("tempdir");
+    state
+        .navigate(Side::Left, other_dir.path().to_path_buf(), Landing::Top)
+        .expect("nav to the other starting folder");
+
+    state.command_line = format!(r#"cd "{}\docs""#, zip_path.display());
+    state.run_command_line(state.active);
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some(format!("Reading {}...", zip_path.display()).as_str())
+    );
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    // The archive is already open (from the `cd .../docs` above), so this
+    // resolves synchronously through `navigate`'s "inside an open archive"
+    // step - no new background read, hence no further repaint to wait for.
+    // `target` (the root) is `current`'s parent, so `cd_landing` (F12.7,
+    // unchanged by T184) lands the cursor on `docs`, the folder just left,
+    // not row 0.
+    state.command_line = format!("cd {}", zip_path.display());
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path);
+    assert_eq!(state.left.entries[state.left.cursor].name, "docs");
+
+    state.command_line = format!(r#"cd "{}\nope""#, zip_path.display());
+    state.run_command_line(state.active);
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The directory \"{}\\nope\" does not exist.",
+                zip_path.display()
+            ),
+        })
+    );
+    state.dialog = None;
+
+    state.command_line = format!(r#"cd "{}\readme.txt""#, zip_path.display());
+    state.run_command_line(state.active);
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!("\"{}\\readme.txt\" is not a directory.", zip_path.display()),
+        })
+    );
+}
+
+/// F40.1: a real directory literally named `x.zip` still opens as an
+/// ordinary directory, never misdetected as an archive.
+#[test]
+fn a_real_directory_named_x_zip_still_opens_as_an_ordinary_directory() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let fake = left_dir.path().join("x.zip");
+    std::fs::create_dir(&fake).expect("mkdir");
+    std::fs::write(fake.join("inside.txt"), b"hi").expect("write");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "x.zip");
+    state.dispatch(Command::Enter);
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.left.path, fake);
+    assert!(
+        state.left.archive.is_none(),
+        "a real directory must never be misdetected as an archive"
+    );
+    assert_eq!(names_of(&state, Side::Left), ["..", "inside.txt"]);
+}
+
+/// F40.12: a damaged `x.zip` gives the Error dialog with its exact text, and
+/// the panel stays exactly where it was (F1.11).
+#[test]
+fn a_damaged_zip_gives_the_f40_12_dialog_and_leaves_the_panel_unchanged() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let bad = left_dir.path().join("x.zip");
+    std::fs::write(&bad, b"not a zip at all").expect("write");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let holding = left_dir.path().to_path_buf();
+
+    state.left.cursor = row_named(&state, Side::Left, "x.zip");
+    state.dispatch(Command::Enter);
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "Cannot open \"{}\": the file is not a valid ZIP archive, or it is damaged",
+                bad.display()
+            ),
+        })
+    );
+    assert_eq!(
+        state.left.path, holding,
+        "the panel stays exactly where it was"
+    );
+    assert!(state.left.archive.is_none());
+}
+
+/// F23.9's own "late result is dropped" rule, reused for an archive read: a
+/// new navigation started while `Reading ...` is still pending drops it, and
+/// its late result (once the worker does finish) is ignored.
+#[test]
+fn a_navigation_while_an_archive_read_is_pending_drops_the_late_result() {
+    let (left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    let sub = left_dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("mkdir sub");
+
+    state.left.cursor = row_named(&state, Side::Left, "pack.zip");
+    state.dispatch(Command::Enter);
+    assert!(state.pending_status(Side::Left).is_some());
+
+    state
+        .navigate(Side::Left, sub.clone(), Landing::Top)
+        .expect("a local navigation while the archive read is pending");
+    assert_eq!(state.left.path, sub);
+    assert_eq!(state.pending_status(Side::Left), None);
+
+    // Let the archive worker finish and send its now-stale result.
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.left.path, sub,
+        "the late result must be ignored, not applied"
+    );
+    assert!(state.left.archive.is_none());
+}
+
+/// F40.15: a 20,000-member Zip shows `Reading ...` in the status line before
+/// `poll_net` completes, proving this goes through the background worker and
+/// not a synchronous block on the UI thread.
+#[test]
+fn a_twenty_thousand_member_zip_shows_reading_before_poll_net_completes() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("big.zip");
+    {
+        let file = File::create(&zip_path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..20_000u32 {
+            zip.start_file(format!("f{i:05}.txt"), opts)
+                .expect("start_file");
+            zip.write_all(b"x").expect("write_all");
+        }
+        zip.finish().expect("finish");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "big.zip");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, left_dir.path().to_path_buf());
+    assert!(
+        state
+            .pending_status(Side::Left)
+            .is_some_and(|s| s.starts_with("Reading ")),
+        "status must already read Reading ... before the worker thread finishes"
+    );
+
+    wait_until_repaint_count(&count, 1, Duration::from_secs(20));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.left.entries.len(), 20_001, "20,000 members + [..]");
+    assert!(state.left.archive.is_some());
+}
+
+/// F40.16/Q209: the refresh a finished job triggers (F1.16/F3.11) keeps the
+/// cursor and never re-reads the archive file - deleting it from disk after
+/// entering, then triggering a refresh, leaves the in-memory listing intact.
+#[test]
+fn a_job_finishing_refreshes_an_archive_panel_without_rereading_the_deleted_file() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "tools");
+
+    std::fs::remove_file(&zip_path).expect("remove pack.zip");
+
+    let id = empty_job(&mut state);
+    state.on_job_events(vec![JobEvent::Finished(
+        id,
+        JobOutcome {
+            cancelled: false,
+            errors: Vec::new(),
+            completed: Vec::new(),
+        },
+    )]);
+
+    assert_eq!(
+        names_of(&state, Side::Left),
+        ["..", "docs", "tools", "readme.txt"],
+        "still the in-memory listing, even though the file is gone"
+    );
+    assert_eq!(state.left.entries[state.left.cursor].name, "tools");
+    assert!(state.left.archive.is_some());
+}
+
+/// F40.14: an archive reached through a fake share mount (the existing
+/// `mount_share_directly` seam, F23's own) is shown with the full UNC-style
+/// display path, and Ctrl+\\ from inside it goes to the share's own root,
+/// not the drive root.
+#[test]
+fn an_archive_under_a_fake_share_shows_the_unc_path_and_ctrl_backslash_goes_to_the_share_root() {
+    let mut net = net_rig(None, false);
+    let share_dir = mount_share_directly(&mut net, srv_share());
+    let share_root = share_dir.path().to_path_buf();
+    let zip_path = share_root.join("pack.zip");
+    build_f40_example_zip(&zip_path);
+
+    net.state
+        .navigate(Side::Left, zip_path.clone(), Landing::Top)
+        .expect("starts");
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Reading \\srv\share\pack.zip...")
+    );
+    await_result(&mut net, 1);
+
+    assert_eq!(net.state.left.path, zip_path);
+    assert_eq!(net.state.left.floor, Some(share_root.clone()));
+    assert!(net.state.left.archive.is_some());
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "docs");
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.display_path(&net.state.left.path),
+        r"\\srv\share\pack.zip\docs"
+    );
+
+    // The share's own root is itself "network" (it is exactly the mount's
+    // `local_root`), so this is a background `NetJob::List`, not a
+    // synchronous step - same as any other share-root navigation (F23.9).
+    net.state.dispatch(Command::GoRoot);
+    await_result(&mut net, 2);
+    assert_eq!(
+        net.state.left.path, share_root,
+        "Ctrl+\\ goes to the share's own root (F23.4), not the archive's own root (Q206)"
+    );
+}
+
+/// Q215: a pending `Open` (share connect) whose listing then fails with
+/// `NotFound`/`NotDir`, but which is really an archive path, retries via
+/// `navigate` instead of showing the plain F23.8 error - this covers typing
+/// `cd \\srv\share\pack.zip\docs` for a share that was not open yet.
+#[test]
+fn q215_a_pending_open_that_is_really_an_archive_path_retries_instead_of_erroring() {
+    let mut net = net_rig(None, false);
+    let root = share_root(&net);
+    let zip_path = root.join("pack.zip");
+    build_f40_example_zip(&zip_path);
+
+    net.state.command_line = r#"cd "\\srv\share\pack.zip\docs""#.to_string();
+    net.state.run_command_line(net.state.active);
+    assert_eq!(
+        net.state.pending_status(Side::Left),
+        Some(r"Connecting to \\srv\share...")
+    );
+
+    // The `Open` lands (connected, but its own folder-level listing is
+    // `NotFound`, since `pack.zip` is a file) - `poll_net` retries it as an
+    // archive path instead of showing an error.
+    await_result(&mut net, 1);
+    assert_eq!(
+        net.state.dialog, None,
+        "no error dialog - it retried instead"
+    );
+    assert!(
+        net.state.pending_status(Side::Left).is_some(),
+        "the retry itself is a second pending read (the archive open)"
+    );
+
+    await_result(&mut net, 2);
+    assert_eq!(net.state.left.path, zip_path.join("docs"));
+    assert_eq!(net.state.left.floor, Some(root));
+    assert!(net.state.left.archive.is_some());
+}
+
+/// F40.6: the display path used for the command-line prompt
+/// (`ui/mod.rs`'s own `self.state.display_path(&self.state.active_panel()
+/// .path)`), the path field's prefill (`begin_path_edit`) and the bookmark
+/// Insert text (F24.5, `Command::BookmarkAdd`) all route through
+/// `AppState::display_path`, and all show the trailing `\` at the archive's
+/// own root the same way a share root already gets one.
+#[test]
+fn the_display_path_is_used_for_the_path_field_prefill_and_the_bookmark_insert_text() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    let root_text = format!("{}\\", zip_path.display());
+    assert_eq!(
+        state.display_path(&state.left.path),
+        root_text,
+        "F40.6: the archive's own root is shown with a trailing \\"
+    );
+
+    state.begin_path_edit(Side::Left);
+    assert_eq!(
+        state.path_edit.as_ref().map(|edit| edit.text.clone()),
+        Some(root_text.clone())
+    );
+    state.path_edit = None;
+
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    state.settings_location = Some(SettingsLocation::in_app_dir(
+        settings_dir.path().to_path_buf(),
+    ));
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    assert!(state.settings.bookmarks.paths.contains(&root_text));
+}
+
+/// F34: Ctrl+Shift+C's copied-path text is correct for a file inside an
+/// archive - `PanelState::child_path(&entry.name)`'s own `.display()`
+/// already gives the right text, since it builds on `panel.path` itself,
+/// the archive's own virtual path (see `Command::CopyCurrentPath`). The
+/// drive-prefixed-name cases below cover why this goes through `child_path`
+/// rather than a bare `Path::join` (T184 review round 2 MAJOR).
+#[test]
+fn ctrl_shift_c_copies_the_correct_path_for_a_file_inside_an_archive() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        state.pending_clipboard_text,
+        Some(format!("{}\\readme.txt", zip_path.display()))
+    );
+}
+
+/// F35: `Command::SyncPanelPath` carries an archive location from the
+/// (inactive) source panel over to the destination panel - `navigate`'s own
+/// synchronous "inside an open archive" step applies on the destination
+/// side too, since the check is "either panel's" archive, not just the one
+/// being navigated.
+#[test]
+fn f35_sync_carries_an_archive_location_to_the_other_panel() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "docs");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    // The right panel is active; Left (the source) is not, so `SyncPanelPath`
+    // uses its own current path directly rather than its cursor.
+    state.active = Side::Right;
+    state.dispatch(Command::SyncPanelPath(Side::Right));
+
+    assert_eq!(state.right.path, zip_path.join("docs"));
+    assert!(state.right.archive.is_some());
+    assert_eq!(
+        names_of(&state, Side::Right),
+        ["..", "img", "a.txt", "b.md"]
+    );
+}
+
+// ---- T184 code review round 2, MAJOR: a drive-prefixed member name must
+// never escape the archive through `Path::join`'s Windows quirk ----------
+//
+// `Path::new(base).join("C:calc.exe")` (or any other bare `<letter>:<rest>`
+// part) discards `base` entirely and returns the drive-relative
+// `C:calc.exe`/`C:evil` on its own - a real, ambient path that resolves
+// against the *process's* current directory on that drive, not against
+// anything under the archive. `split_member_name` (archive/mod.rs) only
+// drops a member whose first *path part* is a bare two-character `C:` (from
+// a name like `C:/x`); a single-part name with no separator at all, like
+// `C:calc.exe`, is not caught by that guard - it is still listed (with
+// `name_ok: false`, since `:` fails the general Windows-char check), for
+// browsing, exactly as F40.11 intends. These tests reproduce the reviewer's
+// exact finding against that listed-but-unsafe name.
+
+/// A fixture with two drive-prefixed members: `C:calc.exe`, a top-level
+/// *file*, and `C:evil/inside.txt`, which (F40.11's implied-folder rule)
+/// gives a top-level *folder* named `C:evil` holding one file.
+fn build_drive_prefix_zip(path: &Path) {
+    let file = File::create(path).expect("create");
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file("C:calc.exe", opts).expect("start_file");
+    zip.write_all(&[b'x'; 16]).expect("write_all");
+    zip.start_file("C:evil/inside.txt", opts)
+        .expect("start_file");
+    zip.write_all(&[b'y'; 8]).expect("write_all");
+    zip.finish().expect("finish");
+}
+
+/// Like `archive_rig`, but the left panel's tempdir holds `pack.zip` built
+/// by `build_drive_prefix_zip` instead of F40's worked example.
+fn drive_prefix_rig() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    AppState,
+    Arc<AtomicUsize>,
+    PathBuf,
+) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("pack.zip");
+    build_drive_prefix_zip(&zip_path);
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    (left_dir, right_dir, state, count, zip_path)
+}
+
+/// MAJOR, part (a): Enter on `C:calc.exe` (a non-archive file inside an
+/// archive) must never reach `open_entered_file` - that is the exact
+/// fall-through the review found, which (before this fix) built
+/// `panel.path.join("C:calc.exe")`, discarding the archive's own path and
+/// silently targeting a real, drive-relative `C:calc.exe` on the actual
+/// filesystem. The sanity check below rules out this test accidentally
+/// passing "by luck" because no such file exists for real; the dialog
+/// assertion below it does not actually depend on that luck either way (the
+/// old code gave a dialog quoting the bare `C:calc.exe` path if the file did
+/// not exist for real, or silently attempted a real launch if it did) - the
+/// fixed code gives neither.
+#[test]
+fn entering_a_drive_prefixed_member_file_never_touches_a_real_path() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    // Sanity (per the review): the test process's own current directory
+    // must not coincidentally hold a real file named exactly `calc.exe`,
+    // or this test's intent (never touching a real path at all) would be
+    // harder to tell apart from "touched a real path that happened not to
+    // exist".
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        !cwd.join("calc.exe").is_file(),
+        "test precondition: the process's own cwd must not really contain calc.exe"
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "C:calc.exe");
+    state.dispatch(Command::Enter);
+
+    assert_eq!(
+        state.dialog, None,
+        "no dialog at all - the fixed code returns before building any path"
+    );
+    assert_eq!(state.left.path, zip_path, "the panel must stay put");
+    assert!(state.left.archive.is_some());
+}
+
+/// MAJOR, part (b): Enter on `C:evil` (a drive-prefixed *folder* member)
+/// must navigate within the archive to its own listing, never out to a real
+/// folder on the real filesystem - `plan_enter`'s `Dir` arm now builds the
+/// child path through `archive_path` (text), so a mid-path `C:evil` becomes
+/// a plain `Normal` component instead of something `Path::join` can
+/// misinterpret as a fresh drive-relative root.
+#[test]
+fn entering_a_drive_prefixed_member_folder_stays_inside_the_archive() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    // Sanity: a real `C:evil` folder relative to the test process's own cwd
+    // must not coincidentally exist either.
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        !cwd.join("evil").is_dir(),
+        "test precondition: the process's own cwd must not really contain an evil dir"
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "C:evil");
+    state.dispatch(Command::Enter);
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(
+        state.left.path,
+        // Built the same way `archive_path` builds it, as text - unlike
+        // `zip_path.join("C:evil")`, which would hit this exact same
+        // `Path::join` quirk in the test's own expected value.
+        PathBuf::from(format!("{}\\C:evil", zip_path.display())),
+        "navigation must stay under the archive's own file, in the \
+         archive's own spelling - never escape to a real drive-relative path"
+    );
+    assert!(state.left.archive.is_some());
+    assert_eq!(names_of(&state, Side::Left), ["..", "inside.txt"]);
+}
+
+/// MAJOR, part (b) again: Ctrl+Shift+C on either drive-prefixed row copies
+/// the safe archive-internal display text, never a real drive-relative
+/// path. `Command::CopyCurrentPath`'s `Dir`/`File` arm now goes through
+/// `PanelState::child_path` too.
+#[test]
+fn ctrl_shift_c_on_drive_prefixed_rows_copies_the_archive_internal_path() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    state.left.cursor = row_named(&state, Side::Left, "C:calc.exe");
+    state.dispatch(Command::CopyCurrentPath);
+    assert_eq!(
+        state.pending_clipboard_text,
+        Some(format!("{}\\C:calc.exe", zip_path.display()))
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "C:evil");
+    state.dispatch(Command::CopyCurrentPath);
+    assert_eq!(
+        state.pending_clipboard_text,
+        Some(format!("{}\\C:evil", zip_path.display()))
+    );
+}
+
+/// MINOR: Ctrl+Shift+C on `[..]` one level inside an archive (here, `docs`,
+/// going back up to the archive's own root) must carry F40.6's trailing
+/// `\`, the same way the panel's own `path` would show it - `plan_up`'s
+/// `Path::parent()` does not add it on its own.
+#[test]
+fn ctrl_shift_c_on_dotdot_one_level_inside_an_archive_has_the_trailing_backslash() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "docs");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    state.left.cursor = row_named(&state, Side::Left, "..");
+    state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        state.pending_clipboard_text,
+        Some(format!("{}\\", zip_path.display())),
+        "F40.6: the archive's own root carries a trailing backslash, even \
+         when reached from `[..]` rather than from `path` itself"
+    );
+}
+
+// ---- T184 code review round 2, MINOR: the F23.9 timeout exemption for
+// `PendingKind::Archive` had no test coverage ----------------------------
+
+/// F23.9/Q209: an `Archive` pending must never time out, however stale
+/// `now` is, and must never reach `PendingKind::server()`'s own
+/// `unreachable!()` - and `net_repaint_after` must not schedule a repaint
+/// off it either, since there is nothing to time out against.
+#[test]
+fn archive_pending_is_exempt_from_the_f23_9_timeout_and_net_repaint_after() {
+    let (_left_dir, _right_dir, mut state, _count, zip_path) = archive_rig();
+
+    state.left.cursor = row_named(&state, Side::Left, "pack.zip");
+    state.dispatch(Command::Enter);
+    let expected_status = format!("Reading {}...", zip_path.display());
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some(expected_status.as_str()),
+        "the archive read must still be pending right after Enter"
+    );
+
+    // Q209: an Archive pending alone must never force an early repaint
+    // scheduled against `net_timeout`.
+    assert_eq!(
+        state.net_repaint_after(Instant::now()),
+        None,
+        "net_repaint_after must skip a pending Archive read"
+    );
+
+    // Far past any ordinary network timeout, and before the worker's own
+    // result has had any realistic chance to land.
+    let far_future = Instant::now() + state.net_timeout * 10;
+    state.poll_net(far_future);
+
+    assert_eq!(
+        state.dialog, None,
+        "no timeout error, and no panic in PendingKind::server()"
+    );
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some(expected_status.as_str()),
+        "the pending archive read must still be in place, not cancelled/timed out"
+    );
+}
+
+// ---- Tester's own adversarial pass (independent of both review rounds) ---
+//
+// Specifically hunting for one more instance of the "drive-prefixed archive
+// member name escapes via `Path::join`" bug class (already found and fixed
+// three times over: T180's planning, T183's extraction, and T184's own
+// navigation/drag-out above), through call sites the two review rounds'
+// own regression tests did not yet exercise end-to-end.
+
+/// F35, with a drive-prefixed folder: the gap the previous round's
+/// `f35_sync_carries_an_archive_location_to_the_other_panel` left open - that
+/// test deliberately exercised `SyncPanelPath`'s *other* branch (the active
+/// panel is not the source, so the source's already-applied `path` is
+/// copied directly). This one makes the active panel the source instead, so
+/// `SyncPanelPath`'s own call to `PanelState::plan_enter` - not a plain
+/// `Enter` keypress - is what resolves the drive-prefixed cursor row, through
+/// `plan_enter`'s `Dir` arm and `child_path`/`archive_path`. The review only
+/// traced this by code reading; this proves it end-to-end.
+#[test]
+fn f35_sync_carries_a_drive_prefixed_archive_location_safely() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    // Sanity (per the review's own drive-prefix tests): no real "evil"
+    // folder relative to the test process's own cwd.
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        !cwd.join("evil").is_dir(),
+        "test precondition: the process's own cwd must not really contain an evil dir"
+    );
+
+    // The cursor sits on the drive-prefixed `Dir` row, not yet entered -
+    // `SyncPanelPath`'s own `plan_enter` call is what must resolve it.
+    state.left.cursor = row_named(&state, Side::Left, "C:evil");
+    assert_eq!(state.active, Side::Left, "Left (the source) must be active");
+
+    state.dispatch(Command::SyncPanelPath(Side::Right));
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(
+        state.right.path,
+        PathBuf::from(format!("{}\\C:evil", zip_path.display())),
+        "the synced path must stay under the archive's own file, in the \
+         archive's own spelling - never a real, drive-relative escape"
+    );
+    assert!(state.right.archive.is_some());
+    assert_eq!(names_of(&state, Side::Right), ["..", "inside.txt"]);
+    assert!(
+        !cwd.join("evil").is_dir(),
+        "still no real evil dir after the sync"
+    );
+}
+
+/// F24, with a drive-prefixed folder: a bookmark added while the panel sits
+/// inside a drive-prefixed archive folder, then used later - after leaving
+/// the archive entirely - to navigate back to it. Exercises the *other*
+/// direction from the drive-prefix tests above: text built from
+/// `display_path`/`child_path` going back out through `open_typed_path`'s
+/// `resolve_cd_target` and `archive_candidates`/`ArchiveJob::Open`, not back
+/// in through `plan_enter` - a different call path the review traced only
+/// for the add side, not this round trip.
+#[test]
+fn bookmark_added_on_a_drive_prefixed_row_navigates_back_to_it_later() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    state.left.cursor = row_named(&state, Side::Left, "C:evil");
+    state.dispatch(Command::Enter);
+    let bookmarked_path = PathBuf::from(format!("{}\\C:evil", zip_path.display()));
+    assert_eq!(state.left.path, bookmarked_path);
+    assert!(state.left.archive.is_some());
+
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    state.settings_location = Some(SettingsLocation::in_app_dir(
+        settings_dir.path().to_path_buf(),
+    ));
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkAdd);
+    let bookmark_text = format!("{}\\C:evil", zip_path.display());
+    assert!(state.settings.bookmarks.paths.contains(&bookmark_text));
+
+    // Leave the archive entirely (F40.5): up to the archive's own root, then
+    // up again to the real folder that holds it.
+    state.dispatch(Command::GoUp);
+    assert!(state.left.archive.is_some(), "still inside, at the root");
+    state.dispatch(Command::GoUp);
+    assert!(
+        state.left.archive.is_none(),
+        "fully left the archive, back on the real holding folder"
+    );
+
+    // Sanity: still no real "evil" folder anywhere real this test could
+    // have touched.
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(!cwd.join("evil").is_dir());
+
+    let before = count.load(Ordering::SeqCst);
+    state.dispatch(Command::BookmarkMenu);
+    state.dispatch(Command::BookmarkJump);
+    wait_until_repaint_count(&count, before + 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.dialog, None,
+        "the bookmarked archive-internal path must resolve cleanly"
+    );
+    assert_eq!(
+        state.left.path, bookmarked_path,
+        "back inside the archive, at the same drive-prefixed folder - never \
+         a real, drive-relative escape"
+    );
+    assert!(state.left.archive.is_some());
+    assert_eq!(names_of(&state, Side::Left), ["..", "inside.txt"]);
+    assert!(
+        !cwd.join("evil").is_dir(),
+        "still no real evil dir afterwards"
+    );
+}
+
+/// The drive-selector command (`AppState::select_drive`, what the drive
+/// combo/buttons - `ui/panel_view.rs`'s `drive_selected` - actually calls,
+/// distinct from Ctrl+\\/`cd \\`'s `GoRoot`, which the existing
+/// `cd_commands_and_ctrl_backslash_behave_as_f40_4_inside_a_local_archive`
+/// test already covers) must leave an archive panel cleanly: `target` here
+/// is a real drive root handed in directly, never built by joining any
+/// archive member name, so there is nothing for the escape bug to find -
+/// this pins that down with a regression test rather than leaving it as an
+/// untested assumption.
+#[test]
+fn drive_selector_leaves_an_archive_panel_cleanly() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "docs");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    let drive_root = zip_path
+        .ancestors()
+        .last()
+        .expect("a drive root")
+        .to_path_buf();
+    state.select_drive(Side::Right, drive_root.clone());
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.right.path, drive_root);
+    assert!(
+        state.right.archive.is_none(),
+        "F40.5: a drive selection leaves the archive"
+    );
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "select_drive activates the chosen side, like a click (Q3)"
+    );
+    // The other panel, still inside the archive, is untouched.
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert!(state.left.archive.is_some());
+}
+
+/// `PanelState::child_path` outside an archive (`archive: None`) must behave
+/// exactly like a bare `Path::join` - the refactor (T184) touched many call
+/// sites to add the archive branch, and this pins down that the common,
+/// non-archive case is byte-for-byte unchanged, including for a name that
+/// would trip the `Path::join` drive-prefix quirk if it were ever joined -
+/// `child_path` only special-cases that name *inside* an archive (where the
+/// name came from an untrusted member list); outside one, reproducing
+/// `Path::join`'s own quirks exactly is correct, not a new bug.
+#[test]
+fn child_path_outside_an_archive_matches_plain_path_join() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), b"x").expect("write");
+    let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+    assert!(panel.archive.is_none());
+
+    for name in ["a.txt", "sub", "C:evil", "weird name.txt", ".."] {
+        assert_eq!(
+            panel.child_path(name),
+            panel.path.join(name),
+            "outside an archive, child_path must be exactly Path::join for {name:?}"
+        );
+    }
+}
+
+/// F38.2/F1.10: Enter always acts on the cursor row, but never moves the
+/// cursor by itself (only a mouse click does, before Enter/double-click
+/// runs - see `double_click_row`, which calls `click_row` first). The
+/// T184-review stopgap that makes Enter on a non-archive file row inside an
+/// archive panel a clean no-op (ahead of T186's real `UnpackFor::Open`) must
+/// still behave like every other "Enter does nothing more" case (F38.2's
+/// own "on an empty panel, nothing happens") - not silently also skip
+/// whatever cursor confirmation a plain Enter keypress already implies. This
+/// proves the no-op really is a no-op: no dialog, no panel/cursor change,
+/// nothing launched - matching a plain Enter on an ordinary file that no
+/// longer exists in spirit (F38.5), except here there is nothing to report
+/// at all because the path was never a real filesystem path to begin with.
+#[test]
+fn enter_on_a_non_archive_file_row_inside_an_archive_is_a_clean_no_op() {
+    let (_left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+
+    let row = row_named(&state, Side::Left, "readme.txt");
+    state.left.cursor = row;
+    let before_path = state.left.path.clone();
+    let before_entries = state.left.entries.clone();
+    let before_dialog = state.dialog.clone();
+
+    state.dispatch(Command::Enter);
+
+    assert_eq!(
+        state.dialog, before_dialog,
+        "no dialog at all - a clean no-op, not an error"
+    );
+    assert_eq!(
+        state.left.cursor, row,
+        "the cursor stays exactly where Enter found it - keyboard Enter \
+         never moves the cursor on its own, only a preceding click does"
+    );
+    assert_eq!(state.left.path, before_path, "the panel does not change");
+    assert_eq!(state.left.entries, before_entries);
+    assert!(state.left.archive.is_some());
+}
+
+/// F40.5/F40.16: entering the same archive again reads it again from disk -
+/// the gap the existing refresh test
+/// (`a_job_finishing_refreshes_an_archive_panel_without_rereading_the_deleted_file`)
+/// left open: that one proves a *refresh* does not reread, but nothing
+/// proved the opposite claim, that actually *leaving and re-entering* does
+/// reread. Here the archive file on disk gains an extra member between the
+/// first Enter and the second one; only a genuine re-read would show it.
+#[test]
+fn entering_the_same_archive_again_after_leaving_rereads_it_from_disk() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    assert!(
+        !names_of(&state, Side::Left).contains(&"extra.txt".to_string()),
+        "not present yet"
+    );
+
+    // Leave the archive entirely (F40.5), back to the real holding folder.
+    state.dispatch(Command::GoUp);
+    assert!(state.left.archive.is_none());
+    assert_eq!(state.left.entries[state.left.cursor].name, "pack.zip");
+
+    // Rewrite the archive on disk with one extra top-level member.
+    {
+        let file = File::create(&zip_path).expect("recreate pack.zip");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("readme.txt", opts).expect("start_file");
+        zip.write_all(&[b'r'; 120]).expect("write_all");
+        zip.start_file("extra.txt", opts).expect("start_file");
+        zip.write_all(&[b'e'; 7]).expect("write_all");
+        zip.finish().expect("finish");
+    }
+
+    let before = count.load(Ordering::SeqCst);
+    state.dispatch(Command::Enter);
+    wait_until_repaint_count(&count, before + 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.dialog, None);
+    assert!(state.left.archive.is_some());
+    assert_eq!(
+        names_of(&state, Side::Left),
+        ["..", "extra.txt", "readme.txt"],
+        "F40.16: the new on-disk content shows up, so this was a genuine \
+         re-read, not a cached listing from the first Enter"
+    );
+}

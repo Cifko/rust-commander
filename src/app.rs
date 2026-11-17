@@ -15,6 +15,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::archive::worker::{self as archive_worker, ArchiveJob, ArchiveOutcome, ArchiveResult};
+use crate::archive::{
+    archive_candidates, format_of_name, nested_message, ArchiveIndex, InnerError,
+};
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
 use crate::compare::Compare;
@@ -33,7 +37,7 @@ use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
-use crate::ops::{resolve_destination, validate, Destination, OpKind};
+use crate::ops::{is_same_or_within, resolve_destination, validate, Destination, OpKind};
 use crate::panel::{Landing, PanelState};
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -1217,6 +1221,14 @@ pub struct AppState {
     /// Where the worker threads send their results (`poll_net` receives them).
     net_tx: Sender<NetResult>,
     net_rx: Receiver<NetResult>,
+    /// Where the archive worker thread sends its results (T184, 5.20
+    /// "navigate"): a second channel, since `ArchiveResult` carries a
+    /// differently-shaped outcome than `NetResult` does, but the same shared
+    /// `net_pending`/`net_next_id` slot and id sequence as `net_tx`/`net_rx`
+    /// above - a `PendingKind::Archive` request lives in that same array,
+    /// `poll_net` just also drains this channel for it.
+    archive_tx: Sender<ArchiveResult>,
+    archive_rx: Receiver<ArchiveResult>,
     /// F23.5/F23.10: the credentials accepted for a server this session,
     /// keyed by the server name lowercased (`ShareName`'s own case-
     /// insensitive comparison, done explicitly here since a `HashMap` key
@@ -1247,6 +1259,15 @@ enum PendingKind {
     /// Listing this server's shares (F23.14). Also what the Credentials
     /// dialog's OK retries the listing with.
     Shares(String),
+    /// Locating and reading an archive, or listing `target` as a plain
+    /// folder when it turns out not to be inside one after all (T184, 5.20
+    /// "navigate"). Exempt from the F23.9 timeout and from
+    /// `net_repaint_after` (Q209): a large archive's own read may
+    /// legitimately take a while, and there is nothing to time out against.
+    /// The path, kept for `apply_archive_result`'s own `Plain`-failure text
+    /// (`share_of`), which - unlike `List`'s own pending - has no `ShareName`
+    /// of its own to fall back on.
+    Archive(PathBuf),
 }
 
 impl PendingKind {
@@ -1257,6 +1278,14 @@ impl PendingKind {
             PendingKind::List(share) => &share.server,
             PendingKind::Open(unc) => &unc.share.server,
             PendingKind::Shares(server) => server,
+            // Never actually reached: an `Archive` pending is excluded from
+            // the F23.9 timeout loop (the only caller that is not itself
+            // guarded by `pending.creds.is_some()`, which is always `false`
+            // for an `Archive` pending) - kept so this match stays
+            // exhaustive as new `PendingKind` variants are added.
+            PendingKind::Archive(_) => {
+                unreachable!("an Archive pending never reaches a call to server()")
+            }
         }
     }
 }
@@ -1325,6 +1354,35 @@ fn net_slot(side: Side) -> usize {
         Side::Left => 0,
         Side::Right => 1,
     }
+}
+
+/// `path`'s own components past `base`'s, as plain strings (T184, 5.20
+/// "Where \"inside an archive\" lives"/"navigate"): used both to find a
+/// target's inner archive parts (`base` = the open archive's own file) and,
+/// in `refresh_side`, to recover them from an already-applied `panel.path`.
+/// Gives whatever case `path` itself used - the caller resolves it to the
+/// archive's own spelling when that matters (`ArchiveIndex::resolve`).
+pub(crate) fn relative_parts(path: &Path, base: &Path) -> Vec<String> {
+    path.components()
+        .skip(base.components().count())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `file` joined with `inner`'s parts (5.20 "navigate"/F40.6), built as text
+/// rather than through `Path::join` - the same way `UncPath::display` builds
+/// a share path, so the archive's own root (`inner` empty) carries a
+/// trailing `\` baked directly into the real `PathBuf`, exactly the
+/// mechanism a share root's trailing `\` already comes from (`Mount::
+/// local_root`/`ShareName::root_text`), not a display-time add-on -
+/// `AppState::display_path` needs no extra logic for F40.6 because of this.
+pub(crate) fn archive_path(file: &Path, inner: &[String]) -> PathBuf {
+    let mut text = file.to_string_lossy().into_owned();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    text.push_str(&inner.join(r"\"));
+    PathBuf::from(text)
 }
 
 /// The F23.8 Error dialog text for a failed folder read (`poll_net`). `shown`
@@ -1449,6 +1507,7 @@ impl AppState {
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (net_tx, net_rx) = mpsc::channel();
+        let (archive_tx, archive_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
         Self {
             left,
@@ -1502,6 +1561,8 @@ impl AppState {
             net_next_id: 1,
             net_tx,
             net_rx,
+            archive_tx,
+            archive_rx,
             session_credentials: HashMap::new(),
             repaint,
         }
@@ -2080,15 +2141,42 @@ impl AppState {
             // for), and an empty panel also falls back to the panel's own
             // path. `ui/mod.rs` drains `pending_clipboard_text` into
             // `egui::Context::copy_text` and clears it back to `None`.
+            //
+            // T184 review MAJOR: a directory/file row's path is built via
+            // `PanelState::child_path`, which goes through `archive_path`
+            // (text, never `Path::join`) when the panel is inside an archive
+            // - `Path::join` on a drive-prefixed archive member name (e.g.
+            // `C:calc.exe`) would otherwise discard `panel.path` and copy a
+            // real, wrong, drive-relative path.
+            //
+            // T184 review MINOR: `plan_up`'s `Path::parent()` does not carry
+            // F40.6's trailing `\` convention, so `[..]` one level inside an
+            // archive would copy its parent without it when that parent is
+            // the archive's own root (`parent` component-wise equal to
+            // `ix.file`). `archive_path(&ix.file, &[])` is used instead in
+            // that case, to carry the trailing `\` the same way the panel's
+            // own `path` would show it.
             Command::CopyCurrentPath => {
                 let panel = self.active_panel();
                 let path = match panel.entries.get(panel.cursor) {
                     Some(entry) => match entry.kind {
-                        EntryKind::Dir | EntryKind::File => panel.path.join(&entry.name),
-                        EntryKind::Parent => panel
-                            .plan_up()
-                            .map(|(parent, _)| parent)
-                            .unwrap_or_else(|| panel.path.clone()),
+                        EntryKind::Dir | EntryKind::File => panel.child_path(&entry.name),
+                        EntryKind::Parent => {
+                            let parent = panel
+                                .plan_up()
+                                .map(|(parent, _)| parent)
+                                .unwrap_or_else(|| panel.path.clone());
+                            match &panel.archive {
+                                Some(ix)
+                                    if is_same_or_within(&parent, &ix.file)
+                                        && parent.components().count()
+                                            == ix.file.components().count() =>
+                                {
+                                    archive_path(&ix.file, &[])
+                                }
+                                _ => parent,
+                            }
+                        }
                     },
                     None => panel.path.clone(),
                 };
@@ -2173,7 +2261,12 @@ impl AppState {
         }
         let name = entry.name.clone();
         let cwd = panel.path.clone();
-        let path = cwd.join(&name);
+        // T184 review MAJOR: `child_path`, not a bare `Path::join` - see
+        // `PanelState::targets`'s own doc comment. View/Edit's real archive
+        // handling (Unpack, or the read-only block) is T185/T186's job;
+        // until then this simply reports "does not exist" for a member,
+        // exactly as it did before, but without the drive-escape risk.
+        let path = panel.child_path(&name);
         if !path.is_file() {
             self.show_error(format!("The file \"{}\" does not exist.", path.display()));
             return;
@@ -2859,12 +2952,52 @@ impl AppState {
             }
         }
         let panel = self.side_panel(side);
-        let file_target = panel
+        let cursor_file = panel
             .entries
             .get(panel.cursor)
             .filter(|entry| entry.kind == EntryKind::File)
-            .map(|entry| (panel.path.join(&entry.name), panel.path.clone()));
-        if let Some((path, cwd)) = file_target {
+            .map(|entry| entry.name.clone());
+        // T184, 5.20 "enter_row": an archive row is handled here, before the
+        // ordinary file branch below - either entering it (F40.2) or, inside
+        // an archive already, F40.13's "nested archive" message.
+        if let Some(name) = cursor_file.filter(|name| format_of_name(name).is_some()) {
+            if panel.archive.is_some() {
+                self.show_error(nested_message(&name));
+            } else {
+                let target = panel.path.join(&name);
+                if let Err(message) = self.navigate(side, target, Landing::Top) {
+                    self.show_error(message);
+                }
+            }
+            return;
+        }
+        let panel = self.side_panel(side);
+        let on_file_row = panel
+            .entries
+            .get(panel.cursor)
+            .is_some_and(|entry| entry.kind == EntryKind::File);
+        if on_file_row {
+            // T184 review MAJOR: a non-archive file inside an archive used
+            // to fall through to `open_entered_file` below, built from
+            // `panel.path.join(&entry.name)`. 5.20's own text says this case
+            // "starts an Unpack for `UnpackFor::Open` instead of
+            // `open_entered_file`" (T186's job, not yet wired up) - it never
+            // said to fall through to the real-filesystem open. For an
+            // ordinarily-named member the fall-through only gave a harmless
+            // "does not exist" (the joined path isn't real), but for a
+            // member named like `C:calc.exe`, `Path::join` on Windows
+            // discards `panel.path` entirely and returns the drive-relative
+            // `C:calc.exe`, which can resolve to, and silently launch, a
+            // real file on the real filesystem. Until T186 wires up the
+            // real `UnpackFor::Open` pending, make this a clean no-op
+            // instead - never call `open_entered_file` on a path that was
+            // never a real filesystem path to begin with.
+            if panel.archive.is_some() {
+                return;
+            }
+            let entry = &panel.entries[panel.cursor];
+            let path = panel.path.join(&entry.name);
+            let cwd = panel.path.clone();
             self.open_entered_file(path, cwd);
             return;
         }
@@ -2942,11 +3075,20 @@ impl AppState {
     /// navigation goes through here, so a pending background read of that panel
     /// is dropped first and its late result is ignored.
     ///
-    /// A local folder is read now, as before, and `Err` is the F1.11 text
-    /// (`Cannot open "<path>": <reason>`, not `ListError`'s own `Display` -
-    /// see the `map_err` below). A network folder starts a background read
-    /// and returns `Ok` at once: the panel keeps its old listing until
-    /// `poll_net` applies the result.
+    /// Order of checks (T184, 5.20): an archive check always comes before the
+    /// `mounts.is_network` one below, since a path below `\\srv\share\pack.zip`
+    /// is "network" too but must never reach `NetJob::List`.
+    /// - `target` inside an open archive (either panel's): applied
+    ///   synchronously, `ix.list(inner)` - the index is already in memory, so
+    ///   there is nothing to wait for.
+    /// - otherwise, `target` itself names an archive (`archive_candidates`):
+    ///   starts a background `ArchiveJob::Open` (F40.2, F40.15) and returns
+    ///   `Ok` at once, the panel keeping its old listing until `poll_net`
+    ///   applies the result.
+    /// - otherwise, a local folder is read now (`Err` is the F1.11 text,
+    ///   `Cannot open "<path>": <reason>`, not `ListError`'s own `Display` -
+    ///   see the `map_err` below), and a network folder starts a background
+    ///   read and returns `Ok` at once, exactly as before.
     pub fn navigate(
         &mut self,
         side: Side,
@@ -2954,6 +3096,44 @@ impl AppState {
         landing: Landing,
     ) -> Result<(), String> {
         self.net_pending[net_slot(side)] = None;
+
+        if let Some((ix, inner)) = self.archive_target(&target) {
+            let shown = self.display_path(&target);
+            return match ix.list(&inner) {
+                Ok(entries) => {
+                    let spelled = ix.resolve(&inner).unwrap_or(inner);
+                    let path = archive_path(&ix.file, &spelled);
+                    let floor = self.mounts.share_root_of(&ix.file);
+                    let panel = self.panel_mut(side);
+                    panel.floor = floor;
+                    panel.archive = Some(ix);
+                    panel.apply_listing(path, entries, landing);
+                    Ok(())
+                }
+                Err(InnerError::NotFound) => {
+                    Err(format!("The directory \"{shown}\" does not exist."))
+                }
+                Err(InnerError::NotDir) => Err(format!("\"{shown}\" is not a directory.")),
+            };
+        }
+
+        let candidates = archive_candidates(&target);
+        if let Some((archive_file, _)) = candidates.first() {
+            let archive_shown = self.display_path(archive_file);
+            let shown = self.display_path(&target);
+            let status = format!("Reading {archive_shown}...");
+            let has_parent = self.has_parent_row(&target);
+            let pending = PendingNav::new(
+                PendingKind::Archive(target.clone()),
+                shown,
+                landing,
+                None,
+                status,
+            );
+            self.start_archive_read(side, ArchiveJob::Open { target, has_parent }, pending);
+            return Ok(());
+        }
+
         if !self.mounts.is_network(&target) {
             let entries = read_dir(&target).map_err(|e| match e {
                 ListError::Io { source, .. } => {
@@ -2962,6 +3142,7 @@ impl AppState {
             })?;
             let panel = self.panel_mut(side);
             panel.floor = None;
+            panel.archive = None;
             panel.apply_listing(target, entries, landing);
             return Ok(());
         }
@@ -2979,6 +3160,25 @@ impl AppState {
             pending,
         );
         Ok(())
+    }
+
+    /// `target`'s open archive and the inner parts below it (T184, 5.20
+    /// "Where \"inside an archive\" lives"): `Some` when either panel shows a
+    /// folder inside an archive and `target` is that archive's own file, or
+    /// anywhere below it - the component-wise, case-insensitive comparison
+    /// `ops::is_same_or_within` already uses elsewhere, not a second copy of
+    /// it. The inner parts are `target`'s own components past the archive
+    /// file, in whatever case `target` itself used; callers resolve them to
+    /// the archive's own spelling when that matters.
+    fn archive_target(&self, target: &Path) -> Option<(Arc<ArchiveIndex>, Vec<String>)> {
+        for panel in [&self.left, &self.right] {
+            if let Some(ix) = &panel.archive {
+                if is_same_or_within(target, &ix.file) {
+                    return Some((ix.clone(), relative_parts(target, &ix.file)));
+                }
+            }
+        }
+        None
     }
 
     /// Runs the plan of a `plan_enter`/`plan_up`/`plan_root` call (F1.10):
@@ -3066,6 +3266,21 @@ impl AppState {
         );
     }
 
+    /// Starts `job` for `side` on the archive worker thread, as the panel's
+    /// pending read (T184, 5.20 "navigate") - `start_read`'s own pattern, on
+    /// the separate `archive_tx`/`archive_rx` channel, but sharing the same
+    /// `net_pending` slot and `net_next_id` sequence, so `pending_status`/
+    /// `poll_net`'s id check work for an `Archive` pending exactly as they do
+    /// for a `List`/`Open`/`Shares` one.
+    fn start_archive_read(&mut self, side: Side, job: ArchiveJob, mut pending: PendingNav) {
+        let id = self.net_next_id;
+        self.net_next_id += 1;
+        pending.id = id;
+        pending.started = Instant::now();
+        self.net_pending[net_slot(side)] = Some(pending);
+        archive_worker::spawn(id, side, job, self.archive_tx.clone(), self.repaint.clone());
+    }
+
     /// The share that `path` is in: its open mount's share, or the share its
     /// UNC text names (F23.1). `Err` is the F23.1 text for a path that names no
     /// share.
@@ -3101,6 +3316,24 @@ impl AppState {
     /// silent read with this call's own `focus`, the same way `navigate`
     /// supersedes whatever was pending before it.
     fn refresh_side(&mut self, side: Side, focus: Option<String>) -> Result<(), String> {
+        // T184, 5.20 "refresh_side": an archive panel is re-applied from the
+        // index already in memory, synchronously, before every other check
+        // below (the "Order of checks" rule) and never through the pending
+        // slot - Q209's "the archive is not read again". A path inside an
+        // archive is "network" too whenever the archive itself sits in a
+        // share, so this must come before the `is_network` branch reaches it.
+        if let Some(ix) = self.side_panel(side).archive.clone() {
+            let path = self.side_panel(side).path.clone();
+            let inner = relative_parts(&path, &ix.file);
+            if let Ok(entries) = ix.list(&inner) {
+                let panel = self.panel_mut(side);
+                panel.apply_listing(path, entries, Landing::Keep);
+                if let Some(name) = focus {
+                    panel.focus_name(&name);
+                }
+            }
+            return Ok(());
+        }
         // F23.14 "Refresh" (T81): a share list is never re-read after a file
         // operation - it has no folder on disk to re-read, and `floor` (not
         // `mounts.is_network`, which differs per OS for `\\srv`) is what
@@ -3202,17 +3435,25 @@ impl AppState {
                         PendingKind::Shares(_) => {
                             let panel = self.panel_mut(result.side);
                             panel.floor = Some(path.clone());
+                            panel.archive = None;
                             panel.apply_listing(path, entries, pending.landing);
                         }
                         PendingKind::List(_) | PendingKind::Open(_) => {
                             let floor = self.mounts.share_root_of(&path);
                             let panel = self.panel_mut(result.side);
                             panel.floor = floor;
+                            panel.archive = None;
                             panel.apply_listing(path, entries, pending.landing);
                             if let Some(name) = &pending.focus {
                                 panel.focus_name(name);
                             }
                         }
+                        // An `Archive` pending's result always arrives on
+                        // `archive_rx`, not here (see `apply_archive_result`
+                        // below) - kept so this match stays exhaustive.
+                        PendingKind::Archive(_) => unreachable!(
+                            "an Archive pending's result arrives via archive_rx, not net_rx"
+                        ),
                     }
                 }
                 Err(failure) => {
@@ -3242,7 +3483,31 @@ impl AppState {
                         // and that case must *not* reopen the Credentials
                         // dialog - only an `Open`'s own connect failing does.
                         PendingKind::Open(unc) => {
-                            if let (NetFailure::Net(NetError::AccessDenied(reason)), false) =
+                            // Q215's retry (T184, 5.20 "poll_net"): a share
+                            // connect that *did* succeed, whose folder-level
+                            // listing then failed with `NotFound`/`NotDir`,
+                            // might really be an archive path reached through
+                            // a share that was not open yet (e.g. `cd
+                            // \\srv\share\pack.zip\docs`) - connect first,
+                            // then retry as an archive path once connected,
+                            // instead of showing the plain F23.8 error.
+                            let retry = if connected
+                                && matches!(&failure, NetFailure::NotFound | NetFailure::NotDir)
+                            {
+                                self.mounts
+                                    .by_share(&unc.share)
+                                    .map(|mount| mount.local_path(unc))
+                                    .filter(|path| !archive_candidates(path).is_empty())
+                            } else {
+                                None
+                            };
+                            if let Some(path) = retry {
+                                if let Err(message) =
+                                    self.navigate(result.side, path, pending.landing)
+                                {
+                                    self.show_error(message);
+                                }
+                            } else if let (NetFailure::Net(NetError::AccessDenied(reason)), false) =
                                 (&failure, connected)
                             {
                                 let server_key = unc.share.server.to_ascii_lowercase();
@@ -3296,15 +3561,32 @@ impl AppState {
                                 self.show_error(message);
                             }
                         }
+                        // Same as the `Ok` match above: an `Archive`
+                        // pending's result never arrives here.
+                        PendingKind::Archive(_) => unreachable!(
+                            "an Archive pending's result arrives via archive_rx, not net_rx"
+                        ),
                     }
                 }
             }
         }
 
+        while self.dialog.is_none() {
+            let Ok(result) = self.archive_rx.try_recv() else {
+                break;
+            };
+            self.apply_archive_result(result);
+        }
+
         for side in [Side::Left, Side::Right] {
             let slot = net_slot(side);
+            // F23.9's timeout never applies to an `Archive` pending (Q209):
+            // a large local 7z header or a 100,000-entry zip central
+            // directory can legitimately take a while, and there is no
+            // server to time out against anyway.
             let expired = self.net_pending[slot].as_ref().is_some_and(|pending| {
-                now.saturating_duration_since(pending.started) >= self.net_timeout
+                !matches!(pending.kind, PendingKind::Archive(_))
+                    && now.saturating_duration_since(pending.started) >= self.net_timeout
             });
             if !expired {
                 continue;
@@ -3313,6 +3595,90 @@ impl AppState {
                 if !pending.silent() {
                     self.show_error(timeout_message(pending.kind.server()));
                 }
+            }
+        }
+    }
+
+    /// Applies one `archive_rx` result (T184, 5.20 "poll_net"), under the
+    /// same rules `poll_net`'s own `net_rx` draining already follows: a
+    /// result whose id is not the panel's current pending one is dropped.
+    /// - `Opened` with `Ok(entries)`: applied exactly as `navigate`'s own
+    ///   synchronous "inside an open archive" step - `archive = Some(index)`,
+    ///   `floor` from `mounts.share_root_of(&index.file)`.
+    /// - `Opened` with `Err`: F12.8's texts, at the shown target (`pending.
+    ///   shown`, not the archive file's own shown path - that is only ever
+    ///   used for the status text).
+    /// - `Plain`: applied exactly as an ordinary `NetJob::List` result is
+    ///   applied today, including its own error texts, with `archive = None`.
+    /// - `OpenFailed`: `Cannot open "<shown file>": <reason>` (F40.12).
+    /// - `Unpacked`: T186's own job; never produced by this task's `Open` job.
+    fn apply_archive_result(&mut self, result: ArchiveResult) {
+        let slot = net_slot(result.side);
+        let is_current = self.net_pending[slot]
+            .as_ref()
+            .is_some_and(|pending| pending.id == result.id);
+        if !is_current {
+            return;
+        }
+        let Some(pending) = self.net_pending[slot].take() else {
+            return;
+        };
+        match result.outcome {
+            ArchiveOutcome::Opened {
+                index,
+                inner,
+                listing,
+            } => match listing {
+                Ok(entries) => {
+                    let path = archive_path(&index.file, &inner);
+                    let floor = self.mounts.share_root_of(&index.file);
+                    let panel = self.panel_mut(result.side);
+                    panel.floor = floor;
+                    panel.archive = Some(index);
+                    panel.apply_listing(path, entries, pending.landing);
+                }
+                Err(InnerError::NotFound) => {
+                    self.show_error(format!(
+                        "The directory \"{}\" does not exist.",
+                        pending.shown
+                    ));
+                }
+                Err(InnerError::NotDir) => {
+                    self.show_error(format!("\"{}\" is not a directory.", pending.shown));
+                }
+            },
+            ArchiveOutcome::Plain(outcome) => match outcome {
+                Ok((path, entries)) => {
+                    let floor = self.mounts.share_root_of(&path);
+                    let panel = self.panel_mut(result.side);
+                    panel.floor = floor;
+                    panel.archive = None;
+                    panel.apply_listing(path, entries, pending.landing);
+                }
+                Err(failure) => {
+                    // The target may or may not actually be a network path,
+                    // so `share_of` can fail here (unlike `List`'s own
+                    // pending, which only ever exists for one that is) -
+                    // harmless, since every `NetFailure` variant that needs a
+                    // real `ShareName` can only come from a genuine
+                    // share-level OS error code in the first place.
+                    let PendingKind::Archive(target) = &pending.kind else {
+                        unreachable!("apply_archive_result only ever handles an Archive pending")
+                    };
+                    let share = self.share_of(target).unwrap_or(ShareName {
+                        server: String::new(),
+                        share: String::new(),
+                    });
+                    let message = folder_error_message(&failure, &pending.shown, &share);
+                    self.show_error(message);
+                }
+            },
+            ArchiveOutcome::OpenFailed { file, error } => {
+                let shown = self.display_path(&file);
+                self.show_error(format!("Cannot open \"{shown}\": {}", error.reason()));
+            }
+            ArchiveOutcome::Unpacked(_) => {
+                unreachable!("T186's own job; no ArchiveJob::Unpack is ever started yet")
             }
         }
     }
@@ -3345,6 +3711,9 @@ impl AppState {
         self.net_pending
             .iter()
             .flatten()
+            // Q209: an `Archive` pending never times out, so it must not
+            // force a repaint scheduled against `net_timeout` either.
+            .filter(|pending| !matches!(pending.kind, PendingKind::Archive(_)))
             .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))
             .min()
     }
@@ -3359,6 +3728,15 @@ impl AppState {
     }
 
     /// A path as the user sees it (F23.6). See [`Mounts::display_path`].
+    ///
+    /// F40.6's trailing `\` at an open archive's own root needs no extra
+    /// logic here: `archive_path` already bakes it into `panel.path`'s own
+    /// text at the root, exactly the way a share root's trailing `\` is
+    /// already baked into `Mount::local_root`/`UncPath::display()` rather
+    /// than added by this method - `Mounts::display_path` is a pass-through
+    /// of `path.display()` on Windows either way (`is_unc_path` is true for
+    /// every mount's `local_root`), so whatever separator `path` itself ends
+    /// with is exactly what is shown.
     pub fn display_path(&self, path: &Path) -> String {
         self.mounts.display_path(path)
     }
@@ -3570,6 +3948,15 @@ impl AppState {
             }
         }
 
+        // T184, 5.20 "open_typed_path"/"Order of checks": an archive check
+        // always comes before `is_network` below, since a path inside an
+        // archive (or one that merely names an archive component, not yet
+        // located) can be "network" too.
+        if self.archive_target(&target).is_some() || !archive_candidates(&target).is_empty() {
+            let landing = cd_landing(&current, &target);
+            return self.navigate(side, target, landing);
+        }
+
         if self.mounts.is_network(&target) {
             let landing = cd_landing(&current, &target);
             return self.navigate(side, target, landing);
@@ -3753,7 +4140,17 @@ impl AppState {
                 // does for `cd` (F21.5).
                 let cwd = match self.share_list_server(side) {
                     Some(_) => windows_folder(),
-                    None => self.panel(side).path.clone(),
+                    // F40.10 (T184): inside an archive, the command runs in
+                    // the real folder that holds the archive, not inside the
+                    // (virtual) archive path itself.
+                    None => match &self.panel(side).archive {
+                        Some(ix) => ix
+                            .file
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| ix.file.clone()),
+                        None => self.panel(side).path.clone(),
+                    },
                 };
                 let request = launch::terminal_request(
                     &self.settings.programs,
@@ -4468,7 +4865,9 @@ impl AppState {
         if entry.kind != EntryKind::File {
             return Err(());
         }
-        Ok(panel.path.join(&entry.name))
+        // T184 review MAJOR: `child_path`, not a bare `Path::join` - see
+        // `PanelState::targets`'s own doc comment.
+        Ok(panel.child_path(&entry.name))
     }
 
     /// F17.1: whether an **operation is in progress** - a job is running
@@ -4893,7 +5292,7 @@ fn single_source_kind(panel: &PanelState, sources: &[PathBuf]) -> Option<EntryKi
     panel
         .entries
         .iter()
-        .find(|entry| panel.path.join(&entry.name) == *only)
+        .find(|entry| panel.child_path(&entry.name) == *only)
         .map(|entry| entry.kind)
 }
 

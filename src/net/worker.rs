@@ -132,7 +132,12 @@ fn run(id: u64, side: Side, job: NetJob, backend: &dyn NetBackend) -> NetResult 
 }
 
 /// Checks that `path` is a folder and lists it (F23.8's folder-level cases).
-fn list(path: &Path, has_parent: bool) -> Result<(PathBuf, Vec<Entry>), NetFailure> {
+/// `pub(crate)` (T184, 5.20 "Locating") so `archive::worker` can reuse it
+/// unchanged for its own plain-listing fallback - this works for a purely
+/// local path too, not just a network one: it only ever calls `fs::metadata`/
+/// `read_dir_with_parent`, neither of which cares whether `path` is local or
+/// reached through a share.
+pub(crate) fn list(path: &Path, has_parent: bool) -> Result<(PathBuf, Vec<Entry>), NetFailure> {
     let metadata = fs::metadata(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => NetFailure::NotFound,
         _ => classify_read_error(&e),

@@ -22,6 +22,7 @@ use crate::ops::OpKind;
 pub mod extract;
 pub mod sevenz;
 pub mod temp;
+pub mod worker;
 pub mod zip;
 
 /// Which archive format a file is (F40.1). Also doubles as the `<reason>`
