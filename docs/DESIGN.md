@@ -14658,7 +14658,7 @@ earlier one landing differently than planned.
   follow-up: PageUp/LineUp/wheel/End still move by whole lines or stop short inside a tall line,
   and there's no progress cue mid-line - out of scope for this task, which only required PageDown
   reachability.)*
-- [ ] T190 (F36, Finding 66): Make every Text-mode movement handle a display line taller than
+- [x] T190 (F36, Finding 66): Make every Text-mode movement handle a display line taller than
   the content area consistently with T172's PageDown. PageUp (and LineUp at offset 0) entering
   such a line from below lands on its last chunk (the same chunk sequence PageDown produces,
   resolved by the renderer). LineDown/LineUp and the wheel step one row at a time inside it, not
@@ -14668,6 +14668,33 @@ earlier one landing differently than planned.
   the sequence of PageUp positions is the exact reverse of the PageDown sequence. End on a file
   ending with a 70-row line sets `eof_visible`. Three wheel notches from chunk 1 of a 142-row
   line leave `top` unchanged and `text_row_offset` = 9.
+  *(Done - the most heavily-reviewed task to date: 5 rounds of code+UX review, each finding and
+  fixing a real correctness bug, 2 of which needed the user's explicit sign-off to exceed this
+  project's normal 3-fix-round limit. `src/viewer/mod.rs` + `src/ui/viewer_view.rs`. Round 1
+  (code MAJOR x3, ux MAJOR x1): PageUp/End's `is_likely_tall` byte-length heuristic over/under-
+  triggered; LineDown/LineUp didn't step row-by-row; the wheel's first-of-several same-frame
+  `LineDown`s landing on a tall line let later ones in the same frame see a stale, not-yet-
+  measured line height and skip past it. Round 2 (code MAJOR x2): same-frame burst moves silently
+  lost on common ~1KB+ lines that turned out not tall (fixed via a `pending_rows`
+  accumulate-then-resolve-or-replay-as-line-moves design); PageUp still skipping short lines
+  between it and a tall line (fixed with a forward-correction loop mirroring the existing
+  backward one). Round 3 (code MAJOR, required user sign-off to continue past 3 rounds): the
+  round-2 fix's `pending_rows` didn't distinguish page-sized from line-sized speculative steps,
+  so two same-frame PageDown/PageUp presses on a merely-"likely tall" line could replay as ~37
+  line moves instead of one page, skipping ~500 rows - fixed by splitting into separate
+  `pending_rows`/`pending_pages` counters with an explicit `StepGranularity` tag at every call
+  site (never inferred from `step == row_capacity`, which defaults to 1 before any layout).
+  Round 4 (ux MAJOR, required user sign-off again): round 3's forward-correction loop could land
+  on a completely blank page at EOF when `top` was already on the file's last line and that line
+  was tall only by actual row measurement (under the byte-length heuristic's threshold) - hit by
+  the everyday action of dragging the scrollbar to the bottom. Fixed by trying the current line's
+  own last chunk before ever stepping to a `next` that could be past EOF. Round 5: both reviewers
+  APPROVE, no blocking findings. Tester RESULT: PASS - independently re-derived every acceptance
+  criterion with fresh fixtures/literals rather than reusing the implementer's own, full
+  workspace build/test/clippy/fmt clean. Three items deliberately left out of this task's scope
+  were filed as Findings 67–69 in `docs/UX_REVIEW.md` for a future task: `text::prev_line_start`'s
+  pre-existing hard-split PageUp-asymmetry, a sub-1KB TAB-dense tall-line wheel/LineUp gap, and
+  two cosmetic cleanups (`pending_pages`'s misleading name, a duplicated offset formula).)*
 - [x] T173 (F23, Finding 61): Give a share root (`\\srv\share\`) a `[..]` row, reversing Q131's
   assumption. Enter, double-click and Ctrl+PageDown on that row go up to the server's share list
   (`\\srv`), exactly as Backspace and Ctrl+PageUp already do there (F23.15) - same background

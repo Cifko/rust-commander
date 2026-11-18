@@ -90,7 +90,9 @@ use crate::format::format_size;
 use crate::ui::keys::map_viewer_key;
 use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
-use crate::viewer::{hex, text, ViewMode, Viewer, ViewerAction};
+use crate::viewer::{
+    hex, text, ViewMode, Viewer, ViewerAction, LAST_CHUNK_SENTINEL, LAST_ROW_SENTINEL,
+};
 
 /// T134 (F36.10, Q177): the `#[cfg(windows)]`-only half of
 /// [`install_viewer_fonts`]'s own work - `(path, index)` pairs and a loader
@@ -787,13 +789,80 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, viewer: &Viewer, palette: &Palett
 /// is: rounded down, and 100 when the end of the file is visible or the
 /// file is empty." `page_end * 100 / len` is an integer division, which
 /// already rounds down.
+///
+/// *Changed by T190 (F36, Finding 66, gap 4):* in Text mode, uses whichever
+/// of `page_end` or [`PageLayout::visible_top`] is further into the file,
+/// not `page_end` alone - `page_end` stays pinned to `top` for every chunk
+/// of a tall line but its last (`layout_text_page`'s own doc comment), so
+/// without this the `%` stood still across every `PageDown` that paged
+/// within such a line, looking exactly like a stall; `visible_top` moves
+/// with each chunk instead, and is never *behind* `page_end` outside that
+/// one case (`PageLayout::visible_top`'s own doc comment), so this never
+/// changes the ordinary, ungapped case's own answer. Hex mode is unaffected,
+/// since its `page_end` already advances by whole rows every move, and
+/// `visible_top` would be stale (only ever set by a Text-mode render)
+/// while in it anyway.
 fn status_percent(viewer: &Viewer) -> u64 {
     let len = viewer.source.len();
     if len == 0 || viewer.layout.eof_visible {
         100
     } else {
-        (viewer.layout.page_end.saturating_mul(100) / len).min(100)
+        let position = if viewer.mode == ViewMode::Text {
+            viewer.layout.page_end.max(viewer.layout.visible_top)
+        } else {
+            viewer.layout.page_end
+        };
+        (position.saturating_mul(100) / len).min(100)
     }
+}
+
+/// [`show_text_scrollbar`]'s own thumb-top fraction (T190, F36 Finding 66,
+/// gap 4): `PageLayout::visible_top` in Text mode (where it is current -
+/// see that field's own doc comment for exactly how far it can lead `top`),
+/// since `top` alone stays pinned for every chunk of a tall line but its
+/// last, which used to leave the thumb looking frozen across a `PageDown`
+/// that only paged within such a line; plain `top` in Hex mode, where
+/// `visible_top` is never set (`status_percent`'s own doc comment has the
+/// identical reasoning). `len == 0` gives 0.0, matching [`show_text_
+/// scrollbar`]'s own `len == 0` short-circuit for `shown_frac`.
+fn text_scrollbar_top_frac(viewer: &Viewer) -> f64 {
+    let len = viewer.source.len();
+    if len == 0 {
+        return 0.0;
+    }
+    let position = if viewer.mode == ViewMode::Text {
+        viewer.layout.visible_top.max(viewer.top)
+    } else {
+        viewer.top
+    };
+    position as f64 / len as f64
+}
+
+/// [`show_text_scrollbar`]'s own thumb-*height* fraction (T190 review round
+/// 2, code + ux review MINOR finding 6): `page_end.saturating_sub(max(
+/// visible_top, top))`, not `page_end.saturating_sub(top)` - the same
+/// `max(visible_top, top)` starting point [`text_scrollbar_top_frac`]
+/// itself already uses, and for the identical reason: on a tall line's
+/// last chunk, `top` stays pinned to the line's own *start* while `page_
+/// end` has already moved on past it (`PageLayout::visible_top`'s own doc
+/// comment), so measuring the thumb's height from `top` made it cover the
+/// whole tall line's own height, not just the part of it still visible,
+/// running the thumb past the content actually on screen. `visible_top` is
+/// never *behind* `top` outside that one case, so this never changes the
+/// ordinary, ungapped case's own answer. `len == 0` gives 1.0 (the "whole
+/// file fits" case), matching [`show_text_scrollbar`]'s own `len == 0`
+/// short-circuit for `shown_frac`.
+fn text_scrollbar_shown_frac(viewer: &Viewer) -> f64 {
+    let len = viewer.source.len();
+    if len == 0 {
+        return 1.0;
+    }
+    let shown_from = if viewer.mode == ViewMode::Text {
+        viewer.layout.visible_top.max(viewer.top)
+    } else {
+        viewer.top
+    };
+    viewer.layout.page_end.saturating_sub(shown_from) as f64 / len as f64
 }
 
 /// The viewer window's content area, below the status bar: Text mode's own
@@ -862,6 +931,23 @@ fn split_content_and_scrollbar(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 /// turned out to be taller than one page, so a line that used to be tall
 /// and has since shrunk (a window resize, say) is not left looking tall to
 /// a later `PageDown`/`PageUp`.
+///
+/// `visible_top` (T190, F36 Finding 66, gap 4): the byte offset of the
+/// first visible row - `top` itself, plus however far into that line's own
+/// bytes the row at `row_offset` starts (`row_first_char_index`/`char_
+/// index_to_line_byte_offset`'s own doc comments have the exact mapping).
+/// Fed back through [`Viewer::set_text_visible_top`], unconditionally like
+/// `first_line_rows`/`row_capacity` just above.
+///
+/// `effective_row_offset` (T190, F36 Finding 66, gap 1): the chunk-start
+/// row this call actually used - `row_offset` itself for an already
+/// in-range value, or the real offset a sentinel/out-of-range `row_offset`
+/// resolved to (this struct's own caller's doc comment on that resolution
+/// has the exact rule). [`show_text_content`]'s own "save back the
+/// effective offset" logic must read *this*, not the raw `row_offset` it
+/// called [`layout_text_page`] with, or a resolved sentinel would get saved
+/// back unresolved and reproduce the very one-row-sliver bug this task's
+/// own sentinel exists to avoid.
 struct TextPage {
     lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)>,
     deferred: Option<(egui::Pos2, Arc<egui::Galley>, bool)>,
@@ -870,6 +956,8 @@ struct TextPage {
     bottom_y: f32,
     first_line_rows: usize,
     row_capacity: usize,
+    visible_top: u64,
+    effective_row_offset: u64,
 }
 
 /// *Changed by T172 (F36, Finding 60):* now takes `row_offset`, how many of
@@ -890,6 +978,18 @@ struct TextPage {
 /// remainder and otherwise treats the line exactly like any other that fits
 /// in one page - advancing `page_end`/`cursor` past it and continuing the
 /// loop, so whatever follows it can still share the same page.
+///
+/// *Changed by T190 (F36, Finding 66, gap 1):* `row_offset` at or past this
+/// line's own `total_rows` - previously just clamped to the last *row*
+/// (`total_rows - 1`, showing a one-row sliver of it) - is now read as
+/// `Viewer`'s own "land on the last *chunk*" request (`LAST_CHUNK_SENTINEL`,
+/// `u64::MAX` in practice, though any out-of-range value resolves the same
+/// way - also covering a stale offset left over from a resize that shrank
+/// this line's own row count since it was set) and resolved to that chunk's
+/// own start, `((total_rows - 1) / row_capacity) * row_capacity` - the same
+/// offset [`Viewer::step_tall_line_down`] itself would land on walking
+/// forward from the first chunk, so `PageUp`/`LineUp`'s own sentinel lands
+/// on exactly the chunk sequence `PageDown`/`LineDown` would have produced.
 fn layout_text_page(
     viewer: &mut Viewer,
     top: u64,
@@ -906,6 +1006,18 @@ fn layout_text_page(
     let mut page_end = top;
     let mut read_error: Option<io::Error> = None;
     let mut first_line_rows = 1usize;
+    // T190 (F36, Finding 66, gap 4): defaults to `top` itself, exactly
+    // right whenever the top line isn't chunked at all (`row_offset == 0`,
+    // the common case) - only overwritten, below, inside the tall-line
+    // branch that actually resolves a nonzero chunk start.
+    let mut visible_top = top;
+    // T190 (F36, Finding 66, gap 1): defaults to `row_offset` itself -
+    // exactly right whenever the top line isn't chunked at all, where
+    // `show_text_content`'s own save-back logic resets this to 0 anyway
+    // regardless of what it reads here - only overwritten, below, inside
+    // the tall-line branch that actually *resolves* `row_offset` (a
+    // sentinel, or an out-of-range value) to a real offset.
+    let mut effective_row_offset = row_offset;
     // T172: rows per page is pure row-count arithmetic, mirroring Hex
     // mode's own `page_rows` (`show_hex_content`) - `row_height` is the
     // same value `fffd_text_format` already pins every row's own
@@ -994,7 +1106,22 @@ fn layout_text_page(
                 break;
             }
         };
-        let text = text::decode_line(&bytes, display_line.start == 0);
+        // T190 (F36, Finding 66, gap 4): only the top line's own byte/char
+        // mapping (`spans`) is ever needed - `decode_line_mapped` is
+        // `decode_line`'s own underlying implementation either way
+        // (`decode_line`'s own doc comment), so this costs nothing extra
+        // for the line that actually needs it, and nothing at all for every
+        // other line on the page. `is_top_line` is computed here, rather
+        // than after the galley is built below as before this task, purely
+        // because this decode now needs to know it too - `cursor` does not
+        // change in between, so it is the same value either way.
+        let is_top_line = cursor == top;
+        let (text, top_line_spans) = if is_top_line {
+            let (text, spans) = text::decode_line_mapped(&bytes, display_line.start == 0);
+            (text, Some(spans))
+        } else {
+            (text::decode_line(&bytes, display_line.start == 0), None)
+        };
         let hard_split = text::is_hard_split(&display_line, len);
         let wrap_width = if hard_split {
             (content_rect.width() - marker_width).max(0.0)
@@ -1008,7 +1135,6 @@ fn layout_text_page(
             wrap_width,
         ));
         let total_rows = galley.rows.len().max(1);
-        let is_top_line = cursor == top;
         if is_top_line {
             first_line_rows = total_rows;
             if total_rows >= 2 {
@@ -1031,12 +1157,67 @@ fn layout_text_page(
             // requiring it to fit whole (the pre-T172 behaviour: clipped,
             // and permanently stuck, since `page_end` never advanced past
             // it) or skipping it whole.
-            let offset = row_offset.min(total_rows as u64 - 1) as usize;
+            //
+            // T190 (F36, Finding 66, gap 1): `row_offset` at or past this
+            // line's own `total_rows` is `Viewer`'s "land on the last
+            // chunk" request (`LAST_CHUNK_SENTINEL`, or a stale offset left
+            // over from a resize that shrank this line since it was set) -
+            // resolved to that chunk's own start, the same offset
+            // `Viewer::step_tall_line_down` itself lands on walking forward
+            // from the first chunk (this function's own doc comment has
+            // the exact formula). Otherwise `row_offset` is already a real,
+            // in-range chunk/row start (`Viewer::step_tall_line_down_by`'s
+            // own doc comment has why it never needs to be chunk-aligned),
+            // used as-is.
+            //
+            // *Changed by T190 review round 2 (ux review MINOR finding 3):*
+            // `LAST_ROW_SENTINEL` specifically - `LineUp`'s own single-row
+            // entering move (`Viewer::apply_text_movement`'s own doc
+            // comment has why that is a distinct request from `PageUp`'s
+            // own `LAST_CHUNK_SENTINEL`) - resolves to this line's own last
+            // *row* instead, `total_rows - 1`: a one-row step into a tall
+            // line from below should land one row above where it already
+            // was, not jump a whole chunk back to the last chunk's own
+            // start, which can be dozens of rows earlier. Checked first,
+            // since `LAST_ROW_SENTINEL` is also `>= total_rows` for every
+            // line this function will ever see one on.
+            let offset = if row_offset == LAST_ROW_SENTINEL {
+                (total_rows as u64 - 1) as usize
+            } else if row_offset >= total_rows as u64 {
+                let last_chunk_start =
+                    ((total_rows as u64 - 1) / row_capacity as u64) * row_capacity as u64;
+                last_chunk_start as usize
+            } else {
+                row_offset as usize
+            };
+            // T190 (F36, Finding 66, gap 1): the *resolved* offset, not
+            // necessarily `row_offset` itself (a sentinel, or a stale
+            // out-of-range value, resolves to something else entirely) -
+            // `show_text_content`'s own "save back the effective offset"
+            // logic (its own doc comment) must save *this*, or a sentinel
+            // it only ever intended to be resolved once, right here, would
+            // otherwise get saved back unresolved and clamped to this
+            // line's own last *row* (`first_line_rows - 1`) instead of its
+            // last *chunk*'s start - silently reproducing the exact one-row
+            // sliver this task's own sentinel was introduced to avoid.
+            effective_row_offset = offset as u64;
             let row_top = galley
                 .rows
                 .get(offset)
                 .map(|row| row.rect().top())
                 .unwrap_or(0.0);
+            // T190 (F36, Finding 66, gap 4): the byte offset of this
+            // chunk's own first row, within the line's own bytes
+            // (`top_line_spans` is always `Some` here - this branch only
+            // ever runs for the top line, the one `is_top_line` decoded
+            // with `decode_line_mapped` above) - `display_line.start` plus
+            // that gives the real, file-wide byte offset the status bar's
+            // `%`/scroll thumb need.
+            if let Some(spans) = &top_line_spans {
+                let char_index = row_first_char_index(&galley, offset);
+                visible_top =
+                    display_line.start + char_index_to_line_byte_offset(spans, char_index);
+            }
             let remaining_rows = total_rows - offset;
             let chunk_height = galley.size().y - row_top;
             // Shifted up by this chunk's own skipped rows, so the caller's
@@ -1105,9 +1286,52 @@ fn layout_text_page(
             bottom_y: y,
             first_line_rows,
             row_capacity,
+            visible_top,
+            effective_row_offset,
         },
         read_error,
     )
+}
+
+/// T190 (F36, Finding 66, gap 4): how many characters of `galley`'s own
+/// underlying text sit on every row before `row_index` - the char index the
+/// first glyph of row `row_index` starts at, since `epaint::Row` itself
+/// only ever counts glyphs *within* one row (`Row::char_count_excluding_
+/// newline`), never across several. One glyph per `char` (`text_line_
+/// layout_job` lays the exact same decoded `String` [`decode_line_mapped`]
+/// returns out unchanged, never collapsing or splitting a `char` into more
+/// or fewer glyphs), so summing each earlier row's own glyph count gives
+/// exactly this. `row_index` past `galley.rows.len()` (not reachable from
+/// this module's own call site, which always clamps first, but guarded
+/// against regardless) is read as "every row", matching `&galley.rows[..
+/// len]`'s own saturating behaviour.
+fn row_first_char_index(galley: &egui::Galley, row_index: usize) -> usize {
+    let end = row_index.min(galley.rows.len());
+    galley.rows[..end].iter().map(|row| row.glyphs.len()).sum()
+}
+
+/// T190 (F36, Finding 66, gap 4): maps a char index in [`text::decode_line_
+/// mapped`]'s own output `String` back to the byte offset, within that same
+/// call's input `bytes`, the character at that index came from - the first
+/// [`text::CharSpan`] whose own `chars` range reaches `char_index`, or (once
+/// `char_index` reaches the end of the decoded text - not reachable from
+/// this module's own call site, which always resolves a row's own *first*
+/// glyph, always strictly before the line's last glyph for every row but
+/// its very last, but guarded against regardless) the byte right past the
+/// last span. Deliberately not sub-span-precise for a token spanning
+/// several output characters (a TAB's own 1-8 expanded columns, or one
+/// U+FFFD standing in for several raw bytes) - there is no single input
+/// byte to point to partway through one of those anyway, and this only
+/// needs to be monotonic enough to move the status bar's `%`/scroll thumb
+/// between chunks (`PageLayout::visible_top`'s own doc comment), not
+/// pixel/byte-exact.
+fn char_index_to_line_byte_offset(spans: &[text::CharSpan], char_index: usize) -> u64 {
+    for span in spans {
+        if char_index < span.chars.end {
+            return span.bytes.start as u64;
+        }
+    }
+    spans.last().map(|span| span.bytes.end as u64).unwrap_or(0)
 }
 
 /// T165 (F36, UX review Finding 54): the `FontId` [`layout_text_page`] gives
@@ -1410,6 +1634,218 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         }
     }
 
+    // T190 review round 2 (code + ux review): `Viewer::page_up_anchor`, if
+    // set, means the move that produced this `top` (`PageUp`'s own backward
+    // budget walk, or `Bottom`/End's, or `Viewer::scroll_to_fraction`'s own
+    // `f >= 1.0` case - that field's own doc comment) only *guessed*, from a
+    // byte-length heuristic alone, that stepping back this far was enough -
+    // `Viewer` is deliberately egui-free and so has no way to measure how
+    // many rows a candidate line actually wraps to. Verify and correct it
+    // here, where the real row count *is* measured: while the page just
+    // laid out from `top` is not actually anchored on a genuinely tall line
+    // (`page.first_line_rows <= page.row_capacity`) and a full page laid out
+    // forward from `top` still reaches or exceeds `anchor` (the position
+    // being paged up *from*, for `PageUp`; the file's own length, for
+    // `Bottom`/End) - meaning there is room to step back *further* without
+    // losing that - keep stepping back one more display line
+    // (`text::prev_line_start`) and re-laying out, exactly mirroring the
+    // forward-direction, EOF-driven correction loop just below this one,
+    // corrected backward and keyed on `anchor` instead of `eof_visible`.
+    // Stops (keeping the previous, already-accepted candidate) the moment a
+    // step back would no longer reach `anchor` - the boundary this loop
+    // narrows in on by construction (`PageUp`'s own doc comment on this walk
+    // has the concrete worked examples: an ordinary line merely *close* to
+    // `text::MAX_LINE_BYTES` - a long minified-JSON line, say - wrongly
+    // trusted as tall and stopped on far too early; and overshooting
+    // backward, past ordinary lines that are themselves more than one row
+    // each, once stepping off an already-tall line).
+    //
+    // Every candidate this loop probes is laid out with `LAST_CHUNK_
+    // SENTINEL`, not `0` - so a candidate that *does* turn out genuinely
+    // tall resolves straight to its own last chunk (the same chunk sequence
+    // `PageDown` would have produced landing on it from above), rather than
+    // the one-row sliver a plain `0` would show.
+    //
+    // *Changed by T190 fix round 3 (code review MAJOR B):* this loop only
+    // ever corrected an overshoot *backward* (stepping back further than
+    // needed). A forward-correction mirror, right after it inside this same
+    // `if let Some(anchor)` block, now also corrects the opposite: landing
+    // too far back in the first place - that loop's own doc comment, just
+    // below it, has the exact shape and the two concrete ways this
+    // happened.
+    if let Some(anchor) = viewer.page_up_anchor.take() {
+        while read_error.is_none()
+            && page.first_line_rows <= page.row_capacity
+            && page.page_end >= anchor
+            && top > 0
+        {
+            let new_top = match text::prev_line_start(&mut viewer.source, top) {
+                Ok(t) => t,
+                Err(e) => {
+                    read_error = Some(e);
+                    break;
+                }
+            };
+            if new_top == top {
+                break;
+            }
+            let (new_page, err) = layout_text_page(
+                viewer,
+                new_top,
+                LAST_CHUNK_SENTINEL,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            if let Some(e) = err {
+                read_error = Some(e);
+                break;
+            }
+            if new_page.page_end < anchor {
+                // One step further back than needed: this candidate's own
+                // forward page no longer even reaches `anchor` - keep the
+                // previous one (already accepted below on some earlier
+                // iteration, or the original candidate if this is the
+                // first) instead.
+                break;
+            }
+            top = new_top;
+            page = new_page;
+        }
+
+        // T190 fix round 3 (code review MAJOR B): the mirror case the loop
+        // just above never covered - landing too far *BACK*, not too early.
+        // That loop only ever corrects an *overshoot*: it keeps stepping
+        // `top` further back while the page it is already on would still
+        // reach `anchor` if given more. It has no way to notice the
+        // opposite - `top` already short of where it needs to be, because
+        // `Viewer::apply_text_movement`'s own `PageUp`/`Bottom` walk
+        // overshot backward past several ordinary lines that are each
+        // themselves more than one row (its own `page_lines` budget counts
+        // lines, not rows), or because the candidate it stopped on is a
+        // tall line whose own last chunk - once this page is actually laid
+        // out and measured - still does not reach all the way to `anchor`.
+        // Either way, the fix is the same shape as the loop above, mirrored
+        // forward: while this page's own `page_end` still falls short of
+        // `anchor`, step `top` forward one display line at a time
+        // (`text::line_at(top).next`, not `text::prev_line_start`) and
+        // re-measure, so no content between the two pages is ever skipped -
+        // the same seamless-handoff contract the loop above already
+        // provides for the opposite overshoot.
+        while read_error.is_none() && page.page_end < anchor && top < viewer.source.len() {
+            // T190 fix round 5 (code review MAJOR, "blank viewer at EOF for
+            // shortish-but-tall lines"): before giving up on `top`'s own
+            // line and stepping forward to the NEXT line entirely, first
+            // check whether `top`'s own line is itself taller than the
+            // page (`page.first_line_rows > page.row_capacity`) and this
+            // page is not already showing that line's own LAST chunk - if
+            // so, re-lay out this SAME `top` with `LAST_CHUNK_SENTINEL`
+            // first, rather than moving on. This matters most precisely
+            // when `top` is already on the file's very last line: stepping
+            // to `next` below would then be `source.len()` itself (past
+            // the real end of the file), the only "next" step this loop
+            // could otherwise see - and accepting it, as a prior round of
+            // this fix did, lands on a blank page at EOF instead of this
+            // line's own true last chunk. `last_chunk_start` mirrors
+            // `layout_text_page`'s own resolution of `LAST_CHUNK_SENTINEL`
+            // (that function's own doc comment has the identical formula),
+            // so this comparison recognises exactly the state a page
+            // already on this line's last chunk is in, without needing to
+            // re-lay it out again to find out.
+            if page.first_line_rows > page.row_capacity {
+                let last_chunk_start = ((page.first_line_rows as u64 - 1)
+                    / page.row_capacity as u64)
+                    * page.row_capacity as u64;
+                if page.effective_row_offset < last_chunk_start {
+                    let (last_chunk_page, err) = layout_text_page(
+                        viewer,
+                        top,
+                        LAST_CHUNK_SENTINEL,
+                        content_rect,
+                        &font_id,
+                        text_color,
+                        &painter,
+                    );
+                    if let Some(e) = err {
+                        read_error = Some(e);
+                        break;
+                    }
+                    page = last_chunk_page;
+                    // Re-check the loop condition against this improved
+                    // page before even considering a step to the next line
+                    // - `page.page_end < anchor` (or `top < viewer.source.
+                    // len()`, once this chunk reaches EOF and `top` itself
+                    // is the last line) may now already be false, in which
+                    // case the loop exits here with `top` unchanged -
+                    // exactly the "accept it and stop there" this fix
+                    // requires.
+                    continue;
+                }
+            }
+
+            let line = match text::line_at(&mut viewer.source, top) {
+                Ok(l) => l,
+                Err(e) => {
+                    read_error = Some(e);
+                    break;
+                }
+            };
+            let next = line.next;
+            if next <= top || next >= viewer.source.len() {
+                // No forward progress possible (`next <= top`, shouldn't
+                // happen while `top < len`) - or the only "next" step
+                // would land at or past the real end of the file (`next >=
+                // viewer.source.len()`). T190 fix round 5 (MAJOR, guard 2):
+                // never accept stepping `top` into that void - the line at
+                // `top` is itself the file's last line, and the check just
+                // above has already tried its own last chunk (the real
+                // answer, if there was one to find) before this point could
+                // ever be reached. Keep the current page, already the best
+                // available, instead.
+                break;
+            }
+            let (mut candidate_page, err) = layout_text_page(
+                viewer,
+                next,
+                0, // A different candidate line - no row offset applies yet.
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            if let Some(e) = err {
+                read_error = Some(e);
+                break;
+            }
+            if candidate_page.first_line_rows > candidate_page.row_capacity {
+                // This candidate is itself taller than the content area -
+                // land on its own last chunk (`LAST_CHUNK_SENTINEL`, the
+                // same chunk every other "enter a tall line from further
+                // away" caller in this module already resolves to), not its
+                // first, so this page reaches as far into - and past - this
+                // tall line as a single page can, rather than defaulting to
+                // a one-chunk sliver that still falls short of `anchor`.
+                let (tall_page, err2) = layout_text_page(
+                    viewer,
+                    next,
+                    LAST_CHUNK_SENTINEL,
+                    content_rect,
+                    &font_id,
+                    text_color,
+                    &painter,
+                );
+                if let Some(e) = err2 {
+                    read_error = Some(e);
+                    break;
+                }
+                candidate_page = tall_page;
+            }
+            top = next;
+            page = candidate_page;
+        }
+    }
+
     while read_error.is_none()
         && page.eof_visible
         && top > 0
@@ -1450,7 +1886,6 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
             break;
         }
         top = new_top;
-        row_offset = 0;
         page = new_page;
     }
     viewer.top = top;
@@ -1464,10 +1899,20 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     // than `row_capacity` in the first place); otherwise clamped to this
     // line's own last row, in case it shrank (rather than disappeared)
     // since `row_offset` was set.
+    //
+    // *Changed by T190 (F36, Finding 66, gap 1):* reads `page.effective_
+    // row_offset`, not the raw `row_offset` this call passed in - that doc
+    // comment on [`TextPage::effective_row_offset`] has why: `row_offset`
+    // itself can be `Viewer`'s own `LAST_CHUNK_SENTINEL` (or a stale
+    // out-of-range value), and saving *that* back - merely clamped to
+    // `first_line_rows - 1` - would reproduce the one-row-sliver bug the
+    // sentinel exists to avoid, rather than the real last-chunk start
+    // `layout_text_page` already resolved it to.
     viewer.text_row_offset = if page.first_line_rows <= page.row_capacity {
         0
     } else {
-        row_offset.min(page.first_line_rows as u64 - 1)
+        page.effective_row_offset
+            .min(page.first_line_rows as u64 - 1)
     };
 
     // T132 fix round 4 (code review MAJOR): this render's own read result
@@ -1512,6 +1957,9 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     // `top` turned out to be taller than one page this render - see
     // `TextPage`'s own doc comment on these two fields for why.
     viewer.set_tall_line_geometry(page.first_line_rows, page.row_capacity);
+    // T190 (F36, Finding 66, gap 4): fed back unconditionally too, for the
+    // same reason - `TextPage::visible_top`'s own doc comment.
+    viewer.set_text_visible_top(page.visible_top);
     if viewer.layout != previous_layout {
         // T132 fix round 3 (code review + UX review MINOR): the content
         // just laid out above and the status bar's `%` below are both
@@ -1914,6 +2362,18 @@ fn show_hex_h_scrollbar(
 /// from `viewer`, then mapping the returned [`ScrollBarAction`] onto
 /// `Viewer::scroll_to_fraction`/`Viewer::apply`. The `Id` used is unchanged:
 /// `ui.id().with(("viewer_scrollbar", viewer.id))`.
+///
+/// *Changed by T190 (F36, Finding 66, gap 4):* `top_frac` is now
+/// [`text_scrollbar_top_frac`], not `viewer.top` directly - this function is
+/// shared by both modes ([`show_text_content`] and [`show_hex_content`],
+/// this doc comment's own first paragraph), so that helper only reads
+/// `PageLayout::visible_top` in Text mode, where it is current (`status_
+/// percent`'s own doc comment has the identical reasoning).
+///
+/// *Changed by T190 review round 2 (code + ux review MINOR finding 6):*
+/// `shown_frac` is now [`text_scrollbar_shown_frac`], mirroring `top_frac`'s
+/// own `text_scrollbar_top_frac` - see that function's own doc comment for
+/// why.
 fn show_text_scrollbar(
     ui: &mut egui::Ui,
     viewer: &mut Viewer,
@@ -1926,8 +2386,8 @@ fn show_text_scrollbar(
         (0.0, 1.0)
     } else {
         (
-            viewer.top as f64 / len as f64,
-            viewer.layout.page_end.saturating_sub(viewer.top) as f64 / len as f64,
+            text_scrollbar_top_frac(viewer),
+            text_scrollbar_shown_frac(viewer),
         )
     };
     let nothing_to_scroll = viewer.top == 0 && viewer.layout.eof_visible;
@@ -7477,5 +7937,2002 @@ mod tests {
                  {bracket_shift}px shift"
             );
         }
+    }
+
+    /// T190 (F36, Finding 66, gap 1): a file with 5 short lines, a TAB-heavy
+    /// line tall enough to need several chunks, and 200 more short lines,
+    /// at a 500x640 viewer window (`narrow_input`'s own 500x1000 `screen_
+    /// rect`, matching the `EmbeddedWindow` fallback's own fixed 640px
+    /// initial height - the window the T172 tests above already
+    /// established this same fixture shape at). Pages all the way down
+    /// through the tall line and a couple of ordinary pages past it, then
+    /// all the way back up to the start, and checks the exact sequence of
+    /// `(top, text_row_offset)` pairs `PageUp` visits is `PageDown`'s own
+    /// sequence, reversed - including the stops *within* the tall line
+    /// itself, not just the ordinary lines around it.
+    ///
+    /// The tall line here is 1,020 TAB bytes *plus a real trailing LF* -
+    /// deliberately not a 1024-byte hard split like the T172 tests above
+    /// use (`Viewer::is_likely_tall`'s own doc comment's second signal, a
+    /// close call on byte length alone, still flags it as likely tall
+    /// without needing one): investigating a first version of this test
+    /// (a hard split, as elsewhere) found a *separate*, pre-existing gap in
+    /// `text::prev_line_start` it - not T190 - exposes, worth recording
+    /// here rather than silently working around invisibly. `prev_line_
+    /// start(x)` finds the real line start before `x` by searching
+    /// backward for an LF and returning the byte right after it; this
+    /// works precisely because a real line's own start is always "one past
+    /// some earlier LF". A hard split's own start is not - it has no LF of
+    /// its own - so asking `prev_line_start` about the *second* ordinary
+    /// line after a hard split (needing to resolve back across the hard
+    /// split's own start to find it) has no real earlier LF to find within
+    /// reach and falls through to a fallback (`start - MAX_LINE_BYTES`)
+    /// that assumes the opposite shape (being deep *inside* one long
+    /// hard-split run, not sitting just past the end of one) - returning a
+    /// mid-hard-split byte, not a real line start. Verified directly: with
+    /// a 1024-byte hard split at this fixture's own byte offsets,
+    /// `prev_line_start` of the second ordinary line after it returns a
+    /// nonsense mid-line byte instead of the first ordinary line's own
+    /// start. `Viewer::apply_text_movement`'s `PageUp` loop - unlike any
+    /// pre-T190 caller - chains exactly this call when walking back across
+    /// a hard split from more than one ordinary line past it, so this is
+    /// the first thing to actually need `prev_line_start` to get this right
+    /// and so the first to expose it; it is `text.rs`'s own gap, not
+    /// reachable through anything this task's own two files touch, and is
+    /// reported here for a separate finding rather than fixed in scope. A
+    /// non-hard-split tall line (a real LF terminates it) sidesteps this
+    /// entirely - every line's start, including its own, is reachable by
+    /// real LF search, so this fixture exercises gap 1 on its own without
+    /// also tripping over that separate gap.
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_across_a_tall_line() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("short {n}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Warm-up passes, same reasoning as the T172 tests above this one -
+        // this test depends on `row_capacity` staying exactly the same
+        // across every later frame it drives.
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        let mut within_line_steps = 0;
+        // Enough presses to fully page through the tall line (its own
+        // chunks) and a couple of ordinary pages past it, comfortably
+        // short of this fixture's own real EOF (confirmed below).
+        for _ in 0..7 {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let position = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            if position.0 == positions.last().expect("non-empty").0 {
+                within_line_steps += 1;
+            }
+            positions.push(position);
+        }
+        assert!(
+            within_line_steps >= 2,
+            "this fixture must exercise at least two PageDowns that page \
+             within the tall line (top unchanged, text_row_offset \
+             advancing) - a genuinely multi-chunk tall line - or this test \
+             proves nothing about gap 1: {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must still be comfortably short of this fixture's own \
+             real EOF, so the unrelated backward-correction loop near EOF \
+             (T132 fix round 2, item A - unrelated to gap 1) cannot be at \
+             play: {positions:?}"
+        );
+
+        // Page all the way back up - must retrace `positions` exactly in
+        // reverse. The current position is already on screen, so the first
+        // `PageUp` press must land on the *second-to-last* entry.
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse: \
+                 {positions:?}"
+            );
+        }
+    }
+
+    /// T190 fix round 3 (code review MAJOR B): the same 5-short +
+    /// 139-row-tall + 200-short fixture the sibling `page_up_exactly_
+    /// reverses_the_page_down_sequence_across_a_tall_line` test just above
+    /// already covers for a short walk, driven much further down into the
+    /// "after NNN" lines first (the measured repro's own "PageUp from line
+    /// index 26" - deep enough that the walk back up is no longer a single
+    /// page's worth of ordinary lines away from the tall line). At every
+    /// single step of the walk back up, not just a handful near the tall
+    /// line itself, `PageUp` must never land short of where it started:
+    /// `layout.page_end` (once the renderer's own forward-correction loop
+    /// has run) must be at or past the `top` `PageUp` was just pressed
+    /// from, so the two pages always share a boundary row and nothing in
+    /// between is ever skipped - the weaker, but still sufficient, property
+    /// the sibling test's own *exact* reverse-sequence match already
+    /// implies, pinned here directly so a future regression that lands on
+    /// the right `top` but the wrong `text_row_offset` (not skipping
+    /// anything, merely re-chunking differently) cannot slip past a
+    /// same-fixture mutation unnoticed.
+    ///
+    /// *Note (T190 fix round 3 reviewer, round 4's own mutation testing):*
+    /// this is a broad smoke test over a long walk, not a targeted guard
+    /// for the specific MAJOR B regression the doc comment above describes.
+    /// Mutation testing found it does not reliably fail when that specific
+    /// regression is reintroduced. The sibling test `page_up_landing_
+    /// squarely_on_a_tall_line_still_reaches_the_position_paged_up_from` is
+    /// the targeted, dedicated guard for that; keep both.
+    #[test]
+    fn page_up_never_leaves_page_end_short_of_where_it_started_on_a_long_walk_down_and_up() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("short {n}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+
+        let mut tops = vec![state.viewers[0].top];
+        // Well past the tall line and deep into the "after NNN" lines -
+        // several full pages' worth further than the sibling test above
+        // walks, so this exercises `PageUp` landing far enough from the
+        // tall line that a single page's worth of ordinary lines is no
+        // longer enough to bridge the gap on its own - comfortably short
+        // of this fixture's own real EOF (confirmed below).
+        for _ in 0..8 {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            tops.push(state.viewers[0].top);
+        }
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: comfortably short of this fixture's own real EOF: \
+             {tops:?}"
+        );
+        assert!(
+            tops.windows(2).any(|w| w[1] == w[0]),
+            "sanity: must have actually paged within the tall line at \
+             least once, or this walk never reaches deep enough past it: \
+             {tops:?}"
+        );
+
+        for &anchor in tops.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert!(
+                state.viewers[0].layout.page_end >= anchor,
+                "PageUp from {} must not land short of it - page_end {} \
+                 skips content between it and the position PageUp was \
+                 pressed from: {tops:?}",
+                anchor,
+                state.viewers[0].layout.page_end
+            );
+        }
+    }
+
+    /// T190 (F36, Finding 66, gap 3): `End` on a file whose last line is a
+    /// 1024-byte TAB hard split - tall enough, at this narrow window, to
+    /// need several chunks - must still reach `eof_visible`, not stop short
+    /// a chunk or two into it (`Viewer::bottom_target`'s old "step back
+    /// `page_lines - 1` *lines*" loop used to walk past this line, since it
+    /// counted as just one of them, landing a chunk or two shy of its own
+    /// last one).
+    #[test]
+    fn end_on_a_file_ending_with_a_tall_line_sets_eof_visible() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..30u32 {
+            bytes.extend_from_slice(format!("line {n:02}\n").as_bytes());
+        }
+        // No trailing LF - this hard split is the file's own last line.
+        bytes.extend(std::iter::repeat_n(b'\t', text::MAX_LINE_BYTES));
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must not already be showing EOF before End is pressed"
+        );
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "End on a file ending with a tall line must reach eof_visible, \
+             not stop short inside it"
+        );
+    }
+
+    /// T190 fix round 5 (code review MAJOR, "blank viewer at EOF for
+    /// shortish-but-tall lines"): the gap `end_on_a_file_ending_with_a_tall_
+    /// line_sets_eof_visible` just above never covered. That sibling test's
+    /// own last line is a 1024-byte TAB *hard split* - close enough to
+    /// `text::MAX_LINE_BYTES` that `Viewer::is_likely_tall` flags it tall
+    /// *before* the render even starts, so `Viewer::bottom_target` itself
+    /// already requests `LAST_CHUNK_SENTINEL` up front and the bug this
+    /// round fixes never has a chance to trigger.
+    ///
+    /// This fixture's own last line is instead a ~900-byte *wrapped* prose
+    /// paragraph (ordinary spaces, no single run anywhere near `MAX_LINE_
+    /// BYTES`) - tall by actual measured row count at this narrow window,
+    /// but comfortably under `is_likely_tall`'s own byte-length heuristic
+    /// (`byte_len + 8 < text::MAX_LINE_BYTES`), so `bottom_target` has no
+    /// way to know up front and `top` lands on this line's own first chunk,
+    /// offset 0, exactly as the task's own repro describes - precisely the
+    /// state the renderer's forward-correction loop in `show_text_content`
+    /// used to mishandle: finding no more *lines* after this one (it's the
+    /// file's own last), it used to step `top` straight to `source.len()`
+    /// itself, landing on a wholly blank, empty page rather than ever
+    /// trying this same line's own last chunk first.
+    ///
+    /// Reproduced here by first using `Viewer::scroll_to_fraction` (the
+    /// same model-level call a scroll bar thumb drag funnels every move
+    /// event through, `show_text_scrollbar`'s own `ScrollBarAction::DragTo`
+    /// arm) to land `top` on this line's own first chunk and have a render
+    /// actually measure it - so `Viewer::layout.page_lines` becomes 1 (this
+    /// one tall line fills the whole page) exactly like it would after a
+    /// real drag stopping just short of the very bottom - before pressing
+    /// `End`, matching the task's own "`top` already there" precondition.
+    #[test]
+    fn end_from_a_tall_last_lines_own_first_chunk_does_not_land_on_a_blank_eof_page() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 300.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..3u32 {
+            bytes.extend_from_slice(format!("line {n}\n").as_bytes());
+        }
+        let paragraph_start = bytes.len() as u64;
+        let mut paragraph = String::new();
+        for _ in 0..150 {
+            paragraph.push_str("lorem ");
+        }
+        let paragraph = paragraph.trim_end();
+        // No trailing LF - this paragraph is the file's own last line.
+        bytes.extend_from_slice(paragraph.as_bytes());
+        let len = bytes.len() as u64;
+        assert!(
+            paragraph.len() as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "this fixture's own last line must stay under `is_likely_tall`'s \
+             own byte-length heuristic, or this test does not exercise the \
+             gap this round fixes at all: {} bytes",
+            paragraph.len()
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Warm-up passes at the very start of the file, same reasoning as
+        // the sibling tests above - `row_capacity` must be measured
+        // consistently before this fixture's own real moves are driven.
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        // Lands `top` on the paragraph's own start (any offset within its
+        // single display line resolves to the same line start,
+        // `Viewer::scroll_to_fraction`'s own `f < 1.0` branch) and renders
+        // once so `layout.page_lines` becomes 1 - this line, tall as it is,
+        // is the only thing that fits on screen.
+        state.viewers[0].scroll_to_fraction(0.95);
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(
+            state.viewers[0].top, paragraph_start,
+            "sanity: must have landed on the tall paragraph's own start"
+        );
+        assert_eq!(
+            state.viewers[0].layout.page_lines, 1,
+            "sanity: the tall paragraph alone must fill the whole page, so \
+             `End`'s own backward walk below has no earlier line left to \
+             step back over - this is the exact precondition the task's own \
+             repro describes"
+        );
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity,
+            "sanity: this paragraph must actually be taller than one page \
+             at this narrow window, or this test proves nothing: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must not already be showing EOF before End is pressed"
+        );
+        let expected_last_chunk_start = ((total_rows - 1) / row_capacity) * row_capacity;
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, paragraph_start,
+            "End must stay on this same line, its own last chunk - not jump \
+             back to some earlier line, and not step forward into the void \
+             past the real end of the file"
+        );
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "End on a file ending with a shortish-but-tall last line must \
+             reach eof_visible"
+        );
+        assert_ne!(
+            state.viewers[0].layout.visible_top, len,
+            "the MAJOR this round fixes: End must never land on a wholly \
+             blank page whose own `visible_top` sits at the real end of the \
+             file with no content shown at all"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, expected_last_chunk_start,
+            "End must resolve to this line's own true last chunk - the same \
+             chunk a `PageDown` walking forward from its first chunk would \
+             have landed on"
+        );
+    }
+
+    /// T190 fix round 5 (code review MAJOR): the same gap the sibling test
+    /// just above covers via a single `End` key press, but reproduced the
+    /// way the task's own reviewer found it most often in practice -
+    /// dragging the scroll bar thumb continuously to the very bottom, which
+    /// always passes through at least one `f < 1.0` step (landing `top` on
+    /// the tall last line's own first chunk) before ever reaching `f >=
+    /// 1.0`. Each `Viewer::scroll_to_fraction` call below is the exact same
+    /// model-level call `show_text_scrollbar`'s own `ScrollBarAction::
+    /// DragTo` arm makes for every pointer-move event of a real drag, so
+    /// this sequence stands in for one continuous drag gesture without
+    /// depending on exact scroll-bar pixel geometry. No step in the
+    /// sequence - not just the final one - may ever render a blank page.
+    #[test]
+    fn dragging_through_a_tall_last_lines_first_chunk_to_the_very_bottom_never_goes_blank() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420.0, 300.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..3u32 {
+            bytes.extend_from_slice(format!("line {n}\n").as_bytes());
+        }
+        let paragraph_start = bytes.len() as u64;
+        let mut paragraph = String::new();
+        for _ in 0..150 {
+            paragraph.push_str("lorem ");
+        }
+        let paragraph = paragraph.trim_end();
+        bytes.extend_from_slice(paragraph.as_bytes());
+        let len = bytes.len() as u64;
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        // A continuous drag's own sequence of `f` values, strictly
+        // increasing and ending at (or past) 1.0 - every one of these,
+        // including the last, lands somewhere within the paragraph's own
+        // single display line once `top` reaches it, exactly like dragging
+        // a real thumb slowly down through this line's own on-screen
+        // height.
+        for f in [0.80, 0.90, 0.95, 1.0] {
+            state.viewers[0].scroll_to_fraction(f);
+            let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+            assert_eq!(
+                state.viewers[0].top, paragraph_start,
+                "every step of this drag must stay on the tall paragraph's \
+                 own line, at f = {f}"
+            );
+            assert_ne!(
+                state.viewers[0].layout.visible_top, len,
+                "no step of a continuous drag through this line's own \
+                 height may ever render a wholly blank page at EOF, at f = \
+                 {f}"
+            );
+        }
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "the drag's own final step (f = 1.0) must reach eof_visible"
+        );
+    }
+
+    /// T190 (F36, Finding 66, gap 2): three `Line`-unit wheel notches (9
+    /// `LineDown`s, `ui/scroll.rs::wheel_moves`' own `(delta.y * 3.0)
+    /// .round()`, matching `mouse_wheel_line_unit_scrolls_three_lines_per_
+    /// notch`'s own single-notch convention above) from a tall line's own
+    /// first chunk must step `text_row_offset` by exactly 9 rows, leaving
+    /// `top` unchanged - not skip to the next display line the way a whole-
+    /// line `LineDown` used to.
+    #[test]
+    fn three_wheel_notches_step_nine_rows_within_a_tall_line_without_moving_top() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = vec![b'\t'; text::MAX_LINE_BYTES];
+        for n in 0..20u32 {
+            bytes.extend_from_slice(format!("line {n:02}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 9,
+            "need enough rows left after 9 single-row wheel steps for this \
+             test to mean anything: {total_rows} rows at a capacity of \
+             {row_capacity}"
+        );
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0), // 3 notches down.
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "must still be paging within the same tall line"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 9,
+            "3 wheel notches (9 LineDowns) must step 9 rows within the \
+             tall line, not jump to a different line"
+        );
+    }
+
+    /// T190 review round 2 (code + ux review, "core problem 2"): a single
+    /// `Line`-unit wheel notch (3 `LineDown`s, same convention as the test
+    /// above) whose *first* `LineDown` lands on a tall line's own first row
+    /// (not already sitting on it, unlike the test above) must keep
+    /// stepping down within it for the notch's remaining two `LineDown`s,
+    /// not skip straight over it to the *next* display line. Before this
+    /// round's fix: the first `LineDown`'s own `finish_move` reset `top_
+    /// line_rows` back to its stale "not tall" default (no render has run
+    /// yet, mid-burst), which the 2nd/3rd `LineDown`s of the *same* notch
+    /// read as "measured, and it's just 1 row" - skipping the tall line
+    /// entirely instead of landing on it at all.
+    #[test]
+    fn a_wheel_notch_landing_on_a_tall_lines_first_row_mid_notch_keeps_stepping_into_it() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"short\n".to_vec();
+        let tall_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..20u32 {
+            bytes.extend_from_slice(format!("after {n:02}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, 0, "still on the short first line");
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0), // 1 notch down (3 LineDowns).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the notch's own first LineDown must land on the tall line"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 2,
+            "the notch's remaining two LineDowns must step into the tall \
+             line (1 row each), not skip past it to the next display line"
+        );
+    }
+
+    /// T190 review round 2 (ux review MINOR finding 3): a single `LineUp`
+    /// (ArrowUp) entering a tall line from below must land exactly on its
+    /// own last *row* (`total_rows - 1`), not jump back a whole chunk to
+    /// the last chunk's own start - a one-row step producing a multi-row
+    /// jump at the tall line's own edge, even though no content is
+    /// technically skipped, reads as a lurch. Renders the real page after
+    /// the move and reads `first_line_rows`/`row_capacity` back off
+    /// `Viewer::layout` so this pins the *actual measured* row count, not
+    /// an assumed one.
+    #[test]
+    fn line_up_entering_a_tall_line_from_below_lands_on_its_last_row_not_its_last_chunk() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("short {n}\n").as_bytes());
+        }
+        let tall_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        let after_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"after\n");
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        // Jump straight to the line right after the tall one - this test is
+        // about `LineUp` re-entering the tall line from exactly there, not
+        // about how a `PageDown`/`PageUp` walk gets there in the first
+        // place (the sibling tests above already cover that); with this
+        // fixture's own short, 2-line tail, the whole rest of the file
+        // already fits on screen from the tall line's own last chunk, so
+        // `PageDown` itself never actually moves `top` past it at all
+        // (correctly, per F36.5's "stops once the end is fully visible").
+        state.viewers[0].top = after_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, after_start, "sanity");
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::ArrowUp, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(state.viewers[0].top, tall_start);
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        assert!(
+            total_rows > state.viewers[0].layout.row_capacity as u64 + 1,
+            "sanity: this line must be tall enough that its own last row \
+             and its last chunk's own start are two visibly different \
+             offsets, or this test cannot tell them apart: {total_rows} \
+             rows at a capacity of {}",
+            state.viewers[0].layout.row_capacity
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset,
+            total_rows - 1,
+            "a single-row LineUp into a tall line from below must land on \
+             its own last row, not its last chunk's own start"
+        );
+    }
+
+    /// T190 (F36, Finding 66, gap 4): a direct, non-rendering unit test of
+    /// `status_percent` itself, mirroring `status_percent_matches_page_end_
+    /// over_len`'s own shape - once `visible_top` has moved ahead of a
+    /// `page_end` left stuck mid-chunk (exactly what paging within a tall
+    /// line does), `status_percent` must track `visible_top`, not `page_
+    /// end` alone.
+    #[test]
+    fn status_percent_uses_the_first_visible_rows_byte_offset_when_ahead_of_page_end() {
+        // `hundred_thousand_lines_bytes`, not `thousand_lines_bytes`: big
+        // enough that every byte offset this test uses stays comfortably
+        // under 100%, so `status_percent`'s own `.min(100)` clamp (needed
+        // for a real over-100% case, not exercised here) never masks a
+        // regression in the plain `* 100 / len` arithmetic this test is
+        // actually pinning.
+        let mut viewer = viewer_over(1, &hundred_thousand_lines_bytes());
+        let len = hundred_thousand_lines_bytes().len() as u64;
+
+        // Both byte offsets below are chosen big enough, relative to this
+        // fixture's own (roughly 1.09 MiB) length, that `page_end`-only and
+        // `visible_top`-only arithmetic round down to two *different*
+        // percentages - not just two different raw byte counts that happen
+        // to truncate to the same single-digit percent, which would let a
+        // regression silently keep passing (a first version of this test
+        // used 100/5,000/9,000, all of which truncate to 0% against this
+        // fixture's own length - discovered via this task's own required
+        // mutation test, not just by inspection).
+        viewer.note_layout(1, 100, false);
+        viewer.layout.visible_top = 500_000;
+        assert_eq!(
+            status_percent(&viewer),
+            500_000 * 100 / len,
+            "status % must track the first visible row's own byte offset \
+             once it has moved ahead of a page_end stuck mid-chunk"
+        );
+
+        // `page_end` already ahead of `visible_top` (the ordinary,
+        // ungapped case) must still win - this must never move `%`
+        // *backward*.
+        viewer.note_layout(1, 900_000, false);
+        viewer.layout.visible_top = 100;
+        assert_eq!(status_percent(&viewer), 900_000 * 100 / len);
+
+        // Unaffected in Hex mode, where `visible_top` is never current.
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.note_layout(1, 100, false);
+        viewer.layout.visible_top = 500_000;
+        assert_eq!(status_percent(&viewer), 100 * 100 / len);
+    }
+
+    /// T190 (F36, Finding 66, gap 4): the scroll bar's own thumb-top
+    /// counterpart of the `status_percent` test just above.
+    #[test]
+    fn text_scrollbar_top_frac_uses_the_first_visible_rows_byte_offset() {
+        let mut viewer = viewer_over(1, &thousand_lines_bytes());
+        let len = thousand_lines_bytes().len() as u64;
+
+        viewer.top = 100;
+        viewer.layout.visible_top = 5_000;
+        assert_eq!(
+            text_scrollbar_top_frac(&viewer),
+            5_000.0 / len as f64,
+            "the thumb must track the first visible row's own byte offset, \
+             not just top, once it has moved ahead"
+        );
+
+        // Unaffected in Hex mode, where `visible_top` is never current.
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.top = 100;
+        viewer.layout.visible_top = 5_000;
+        assert_eq!(text_scrollbar_top_frac(&viewer), 100.0 / len as f64);
+    }
+
+    /// T190 review round 2 (code + ux review MINOR finding 6): the thumb's
+    /// own *height*, mirroring the test just above - once `visible_top` has
+    /// moved ahead of `top` (exactly what paging within a tall line's last
+    /// chunk does), the thumb's height must be measured from `visible_top`,
+    /// not from `top` alone, or it runs past the content actually on
+    /// screen. Mutating `text_scrollbar_shown_frac` back to `page_end -
+    /// top` makes this fail.
+    #[test]
+    fn text_scrollbar_shown_frac_uses_the_first_visible_rows_byte_offset() {
+        let mut viewer = viewer_over(1, &thousand_lines_bytes());
+        let len = thousand_lines_bytes().len() as u64;
+
+        viewer.top = 100;
+        viewer.layout.visible_top = 5_000;
+        viewer.note_layout(1, 9_000, false);
+        assert_eq!(
+            text_scrollbar_shown_frac(&viewer),
+            (9_000 - 5_000) as f64 / len as f64,
+            "the thumb's own height must be measured from the first \
+             visible row's own byte offset, not from top alone, once \
+             visible_top has moved ahead of it"
+        );
+
+        // Unaffected in Hex mode, where `visible_top` is never current.
+        viewer.apply(ViewerAction::ToggleMode);
+        viewer.top = 100;
+        viewer.layout.visible_top = 5_000;
+        viewer.note_layout(1, 9_000, false);
+        assert_eq!(
+            text_scrollbar_shown_frac(&viewer),
+            (9_000 - 100) as f64 / len as f64
+        );
+    }
+
+    /// T190 (F36, Finding 66, gap 4): the end-to-end counterpart of the two
+    /// direct unit tests above - on a real tall line, actually rendered and
+    /// paged within, both `status_percent` and `text_scrollbar_top_frac`
+    /// must move forward between its chunks rather than stand still (the
+    /// exact "looks like a stall" symptom Finding 66 measured: every chunk
+    /// of an all-TAB line is blank, so without this fix several `PageDown`s
+    /// in a row showed identical `%`/thumb alongside identical, blank
+    /// pages).
+    #[test]
+    fn status_percent_and_scrollbar_thumb_advance_between_chunks_of_a_tall_line() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = vec![b'\t'; text::MAX_LINE_BYTES];
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("line {n:03}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > 2 * row_capacity,
+            "need a genuinely multi-chunk tall line for this test to mean \
+             anything: {total_rows} rows at a capacity of {row_capacity}"
+        );
+
+        let percent_before = status_percent(&state.viewers[0]);
+        let top_frac_before = text_scrollbar_top_frac(&state.viewers[0]);
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(state.viewers[0].top, 0, "still the same tall line");
+        assert!(
+            state.viewers[0].text_row_offset > 0,
+            "must have advanced into a later chunk"
+        );
+
+        let percent_after = status_percent(&state.viewers[0]);
+        let top_frac_after = text_scrollbar_top_frac(&state.viewers[0]);
+
+        assert!(
+            percent_after > percent_before,
+            "the status % must move forward between chunks of a tall \
+             line, not stay frozen at {percent_before}% (now \
+             {percent_after}%)"
+        );
+        assert!(
+            top_frac_after > top_frac_before,
+            "the scroll bar thumb's own top fraction must move forward \
+             between chunks too, not stay frozen at {top_frac_before} \
+             (now {top_frac_after})"
+        );
+    }
+
+    /// T190 review round 2 (code + ux review, "core problem 1"): `PageUp`
+    /// must retrace `PageDown`'s own sequence exactly even when every line
+    /// it steps back over is merely *close* to `text::MAX_LINE_BYTES` in
+    /// byte length (`Viewer::is_likely_tall`'s own byte-length heuristic
+    /// flags every one of them as "likely tall" - within 8 bytes of the
+    /// cap - without any of them actually wrapping past `row_capacity` rows
+    /// at this fixture's own wide window). A stand-in for a long minified-
+    /// JSON/log line - the content itself does not matter, only the byte
+    /// length. Before this round's fix, `Viewer::apply_text_movement`'s own
+    /// `PageUp` loop stopped dead on the very first such line it stepped
+    /// over, discarding the rest of its own walk budget and landing far too
+    /// shallow (measured live, on real minified content, before this fix: a
+    /// 1920x1080 window moved about 3072 bytes per `PageDown` press but only
+    /// 1024 bytes per `PageUp` press).
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_over_lines_merely_close_to_max_line_bytes() {
+        fn wide_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..60u32 {
+            // Exactly 1,016 bytes of content (`"line {n:03} "` is 9 bytes,
+            // plus 1,007 more below) plus a real trailing LF: right at
+            // `Viewer::is_likely_tall`'s own "within 8 bytes of MAX_LINE_
+            // BYTES" signal (1_016 + 8 == 1_024), so the heuristic *does*
+            // flag every single one of these lines as "likely tall" - but
+            // still comfortably under the 1_024-byte cap itself, so none of
+            // them is a hard split, and every one wraps to only a handful
+            // of rows at this fixture's own wide window, nowhere near
+            // `row_capacity`.
+            bytes.extend_from_slice(format!("line {n:03} ").as_bytes());
+            bytes.extend(std::iter::repeat_n(b'x', 1_007));
+            bytes.push(b'\n');
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "sanity: none of these lines must actually be taller than the \
+             content area, or this test would be exercising T172's own \
+             already-covered chunking instead of this round's gap: {} \
+             rows at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+        assert!(
+            state.viewers[0].layout.page_lines > 1,
+            "sanity: a page at this wide window must span more than one of \
+             these lines, or PageUp stepping back only 1 would not be \
+             distinguishable from stepping back a whole page: {}",
+            state.viewers[0].layout.page_lines
+        );
+
+        let mut positions = vec![state.viewers[0].top];
+        for _ in 0..4 {
+            let mut input = wide_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            positions.push(state.viewers[0].top);
+        }
+        assert!(
+            positions.windows(2).all(|w| w[1] > w[0]),
+            "sanity: every PageDown must actually move top forward: \
+             {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: comfortably short of this fixture's own real EOF: \
+             {positions:?}"
+        );
+
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = wide_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(
+                state.viewers[0].top, expected,
+                "PageUp must retrace PageDown's own sequence in reverse, \
+                 even over lines merely close to MAX_LINE_BYTES in length, \
+                 not stop early and discard the rest of its own walk \
+                 budget: {positions:?}"
+            );
+        }
+    }
+
+    /// T190 review round 2 (code + ux review, "core problem 1"): `PageUp`
+    /// must not overshoot *backward* either, stepping off an already-tall
+    /// line: with many ordinary lines that each wrap to several rows
+    /// (nowhere near `text::MAX_LINE_BYTES` in length, so `Viewer::
+    /// is_likely_tall` never flags any of them) immediately before a
+    /// genuinely tall TAB-heavy line, `PageUp` must retrace `PageDown`'s own
+    /// sequence exactly - including stepping back through *every* one of
+    /// those wrapped ordinary lines that fits a page, not just the single
+    /// one immediately adjacent to the tall line (the now-removed `layout.
+    /// row_capacity`-as-line-count substitute's own overshoot, code review
+    /// finding 2 this round: treating each multi-row ordinary line as one
+    /// row skipped past content never shown going up that had been shown
+    /// going down).
+    #[test]
+    fn page_up_does_not_skip_wrapped_ordinary_lines_stepping_off_a_tall_line() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        // Plenty of ordinary lines, each wrapping to several rows at this
+        // narrow window (nowhere near MAX_LINE_BYTES in length) - enough,
+        // together, to span more than one page by themselves.
+        for n in 0..80u32 {
+            bytes.extend_from_slice(format!("wrap {n:03} ").as_bytes());
+            bytes.extend(std::iter::repeat_n(b'w', 400));
+            bytes.push(b'\n');
+        }
+        let tall_line_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n'); // a real LF - see the sibling T190 test above
+                           // (`page_up_exactly_reverses_the_page_down_
+                           // sequence_across_a_tall_line`) for why not a
+                           // hard split: `text::prev_line_start`'s own
+                           // separate, pre-existing gap there, out of
+                           // scope for this task.
+        for n in 0..400u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        for _ in 0..25 {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            positions.push((state.viewers[0].top, state.viewers[0].text_row_offset));
+        }
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: comfortably short of this fixture's own real EOF: \
+             {positions:?}"
+        );
+        assert!(
+            positions.iter().any(|&(top, _)| top == tall_line_start),
+            "sanity: PageDown must land exactly on the tall line's own \
+             start at some point: {positions:?}, expected \
+             {tall_line_start}"
+        );
+        assert!(
+            positions
+                .windows(2)
+                .any(|w| w[0].0 == tall_line_start && w[1].0 == tall_line_start && w[1].1 > w[0].1),
+            "sanity: PageDown must page within the tall line at least \
+             once: {positions:?}"
+        );
+
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse, \
+                 including stepping back through every wrapped ordinary \
+                 line immediately before the tall line, not jump straight \
+                 to it and skip the rest: {positions:?}"
+            );
+        }
+    }
+
+    /// T190 fix round 3 (code review MAJOR A): one `Line`-unit wheel notch
+    /// (3 `LineDown`s delivered in the same frame, no render in between)
+    /// over a file of lines merely *close* to `text::MAX_LINE_BYTES` in
+    /// byte length (`Viewer::is_likely_tall`'s own heuristic flags every
+    /// one of them as "likely tall" without any of them actually wrapping
+    /// past `row_capacity` rows at this fixture's own wide window - the
+    /// exact fixture `page_up_exactly_reverses_the_page_down_sequence_over_
+    /// lines_merely_close_to_max_line_bytes` above already established)
+    /// must move `top` by exactly 3 display lines, not 1 - the concrete bug
+    /// this round's own MAJOR A finding measured: the burst's 2nd/3rd
+    /// `LineDown` used to only speculate a `text_row_offset` change against
+    /// the still-unmeasured line the 1st `LineDown` had just landed on,
+    /// which the very next render then reset straight back to 0 once it
+    /// measured that line as not actually tall after all, silently losing
+    /// both of them.
+    #[test]
+    fn a_wheel_notch_moves_three_display_lines_over_merely_likely_tall_lines_going_down() {
+        fn wide_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..60u32 {
+            bytes.extend_from_slice(format!("line {n:03} ").as_bytes());
+            bytes.extend(std::iter::repeat_n(b'x', 1_007));
+            bytes.push(b'\n');
+        }
+        let line_len = bytes.len() as u64 / 60;
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "sanity: none of these lines must actually be taller than the \
+             content area, or this test would be exercising T172's own \
+             already-covered chunking instead of this round's gap: {} \
+             rows at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+
+        let mut input = wide_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0), // 1 notch down (3 LineDowns).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top,
+            3 * line_len,
+            "a single wheel notch's own 3 LineDowns must move top by \
+             exactly 3 display lines, not silently lose the 2nd/3rd of \
+             them"
+        );
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+    }
+
+    /// T190 fix round 3 (code review MAJOR A): the `LineUp`/up-direction
+    /// mirror of the test just above - one `Line`-unit wheel notch upward
+    /// (3 `LineUp`s in the same frame) must move `top` back by exactly 3
+    /// display lines, not 1. Before this round's fix, the burst's 2nd/3rd
+    /// `LineUp` landed on `Viewer::step_tall_line_up_by`'s own still-
+    /// unresolved-sentinel early return and was dropped outright (nothing
+    /// at all recorded them), rather than being recoverable once the next
+    /// render measured the line as not actually tall after all.
+    #[test]
+    fn a_wheel_notch_moves_three_display_lines_over_merely_likely_tall_lines_going_up() {
+        fn wide_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..60u32 {
+            bytes.extend_from_slice(format!("line {n:03} ").as_bytes());
+            bytes.extend(std::iter::repeat_n(b'x', 1_007));
+            bytes.push(b'\n');
+        }
+        let line_len = bytes.len() as u64 / 60;
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+
+        // Start a few lines down, away from the start of the file, so a
+        // 3-line upward notch has somewhere real to move back to.
+        state.viewers[0].top = 10 * line_len;
+        let _ = render(&ctx, &mut state, &mut theme_sync, wide_input());
+        assert_eq!(state.viewers[0].top, 10 * line_len, "sanity");
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "sanity: none of these lines must actually be taller than the \
+             content area: {} rows at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+
+        let mut input = wide_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0), // 1 notch up (3 LineUps).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top,
+            7 * line_len,
+            "a single wheel notch's own 3 LineUps must move top back by \
+             exactly 3 display lines, not silently lose the 2nd/3rd of \
+             them"
+        );
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+    }
+
+    /// T190 fix round 3 (code review MAJOR B): a deterministic, directly
+    /// targeted repro of the exact mechanism the finding measured (as
+    /// opposed to the sibling `page_up_never_leaves_page_end_short_of_
+    /// where_it_started_on_a_long_walk_down_and_up` test above, which
+    /// pins the same contract across a long walk but - on this particular
+    /// fixture - never actually lands in the one specific spot this bug
+    /// requires). At this fixture's own 500x1000 window, the 139-row tall
+    /// line's own last chunk (`((139 - 1) / 37) * 37 == 111`, leaving only
+    /// `139 - 111 == 28` of its own rows past that point) leaves only `37 -
+    /// 28 == 9` rows of headroom in the same page for whatever ordinary
+    /// lines follow it - so a `PageUp` whose own backward walk (`Viewer::
+    /// apply_text_movement`'s own budget, `layout.page_lines`) reaches back
+    /// far enough to land squarely on the tall line (stopping there via
+    /// `Viewer::is_likely_tall`) from more than 9 ordinary lines past it
+    /// must, before this round's own fix, land short: a page built from the
+    /// tall line's own last chunk only reaches 9 lines past it (`"after
+    /// 008"`), not the full 20 this test's own anchor (`"after 020"`) sits
+    /// at - skipping `"after 009"`-`"after 019"` entirely, never shown
+    /// going up even though they were shown going down.
+    #[test]
+    fn page_up_landing_squarely_on_a_tall_line_still_reaches_the_position_paged_up_from() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("short {n}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(
+            state.viewers[0].layout.row_capacity, 37,
+            "sanity: this test's own worked example above is pinned to \
+             this exact capacity at this exact window size"
+        );
+
+        // "after 020"'s own start: 5 short lines (8 bytes each) + the tall
+        // line (1,020 TAB bytes + LF) + 20 more "after NNN\n" lines (10
+        // bytes each).
+        let anchor = 5 * 8 + 1_021 + 20 * 10;
+        state.viewers[0].top = anchor;
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, anchor, "sanity");
+        assert_eq!(
+            state.viewers[0].layout.top_line_rows, 1,
+            "sanity: \"after 020\" itself is an ordinary, 1-row line"
+        );
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.viewers[0].layout.page_end >= anchor,
+            "PageUp landing squarely on the tall line must still reach \
+             (or exceed) the position it was pressed from - page_end {} \
+             fell short of anchor {anchor}, skipping real content \
+             (\"after 009\" - \"after 019\") that was shown going down \
+             but never shown going up",
+            state.viewers[0].layout.page_end
+        );
+    }
+
+    /// T190 fix round 3 (code review MAJOR B): a focused, direct test of
+    /// the forward-correction loop's own "the candidate stepped onto is
+    /// *itself* tall" branch - not reachable through the two sibling tests
+    /// above, where the forward step from the renderer-verification loop's
+    /// own starting point always lands on an *ordinary* line first. Drives
+    /// `Viewer::page_up_anchor`/`top` directly (the same test seam
+    /// `scroll_to_fraction_near_the_end_is_corrected_to_a_full_page_on_
+    /// render` and others already use), rather than through a real `PageUp`
+    /// press, so this pins the renderer's own correction in isolation: a
+    /// one-line "lead" line, immediately followed by a tall line that is
+    /// also the file's very last line (no further content after it at
+    /// all), with `top` already on "lead" and `page_up_anchor` set past the
+    /// tall line's own start. The very first candidate the forward loop
+    /// steps onto is the tall line itself - if it is laid out at a plain
+    /// `0` (this round's own bug) rather than its own last chunk
+    /// (`LAST_CHUNK_SENTINEL`), `page_end` stays pinned at the tall line's
+    /// own start forever (`remaining_rows > row_capacity` never advances
+    /// `page_end` for an unresolved offset) and - since nothing at all
+    /// follows the tall line in this fixture - the loop can never make any
+    /// further forward progress either, leaving `eof_visible` false and
+    /// `page_end` short of the file's own end for good.
+    #[test]
+    fn page_up_forward_correction_resolves_a_newly_stepped_onto_tall_candidate_to_its_last_chunk() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"lead\n".to_vec();
+        let tall_start = bytes.len() as u64;
+        // The file's own very last line - no trailing LF - so nothing at
+        // all follows it for the forward loop to fall back on if it fails
+        // to resolve this candidate's own last chunk.
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        let len = bytes.len() as u64;
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        state.viewers[0].top = 0;
+        state.viewers[0].page_up_anchor = Some(len);
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "the forward-stepped tall candidate must resolve to its own \
+             last chunk, reaching the file's own end, not stay pinned at \
+             its own start ({tall_start}) forever: page_end {}, len {len}",
+            state.viewers[0].layout.page_end
+        );
+    }
+
+    // ---- T190 independent tester coverage (fresh fixtures/literals/
+    // window sizes, not copies of the programmer's/reviewers' own tests
+    // above) ----
+
+    /// Criterion 1, the task's own acceptance fixture size (500x640,
+    /// DESIGN.md's T190 entry): `PageUp` entering a tall line from below
+    /// must retrace `PageDown`'s own sequence exactly, verified at this
+    /// exact window size with independent literals from the sibling test
+    /// above (7 short lines, not 5; 210 trailing short lines, not 200).
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_at_the_tasks_own_window_size() {
+        fn tasks_own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 640.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..7u32 {
+            bytes.extend_from_slice(format!("lead {n}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..210u32 {
+            bytes.extend_from_slice(format!("tail {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, tasks_own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, tasks_own_window());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        let mut within_line_steps = 0;
+        for _ in 0..6 {
+            let mut input = tasks_own_window();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let position = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            if position.0 == positions.last().expect("non-empty").0 {
+                within_line_steps += 1;
+            }
+            positions.push(position);
+        }
+        assert!(
+            within_line_steps >= 2,
+            "this fixture must exercise at least two PageDowns paging \
+             within the tall line at this window size, or it proves \
+             nothing about criterion 1: {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must still be comfortably short of this fixture's own \
+             real EOF: {positions:?}"
+        );
+
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = tasks_own_window();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse at \
+                 the task's own 500x640 window size: {positions:?}"
+            );
+        }
+    }
+
+    /// Criterion 1, an independently-chosen fixture - a different window
+    /// size (650x480) and line counts from every sibling test above, and a
+    /// tall line placed deeper into the file (after 11 leading lines rather
+    /// than right at the start).
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_at_a_different_window_size() {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(650.0, 480.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..11u32 {
+            bytes.extend_from_slice(format!("before {n:02}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_021));
+        bytes.push(b'\n');
+        for n in 0..140u32 {
+            bytes.extend_from_slice(format!("later {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        let mut within_line_steps = 0;
+        for _ in 0..6 {
+            let mut input = own_window();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let position = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            if position.0 == positions.last().expect("non-empty").0 {
+                within_line_steps += 1;
+            }
+            positions.push(position);
+        }
+        assert!(
+            within_line_steps >= 2,
+            "need at least two PageDowns paging within the tall line at \
+             this window size: {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: comfortably short of this fixture's own real EOF: \
+             {positions:?}"
+        );
+
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = own_window();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse: \
+                 {positions:?}"
+            );
+        }
+    }
+
+    /// Criterion 2: a single wheel notch is 3 `LineDown`/`LineUp`s
+    /// (`ui/scroll.rs::wheel_moves`'s own convention) - this test drives
+    /// *two* notches upward (6 `LineUp`s) in one frame, entering a tall
+    /// line from below, to confirm the stepping continues one row at a
+    /// time past the entering row rather than only ever landing on the
+    /// last row and no further (the single-notch sibling tests above only
+    /// ever exercise 1-3 `LineUp`s; this exercises the entering row itself
+    /// plus 5 more backward steps within the same burst).
+    #[test]
+    fn two_wheel_notches_step_six_rows_entering_a_tall_line_from_below_in_one_frame() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"lead\n".to_vec();
+        let tall_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        let after_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"tail\n");
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        state.viewers[0].top = after_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, after_start, "sanity");
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 2.0), // 2 notches up (6 LineUps).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the burst's own first LineUp must land on the tall line, and \
+             every later one in the same burst must keep paging within it \
+             rather than walking further back to an earlier line"
+        );
+
+        // The tall line's own geometry, now actually measured by the
+        // render just above (top has landed on it) - must be read *after*
+        // landing on the tall line, not from the short "tail" line this
+        // test started on.
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 6,
+            "need enough rows left after the burst's own 6 single-row \
+             steps for this test to mean anything: {total_rows} rows at a \
+             capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset,
+            total_rows - 6,
+            "2 wheel notches (6 LineUps) entering a tall line from below \
+             must land 6 rows up from its own last row - the entering \
+             step itself, plus 5 further single-row steps in the same \
+             burst"
+        );
+    }
+
+    /// Criterion 3 (byte-length heuristic half): `End` pressed directly
+    /// from the start of a file whose last line is a TAB hard split close
+    /// to `text::MAX_LINE_BYTES`, at a window size and line count no
+    /// sibling test above uses.
+    #[test]
+    fn end_reaches_eof_on_a_differently_sized_byte_heuristic_tall_last_line() {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 720.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..12u32 {
+            bytes.extend_from_slice(format!("row {n:02}\n").as_bytes());
+        }
+        // No trailing LF - this tall last line is the file's own last
+        // line, exactly `text::MAX_LINE_BYTES` long so `is_likely_tall`'s
+        // own byte-length check (not its separate hard-split check, which
+        // never fires for a line that ends at EOF) flags it.
+        bytes.extend(std::iter::repeat_n(b'\t', text::MAX_LINE_BYTES));
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must not already show EOF before End is pressed"
+        );
+
+        let mut input = own_window();
+        input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "End on a file ending with a tall hard-split line must reach \
+             eof_visible, not stop short inside it"
+        );
+    }
+
+    /// Criterion 3 (the critical round-4/5 regression, measurement-only
+    /// half): `End` pressed on a file whose last line is tall only by
+    /// actual wrapped-row measurement - well under `is_likely_tall`'s own
+    /// byte-length heuristic - must still reach `eof_visible` with real
+    /// content on screen, never a wholly blank page. Independent word/
+    /// length/window from the sibling fix-round-5 test above, and - unlike
+    /// that one - reached by directly assigning `top` to the paragraph's
+    /// own start (rather than a `scroll_to_fraction` call) before the one
+    /// render that measures `layout.page_lines == 1`, the exact
+    /// precondition the task's own repro describes ("`top` already
+    /// there"), through a different code path than `scroll_to_fraction`'s
+    /// own `f < 1.0` branch.
+    #[test]
+    fn end_pressed_from_a_directly_assigned_top_does_not_blank_on_a_measurement_only_tall_last_line(
+    ) {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(380.0, 260.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..4u32 {
+            bytes.extend_from_slice(format!("intro {n}\n").as_bytes());
+        }
+        let paragraph_start = bytes.len() as u64;
+        let mut paragraph = String::new();
+        for _ in 0..110 {
+            paragraph.push_str("wibble ");
+        }
+        let paragraph = paragraph.trim_end();
+        // No trailing LF - this is the file's own last line.
+        bytes.extend_from_slice(paragraph.as_bytes());
+        let len = bytes.len() as u64;
+        assert!(
+            paragraph.len() as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "must stay under is_likely_tall's own byte-length heuristic, \
+             or this does not exercise the gap the fix closes: {} bytes",
+            paragraph.len()
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        // Directly assign `top` to the tall paragraph's own start (an
+        // invariant-preserving move - it is already a display-line start -
+        // rather than calling `scroll_to_fraction`), then render once so
+        // `layout.page_lines` becomes 1: this one tall line fills the
+        // whole page, leaving `End`'s own backward walk below no earlier
+        // line to step back over - the task's own repro precondition.
+        state.viewers[0].top = paragraph_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        assert_eq!(
+            state.viewers[0].top, paragraph_start,
+            "sanity: must have landed on the tall paragraph's own start"
+        );
+        assert_eq!(
+            state.viewers[0].layout.page_lines, 1,
+            "sanity: the tall paragraph alone must fill the whole page, or \
+             this does not exercise the round-5 regression's own exact \
+             precondition"
+        );
+        assert!(
+            state.viewers[0].layout.top_line_rows > state.viewers[0].layout.row_capacity,
+            "sanity: this paragraph must actually be taller than one page \
+             at this narrow window, or this test proves nothing: {} rows \
+             at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must not already show EOF before End is pressed"
+        );
+
+        let mut input = own_window();
+        input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, paragraph_start,
+            "End must stay on this same line, its own last chunk - not \
+             jump back to an earlier line, and not step forward into the \
+             void past the real end of the file"
+        );
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "End on a file ending with a measurement-only-tall last line \
+             must reach eof_visible"
+        );
+        assert_ne!(
+            state.viewers[0].layout.visible_top, len,
+            "must never land on a wholly blank page whose own visible_top \
+             sits at the real end of the file with no content shown"
+        );
+    }
+
+    /// Criterion 4: the status `%` and the scroll bar thumb's own top
+    /// fraction must both advance across *two* successive `PageDown`s
+    /// through a tall line's own chunks (not just one, as the sibling
+    /// test above pins), and must never move backward - on an
+    /// independently-built, wrap-only tall line (no TAB hard split at
+    /// all) at yet another window size.
+    #[test]
+    fn status_percent_and_scrollbar_thumb_advance_monotonically_across_two_pagedowns_of_a_wrapped_tall_line(
+    ) {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 160.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("head {n}\n").as_bytes());
+        }
+        let paragraph_start = bytes.len() as u64;
+        let mut paragraph = String::new();
+        for _ in 0..140 {
+            paragraph.push_str("wobble ");
+        }
+        let paragraph_bytes = paragraph.trim_end().as_bytes().to_vec();
+        assert!(
+            paragraph_bytes.len() as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "sanity: must stay under the byte-length heuristic and under \
+             MAX_LINE_BYTES itself, or this is a hard split, not one \
+             single wrapped line: {} bytes",
+            paragraph_bytes.len()
+        );
+        bytes.extend_from_slice(&paragraph_bytes);
+        bytes.push(b'\n');
+        for n in 0..60u32 {
+            bytes.extend_from_slice(format!("tail {n:02}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        // Land directly on the wrapped paragraph's own start, then render
+        // once so its real geometry is actually measured.
+        state.viewers[0].top = paragraph_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        assert_eq!(state.viewers[0].top, paragraph_start, "sanity");
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > 2 * row_capacity,
+            "need a genuinely multi-chunk tall line: {total_rows} rows at \
+             a capacity of {row_capacity}"
+        );
+
+        let mut percents = vec![status_percent(&state.viewers[0])];
+        let mut top_fracs = vec![text_scrollbar_top_frac(&state.viewers[0])];
+        for step in 0..2 {
+            let mut input = own_window();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(
+                state.viewers[0].top, paragraph_start,
+                "still the same wrapped tall line after PageDown {step}"
+            );
+            percents.push(status_percent(&state.viewers[0]));
+            top_fracs.push(text_scrollbar_top_frac(&state.viewers[0]));
+        }
+
+        assert!(
+            percents.windows(2).all(|w| w[1] >= w[0]) && percents.first() != percents.last(),
+            "status % must move forward across two PageDowns' worth of \
+             chunks, never backward, and not stay frozen: {percents:?}"
+        );
+        assert!(
+            top_fracs.windows(2).all(|w| w[1] >= w[0]) && top_fracs.first() != top_fracs.last(),
+            "the scroll bar thumb's own top fraction must move forward \
+             across two PageDowns' worth of chunks, never backward, and \
+             not stay frozen: {top_fracs:?}"
+        );
+    }
+
+    /// Criterion 5(b): dragging the scroll bar thumb through a continuous
+    /// range ending at the very bottom (`Viewer::scroll_to_fraction`, the
+    /// exact model-level call a real drag funnels every pointer-move event
+    /// through) must never render a blank page at any intermediate step,
+    /// on an independently-built fixture (different window, different
+    /// wrap-only paragraph, different sequence of fractions) from the
+    /// programmer's own fix-round-5 test above.
+    #[test]
+    fn dragging_through_a_differently_built_wrapped_tall_last_line_to_the_bottom_never_blanks() {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 240.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..6u32 {
+            bytes.extend_from_slice(format!("note {n}\n").as_bytes());
+        }
+        let paragraph_start = bytes.len() as u64;
+        let mut paragraph = String::new();
+        for _ in 0..130 {
+            paragraph.push_str("zigzag ");
+        }
+        let paragraph = paragraph.trim_end();
+        bytes.extend_from_slice(paragraph.as_bytes());
+        let len = bytes.len() as u64;
+        assert!(
+            paragraph.len() as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "sanity: must stay under the byte-length heuristic: {} bytes",
+            paragraph.len()
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        for f in [0.70, 0.82, 0.91, 0.97, 1.0] {
+            state.viewers[0].scroll_to_fraction(f);
+            let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+            assert_eq!(
+                state.viewers[0].top, paragraph_start,
+                "every step of this drag must stay on the tall \
+                 paragraph's own line, at f = {f}"
+            );
+            assert_ne!(
+                state.viewers[0].layout.visible_top, len,
+                "no step of a continuous drag through this line's own \
+                 height may ever render a wholly blank page at EOF, at \
+                 f = {f}"
+            );
+        }
+
+        assert!(
+            state.viewers[0].layout.eof_visible,
+            "the drag's own final step (f = 1.0) must reach eof_visible"
+        );
+    }
+
+    /// Criterion 5(c), an independent-literal version of the programmer's
+    /// own `a_wheel_notch_moves_three_display_lines_over_merely_likely_
+    /// tall_lines_going_down`/`..._going_up` tests above: a single wheel
+    /// notch (3 `LineDown`s, then separately 3 `LineUp`s) landing on a
+    /// freshly-entered line that is merely "likely tall" by byte length
+    /// but, once actually measured, is not taller than the content area,
+    /// must move `top` by exactly 3 whole display lines in either
+    /// direction - never lose input, and never land anywhere strange.
+    /// Different window size, different near-cap line length and different
+    /// short-line content from both sibling tests.
+    #[test]
+    fn a_wheel_notch_moves_three_lines_over_a_differently_sized_merely_likely_tall_line() {
+        fn own_window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..40u32 {
+            bytes.extend_from_slice(format!("entry {n:03} ").as_bytes());
+            bytes.extend(std::iter::repeat_n(b'z', 1_010));
+            bytes.push(b'\n');
+        }
+        let line_len = bytes.len() as u64 / 40;
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, own_window());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "sanity: none of these lines must actually be taller than the \
+             content area at this wide window: {} rows at a capacity of \
+             {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+
+        let mut down_input = own_window();
+        down_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0), // 1 notch down (3 LineDowns).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, down_input);
+        assert_eq!(
+            state.viewers[0].top,
+            3 * line_len,
+            "a single downward wheel notch's own 3 LineDowns must move top \
+             by exactly 3 display lines, not lose any of them"
+        );
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut up_input = own_window();
+        up_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0), // 1 notch up (3 LineUps).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, up_input);
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "a single upward wheel notch's own 3 LineUps must move top \
+             back by exactly 3 display lines, not lose any of them"
+        );
+        assert_eq!(state.viewers[0].text_row_offset, 0);
     }
 }

@@ -2356,3 +2356,63 @@ Candidate task (merged into `docs/DESIGN.md` as T190 by the orchestrator):
   500x640, the sequence of PageUp positions is the exact reverse of the PageDown sequence. End
   on a file ending with a 70-row line sets `eof_visible`. Three wheel notches from chunk 1 of a
   142-row line leave `top` unchanged and `text_row_offset` = 9.
+
+T190 closed the four gaps above across 5 rounds of code+UX review (see its Done note in
+`docs/DESIGN.md`), surfacing three more items along the way that were deliberately left out of
+its own scope. They're filed here for a future task rather than forgotten.
+
+### 67. `text::prev_line_start` splits a line over 1024 bytes at a different point than reading it forwards does, so paging backward across it can show part of it twice and never quite reach the start (Low; found during T190's review, confirmed pre-existing)
+
+**Context:** `prev_line_start`'s only path when its backward search window contains no LF is a
+fallback, `start - MAX_LINE_BYTES`, which assumes the query position is deep *inside* one long
+hard-split run. It gives a wrong (non-line-start) result when the query is actually just *past
+the end* of one, reached from more than one ordinary line away - a case T190's PageUp (walking
+back across a hard split from below) is the first caller to need working correctly, though a
+single `LineUp` already showed the wrong offset before T190 too. `docs/DESIGN.md`'s own
+Q170/Q171 already accept that "a line over 1024 bytes can split at slightly different points
+when reached from above than from below" as a documented limitation - this finding is that
+assumption's own user-visible edge, not a new discovery, but T190's reviewers measured its
+concrete effect for the first time: PageUp over a hard-split tall line shows some of it twice and
+can take more presses than PageDown did to return to byte 0.
+
+**Proposed fix:** either tighten Q171's accepted-limitation wording to explicitly cover this
+case, or have `prev_line_start` find the hard-split run's real start within a bounded backward
+search and re-derive the forward split from there, rather than assuming its own fallback formula
+always lands past a run's end. No task filed yet - this needs a design decision (which of the
+two directions above) before being scoped as a `text.rs`-internal fix.
+
+### 68. A tall line under about 1KB that's tall by TAB expansion rather than byte count is still skipped by the wheel and LineUp, same symptom as Finding 66's gap 2 (Low; found during T190's round-3 UX review)
+
+**Context:** `Viewer::is_likely_tall` only flags a line as possibly tall when its byte length is
+within 8 bytes of `MAX_LINE_BYTES` (~1024) or it's a hard split. A shorter, TAB-dense line (e.g.
+a TSV row with hundreds of short/empty fields) can still wrap to many more rows than the content
+area at a normal window width, but never trips this check - so the wheel and LineUp jump straight
+over it (the exact "wheel only ever jumps over it" symptom T190 was built to close, just for a
+line short enough to dodge the heuristic). PageDown/PageUp/ArrowDown (one press per frame) are
+unaffected, because the renderer measures the line itself on those paths.
+
+**Proposed fix (per the round-3 ux-reviewer):** drop the byte-length check on a freshly-entered
+line entirely - buffer the speculative step into `pending_rows`/`pending_pages` regardless of
+byte length (T190's own `pending_rows` replay-if-not-tall path is now lossless, so this is safe),
+and resolve `layout_text_page`'s sentinel before painting rather than after, to avoid the
+one-frame "catch-up" lag that would otherwise appear on every short line, not just this narrow
+TAB-dense class.
+
+### 69. Two small cleanups left over from T190's own review rounds, no user-visible effect (Low; found during T190's rounds 4-5)
+
+1. `Viewer::pending_pages` actually accumulates a row count (`row_capacity` at record-time), not
+   a page count - its field doc and one test's wording say "pages", which is misleading. Either
+   rename/re-document it as rows, or change it to accumulate page-units and multiply by the
+   resolve-time capacity in `resolve_pending_pages`'s tall branch.
+2. The "resolve a sentinel to its last-chunk start" formula (`((total_rows - 1) / row_capacity) *
+   row_capacity`) now lives in two places - `layout_text_page` and the round-5 forward-correction
+   loop in `show_text_content` - both in `src/ui/viewer_view.rs`. If one is ever changed without
+   the other, the round-5 fix's own "is this page already on the last chunk" check could misfire.
+   Factor it into one small shared helper.
+
+Separately, round 4's code review noted that a same-frame mixed burst of page-sized and
+line-sized speculative moves on a merely-"likely tall" line can silently drop the page-sized one
+(because `resolve_pending_rows` runs first and its not-tall replay path changes `top`, which
+resets `pending_pages` to 0 before it's resolved) - this loses an occasional keystroke but never
+skips or blanks content, and was explicitly accepted rather than fixed. No task needed unless a
+future finding shows it's actually noticeable.
