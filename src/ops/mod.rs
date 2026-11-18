@@ -271,30 +271,86 @@ fn reject_drive_relative(trimmed: &str) -> Option<OpError> {
 /// exact same location (`D:\x\..\x` and `D:\x`) would compare as different
 /// both to `is_dir`/`exists` probes here and to `validate`'s purely textual
 /// path comparison, defeating the "copy/move onto/into itself" rejection.
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+///
+/// `pub(crate)` (T185, 5.20 "`confirm_dialog`") so `app.rs` can normalize a
+/// typed Transfer target the same lexical way before checking whether it
+/// reaches into an open archive (F40.9), rather than writing a second copy
+/// of this same `.`/`..` folding.
+///
+/// T185 review round 2 (BLOCKER, the fifth real instance of the
+/// drive-prefixed-member-name escape, this time reachable from a typed
+/// Transfer target while the active panel sits inside a drive-prefixed
+/// archive folder - see `app.rs`'s `confirm_dialog` for the full
+/// reproduction): the previous version of this function built `out` entirely
+/// through `out.push(other.as_os_str())`, including for `Normal` components.
+/// `PathBuf::push`, on Windows, treats an argument like `C:evil` not as an
+/// ordinary folder name but as a drive-relative prefix, discarding everything
+/// already accumulated in `out` before it - exactly the quirk
+/// `archive_path`/`child_path` (T184) already avoid by building a path as
+/// text instead. Only the leading prefix/root component of `path` itself
+/// (`root`, below) is trusted (it comes from a real, already-resolved
+/// absolute path, never from an archive member name), so only that part is
+/// still built via `push`; every component after it - whether an ordinary
+/// `Normal` name, or a `..`/leading-`..` kept literally per the folding rule
+/// below - is appended as plain text (`segments`, joined with `\` and wrapped
+/// in `PathBuf::from` at the end, never reparsed as a path).
+pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut root = PathBuf::new();
+    let mut has_root = false;
+    // Distinct from `has_root` above: `has_root` also goes true for a bare
+    // `Component::Prefix` with no following `Component::RootDir` (a
+    // drive-relative root like `C:` in `C:x`, which is relative to that
+    // drive's own ambient current directory - a different thing from a
+    // drive-rooted path like `C:\x`). `has_root_dir` only goes true when a
+    // real `RootDir` was seen, so the text-building step below can tell the
+    // two apart and avoid wrongly rooting a drive-relative input.
+    let mut has_root_dir = false;
+    let mut segments: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
+            Component::ParentDir => match segments.last().map(String::as_str) {
+                Some(last) if last != ".." => {
+                    segments.pop();
                 }
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => {
-                    // Already at the root: `..` past it is a no-op.
+                Some(_) => {
+                    // The last kept segment is itself a literal `..` with
+                    // nothing to fold against - keep this one too (matches
+                    // the previous behavior: `out.components().next_back()`
+                    // on an `out` ending in a pushed ".." reports
+                    // `Component::ParentDir`, not `Normal`, so it never
+                    // folds either).
+                    segments.push("..".to_string());
                 }
-                _ => {
-                    // A leading `..` with nothing to fold against (only
-                    // possible for a relative `path`, which `resolve_destination`
-                    // never passes in since it always joins onto an
-                    // absolute `base`) - keep it literally.
-                    out.push("..");
+                None => {
+                    if has_root {
+                        // Already at the root: `..` past it is a no-op.
+                    } else {
+                        // A leading `..` with nothing to fold against (only
+                        // possible for a relative `path`, which `resolve_destination`
+                        // never passes in since it always joins onto an
+                        // absolute `base`) - keep it literally.
+                        segments.push("..".to_string());
+                    }
                 }
             },
-            other => out.push(other.as_os_str()),
+            Component::Normal(s) => segments.push(s.to_string_lossy().into_owned()),
+            Component::RootDir | Component::Prefix(_) => {
+                root.push(component.as_os_str());
+                has_root = true;
+                has_root_dir |= matches!(component, Component::RootDir);
+            }
         }
     }
-    out
+    if segments.is_empty() {
+        return root;
+    }
+    let mut text = root.to_string_lossy().into_owned();
+    if has_root_dir && !text.ends_with('\\') && !text.ends_with('/') {
+        text.push('\\');
+    }
+    text.push_str(&segments.join("\\"));
+    PathBuf::from(text)
 }
 
 /// Rejects a resolved [`Destination`] that would copy/move a source onto or
@@ -1077,5 +1133,41 @@ mod tests {
         let err =
             validate(OpKind::Copy, std::slice::from_ref(&link), &dest).expect_err("must fail");
         assert_eq!(err.to_string(), "Cannot copy a file onto itself");
+    }
+
+    // ---- normalize_lexically (T185 review round 2, remaining MINOR) -------
+
+    /// Pins the pre-regression behavior for a path whose root is a bare
+    /// drive prefix with *no* `Component::RootDir` - a genuinely
+    /// drive-*relative* path (`C:x`, as opposed to the drive-*rooted*
+    /// `C:\x`). The rewritten `normalize_lexically` (T185's BLOCKER fix)
+    /// sets `has_root = true` for *any* `Component::Prefix`, rooted or not,
+    /// so it always inserts a `\` separator between the prefix and the
+    /// first segment - giving `"C:\\y"` (rooted at `C:\`) here, a genuinely
+    /// different filesystem location than the `"C:y"` (still relative to
+    /// drive C:'s own current directory) the old, pre-rewrite code gave.
+    ///
+    /// No caller can currently reach this with a real write (callers reject
+    /// drive-relative target text via `reject_drive_relative` before ever
+    /// calling `normalize_lexically`, and every other caller only ever
+    /// passes an already-absolute, rooted path) - but it is a real, silent
+    /// behavior change for any future caller, so this is pinned here as a
+    /// `#[should_panic]`-free, directly-failing regression test rather than
+    /// left undocumented. This test is EXPECTED TO FAIL against the
+    /// as-shipped T185 code (it currently returns `"C:\\y"`); a programmer
+    /// needs to track whether a real `Component::RootDir` was seen (not
+    /// just any `Component::Prefix`) before inserting that separator, per
+    /// the reviewer's suggested fix in `normalize_lexically`'s own doc
+    /// comment.
+    #[test]
+    fn normalize_lexically_keeps_a_drive_relative_root_un_rooted() {
+        let normalized = normalize_lexically(Path::new(r"C:x\..\y"));
+        assert_eq!(
+            normalized,
+            PathBuf::from("C:y"),
+            "a drive-relative input (no `Component::RootDir` after the \
+             prefix) must stay drive-relative - got {normalized:?}, which \
+             is rooted at C:\\ instead, a different filesystem location"
+        );
     }
 }

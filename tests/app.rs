@@ -24,11 +24,14 @@ use commander::app::{
     BookmarkMenu, CloseDecision, Dialog, JobMeta, PathEdit, QuickSearch, SearchStatus,
     SettingsDraft, SettingsTab, Side,
 };
+use commander::archive::{
+    copy_into_message, nested_message, read_only_message, COMPARE_IN_ARCHIVE_ERROR,
+};
 use commander::command::Command;
 use commander::dnd::{DragError, DragOut};
 use commander::format::format_status;
 use commander::fs::{EntryKind, SortColumn, SortDirection, SortOrder};
-use commander::jobs::{JobEvent, JobId, JobOutcome, JobRun};
+use commander::jobs::{ConflictChoice, JobEvent, JobId, JobOutcome, JobRun};
 use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::net::worker::NetFailure;
 use commander::net::{
@@ -17585,4 +17588,867 @@ fn entering_the_same_archive_again_after_leaving_rereads_it_from_disk() {
         "F40.16: the new on-disk content shows up, so this was a genuine \
          re-read, not a cached listing from the first Enter"
     );
+}
+
+// ---- T185 (F40): Operations wiring (F40.7, F40.9, F40.10's compare rule,
+// F40.13; 5.20 "Dispatch guards", "`confirm_dialog`") ----------------------
+
+/// A snapshot of an archive file's own bytes and modification time (5.20
+/// "What must never happen") - mirroring `tests/archive.rs`'s own
+/// `archive_snapshot`/`assert_archive_unchanged` (a separate test binary, so
+/// rebuilt here rather than shared). Every test below takes one of these
+/// before driving `dispatch`/`confirm_dialog`, and confirms via
+/// `assert_archive_unchanged` afterward that none of this task's wiring ever
+/// opened the archive file for writing.
+fn archive_snapshot(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+    let bytes = std::fs::read(path).expect("read archive for snapshot");
+    let modified = std::fs::metadata(path)
+        .expect("metadata for snapshot")
+        .modified()
+        .expect("modified for snapshot");
+    (bytes, modified)
+}
+
+fn assert_archive_unchanged(path: &Path, snapshot: &(Vec<u8>, std::time::SystemTime)) {
+    let now = archive_snapshot(path);
+    assert_eq!(
+        now.0, snapshot.0,
+        "the archive's own bytes must be unchanged"
+    );
+    assert_eq!(
+        now.1, snapshot.1,
+        "the archive's own modification time must be unchanged"
+    );
+}
+
+/// Marks the row named `name` in `side`'s panel (F1.13): makes `side` active,
+/// puts the cursor on that row, then dispatches `Command::ToggleMark` - the
+/// same "set the cursor, then dispatch" shape every other test in this file
+/// already uses, just packaged for the multi-mark F40.7 example below.
+fn mark_row(state: &mut AppState, side: Side, name: &str) {
+    state.active = side;
+    let idx = row_named(state, side, name);
+    match side {
+        Side::Left => state.left.cursor = idx,
+        Side::Right => state.right.cursor = idx,
+    }
+    state.dispatch(Command::ToggleMark);
+}
+
+/// Polls `state.jobs` and applies every event via `state.on_job_events`
+/// until a conflict prompt shows up in `state.ops.conflict`, or `timeout`
+/// elapses (in which case this panics) - `wait_for_job_to_finish`'s own
+/// pattern, stopping one event earlier.
+fn wait_for_conflict_prompt(state: &mut AppState, timeout: Duration) {
+    let start = Instant::now();
+    loop {
+        let events = state.jobs.poll();
+        let had_events = !events.is_empty();
+        state.on_job_events(events);
+        if state.ops.conflict.is_some() {
+            return;
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for the conflict prompt"
+        );
+        if !had_events {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// F40.7's first worked example: in `docs`, mark `a.txt` and `[img]` and
+/// press F5. The real `dispatch(Command::Copy)` -> `confirm_dialog` -> job
+/// pipeline (not `extract::extract_job` called directly, which
+/// `tests/archive.rs` already covers) must extract `a.txt` (2,048 bytes) and
+/// `img\logo.png` (5,000 bytes) into the chosen destination, clear both
+/// marks (F1.16) and refresh both panels.
+#[test]
+fn f40_7_example_one_copy_dispatch_confirm_dialog_and_job_end_to_end() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    mark_row(&mut state, Side::Left, "a.txt");
+    mark_row(&mut state, Side::Left, "img");
+
+    let out_dir = right_dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    state.dispatch(Command::Copy);
+    match &state.dialog {
+        Some(Dialog::Transfer { kind, sources, .. }) => {
+            assert_eq!(*kind, OpKind::Copy);
+            assert_eq!(sources.len(), 2, "F1.13: both marked rows are targets");
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = out_dir.to_string_lossy().into_owned();
+    }
+
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.ops.queued.len(), 1);
+    assert_eq!(state.ops.queued[0].1.kind, OpKind::Copy);
+    assert_eq!(state.ops.queued[0].1.item_count(), 2);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+
+    assert!(state.ops.running.is_none());
+    let finished = state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded");
+    assert_eq!(finished.kind, OpKind::Copy);
+    assert!(
+        finished.outcome.errors.is_empty(),
+        "{:?}",
+        finished.outcome.errors
+    );
+    assert_eq!(finished.outcome.completed.len(), 2);
+
+    assert_eq!(
+        std::fs::read(out_dir.join("a.txt")).expect("a.txt extracted"),
+        vec![b'a'; 2_048]
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("img").join("logo.png")).expect("img/logo.png extracted"),
+        vec![b'c'; 5_000]
+    );
+
+    // F1.16: both marks are cleared.
+    assert!(!state.left.is_marked(row_named(&state, Side::Left, "a.txt")));
+    assert!(!state.left.is_marked(row_named(&state, Side::Left, "img")));
+
+    // F3.11: both panels refresh - the left (source) panel still shows
+    // `docs` unchanged, and the right (destination) panel now lists the new
+    // `out` folder.
+    assert_eq!(state.left.path, zip_path.join("docs"));
+    assert!(names_of(&state, Side::Left).contains(&"a.txt".to_string()));
+    assert!(names_of(&state, Side::Right).contains(&"out".to_string()));
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.7's second worked example: F5 on `readme.txt` alone, with the target
+/// field changed to `<dest>\notes.txt`, creates that file (copy-as, not
+/// into a folder).
+#[test]
+fn f40_7_example_two_f5_on_a_single_file_with_a_renamed_target() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+
+    state.dispatch(Command::Copy);
+    match &state.dialog {
+        Some(Dialog::Transfer { kind, sources, .. }) => {
+            assert_eq!(*kind, OpKind::Copy);
+            assert_eq!(sources.len(), 1);
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    let target = right_dir.path().join("notes.txt");
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = target.to_string_lossy().into_owned();
+    }
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+    assert!(state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded")
+        .outcome
+        .errors
+        .is_empty());
+    assert_eq!(
+        std::fs::read(&target).expect("notes.txt created"),
+        vec![b'r'; 120]
+    );
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// 5.20 "`confirm_dialog`": the queued job's own `JobMeta` (what the Queue
+/// window reads, F16) shows the archive's own source path and the real
+/// destination path chosen in the dialog - the same `JobMeta` shape as any
+/// other Copy job (`Started` just moves this same value into
+/// `ops.running.meta`, so checking it here at submit time covers both).
+#[test]
+fn the_queued_jobs_metadata_shows_the_archives_own_source_and_destination_paths() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::Copy);
+
+    let out_dir = right_dir.path().to_path_buf();
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = out_dir.to_string_lossy().into_owned();
+    }
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+
+    assert_eq!(state.ops.queued.len(), 1);
+    let meta = &state.ops.queued[0].1;
+    assert_eq!(meta.kind, OpKind::Copy);
+    assert_eq!(meta.sources, vec![zip_path.join("readme.txt")]);
+    assert_eq!(meta.destination, Some(out_dir));
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+    assert!(state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded")
+        .outcome
+        .errors
+        .is_empty());
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F3.8's conflict prompt, reached through an archive-sourced Copy: the
+/// prompt surfaces in `ops.conflict` exactly as a normal Copy job's does
+/// (the same strip UI reads it, unchanged by this task), and answering it
+/// resolves the job normally.
+#[test]
+fn a_conflict_during_an_archive_sourced_copy_shows_the_prompt_in_the_strip() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::Copy);
+
+    let out_dir = right_dir.path().to_path_buf();
+    let conflict_path = out_dir.join("readme.txt");
+    std::fs::write(&conflict_path, b"old content").expect("pre-create a conflicting file");
+
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = out_dir.to_string_lossy().into_owned();
+    }
+    state.confirm_dialog();
+    assert_eq!(state.dialog, None);
+
+    wait_for_conflict_prompt(&mut state, Duration::from_secs(10));
+    let conflict = state
+        .ops
+        .conflict
+        .as_ref()
+        .expect("a conflict must be pending");
+    assert_eq!(conflict.dest, conflict_path);
+    let id = state
+        .ops
+        .running
+        .as_ref()
+        .expect("the job must still be running")
+        .id;
+
+    state.answer_conflict(id, ConflictChoice::Overwrite);
+
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+    assert!(state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded")
+        .outcome
+        .errors
+        .is_empty());
+    assert_eq!(
+        std::fs::read(&conflict_path).expect("overwritten"),
+        vec![b'r'; 120]
+    );
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.9: F4 (Edit), F7 (MkDir), F6 (Move) and F8/Delete all show
+/// `read_only_message`'s exact text while the active panel is inside an
+/// archive, and change nothing at all - no job, no dialog of a different
+/// kind.
+#[test]
+fn f4_f6_f7_f8_in_an_archive_panel_show_read_only_message_and_change_nothing() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let before = archive_snapshot(&zip_path);
+    let expected = read_only_message(&state.display_path(&zip_path));
+
+    for cmd in [
+        Command::Edit,
+        Command::MkDir,
+        Command::Move,
+        Command::Delete,
+    ] {
+        state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+        state.dialog = None;
+        state.dispatch(cmd);
+        match &state.dialog {
+            Some(Dialog::Error { message }) => {
+                assert_eq!(message, &expected, "wrong message for {cmd:?}")
+            }
+            other => panic!("expected Dialog::Error for {cmd:?}, got {other:?}"),
+        }
+    }
+
+    assert!(state.ops.queued.is_empty());
+    assert!(state.ops.running.is_none());
+    assert!(state.left.archive.is_some());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.9: F5 and F6 from a real (source) panel show `copy_into_message`
+/// (with the right Copy/Move wording) when the *other* panel is inside an
+/// archive.
+#[test]
+fn f5_and_f6_from_a_real_panel_into_an_archive_panel_show_copy_into_message() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+
+    std::fs::write(right_dir.path().join("note.txt"), b"hi").expect("create note.txt");
+    state
+        .navigate(Side::Right, right_dir.path().to_path_buf(), Landing::Top)
+        .expect("reread the right panel");
+    state.right.cursor = row_named(&state, Side::Right, "note.txt");
+    state.active = Side::Right;
+
+    // F40.6: the archive's own root carries a trailing `\` in `panel.path`
+    // itself, so the shown location (the *other* panel's own path, per
+    // F40.9) must too - not `zip_path` on its own.
+    let expected_shown = state.display_path(&state.left.path);
+
+    state.dispatch(Command::Copy);
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, &copy_into_message(OpKind::Copy, &expected_shown))
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    state.dialog = None;
+
+    state.dispatch(Command::Move);
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, &copy_into_message(OpKind::Move, &expected_shown))
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+
+    assert!(state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.9: a Copy/Move target typed in the dialog that points inside an
+/// archive is refused the same way, inside the dialog, which stays open
+/// (the F3.4 pattern) - here, an absolute `<tmp>\pack.zip\docs\` typed while
+/// the active (source) panel is a real, unrelated folder, and neither panel
+/// currently has that archive open (the refusal comes from the
+/// `archive_candidates`/stat check, not `archive_target`).
+#[test]
+fn typed_absolute_target_reaching_into_an_unopened_archive_gives_the_in_dialog_error() {
+    let (left_dir, right_dir, mut state, _count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    std::fs::write(right_dir.path().join("note.txt"), b"hi").expect("create note.txt");
+    state
+        .navigate(Side::Right, right_dir.path().to_path_buf(), Landing::Top)
+        .expect("reread the right panel");
+    state.right.cursor = row_named(&state, Side::Right, "note.txt");
+    state.active = Side::Right;
+    assert!(state.left.archive.is_none(), "sanity: not open on the left");
+    assert!(
+        state.right.archive.is_none(),
+        "sanity: not open on the right"
+    );
+
+    state.dispatch(Command::Copy);
+    assert!(state.dialog.is_some());
+
+    let target_text = format!("{}\\docs\\", zip_path.display());
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = target_text.clone();
+    }
+    state.confirm_dialog();
+
+    let expected = copy_into_message(OpKind::Copy, &state.display_path(&zip_path.join("docs")));
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, &target_text, "the dialog keeps the typed text");
+            assert_eq!(error.as_deref(), Some(expected.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+    assert!(state.left.archive.is_none());
+    assert!(state.right.archive.is_none());
+
+    assert_archive_unchanged(&zip_path, &before);
+    drop(left_dir);
+}
+
+/// F40.9: a relative target (`sub\`) typed while the *active* panel is
+/// itself inside the archive also gives the in-dialog error - here via
+/// `archive_target`, since the archive is already open in that panel.
+#[test]
+fn typed_relative_target_into_the_active_archive_panel_gives_the_in_dialog_error() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    state.left.cursor = row_named(&state, Side::Left, "a.txt");
+    state.dispatch(Command::Copy);
+    assert!(state.dialog.is_some());
+
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = "sub\\".to_string();
+    }
+    state.confirm_dialog();
+
+    let expected = copy_into_message(
+        OpKind::Copy,
+        &state.display_path(&zip_path.join("docs").join("sub")),
+    );
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, "sub\\");
+            assert_eq!(error.as_deref(), Some(expected.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+    assert!(state.left.archive.is_some());
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.9, adversarial gap found during T185's own test pass: a typed target
+/// that resolves to *exactly* the open archive's own root (`ix.file`
+/// itself, zero `relative_parts`) must still be refused through
+/// `archive_target` - unlike the T185 review round 2 MAJOR fix's carve-out
+/// in `archive_candidates` (a target that *is* exactly an **unopened**
+/// archive file, with no remaining parts, falls through to an ordinary
+/// F3.8 same-named-file conflict instead of this refusal). The two
+/// functions are deliberately asymmetric here: a panel is actively
+/// browsing this exact file right now, so writing onto its own path is
+/// refused unconditionally, even though the identical zero-remaining-parts
+/// shape would be allowed through if no panel had it open. No existing
+/// test typed a target that normalizes to `ix.file` with an empty
+/// remaining-parts list (the BLOCKER-fix tests above all leave at least one
+/// member segment, e.g. `C:evil` or `docs\sub`), so this exercises
+/// `archive_target`'s own zero-length branch directly.
+#[test]
+fn typed_target_resolving_to_the_open_archives_own_root_is_refused_even_with_no_remaining_parts() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    state.left.cursor = row_named(&state, Side::Left, "a.txt");
+    state.dispatch(Command::Copy);
+    assert!(state.dialog.is_some());
+
+    // `docs\..` normalizes lexically to `zip_path` itself - the archive's
+    // own root, not any member inside it.
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = "..".to_string();
+    }
+    state.confirm_dialog();
+
+    // F40.6: the archive's own root, shown with `ix.file`'s own trailing
+    // `\` convention (`archive_path(&ix.file, &[])`'s own text, since the
+    // remaining-parts list here is empty) - not the bare `zip_path` text.
+    let shown_root = PathBuf::from(format!("{}\\", zip_path.display()));
+    let expected = copy_into_message(OpKind::Copy, &state.display_path(&shown_root));
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, "..");
+            assert_eq!(error.as_deref(), Some(expected.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty(), "nothing must ever be queued");
+    assert!(state.left.archive.is_some());
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// Combines two of the review rounds' escape-bug dimensions in one input, as
+/// an adversarial check that the fixed, text-based path building
+/// (`archive_path`/`normalize_lexically`/`archive_candidates`, all rewritten
+/// for the T185 BLOCKER) still composes correctly when stacked: the archive
+/// itself is reached through a fake UNC share mount (`mount_share_directly`,
+/// F23's seam - a real caller could be any share-hosted archive, not just a
+/// local one), *and* the member being copied sits inside a drive-prefixed
+/// folder member (`C:evil`, `drive_prefix_rig`'s own fixture) one level
+/// inside that archive. Typing `.` as the target (resolving to `C:evil`
+/// itself, the F40.9 refusal) must still give the in-dialog refusal with the
+/// correct UNC-displayed path, queue no job, and never touch the real
+/// filesystem - exactly like `drive_prefixed_folder_target_never_escapes_the_archive_via_normalize_lexically`
+/// below, but with a share-hosted `base` instead of a local one.
+#[test]
+fn drive_prefixed_member_target_under_a_share_hosted_archive_still_cannot_escape() {
+    let mut net = net_rig(None, false);
+    let share_dir = mount_share_directly(&mut net, srv_share());
+    let share_root = share_dir.path().to_path_buf();
+    let zip_path = share_root.join("pack.zip");
+    build_drive_prefix_zip(&zip_path);
+    let before = archive_snapshot(&zip_path);
+
+    net.state
+        .navigate(Side::Left, zip_path.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert!(net.state.left.archive.is_some());
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "C:evil");
+    net.state.dispatch(Command::Enter);
+    let evil_path = PathBuf::from(format!("{}\\C:evil", zip_path.display()));
+    assert_eq!(net.state.left.path, evil_path);
+    assert!(net.state.left.archive.is_some());
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        !cwd.join("evil").exists(),
+        "test precondition: the process's own cwd must not really contain evil"
+    );
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "inside.txt");
+    net.state.dispatch(Command::Copy);
+    assert!(net.state.dialog.is_some());
+    if let Some(Dialog::Transfer { text, .. }) = &mut net.state.dialog {
+        *text = ".".to_string();
+    }
+    net.state.confirm_dialog();
+
+    let expected = copy_into_message(OpKind::Copy, &net.state.display_path(&evil_path));
+    match &net.state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, ".");
+            assert_eq!(error.as_deref(), Some(expected.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(
+        net.state.ops.queued.is_empty(),
+        "nothing must ever be queued"
+    );
+    assert!(
+        !cwd.join("evil").exists(),
+        "no real file/dir must appear in cwd after typing ."
+    );
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+// ---- T185 code review round 2, BLOCKER: a fifth real instance of the
+// "drive-prefixed archive member name escapes via `Path::join`" bug class,
+// this time in `ops::normalize_lexically` itself (reachable from a typed
+// Copy/Move target, not just navigation) -------------------------------
+
+/// Reproduces the reviewer's exact finding: from the drive-prefixed folder
+/// `C:evil` (`drive_prefix_rig`), F5 on the member inside it, with a typed
+/// target of `sub\` or `.`. Before the fix, `normalize_lexically`'s own
+/// `out.push(other.as_os_str())` collapsed both of these to a drive-relative
+/// path unrelated to the archive (`C:evil\sub`/`C:evil`) - `sub\` gave the
+/// wrong `TargetDirMissing` error instead of F40.9's refusal, and `.` passed
+/// every check, resolved to `Destination::As("C:evil")`, and `extract_job`
+/// ran it to completion, writing a real file at the test process's own cwd
+/// (`cwd\evil`, since `Path::new("C:evil").parent()` is `C:`, the process's
+/// own current directory on that drive). Both typed targets must now give
+/// the in-dialog `copy_into_message` refusal, queue no job, and never touch
+/// the real filesystem at all - checked before *and* after each attempt, not
+/// just cleaned up afterward.
+#[test]
+fn drive_prefixed_folder_target_never_escapes_the_archive_via_normalize_lexically() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = drive_prefix_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "C:evil");
+    state.dispatch(Command::Enter);
+    let evil_path = PathBuf::from(format!("{}\\C:evil", zip_path.display()));
+    assert_eq!(state.left.path, evil_path);
+    assert!(state.left.archive.is_some());
+    assert_eq!(names_of(&state, Side::Left), ["..", "inside.txt"]);
+
+    let cwd = std::env::current_dir().expect("current_dir");
+    assert!(
+        !cwd.join("evil").exists(),
+        "test precondition: the process's own cwd must not really contain evil"
+    );
+
+    state.left.cursor = row_named(&state, Side::Left, "inside.txt");
+
+    // Typing `sub\` must give the F40.9 refusal, not the wrong
+    // `TargetDirMissing` text.
+    state.dispatch(Command::Copy);
+    assert!(state.dialog.is_some());
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = "sub\\".to_string();
+    }
+    state.confirm_dialog();
+    let expected_sub = copy_into_message(
+        OpKind::Copy,
+        &state.display_path(&PathBuf::from(format!("{}\\sub", evil_path.display()))),
+    );
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, "sub\\");
+            assert_eq!(error.as_deref(), Some(expected_sub.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty(), "nothing must ever be queued");
+    assert!(
+        !cwd.join("evil").exists(),
+        "no real file/dir must appear in cwd after typing sub\\"
+    );
+
+    // Typing `.` must also give the F40.9 refusal (the archive's own
+    // `C:evil` folder itself), never resolve to a real, drive-relative
+    // `Destination::As` and never run an extract job.
+    if let Some(Dialog::Transfer { text, .. }) = &mut state.dialog {
+        *text = ".".to_string();
+    }
+    state.confirm_dialog();
+    let expected_dot = copy_into_message(OpKind::Copy, &state.display_path(&evil_path));
+    match &state.dialog {
+        Some(Dialog::Transfer { text, error, .. }) => {
+            assert_eq!(text, ".");
+            assert_eq!(error.as_deref(), Some(expected_dot.as_str()));
+        }
+        other => panic!("expected the dialog to stay open as Dialog::Transfer, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty(), "nothing must ever be queued");
+    assert!(
+        !cwd.join("evil").exists(),
+        "no real file/dir must appear in cwd after typing ."
+    );
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+// ---- T185 code review round 2, MAJOR: copying a real `.zip`/`.7z` file
+// onto an already-existing same-named one is an ordinary F3.8 conflict, not
+// an F40.9 refusal -----------------------------------------------------
+
+/// Reproduces the reviewer's exact finding: F5 of `pack.zip` (a plain file,
+/// no archive ever opened on either panel) onto a destination folder that
+/// already holds a `pack.zip` of its own. `confirm_dialog`'s
+/// `archive_candidates` check must only refuse a candidate with a
+/// **non-empty** remaining-parts list - here, the target path *is* exactly
+/// one of its own candidates with zero remaining parts (it names the archive
+/// file itself, not anything inside it), so this must fall through to the
+/// normal `resolve_destination`/`validate` path and reach F3.8's usual
+/// Overwrite/Skip conflict prompt, never `copy_into_message`'s refusal.
+#[test]
+fn copying_a_zip_onto_a_same_named_zip_reaches_the_normal_f3_8_conflict_prompt() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(left_dir.path().join("pack.zip"), b"source bytes").expect("write source");
+    std::fs::write(right_dir.path().join("pack.zip"), b"old bytes").expect("write existing");
+
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new_with_repaint(left, right, Arc::new(|| {}));
+
+    state.left.cursor = row_named(&state, Side::Left, "pack.zip");
+    state.dispatch(Command::Copy);
+
+    let expected_target = right_dir.path().join("pack.zip");
+    match &state.dialog {
+        Some(Dialog::Transfer { text, .. }) => {
+            assert_eq!(
+                text,
+                &expected_target.to_string_lossy().into_owned(),
+                "F3.1 prefill: the full destination path, including the same file name"
+            );
+        }
+        other => panic!("expected Dialog::Transfer, got {other:?}"),
+    }
+
+    state.confirm_dialog();
+    assert_eq!(
+        state.dialog, None,
+        "no in-dialog refusal - the dialog must close and a real job start"
+    );
+    assert_eq!(
+        state.ops.queued.len(),
+        1,
+        "a real job must be queued, not refused"
+    );
+
+    wait_for_conflict_prompt(&mut state, Duration::from_secs(10));
+    let conflict = state
+        .ops
+        .conflict
+        .as_ref()
+        .expect("a conflict must be pending");
+    assert_eq!(conflict.dest, expected_target);
+    let id = state
+        .ops
+        .running
+        .as_ref()
+        .expect("the job must still be running")
+        .id;
+
+    state.answer_conflict(id, ConflictChoice::Overwrite);
+    wait_for_job_to_finish(&mut state, Duration::from_secs(10));
+    assert!(state
+        .ops
+        .finished
+        .as_ref()
+        .expect("a finished summary must be recorded")
+        .outcome
+        .errors
+        .is_empty());
+    assert_eq!(
+        std::fs::read(&expected_target).expect("overwritten"),
+        b"source bytes"
+    );
+}
+
+/// F40.10: Shift+F2 with the cursor on a member file in the left panel (a
+/// real file in the right) gives `COMPARE_IN_ARCHIVE_ERROR`'s exact text,
+/// and opens no compare window.
+#[test]
+fn shift_f2_with_the_left_cursor_on_a_member_file_gives_compare_in_archive_error() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+
+    std::fs::write(right_dir.path().join("note.txt"), b"hi").expect("create note.txt");
+    state
+        .navigate(Side::Right, right_dir.path().to_path_buf(), Landing::Top)
+        .expect("reread the right panel");
+    state.right.cursor = row_named(&state, Side::Right, "note.txt");
+
+    state.dispatch(Command::Compare);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_IN_ARCHIVE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(state.compares.is_empty());
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.10, the symmetric case: the archive is open on the *right* panel
+/// instead, proving the check really is "either side", not just the left.
+#[test]
+fn shift_f2_with_the_right_cursor_on_a_member_file_gives_compare_in_archive_error() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = right_dir.path().join("pack.zip");
+    build_f40_example_zip(&zip_path);
+    std::fs::write(left_dir.path().join("note.txt"), b"hi").expect("create note.txt");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let before = archive_snapshot(&zip_path);
+
+    state.right.cursor = row_named(&state, Side::Right, "pack.zip");
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right);
+    state.dispatch(Command::Enter);
+    wait_until_repaint_count(&count, 1, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+    assert!(state.right.archive.is_some());
+    state.right.cursor = row_named(&state, Side::Right, "readme.txt");
+
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Left);
+    state.left.cursor = row_named(&state, Side::Left, "note.txt");
+
+    state.dispatch(Command::Compare);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_IN_ARCHIVE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(state.compares.is_empty());
+
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.13, from T185's own angle (T184's own tests cover `enter_row`'s
+/// archive branch at the unit level, but not through a real
+/// `dispatch(Command::Enter)` on a top-level nested-archive member): Enter
+/// on `inner.zip` inside an archive still gives F40.13's text, and the
+/// outer archive is unaffected.
+#[test]
+fn enter_on_inner_zip_inside_an_archive_gives_f40_13s_nested_message() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("pack.zip");
+    {
+        let file = File::create(&zip_path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("inner.zip", opts).expect("start_file");
+        zip.write_all(&[b'z'; 16]).expect("write_all");
+        zip.finish().expect("finish");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.left.cursor = row_named(&state, Side::Left, "inner.zip");
+
+    state.dispatch(Command::Enter);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, &nested_message("inner.zip")),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(
+        state.left.archive.is_some(),
+        "still inside the outer archive"
+    );
+
+    assert_archive_unchanged(&zip_path, &before);
 }

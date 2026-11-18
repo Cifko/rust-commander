@@ -15,9 +15,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::archive::extract::extract_job;
 use crate::archive::worker::{self as archive_worker, ArchiveJob, ArchiveOutcome, ArchiveResult};
 use crate::archive::{
-    archive_candidates, format_of_name, nested_message, ArchiveIndex, InnerError,
+    archive_candidates, copy_into_message, format_of_name, nested_message, read_only_message,
+    ArchiveIndex, ExtractItem, InnerError, COMPARE_IN_ARCHIVE_ERROR,
 };
 use crate::cmdline::{self, CommandLine};
 use crate::command::Command;
@@ -37,7 +39,10 @@ use crate::ops::copy::copy_job;
 use crate::ops::delete::{delete_job, PermanentDelete, Trasher};
 use crate::ops::mkdir::create_directory;
 use crate::ops::mv::move_job;
-use crate::ops::{is_same_or_within, resolve_destination, validate, Destination, OpKind};
+use crate::ops::{
+    is_same_or_within, normalize_lexically, resolve_destination, resolve_destination_with,
+    validate, Destination, OpKind,
+};
 use crate::panel::{Landing, PanelState};
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -1694,6 +1699,23 @@ impl AppState {
             return;
         }
 
+        // F40.9 "Read-only: what is refused" (T185): the active panel's own
+        // write guard, the archive analogue of the share-list guard just
+        // above - `MkDir` (F7), `Move` (F6), `Delete` (F8) and `Edit` (F4)
+        // show the fixed read-only message and change nothing while the
+        // active panel is inside an archive. `Copy` is not here: F5 is the
+        // one write-ish command F40.7 allows inside an archive, and
+        // `Command::Copy`'s own arm below only refuses the *other* panel as
+        // a target. `View` is not here either - F3 on a member file is
+        // F40.8's job (T186's `Unpack`), not a refusal.
+        if is_blocked_in_archive(&cmd) {
+            if let Some(ix) = self.active_panel().archive.clone() {
+                let shown = self.display_path(&ix.file);
+                self.show_error(read_only_message(&shown));
+                return;
+            }
+        }
+
         match cmd {
             Command::CursorUp => self.active_panel_mut().move_cursor(-1),
             Command::CursorDown => self.active_panel_mut().move_cursor(1),
@@ -1786,6 +1808,13 @@ impl AppState {
                             &self.display_path(&self.inactive_panel().path),
                         );
                         self.show_error(message);
+                    } else if self.inactive_panel().archive.is_some() {
+                        // F40.9 "F5/F6 into an archive": mirrors the share-
+                        // list check just above - the *inactive* panel being
+                        // inside an archive is not a valid Copy/Move target
+                        // either.
+                        let shown = self.display_path(&self.inactive_panel().path);
+                        self.show_error(copy_into_message(OpKind::Copy, &shown));
                     } else {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
@@ -1815,6 +1844,11 @@ impl AppState {
                             &self.display_path(&self.inactive_panel().path),
                         );
                         self.show_error(message);
+                    } else if self.inactive_panel().archive.is_some() {
+                        // F40.9 "F5/F6 into an archive": see `Command::Copy`
+                        // above.
+                        let shown = self.display_path(&self.inactive_panel().path);
+                        self.show_error(copy_into_message(OpKind::Move, &shown));
                     } else {
                         let single_kind = single_source_kind(self.active_panel(), &sources);
                         let other_display = self.display_path(&self.inactive_panel().path);
@@ -4314,6 +4348,20 @@ impl AppState {
             // to `submit_job` via `copy_job` or `move_job` depending on
             // `kind` (T14/T15/T17/T18): the job then runs entirely on the
             // worker thread, never blocking this call.
+            //
+            // T185/F40.9/F40.7 adds two more steps, both ahead of the plain
+            // `resolve_destination`/`validate` pair above: a target that
+            // reaches into an open (or merely on-disk) archive is refused
+            // in the dialog (`copy_into_message`, the dialog stays open,
+            // same shape as any other `resolve_destination` failure); and
+            // when the *active* panel's own sources are archive members
+            // (only possible for a Copy - F40.9 already blocks `Command::
+            // Move` from an archive panel at dispatch, before this dialog
+            // can ever open with such sources), the destination is resolved
+            // via `resolve_destination_with` instead, `validate` is skipped
+            // entirely (F40.7: "the sources are not real paths"), and the
+            // job submitted is `extract_job`, not `copy_job`/`move_job` -
+            // seeArchive/`TransferTarget`'s own doc comment.
             Some(Dialog::Transfer {
                 kind,
                 sources,
@@ -4326,6 +4374,7 @@ impl AppState {
                 let kind = *kind;
                 let sources = sources.clone();
                 let base = self.active_panel().path.clone();
+                let active_archive = self.active_panel().archive.clone();
                 // 5.9 "Display": UNC text in the target field is mapped to
                 // its share's local path (keeping one trailing separator,
                 // so `resolve_destination`'s "must already exist" rule for
@@ -4335,24 +4384,103 @@ impl AppState {
                 // malformed UNC text gives its own F23.1 message, both
                 // leaving the dialog open the same way a `resolve_destination`
                 // failure does below.
-                let outcome = map_transfer_target(&self.mounts, text).and_then(|mapped| {
-                    resolve_destination(&base, &mapped, &sources)
-                        .map_err(|e| e.to_string())
-                        .and_then(|dest| {
-                            validate(kind, &sources, &dest)
-                                .map(|()| dest)
-                                .map_err(|e| e.to_string())
-                        })
-                });
+                let outcome: Result<TransferTarget, String> =
+                    map_transfer_target(&self.mounts, text).and_then(|mapped| {
+                        // F40.9: refused the same way whether or not any
+                        // panel currently has that archive open - `base.
+                        // join(mapped)` is normalized lexically (text-only,
+                        // no filesystem query) first, since the typed text
+                        // may itself contain `..`/`.` parts.
+                        let joined = normalize_lexically(&base.join(&mapped));
+                        if let Some((ix, inner)) = self.archive_target(&joined) {
+                            // MINOR (T185 review round 2): when `inner` is
+                            // empty, `joined` is exactly the archive's own
+                            // file path with no trailing `\` - `archive_path`
+                            // rebuilds the shown text the same way
+                            // `panel.path` itself would, so this refusal still
+                            // carries F40.6's trailing `\` for that case (and
+                            // is identical text to `joined` otherwise).
+                            let shown_path = archive_path(&ix.file, &inner);
+                            let shown = self.display_path(&shown_path);
+                            return Err(copy_into_message(kind, &shown));
+                        }
+                        // MAJOR (T185 review round 2): a candidate only
+                        // reaches *inside* an archive when it has a
+                        // non-empty remaining-parts list - a candidate with
+                        // no remaining parts means the target path *is*
+                        // itself an archive file, an ordinary file to
+                        // copy/overwrite (F3.8's usual conflict prompt), not
+                        // a refusal. Without this, copying `pack.zip` onto an
+                        // existing same-named `pack.zip` was wrongly refused.
+                        let archive_candidate_is_real_file = archive_candidates(&joined)
+                            .iter()
+                            .any(|(file, rest)| !rest.is_empty() && file.is_file());
+                        if archive_candidate_is_real_file {
+                            let shown = self.display_path(&joined);
+                            return Err(copy_into_message(kind, &shown));
+                        }
+
+                        // F40.7: the active panel's own sources are archive
+                        // members, not real filesystem paths - resolve and
+                        // extract them instead of the plain Copy/Move path.
+                        // `sources.iter().all(..)` is always true here per
+                        // 5.20's own note (the dialog is modal, so sources
+                        // fixed at open time can't stop being archive
+                        // members mid-dialog), kept as a real check anyway
+                        // rather than assumed.
+                        if let Some(ix) = &active_archive {
+                            if sources.iter().all(|s| is_same_or_within(s, &ix.file)) {
+                                // MINOR (T185 review round 2): a source whose
+                                // `ix.plan(...)` call returns `None` is
+                                // surfaced as an explicit dialog error rather
+                                // than silently dropped - can't currently
+                                // happen given how `sources` is built (via
+                                // `child_path` over real `ix.list` rows), but
+                                // closing the silent-failure trap defensively.
+                                let items: Vec<ExtractItem> = sources
+                                    .iter()
+                                    .map(|source| {
+                                        let inner = relative_parts(source, &ix.file);
+                                        ix.plan(&inner, source.clone()).ok_or_else(|| {
+                                            format!(
+                                                "\"{}\" could not be resolved inside the archive",
+                                                self.display_path(source)
+                                            )
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()?;
+                                let single_source_is_dir = match items.as_slice() {
+                                    [only] => only.is_dir,
+                                    _ => false,
+                                };
+                                let dest = resolve_destination_with(
+                                    &base,
+                                    &mapped,
+                                    sources.len(),
+                                    single_source_is_dir,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                return Ok(TransferTarget::Archive {
+                                    index: ix.clone(),
+                                    items,
+                                    dest,
+                                });
+                            }
+                        }
+
+                        resolve_destination(&base, &mapped, &sources)
+                            .map_err(|e| e.to_string())
+                            .and_then(|dest| {
+                                validate(kind, &sources, &dest)
+                                    .map(|()| dest)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .map(TransferTarget::Real)
+                    });
                 match outcome {
-                    Ok(dest) => {
+                    Ok(TransferTarget::Real(dest)) => {
                         self.dialog = None;
-                        // 5.4 "Job metadata": `Destination::IntoDir(d)` is
-                        // recorded as `d`, `Destination::As(p)` as `p`.
-                        let destination = Some(match &dest {
-                            Destination::IntoDir(d) => d.clone(),
-                            Destination::As(p) => p.clone(),
-                        });
+                        let destination = Some(destination_shown(&dest));
                         let meta = JobMeta {
                             kind,
                             sources: sources.clone(),
@@ -4368,6 +4496,21 @@ impl AppState {
                                 unreachable!("Dialog::Transfer is never built with OpKind::Delete")
                             }
                         };
+                        self.submit_job(meta, run);
+                    }
+                    Ok(TransferTarget::Archive { index, items, dest }) => {
+                        self.dialog = None;
+                        let destination = Some(destination_shown(&dest));
+                        // F40.7/5.20 "confirm_dialog": always a Copy - F40.9
+                        // already refuses `Command::Move` from an archive
+                        // panel before this dialog can open with archive
+                        // sources, same as `kind` itself above.
+                        let meta = JobMeta {
+                            kind: OpKind::Copy,
+                            sources: sources.clone(),
+                            destination,
+                        };
+                        let run = extract_job(index, items, dest);
                         self.submit_job(meta, run);
                     }
                     Err(message) => {
@@ -4826,6 +4969,18 @@ impl AppState {
                 return;
             }
         };
+        // F40.10 (T185): either side's cursor being on a member file (both
+        // `compare_cursor_path` calls above already require the cursor to
+        // be on a file, real or archived) is refused before the real-
+        // filesystem existence checks below, which would otherwise just
+        // report a confusing "does not exist" for a member's own (never
+        // real) path.
+        if self.side_panel(Side::Left).archive.is_some()
+            || self.side_panel(Side::Right).archive.is_some()
+        {
+            self.show_error(COMPARE_IN_ARCHIVE_ERROR.to_string());
+            return;
+        }
         if !left_path.is_file() {
             self.show_error(format!(
                 "The file \"{}\" does not exist.",
@@ -5203,6 +5358,19 @@ fn is_blocked_in_share_list(cmd: &Command) -> bool {
     )
 }
 
+/// Whether `cmd` is one of the commands F40.9 "Read-only: what is refused"
+/// (T185) says show `read_only_message` and change nothing while the active
+/// panel is inside an archive: `MkDir` (F7), `Move` (F6), `Delete` (F8) and
+/// `Edit` (F4). `Copy` (F5) is not here - it is the one write-ish command
+/// F40.7 explicitly allows inside an archive - and neither is `View` (F3),
+/// which views a member's bytes rather than writing anything.
+fn is_blocked_in_archive(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::MkDir | Command::Move | Command::Delete | Command::Edit
+    )
+}
+
 /// The drive root (`C:\`) of `path`, as `ui/panel_view.rs`'s `drive_root`
 /// computes it. Repeated here so this egui-free module does not depend on
 /// `ui`.
@@ -5339,6 +5507,31 @@ fn transfer_prefill(
         text.push(sep);
     }
     text
+}
+
+/// `AppState::confirm_dialog`'s `Dialog::Transfer` result (T185, 5.20
+/// "`confirm_dialog`"): either a real filesystem [`Destination`] (today's
+/// behavior, unchanged - `copy_job`/`move_job` run on `sources`), or an
+/// archive-sourced Copy (F40.7) whose `items` (one [`ExtractItem`] per
+/// source, from [`ArchiveIndex::plan`]) and `index` go to
+/// [`crate::archive::extract::extract_job`] instead of `copy_job`/`move_job`.
+enum TransferTarget {
+    Real(Destination),
+    Archive {
+        index: Arc<ArchiveIndex>,
+        items: Vec<ExtractItem>,
+        dest: Destination,
+    },
+}
+
+/// 5.4 "Job metadata": `Destination::IntoDir(d)` is recorded as `d`,
+/// `Destination::As(p)` as `p`. Shared by both [`TransferTarget`] arms of
+/// `AppState::confirm_dialog`'s `Dialog::Transfer` handling.
+fn destination_shown(dest: &Destination) -> PathBuf {
+    match dest {
+        Destination::IntoDir(d) => d.clone(),
+        Destination::As(p) => p.clone(),
+    }
 }
 
 /// `AppState::confirm_dialog`'s `Dialog::Transfer` step (5.9 "Display"):

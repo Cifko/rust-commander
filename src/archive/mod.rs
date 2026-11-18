@@ -68,12 +68,62 @@ pub fn format_of_name(name: &str) -> Option<ArchiveFormat> {
 /// ["b.7z","c"]), (C:\a.zip\b.7z, ["c"])]`. Empty when no component
 /// qualifies. This is purely lexical - it does not check which candidate (if
 /// any) is really a file; that is a background step (5.20 "Locating").
+///
+/// T185 review round 2: builds each prefix the same way
+/// [`crate::ops::normalize_lexically`] does (BLOCKER fix there) - only the
+/// leading prefix/root component of `path` uses [`PathBuf::push`] (trusted,
+/// since it comes from a real, already-resolved absolute path); every
+/// component after it is appended as plain text. The previous version pushed
+/// every component, including `Normal` ones, which shares `normalize_lexically`'s
+/// pre-fix quirk: a component that looks like a drive-relative prefix (e.g. a
+/// drive-prefixed archive member name such as `C:evil`) made `PathBuf::push`
+/// silently discard everything accumulated so far. The reviewer noted this
+/// call site currently "fails safe" (it only ever drives an `is_file()` stat
+/// that can trigger a refusal, never a write) - fixed anyway, for consistency
+/// and to close the hole before some future caller relies on it differently.
 pub fn archive_candidates(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
     let components: Vec<_> = path.components().collect();
     let mut result = Vec::new();
-    let mut prefix = PathBuf::new();
+    let mut root = PathBuf::new();
+    let mut extra = String::new();
+    let mut past_root = false;
+    // Whether a real `Component::RootDir` was seen while building `root`, as
+    // opposed to a bare `Component::Prefix` with no following root (a
+    // drive-relative root like `C:` in `C:x`, which is relative to that
+    // drive's own ambient current directory - a different thing from a
+    // drive-rooted path like `C:\x`). Only a genuine root justifies inserting
+    // a `\` separator right after it; a prefix-only root must stay
+    // drive-relative (`C:` + `x` gives `C:x`, not `C:\x`).
+    let mut has_root_dir = false;
     for (i, component) in components.iter().enumerate() {
-        prefix.push(component.as_os_str());
+        if !past_root
+            && matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        {
+            root.push(component.as_os_str());
+            has_root_dir |= matches!(component, std::path::Component::RootDir);
+        } else {
+            past_root = true;
+            if !extra.is_empty() {
+                extra.push('\\');
+            } else {
+                let r = root.to_string_lossy();
+                if has_root_dir && !r.ends_with('\\') && !r.ends_with('/') {
+                    extra.push('\\');
+                }
+            }
+            extra.push_str(&component.as_os_str().to_string_lossy());
+        }
+        let prefix = if past_root {
+            let mut text = root.to_string_lossy().into_owned();
+            text.push_str(&extra);
+            PathBuf::from(text)
+        } else {
+            root.clone()
+        };
+
         let std::path::Component::Normal(name) = component else {
             continue;
         };
@@ -90,7 +140,7 @@ pub fn archive_candidates(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
                 _ => None,
             })
             .collect();
-        result.push((prefix.clone(), remaining));
+        result.push((prefix, remaining));
     }
     result
 }
@@ -2682,6 +2732,39 @@ mod tests {
     fn archive_candidates_bare_archive_path() {
         let candidates = archive_candidates(Path::new(r"C:\dl\pack.zip"));
         assert_eq!(candidates, vec![(PathBuf::from(r"C:\dl\pack.zip"), vec![])]);
+    }
+
+    /// T185 review round 2, remaining MINOR - sibling of
+    /// `ops::normalize_lexically_keeps_a_drive_relative_root_un_rooted`: this
+    /// function's own prefix-building (its doc comment: "builds each prefix
+    /// the same way `normalize_lexically` does") shares the exact same bug
+    /// for a drive-*relative* root with no `Component::RootDir` (`C:x...`,
+    /// as opposed to the drive-*rooted* `C:\x...`) - it inserts a `\`
+    /// separator right after the bare prefix regardless of whether a real
+    /// root separator was present in the input, so `C:x\pack.zip\y` wrongly
+    /// becomes rooted candidate path `C:\x\pack.zip` instead of staying
+    /// drive-relative as `C:x\pack.zip`.
+    ///
+    /// No real caller currently reaches `archive_candidates` with a
+    /// drive-relative (non-rooted) path - every call site in `app.rs`/
+    /// `worker.rs` passes an already-absolute `self.active_panel().path`-
+    /// derived path - but `archive_candidates` is `pub`, not `pub(crate)`,
+    /// so it is directly unit-testable with this shape regardless, and this
+    /// pins the same intended fix as `normalize_lexically`'s sibling test.
+    /// EXPECTED TO FAIL against the as-shipped T185 code (which currently
+    /// gives `C:\x\pack.zip`); needs the same programmer fix (track whether
+    /// a real `Component::RootDir` was seen before inserting the separator
+    /// right after the root).
+    #[test]
+    fn archive_candidates_keeps_a_drive_relative_root_un_rooted() {
+        let candidates = archive_candidates(Path::new(r"C:x\pack.zip\y"));
+        assert_eq!(
+            candidates,
+            vec![(PathBuf::from(r"C:x\pack.zip"), vec!["y".to_string()])],
+            "a drive-relative input (no `Component::RootDir` after the \
+             prefix) must produce a drive-relative candidate path, not one \
+             rooted at C:\\"
+        );
     }
 
     // ---- message helpers -------------------------------------------------

@@ -10707,10 +10707,22 @@ Rules:
     `COMPARE_IN_ARCHIVE_ERROR`.
   - `run_command_line`'s terminal case uses `ix.file.parent()` as the folder (F40.10).
 - **`confirm_dialog`, `Dialog::Transfer`.**
-  - For every Transfer, after `map_transfer_target`: normalise `base.join(text)` lexically. If it
-    is inside an open archive, or any of its `archive_candidates` is an existing file (a stat on
-    the UI thread, like `resolve_destination`'s own stats), set the dialog's `error` to
-    `copy_into_message(kind, <shown target>)`.
+  - For every Transfer, after `map_transfer_target`: normalise `base.join(text)` lexically - via
+    text-based appending of each `Normal` component (the same way `archive_path`/`child_path`
+    already build a path, never via `PathBuf::push`/`Path::join` on an untrusted component - a
+    T185 review round found `normalize_lexically`'s own `out.push(other.as_os_str())` reopens the
+    drive-prefix escape for a *fifth* time, this time reachable from a typed target while the
+    active panel sits inside a drive-prefixed archive folder, and actually wrote a real file
+    outside the archive in the reviewer's own reproduction - `archive_candidates` has the
+    identical `push`-based quirk and needs the same fix, even though there it only drives a stat
+    that fails safe). If the normalised target is inside an open archive, or any of its
+    `archive_candidates` **with a non-empty remaining-parts list** is an existing file (a stat on
+    the UI thread, like `resolve_destination`'s own stats - a target that *is itself* exactly one
+    of its own candidates, with no remaining parts, is an ordinary same-named-archive-file
+    overwrite and must reach F3.8's usual conflict prompt, not this refusal; an earlier draft of
+    this rule's wording didn't make that distinction and caused a real regression where copying
+    `pack.zip` onto an existing `pack.zip` was wrongly refused instead of prompting), set the
+    dialog's `error` to `copy_into_message(kind, <shown target>)`.
   - Then, when the active panel is inside an archive and every source is below `ix.file` (always
     true for an F5 opened there, because the dialog is modal):
     - call `resolve_destination_with(base, &mapped, sources.len(), <single source is a folder,
@@ -15142,7 +15154,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   an archive) found nothing further, plus one genuine, unrelated coverage gap closed (F40.16's
   "leaving and re-entering rereads the file" claim had never actually been proven, only its
   complement "a refresh doesn't reread" had). RESULT: PASS.)*
-- [ ] T185 (F40): Operations wiring (F40.7, F40.9, F40.10's compare rule, F40.13; 5.20 "Dispatch
+- [x] T185 (F40): Operations wiring (F40.7, F40.9, F40.10's compare rule, F40.13; 5.20 "Dispatch
   guards", "`confirm_dialog`").
   - App tests:
     - F40.7's two examples end to end through `dispatch(Copy)`, `confirm_dialog` and the job, with
@@ -15169,6 +15181,56 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     should confirm/preserve rather than accidentally routing an archive source through `ops`
     directly).
   Deps: T183, T184.
+  *(Done - `is_blocked_in_archive` dispatch guard (MkDir/Move/Delete/Edit -> `read_only_message`);
+  the `Copy`/`Move` arms' `copy_into_message` check for an archive-inside inactive panel;
+  `open_compare`'s `COMPARE_IN_ARCHIVE_ERROR` guard; and `confirm_dialog`'s `Dialog::Transfer`
+  handling routing an archive-sourced F5 through `ix.plan`/`extract_job` (T183's own job
+  machinery) with `validate` and the real-filesystem `resolve_destination` skipped entirely,
+  confirmed never reachable for an archive source. This task found, across three review rounds, a
+  **fifth and sixth confirmed real instance** of the "drive-prefixed archive member name escapes
+  via `Path::join`" bug class that T180/T183/T184 had already each found once (bringing the
+  running total for this one bug class to six confirmed instances across the whole F40 feature):
+  - **Round 1 (CHANGES_REQUESTED, BLOCKER + MAJOR):** the BLOCKER - `ops::normalize_lexically`,
+    called on every user-typed Copy/Move target, rebuilt paths via `PathBuf::push`, the exact same
+    quirk already fixed in `archive_path`/`child_path` elsewhere - reachable the moment the active
+    panel sits inside a drive-prefixed archive folder (itself only reachable because T180
+    deliberately still lists such members for browsing). The reviewer's own reproduction actually
+    **created a real file on disk**, in the test process's own working directory, with zero
+    errors reported - the clearest demonstration yet of why this bug class has been treated as
+    this seriously all session. Fixed by rewriting `normalize_lexically` (and `archive_candidates`,
+    which had the identical quirk) to track a trusted root separately from every subsequent
+    component, which is now appended as plain text, never re-parsed through `push`/`join`. The
+    MAJOR: a real regression this task's own new check introduced - copying a `.zip`/`.7z` file
+    onto an already-existing same-named one was wrongly refused instead of reaching the normal F3.8
+    overwrite/skip prompt, because the refusal check didn't distinguish "target reaches *inside*
+    an archive" from "target *is* an archive file" (5.20's own wording corrected to make this
+    distinction explicit). Two more MINORs (a source whose plan came back `None` was silently
+    dropped instead of erroring; an in-dialog message dropped F40.6's trailing `\` for a
+    target that's exactly an archive root) also fixed.
+  - **Round 2 (APPROVE after genuinely adversarial re-testing):** the reviewer didn't just confirm
+    the fixes, they tried to find a sixth instance themselves - multiple-drive-prefix and
+    `..`-mixed inputs, UNC-plus-drive-prefix combinations - and found none; the fix held. One more
+    small MINOR: the rewrite's separator logic couldn't distinguish a drive-*rooted* path
+    (`C:\x`) from a drive-*relative* one (`C:x`, relative to that drive's own ambient current
+    directory, a different real location), silently rooting the latter - confirmed harmless today
+    (every caller already rejects drive-relative input before reaching this code) but closed
+    anyway as a future-proofing fix, with the tester adding pinning tests that correctly failed
+    against the unfixed code first.
+  - **Round 3 (a tightly-scoped, single-question verification):** fixing the round-2 MINOR
+    prompted the fixing programmer to flag what they believed was a further, pre-existing bug -
+    that the same root-accumulation logic might lose a UNC share's server/share portion when a
+    `Prefix` and `RootDir` component are pushed in two separate calls. Rather than let this sit as
+    an unresolved "known issue" note (especially given round 2's own adversarial testing had
+    already specifically tried, and reported correct results for, this exact UNC shape), a
+    verification pass wrote and ran real code - a standalone `PathBuf::push` trace plus the real
+    functions against genuine UNC/verbatim inputs - and confirmed the concern was unfounded: the
+    share is correctly preserved in every case tried. The programmer's claim came from reasoning
+    about `PathBuf::push`'s semantics from memory rather than observing it; no code change was
+    needed. The tester's own independent adversarial pass (beyond the reviewers' own cases) added
+    two more genuine coverage gaps - a typed target that normalizes to exactly an *open* archive's
+    own root with zero remaining parts, and a drive-prefixed member target reached through a
+    share-hosted archive (stacking both escape dimensions in one input) - and found nothing
+    further. RESULT: PASS.)*
 - [ ] T186 (F40): View and open members (F40.8; 5.20 "Unpack", "The viewer's title",
   "Temporary files").
   - `PendingKind::Unpack` with cancel-on-drop; F3 and Enter on member files.
