@@ -4577,7 +4577,14 @@ fn apply_deferred_post_enter_replay(state: &mut AppState, raw_input: &mut egui::
 /// up to and including the key itself are left in `raw_input` for this
 /// frame's own `begin_pass`/`handle_keyboard`/`dialogs::show` to see - so
 /// text typed *before* it still applies to the field focused before it,
-/// this same frame, exactly as it does today.
+/// this same frame, exactly as it does today. Finding 58/T170: this "up to
+/// and including" rule only holds while the pass is free to run the key at
+/// all - while it is still the *previous* split-off key's own landing pass
+/// (`still_settling_a_prior_split` in `apply_dialog_focus_move_hook`), a
+/// focus-move key found behind some text in this same replay is held back
+/// *before* itself instead, not after, so it never contests that still-
+/// unlanded earlier move with a second one in the very same pass - see that
+/// variable's own comment, right where it is used, for the full case.
 ///
 /// Deliberately *not* also triggered by a trailing Enter on its own, with no
 /// *later* focus-move key after it - see `apply_dialog_focus_move_hook`'s
@@ -4605,6 +4612,18 @@ fn apply_dialog_focus_move_hook(
     }
 
     let focus_before_batch = ctx.memory(|m| m.focused());
+
+    // Finding 58/T170: whether the pass *this* call's splice is about to
+    // feed into is itself still the previous split-off key's own landing
+    // pass - the same "has its move been visibly observed yet" test the
+    // grace check just below runs, but kept around (as opposed to only
+    // ever reusing it when the queue's very first event happens to be a
+    // focus-move key) so the trailing scan further down can also see it.
+    // Only meaningful when there *was* a held queue to splice from - with
+    // an empty queue, `dialog_focus_move_split_pre_focus` can still hold a
+    // stale id from a long-settled split, which must never be compared
+    // against this call's fresh, unrelated `focus_before_batch`.
+    let mut still_settling_a_prior_split = false;
 
     if !state.deferred_dialog_focus_move_events.is_empty() {
         // Finding 57/T169: egui does not always apply the split-off key's
@@ -4668,10 +4687,16 @@ fn apply_dialog_focus_move_hook(
             .deferred_dialog_focus_move_events
             .first()
             .is_some_and(|event| is_dialog_focus_move_key(event, false));
+        // Finding 58/T170: the same "has the previous split-off key's own
+        // move actually landed yet" test the `||` below already runs for
+        // the grace decision, pulled out so the trailing scan further down
+        // can reuse it too, rather than only ever checking it against the
+        // queue's own first event.
+        let split_not_yet_landed = focus_before_batch.is_none()
+            || focus_before_batch == state.dialog_focus_move_split_pre_focus;
         if !state.dialog_focus_move_split_grace_used
             && (focus_before_batch.is_none()
-                || (next_queued_is_also_a_focus_move
-                    && focus_before_batch == state.dialog_focus_move_split_pre_focus))
+                || (next_queued_is_also_a_focus_move && split_not_yet_landed))
         {
             state.dialog_focus_move_split_grace_used = true;
             // Finding 57 fix round 1: this grace frame must not let the
@@ -4691,6 +4716,14 @@ fn apply_dialog_focus_move_hook(
             return;
         }
         state.dialog_focus_move_split_grace_used = false;
+        // Finding 58/T170: no grace fired this call (either the split-off
+        // key's move already reads back as landed, or this is a one-shot
+        // forced proceed right after an earlier grace frame) - if it still
+        // hasn't visibly landed, the pass this splice feeds into remains
+        // that key's own landing pass, and the trailing scan below must not
+        // let a further focus-move key share it, no matter what (safe to
+        // include) events sit in front of that key in this same replay.
+        still_settling_a_prior_split = split_not_yet_landed;
 
         let held = std::mem::take(&mut state.deferred_dialog_focus_move_events);
         let rest = std::mem::take(&mut raw_input.events);
@@ -4754,7 +4787,37 @@ fn apply_dialog_focus_move_hook(
         let needs_split = raw_input.events[move_at + 1..]
             .iter()
             .any(|event| is_text_field_edit_event(event) || is_dialog_focus_move_key(event, false));
-        if needs_split {
+
+        // Finding 58/T170: `needs_split`'s own "split right after the key"
+        // rule assumes this call's pass is free to run the key - true for a
+        // brand-new batch, and true once a previous split-off key's move
+        // has actually landed. It is *not* true while `still_settling_a_
+        // prior_split`: this pass is still that earlier key's own landing
+        // pass (nothing has yet confirmed its move actually took effect),
+        // so whatever precedes `move_at` in this same replay (`move_at > 0`
+        // - a text-field edit, a key release, Enter, or a new-frame event,
+        // none of which is itself a focus move) is fine to run this pass,
+        // but the move key itself is not: running it here would contest the
+        // still-unlanded earlier move with a second one in the very same
+        // pass, the exact `had_focus_last_frame` staleness T169's grace
+        // exists to prevent - just one step further into the queue, behind
+        // that preceding event instead of right at the front of it. A
+        // leading move key (`move_at == 0`) doesn't take this branch at
+        // all, since `still_settling_a_prior_split && move_at > 0` is false
+        // for it; it still falls to the `needs_split` branch below instead,
+        // which keeps the old split-right-after-the-key rule. Splitting
+        // *before* `move_at` instead keeps that preceding event in this
+        // pass and holds the move key (and everything behind it) for a
+        // later call, which starts over as a fresh, un-raced split -
+        // `next_queued_is_also_a_focus_move` above then sees it as the
+        // queue's own first event and grants it the usual grace if it
+        // still needs one.
+        if still_settling_a_prior_split && move_at > 0 {
+            state.deferred_dialog_focus_move_events = raw_input.events.split_off(move_at);
+            state.dialog_focus_move_split_pre_focus = focus_before_batch;
+            state.dialog_focus_move_split_grace_used = false;
+            ctx.request_repaint();
+        } else if needs_split {
             state.deferred_dialog_focus_move_events = raw_input.events.split_off(move_at + 1);
             state.dialog_focus_move_split_pre_focus = focus_before_batch;
             state.dialog_focus_move_split_grace_used = false;
@@ -10912,6 +10975,646 @@ mod dialog_tab_order_tests {
             batch_recorder.last().map(|c| c.user),
             Some("bob".to_string()),
             "the batch must match one-key-per-frame delivery and connect as bob"
+        );
+    }
+
+    /// Finding 58/T170 (F32): Copy's target field focused with `dest` (an
+    /// existing directory) typed, one batch `[Tab, Shift+Tab, x, Tab, Tab,
+    /// Enter]` - T169's own `[Tab, Shift+Tab, Tab, Tab, Enter]` "unsafe-
+    /// direction" case, with an `x` now sitting between the Shift+Tab and
+    /// the two trailing Tabs. Typed one key at a time, the same six keys
+    /// move focus field -> OK (Tab) -> field (Shift+Tab, one frame late),
+    /// `x` extends the field to `destx` -> OK (Tab) -> Cancel (Tab) and
+    /// Enter confirms Cancel - no transfer starts. Before this fix, the
+    /// hook's grace only ever looked at whether the held queue's own first
+    /// event was itself a focus-move key - true for the bare T169 case, but
+    /// false here (`x` is first), so the trailing Tab right behind the
+    /// Shift+Tab shared its still-unlanded landing pass instead of getting
+    /// one of its own, read a stale `had_focus_last_frame` the same way
+    /// T169's own case did, and landed one control further along than it
+    /// should: a transfer to `destx` actually ran (confirmed live, before
+    /// this fix, via the directory's existence and `ops.finished`).
+    #[test]
+    fn same_batch_tab_shift_tab_x_tab_tab_enter_on_transfer_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context, dir: &std::path::Path) -> egui::Id {
+            std::fs::create_dir(dir.join("dest")).unwrap();
+            app.state.dialog = Some(Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![dir.join("readme")],
+                text: "dest".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("transfer_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused when Copy opens"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx, seq_dir.path());
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("x".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_app.state.dialog.is_none(),
+            "sanity: one key per frame should land on Cancel and close the \
+             dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+        }
+        assert!(
+            seq_app.state.ops.queued.is_empty()
+                && seq_app.state.ops.running.is_none()
+                && seq_app.state.ops.finished.is_none(),
+            "sanity: one key per frame must start no transfer"
+        );
+        assert!(
+            !seq_dir.path().join("destx").exists(),
+            "sanity: one key per frame must never copy `readme` into `destx`"
+        );
+
+        // The same six keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx, batch_dir.path());
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("x".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_app.state.dialog.is_none(),
+            "the batch must match one-key-per-frame delivery and land on \
+             Cancel, closing the dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+        }
+        assert!(
+            batch_app.state.ops.queued.is_empty()
+                && batch_app.state.ops.running.is_none()
+                && batch_app.state.ops.finished.is_none(),
+            "the batch must not start a transfer the same keys, delivered \
+             naturally, never would have"
+        );
+        assert!(
+            !batch_dir.path().join("destx").exists(),
+            "the batch must never copy `readme` into `destx`"
+        );
+    }
+
+    /// Finding 58/T170 (F32): Create directory with `ab` typed and the field
+    /// focused, one batch `[Tab, Shift+Tab, z, Tab, Enter]`. Typed one key
+    /// at a time, the same five keys move focus field -> OK (Tab) -> field
+    /// (Shift+Tab, one frame late), `z` extends the field to `abz` -> OK
+    /// (Tab) and Enter confirms OK, creating `abz`.
+    #[test]
+    fn same_batch_tab_shift_tab_z_tab_enter_on_mkdir_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "ab".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("z".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("abz").is_dir(),
+            "sanity: one key per frame should create `abz`"
+        );
+
+        // The same five keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("z".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_dir.path().join("abz").is_dir(),
+            "the batch must match one-key-per-frame delivery and create `abz`"
+        );
+    }
+
+    /// Finding 58/T170 (F32): Credentials with `bob` typed as the user name
+    /// and Password focused, one batch `[Shift+Tab, x, Tab, p, Enter]`.
+    /// Typed one key at a time, the same five keys move focus Password ->
+    /// User name (Shift+Tab, one frame late), `x` extends it to `bobx` ->
+    /// Password (Tab), `p` fills it, and Enter confirms OK, connecting as
+    /// `bobx`/`p`.
+    #[test]
+    fn same_batch_shift_tab_x_tab_p_enter_on_credentials_dialog_matches_one_key_per_frame() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::Credentials {
+                side: Side::Left,
+                target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+                user: "bob".to_string(),
+                password: String::new(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let password_id = egui::Id::new("credentials_dialog").with("password");
+            assert_eq!(
+                focused(ctx),
+                Some(password_id),
+                "sanity: Password should be focused while User name is non-empty"
+            );
+            password_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (_seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        let seq_recorder = CredentialsRecorder::default();
+        seq_app.state.net_backend = Arc::new(seq_recorder.clone());
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("x".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("p".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            seq_recorder.last(),
+            Some(Credentials {
+                user: "bobx".to_string(),
+                password: "p".to_string(),
+            }),
+            "sanity: one key per frame should connect as bobx/p"
+        );
+
+        // The same five keys, in one batch.
+        let (_batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        let batch_recorder = CredentialsRecorder::default();
+        batch_app.state.net_backend = Arc::new(batch_recorder.clone());
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("x".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("p".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            batch_recorder.last(),
+            Some(Credentials {
+                user: "bobx".to_string(),
+                password: "p".to_string(),
+            }),
+            "the batch must match one-key-per-frame delivery and connect as \
+             bobx/p"
+        );
+    }
+
+    /// Finding 58/T170 (code review MINOR 2): pins the "two later move keys,
+    /// each behind text" case the reviewer traced by hand while checking
+    /// `apply_dialog_focus_move_hook`'s updated comment - Credentials
+    /// focused on Password (`user` non-empty, like the test above),
+    /// `[Shift+Tab, x, Tab, y, Shift+Tab, z, Enter]` moves Password -> User
+    /// (`x` appends: `bobx`) -> Password (`y` appends: `y`) -> User (`z`
+    /// appends: `bobxz`) -> Enter confirms. Same shape as `same_batch_shift_
+    /// tab_x_tab_p_enter_on_credentials_dialog_matches_one_key_per_frame`
+    /// above, but with the trailing move-then-text pair repeated a second
+    /// time, so `still_settling_a_prior_split` has to split the batch twice
+    /// instead of once.
+    #[test]
+    fn same_batch_shift_tab_x_tab_y_shift_tab_z_enter_on_credentials_dialog_matches_one_key_per_frame(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::Credentials {
+                side: Side::Left,
+                target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+                user: "bob".to_string(),
+                password: String::new(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let password_id = egui::Id::new("credentials_dialog").with("password");
+            assert_eq!(
+                focused(ctx),
+                Some(password_id),
+                "sanity: Password should be focused while User name is non-empty"
+            );
+            password_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (_seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        let seq_recorder = CredentialsRecorder::default();
+        seq_app.state.net_backend = Arc::new(seq_recorder.clone());
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("x".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("y".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("z".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            seq_recorder.last(),
+            Some(Credentials {
+                user: "bobxz".to_string(),
+                password: "y".to_string(),
+            }),
+            "sanity: one key per frame should connect as bobxz/y"
+        );
+
+        // The same seven keys, in one batch.
+        let (_batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        let batch_recorder = CredentialsRecorder::default();
+        batch_app.state.net_backend = Arc::new(batch_recorder.clone());
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("x".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("y".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("z".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            batch_recorder.last(),
+            Some(Credentials {
+                user: "bobxz".to_string(),
+                password: "y".to_string(),
+            }),
+            "the batch must match one-key-per-frame delivery and connect as \
+             bobxz/y"
+        );
+    }
+
+    /// Tester-authored, independent of the three acceptance-criteria tests
+    /// above: same shape as `same_batch_tab_shift_tab_x_tab_tab_enter_on_
+    /// transfer_dialog_matches_one_key_per_frame`, but with a Move instead of
+    /// a Copy, and different literal field/letter values (`move_target`/`q`
+    /// instead of `dest`/`x`), so a pass here cannot be explained by the fix
+    /// being keyed off those specific literals rather than the general
+    /// `still_settling_a_prior_split` logic. Batch `[Tab, Shift+Tab, q, Tab,
+    /// Tab, Enter]` must land on Cancel with no move performed, exactly like
+    /// one key per frame.
+    #[test]
+    fn t170_independent_same_batch_on_move_dialog_with_different_field_values() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context, dir: &std::path::Path) -> egui::Id {
+            std::fs::create_dir(dir.join("move_target")).unwrap();
+            app.state.dialog = Some(Dialog::Transfer {
+                kind: OpKind::Move,
+                sources: vec![dir.join("readme")],
+                text: "move_target".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("transfer_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused when Move opens"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx, seq_dir.path());
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("q".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_app.state.dialog.is_none(),
+            "sanity: one key per frame should land on Cancel and close the \
+             dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+        }
+        assert!(
+            seq_app.state.ops.queued.is_empty()
+                && seq_app.state.ops.running.is_none()
+                && seq_app.state.ops.finished.is_none(),
+            "sanity: one key per frame must start no move"
+        );
+        assert!(
+            seq_dir.path().join("readme").exists(),
+            "sanity: one key per frame must never move `readme` out of its \
+             original location"
+        );
+        assert!(
+            !seq_dir.path().join("move_targetq").exists(),
+            "sanity: one key per frame must never move `readme` into \
+             `move_targetq`"
+        );
+
+        // The same six keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx, batch_dir.path());
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("q".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_app.state.dialog.is_none(),
+            "the batch must match one-key-per-frame delivery and land on \
+             Cancel, closing the dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+        }
+        assert!(
+            batch_app.state.ops.queued.is_empty()
+                && batch_app.state.ops.running.is_none()
+                && batch_app.state.ops.finished.is_none(),
+            "the batch must not start a move the same keys, delivered \
+             naturally, never would have"
+        );
+        assert!(
+            batch_dir.path().join("readme").exists(),
+            "the batch must never move `readme` out of its original \
+             location"
+        );
+        assert!(
+            !batch_dir.path().join("move_targetq").exists(),
+            "the batch must never move `readme` into `move_targetq`"
+        );
+    }
+
+    /// Tester-authored, independent of `same_batch_tab_shift_tab_z_tab_
+    /// enter_on_mkdir_dialog_matches_one_key_per_frame` above: different
+    /// starting text and inserted letter (`xy`/`w` instead of `ab`/`z`).
+    /// Batch `[Tab, Shift+Tab, w, Tab, Enter]` must create a directory named
+    /// `xyw`, exactly like one key per frame.
+    #[test]
+    fn t170_independent_same_batch_on_mkdir_dialog_with_different_field_values() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "xy".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("w".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("xyw").is_dir(),
+            "sanity: one key per frame should create `xyw`"
+        );
+
+        // The same five keys, in one batch.
+        let (batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("w".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        assert!(
+            batch_dir.path().join("xyw").is_dir(),
+            "the batch must match one-key-per-frame delivery and create `xyw`"
+        );
+        assert!(
+            !batch_dir.path().join("abz").exists(),
+            "the batch must not accidentally reproduce the acceptance-\
+             criteria test's own literal `abz` result"
+        );
+    }
+
+    /// Tester-authored, independent of `same_batch_shift_tab_x_tab_p_enter_
+    /// on_credentials_dialog_matches_one_key_per_frame` above: different
+    /// starting user name, inserted letter and password (`alice`/`q`/`r`
+    /// instead of `bob`/`x`/`p`). Batch `[Shift+Tab, q, Tab, r, Enter]` must
+    /// connect as `aliceq`/`r`, exactly like one key per frame.
+    #[test]
+    fn t170_independent_same_batch_on_credentials_dialog_with_different_field_values() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::Credentials {
+                side: Side::Left,
+                target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+                user: "alice".to_string(),
+                password: String::new(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let password_id = egui::Id::new("credentials_dialog").with("password");
+            assert_eq!(
+                focused(ctx),
+                Some(password_id),
+                "sanity: Password should be focused while User name is non-empty"
+            );
+            password_id
+        }
+
+        // One key per frame - the race-free reference behavior.
+        let (_seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        let seq_recorder = CredentialsRecorder::default();
+        seq_app.state.net_backend = Arc::new(seq_recorder.clone());
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("q".to_string())],
+        );
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("r".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            seq_recorder.last(),
+            Some(Credentials {
+                user: "aliceq".to_string(),
+                password: "r".to_string(),
+            }),
+            "sanity: one key per frame should connect as aliceq/r"
+        );
+
+        // The same five keys, in one batch.
+        let (_batch_dir, mut batch_app) = app_rig();
+        let batch_ctx = egui::Context::default();
+        let batch_recorder = CredentialsRecorder::default();
+        batch_app.state.net_backend = Arc::new(batch_recorder.clone());
+        setup(&mut batch_app, &batch_ctx);
+        let _ = frame(
+            &mut batch_app,
+            &batch_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                egui::Event::Text("q".to_string()),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("r".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut batch_app, &batch_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut batch_app, &batch_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            batch_recorder.last(),
+            Some(Credentials {
+                user: "aliceq".to_string(),
+                password: "r".to_string(),
+            }),
+            "the batch must match one-key-per-frame delivery and connect as \
+             aliceq/r"
         );
     }
 }

@@ -14585,7 +14585,7 @@ earlier one landing differently than planned.
   for the `F2: Text · Esc: close` hint string (every other test exercises the Hex-mode variant
   only). Tester RESULT: PASS - 29/29 `compare_view` unit tests, full-workspace
   build/test/clippy/fmt all clean in isolation from this task's own diff.)*
-- [ ] T170 (F32, Finding 58): In `apply_dialog_focus_move_hook`, split the held queue again
+- [x] T170 (F32, Finding 58): In `apply_dialog_focus_move_hook`, split the held queue again
   before any focus-move key that follows text in that same held batch, instead of only granting
   T169's grace when the *first* held event is itself a focus-move key. Measured: Copy
   `[Tab, Shift+Tab, x, Tab, Tab, Enter]` batched still runs a copy to the wrong destination
@@ -14594,6 +14594,16 @@ earlier one landing differently than planned.
   per frame: the Copy sequence above ends on Cancel with no transfer; Create directory
   `[Tab, Shift+Tab, z, Tab, Enter]` creates `abz`; Credentials `[Shift+Tab, x, Tab, p, Enter]`
   connects as `bobx`/`p`.
+  *(Done - added `still_settling_a_prior_split` (reusing T169's own not-yet-landed-focus check)
+  so the trailing scan splits *before* a later focus-move key that follows text while a prior
+  split is still settling, instead of only after it; only `src/ui/mod.rs` changed. Review round 1
+  (code, MINOR x2, non-blocking APPROVE): a misleading comment claiming only text can precede the
+  move key and that a leading move key never reaches this branch (both slightly wrong - fixed by
+  rewording), plus an optional pinning test for two later move keys each behind text (added).
+  Review round 1 (ux): APPROVE, no findings - delay is bounded to one extra frame, no reordering,
+  always terminates. Tester RESULT: PASS - verified all three acceptance scenarios independently
+  with different fixture literals (not just the implementer's own), 55/55
+  `dialog_tab_order_tests`, full workspace build/test/clippy/fmt clean.)*
 - [ ] T171 (F32, Finding 59): Investigate whether `apply_dialog_focus_move_hook`'s grace/split
   mechanism (T169) generalizes to strict one-key-per-frame delivery (a key arriving every frame,
   with no frame ever idle in between) - a delivery pattern distinct from both the existing
