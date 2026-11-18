@@ -533,31 +533,40 @@ fn show_pane_header(ui: &mut egui::Ui, path: &Path, len: u64, palette: &Palette)
 }
 
 /// F37.11's status bar, left to right: `Text`/`Hex`, [`state_text`], and the
-/// key hints (`F2 Hex`/`F2 Text`, `N Next`, `P Prev`, `Esc Close`) in the
-/// muted text colour - mirrors `viewer_view::show_status_bar`'s own shape
-/// and `egui::Id` keying reasoning. The third F37.11 field (the scroll bar's
-/// own position percent) is left out until T156 gives `Compare` a scroll
-/// position to read it from (this module's own doc comment).
+/// key hints (`F2: Hex · Esc: close`/`F2: Text · Esc: close`, `P: prev · N:
+/// next`) in the muted text colour - mirrors `viewer_view::show_status_bar`'s
+/// own shape and `egui::Id` keying reasoning. The third F37.11 field (the
+/// scroll bar's own position percent) is left out until T156 gives `Compare`
+/// a scroll position to read it from (this module's own doc comment).
+///
+/// *Changed by T162 (F37, Finding 52):* the four separate old-style labels
+/// (`F2 Hex`/`F2 Text`, `N Next`, `P Prev`, `Esc Close`) are now the app's own
+/// `Key: action · Key: action` format, in the same two hints T136 already
+/// established for the viewer's identical mode-toggle/close pair
+/// (`viewer_view::show_status_bar`'s hint, verbatim) plus one more for
+/// Prev/Next in the same style.
 ///
 /// (ux-review MINOR fix round 1, a real bug): `Text`/`Hex` is a fixed-size
 /// label drawn first, in the ordinary left-to-right flow, so it always keeps
 /// its own space (the same role `ops_strip.rs`'s own running-job verb has) -
-/// everything else is then laid out right-to-left: the four hints (added
-/// first, in reverse reading order, so `Esc Close` ends up at the row's
-/// right edge and `F2 Hex`/`F2 Text` ends up immediately after `Text`/`Hex`)
-/// each reserve their own fixed width, and [`state_text`] (added last, in
-/// its own nested `left_to_right` sub-layout, same reasoning as
-/// [`show_pane_header`]'s path label) gets `.truncate()` and takes whatever
-/// width is left between them, instead of pushing the hints off the row's
-/// right edge entirely. Before this fix, a long state text (F37.9's
-/// `Cannot read "<long path>": <reason>` in particular) sat in a
-/// non-wrapping `ui.horizontal` with no width limit at all - the ux-reviewer
-/// measured it growing to 1851px wide at a 640px window, cut off mid-glyph
-/// with no ellipsis, with every hint (including the only "how do I close
-/// this" hint, `Esc Close`) not painted at all. `.truncate()` also gets
-/// egui's own hover tooltip for the full text for free whenever it is
-/// actually elided, the same free behaviour [`show_pane_header`]'s own doc
-/// comment describes.
+/// everything else is then laid out right-to-left: the two hints (added
+/// first, in reverse reading order, so the mode-toggle/close hint ends up at
+/// the row's right edge - the same position `viewer_view::show_status_bar`
+/// pins its own identical hint to - and the Prev/Next hint ends up
+/// immediately left of the mode-toggle/close hint (after the `<p>%` field))
+/// each reserve their own fixed width, and
+/// [`state_text`] (added last, in its own nested `left_to_right` sub-layout,
+/// same reasoning as [`show_pane_header`]'s path label) gets `.truncate()`
+/// and takes whatever width is left between them, instead of pushing the
+/// hints off the row's right edge entirely. Before this fix, a long state
+/// text (F37.9's `Cannot read "<long path>": <reason>` in particular) sat in
+/// a non-wrapping `ui.horizontal` with no width limit at all - the
+/// ux-reviewer measured it growing to 1851px wide at a 640px window, cut off
+/// mid-glyph with no ellipsis, with every hint (including the only "how do I
+/// close this" hint, now folded into the mode-toggle hint) not painted at
+/// all. `.truncate()` also gets egui's own hover tooltip for the full text
+/// for free whenever it is actually elided, the same free behaviour
+/// [`show_pane_header`]'s own doc comment describes.
 ///
 /// T156 adds F37.11's third field, `<p>%` ([`scroll_percent`]), between the
 /// state text and the hints - left out of T155's own placeholder version
@@ -575,16 +584,14 @@ fn show_status_bar(ui: &mut egui::Ui, id: u64, compare: &Compare, palette: &Pale
                 ViewMode::Hex => "Hex",
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(palette.muted_text, "Esc Close");
-                ui.colored_label(palette.muted_text, "P Prev");
-                ui.colored_label(palette.muted_text, "N Next");
                 ui.colored_label(
                     palette.muted_text,
                     match compare.mode {
-                        ViewMode::Text => "F2 Hex",
-                        ViewMode::Hex => "F2 Text",
+                        ViewMode::Text => "F2: Hex · Esc: close",
+                        ViewMode::Hex => "F2: Text · Esc: close",
                     },
                 );
+                ui.colored_label(palette.muted_text, "P: prev · N: next");
                 ui.colored_label(palette.muted_text, format!("{}%", scroll_percent(compare)));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(state_text(compare)).truncate());
@@ -1955,6 +1962,12 @@ mod tests {
     /// F37.10/F37.12: an F2 key event switches that compare window to Hex
     /// mode, and starts the Hex comparison (which, for identical files,
     /// reaches `Identical` once polled).
+    ///
+    /// Also covers T162 (F37, Finding 52)'s Hex-mode half of the
+    /// mode-toggle/close hint: every other `show_status_bar` test renders in
+    /// the default `ViewMode::Text`, so without this assertion the `F2:
+    /// Text · Esc: close` string (as opposed to its `F2: Hex · Esc: close`
+    /// counterpart) would never actually get rendered by any test.
     #[test]
     fn f2_event_switches_to_hex_mode() {
         let mut state = state_with_no_compares();
@@ -1974,6 +1987,10 @@ mod tests {
         let texts = render(&ctx, &mut state, &mut theme_sync, input);
 
         assert!(texts.iter().any(|t| t == "Hex"), "got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "F2: Text · Esc: close"),
+            "the Hex-mode hint must read F2: Text · Esc: close, got {texts:?}"
+        );
         assert_eq!(state.compares[0].mode, ViewMode::Hex);
         assert!(
             state.compares[0].hex.is_some(),
@@ -2185,12 +2202,12 @@ mod tests {
 
     /// F37.9/F37.11 (ux-review MINOR fix round 1, a real bug): a long status
     /// text (here, F37.9's read-error message with a long path in it) must
-    /// truncate with an ellipsis and leave the key hints - `Esc Close` most
-    /// of all, the only way shown to close the window - painted and inside
-    /// the 640px-wide window, rather than growing past it and pushing every
-    /// hint off-screen (the ux-reviewer measured the untruncated label
-    /// growing to 1851px wide at this same width, with no hint painted at
-    /// all).
+    /// truncate with an ellipsis and leave the key hints - `F2: Hex · Esc:
+    /// close` most of all, the only way shown to close the window - painted
+    /// and inside the 640px-wide window, rather than growing past it and
+    /// pushing every hint off-screen (the ux-reviewer measured the
+    /// untruncated label growing to 1851px wide at this same width, with no
+    /// hint painted at all).
     #[test]
     fn a_long_failed_status_truncates_and_keeps_the_hints_visible() {
         let ctx = egui::Context::default();
@@ -2215,8 +2232,8 @@ mod tests {
 
         let texts = collect_texts(&out.shapes);
         assert!(
-            texts.iter().any(|t| t == "Esc Close"),
-            "the Esc Close hint must still be painted, got {texts:?}"
+            texts.iter().any(|t| t == "F2: Hex · Esc: close"),
+            "the F2: Hex · Esc: close hint must still be painted, got {texts:?}"
         );
 
         let shapes = collect_text_shapes(&out.shapes);

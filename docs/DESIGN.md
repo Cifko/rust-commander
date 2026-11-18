@@ -5063,8 +5063,9 @@ Acceptance criteria:
       N/P `Difference <i> of <n>`, followed by ` (approximate)` when F37.8 says so. In place of
       these it shows the F37.8 stop message or the F37.9 read error;
     - `<p>%`, F36.11's position rule applied to the scroll bar's measure in F37.10;
-    - the hints `F2 Hex` (or `F2 Text`), `N Next`, `P Prev` and `Esc Close`, in the muted text
-      colour.
+    - the hints, in the app's shared `Key: action · Key: action` format (T162/Finding 52,
+      matching T136's identical fix for the viewer): `P: prev · N: next`, then `F2: Hex · Esc:
+      close` (or `F2: Text · Esc: close`), in the muted text colour.
   - In `Comparing... <p>%`, *p* is the bytes consumed on both sides, times 100, divided by
     `left size + right size`, rounded down.
   - `<n>` counts difference *regions* (maximal runs of difference), not characters or bytes.
@@ -14566,11 +14567,24 @@ earlier one landing differently than planned.
   claiming a general fix, and point to T172 for the real fix (paging an over-tall line
   row-by-row). Tester independently re-derived both acceptance scenarios with different fixtures
   and confirmed T172's reference isn't dangling. RESULT: PASS.)*
-- [ ] T162 (F37, Finding 52): Change the compare window's (`src/ui/compare_view.rs`) key hints
+- [x] T162 (F37, Finding 52): Change the compare window's (`src/ui/compare_view.rs`) key hints
   from the old separate-label style (`"Esc Close"`, `"P Prev"`, `"N Next"`, `"F2 Hex"`/
   `"F2 Text"`) to the app's own `Key: action · Key: action` format, matching T136's viewer fix:
   `F2: Hex · Esc: close` / `F2: Text · Esc: close`, plus the Prev/Next hints in the same style.
   Update every test asserting on the old literal hint strings.
+  *(Done - `show_status_bar` rebuilt with `.truncate()` on the state text, so the same-style
+  hints (mode-toggle/close via `viewer_view::show_status_bar`'s exact string, plus a new
+  Prev/Next hint) always stay painted instead of getting pushed off-row or truncated themselves;
+  only `src/ui/compare_view.rs` changed. Review round 1 (code, MAJOR): the old unbounded
+  `ui.horizontal` let a long F37.9 read-error state text grow past the window (measured 1851px at
+  a 640px width) and push every hint off-screen entirely, including the only "how do I close
+  this" hint - fixed with `right_to_left` layout (hints painted first, pinned to the row's right
+  edge) and `.truncate()` on the state text filling what's left. Review round 1 (ux, MINOR): one
+  stale doc-comment line claiming the Prev/Next hint "ends up immediately after `Text`/`Hex`",
+  true before T156 added the `<p>%` field between them, stale after - fixed, plus a missing test
+  for the `F2: Text · Esc: close` hint string (every other test exercises the Hex-mode variant
+  only). Tester RESULT: PASS - 29/29 `compare_view` unit tests, full-workspace
+  build/test/clippy/fmt all clean in isolation from this task's own diff.)*
 - [ ] T170 (F32, Finding 58): In `apply_dialog_focus_move_hook`, split the held queue again
   before any focus-move key that follows text in that same held batch, instead of only granting
   T169's grace when the *first* held event is itself a focus-move key. Measured: Copy
