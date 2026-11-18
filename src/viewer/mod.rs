@@ -104,6 +104,31 @@ pub struct PageLayout {
     /// [`Viewer::set_visible_columns`], left untouched by
     /// [`Viewer::note_layout`] itself (its own doc comment has why).
     pub visible_columns: usize,
+    /// Text only (T172, F36 Finding 60): how many wrapped rows the display
+    /// line at `top` actually has, as last measured by the renderer -
+    /// mirrors `visible_columns`'s own "set through its own setter
+    /// ([`Viewer::set_tall_line_geometry`]), left untouched by
+    /// [`Viewer::note_layout`]" shape. 1 before Text mode has ever been
+    /// rendered, or whenever the line at `top` fits the content area in one
+    /// page already (the common case - this field only matters once it
+    /// exceeds [`PageLayout::row_capacity`]). [`Viewer::apply_text_movement`]'s
+    /// `PageUp`/`PageDown` compare this against `row_capacity` and
+    /// `Viewer::text_row_offset` to decide whether to page further within
+    /// this same line (T164's own doc comment, and `show_one`'s in
+    /// `ui/viewer_view.rs`, have why a line can be taller than any fixed
+    /// minimum window height: TAB expansion, a word-wrap gap, or long runs
+    /// of binary-content-as-text).
+    pub top_line_rows: usize,
+    /// Text only (T172, F36 Finding 60): how many rows of text fit the
+    /// content area at the last render (`floor(content_rect.height() /
+    /// row_pitch)`, at least 1 - `ui/viewer_view.rs::layout_text_page`'s own
+    /// doc comment on its local `row_capacity` has why `row_pitch` is
+    /// measured directly from a real galley's own rows rather than taken
+    /// from generic font metrics, since UX review round 1's own NEW MINOR
+    /// finding alongside T172's own code review) - the same quantity
+    /// `top_line_rows` is compared against. 1 before Text mode has ever
+    /// been rendered.
+    pub row_capacity: usize,
 }
 
 impl Default for PageLayout {
@@ -113,6 +138,8 @@ impl Default for PageLayout {
             page_end: 0,
             eof_visible: false,
             visible_columns: 0,
+            top_line_rows: 1,
+            row_capacity: 1,
         }
     }
 }
@@ -205,6 +232,33 @@ pub struct Viewer {
     /// fractional scroll never bleeds into the other's. Mirrors
     /// `compare::ModeState::h_wheel_remainder`.
     pub h_wheel_remainder: f32,
+    /// Text only (T172, F36 Finding 60): how many of the display line at
+    /// `top`'s own wrapped rows have already been scrolled past by a
+    /// previous `PageDown` within that same line - the structural fix for
+    /// the gap `ui/viewer_view.rs::show_one`'s own doc comment (and T164's)
+    /// describe: a line whose wrapped height exceeds the content area (TAB
+    /// expansion, a word-wrap gap, or long runs of binary-content-as-text
+    /// can all produce one no fixed minimum window height can rule out) is
+    /// now paged through row-by-row across multiple `PageDown`/`PageUp`
+    /// steps instead of being skipped whole or stalling pagination.
+    /// Always 0 while the line at `top` fits the content area in one page -
+    /// `Viewer::finish_move` resets it to 0 on every *other* move that
+    /// actually changes `top` to a different value, or that is `Top`/Home
+    /// specifically (which always seeks to a line's own first chunk, even
+    /// one already at `top`) - *not*, since UX review round 1's own NEW
+    /// MAJOR finding alongside T172's own code review, on a move that just
+    /// confirms `top` unchanged for an unrelated reason (e.g.
+    /// `eof_visible`'s own no-op `PageDown`/`LineDown`/`Bottom`): resetting
+    /// it there too used to make repeated `PageDown`/End/wheel-down on a
+    /// tall last line flip-flop between its first and last chunk, since
+    /// nothing else ever moved it back up again - `finish_move`'s own doc
+    /// comment has the exact rule. `Viewer::toggle_mode` resets it on every
+    /// mode flip unconditionally, since it is meaningless outside Text mode
+    /// and tied to the specific line currently at `top`. Only `Viewer::
+    /// step_tall_line_down`/`Viewer::step_tall_line_up` - `PageDown`/
+    /// `PageUp`'s own new first move, tried before the ordinary line-level
+    /// one - ever change it without also changing `top`.
+    pub text_row_offset: u64,
 }
 
 /// [`ViewerAction`] without `ToggleMode`/`Close`, which `apply` handles
@@ -323,6 +377,7 @@ impl Viewer {
             wheel_remainder: 0.0,
             h_offset: 0,
             h_wheel_remainder: 0.0,
+            text_row_offset: 0,
         }
     }
 
@@ -392,12 +447,24 @@ impl Viewer {
     /// movement's own (F36.9, `action_error_pending = true` so this frame's
     /// own trivial render of the still-current `top`/mode cannot clobber
     /// it - `Viewer::action_error_pending`'s own doc comment has the full
-    /// rule).
+    /// rule). Either direction also resets `text_row_offset` to 0 (T172):
+    /// it is meaningless outside Text mode, and tied to the specific line
+    /// at `top`, which this may be about to leave or change.
+    ///
+    /// *Changed by review round 1 (code, MAJOR 2):* either direction also
+    /// resets `layout.top_line_rows` to 1 (the "not tall" default,
+    /// [`PageLayout::default`]) - stale geometry measured for whatever line
+    /// Text mode was last showing must not be reused by `step_tall_line_
+    /// down`/`step_tall_line_up` if a `PageDown`/`PageUp` runs in the same
+    /// frame right after toggling Hex back to Text, before the next render
+    /// has re-measured the line now actually at `top`.
     fn toggle_mode(&mut self) {
         match self.mode {
             ViewMode::Text => {
                 self.top -= self.top % hex::BYTES_PER_ROW;
                 self.mode = ViewMode::Hex;
+                self.text_row_offset = 0;
+                self.layout.top_line_rows = 1;
                 self.error = None;
                 self.action_error_pending = false;
             }
@@ -405,6 +472,8 @@ impl Viewer {
                 Ok(top) => {
                     self.top = top;
                     self.mode = ViewMode::Text;
+                    self.text_row_offset = 0;
+                    self.layout.top_line_rows = 1;
                     self.error = None;
                     self.action_error_pending = false;
                 }
@@ -428,7 +497,56 @@ impl Viewer {
     /// `unreachable!()` catch-all on `ToggleMode`/`Close`) means this match
     /// needs no catch-all arm at all: the compiler, not a runtime panic,
     /// catches a future movement action this doesn't handle.
+    ///
+    /// *Changed by T172 (F36, Finding 60):* `PageDown`/`PageUp` each now try
+    /// [`Viewer::step_tall_line_down`]/[`Viewer::step_tall_line_up`] first -
+    /// paging within a display line taller than the content area, without
+    /// moving `top` at all - falling through to the unchanged line-level
+    /// rule below exactly when there is nothing left to page through that
+    /// way (either because the line at `top` was never that tall, or
+    /// because the last render already reached its final chunk).
+    ///
+    /// *Fixed by review round 1 (code, MAJOR 1):* a `PageDown` applied right
+    /// after an earlier same-frame move already left `layout.page_end`
+    /// stale and behind `top` - most visibly `Bottom`/a run of `LineDown`s
+    /// followed by `PageDown`, but also a second `PageDown` once
+    /// `step_tall_line_down` above has nothing left to page through - used
+    /// to fall all the way through to the line-level rule below, which
+    /// reads that stale `layout.page_end` as the new `top`. When
+    /// `page_end` is merely still equal to `top`, `finish_move`'s own
+    /// `top_changed` check (added by review round 2's NEW MAJOR fix, see
+    /// its doc comment) now makes that a harmless no-op on its own; but
+    /// when a `Bottom`/`LineDown` has already moved `top` *ahead* of the
+    /// stale `page_end`, falling through would move `top` backward to
+    /// `page_end` - a real change `top_changed` has no way to tell apart
+    /// from a legitimate `PageDown`. Caught here instead by its own early
+    /// return, matching the pre-T172 no-op behaviour for a `page_end` that
+    /// hasn't advanced past `top` yet.
     fn apply_text_movement(&mut self, action: TextMovement) {
+        match action {
+            TextMovement::PageDown if !self.layout.eof_visible && self.step_tall_line_down() => {
+                return;
+            }
+            TextMovement::PageDown
+                if !self.layout.eof_visible && self.layout.page_end <= self.top =>
+            {
+                // `layout.page_end` hasn't advanced past `top` - either
+                // still stale-equal to it (a non-final chunk from the last
+                // render, or `step_tall_line_down` just returning `false`
+                // with nothing left to page through), or, after an earlier
+                // same-frame `Bottom`/`LineDown`, stale and now *behind*
+                // `top`. Do nothing rather than falling through to
+                // `finish_move(Ok(layout.page_end))`, which in the
+                // behind-`top` case would move `top` backward - a real
+                // change its own `top_changed` check can't catch, since
+                // `top` really would be changing, just in the wrong
+                // direction (see this function's own doc comment, review
+                // round 1 MAJOR 1).
+                return;
+            }
+            TextMovement::PageUp if self.step_tall_line_up() => return,
+            _ => {}
+        }
         let result = match action {
             TextMovement::LineDown => {
                 if self.layout.eof_visible {
@@ -480,7 +598,19 @@ impl Viewer {
             TextMovement::Top => Ok(0),
             TextMovement::Bottom => self.bottom_target(),
         };
-        self.finish_move(result);
+        // UX review round 1 (NEW MAJOR, found alongside T172's own code
+        // review): only `Top` (Home) forces `text_row_offset` back to 0
+        // even when the resolved `top` is the *same* value `self.top`
+        // already had - seeking to the line's own first chunk is exactly
+        // what Home means, regardless of whether `top` itself needed to
+        // move to get there. Every other movement that resolves to an
+        // unchanged `top` (most commonly `PageDown`/`LineDown`/`Bottom`
+        // once `eof_visible`, each with their own explicit `Ok(self.top)`
+        // no-op arm above) must leave `text_row_offset` alone - see
+        // `finish_move`'s own doc comment for why unconditionally
+        // resetting it here used to make repeated `PageDown`/End/wheel-down
+        // on a tall last line flip-flop between its first and last chunk.
+        self.finish_move(result, matches!(action, TextMovement::Top));
     }
 
     /// `Bottom`'s target (F36.5's End, and `scroll_to_fraction`'s `f >= 1.0`
@@ -501,15 +631,139 @@ impl Viewer {
         Ok(pos)
     }
 
+    /// [`Viewer::apply_text_movement`]'s `PageDown` own first move (T172,
+    /// F36 Finding 60): if the display line at `top` is taller than the
+    /// content area (`layout.top_line_rows > layout.row_capacity`) and the
+    /// last render did not yet reach its final chunk (`text_row_offset +
+    /// row_capacity < top_line_rows`), advances `text_row_offset` by one
+    /// page's worth of rows (`layout.row_capacity`) and returns `true` -
+    /// `top` itself is left unchanged, since this pages *within* the
+    /// current line rather than past it. Pure arithmetic over values
+    /// already known from the last render, so - mirroring
+    /// [`Viewer::apply_hex_movement`]'s own reasoning - this can never fail,
+    /// and clears `action_error_pending` (but not `error` itself, by that
+    /// same reasoning) exactly like that function does.
+    ///
+    /// Returns `false` once there is nothing left to page through within
+    /// this line this way: either it was never taller than the content area
+    /// in the first place (the common case), or the previous render already
+    /// showed its final chunk (`page_end` has already moved on to this
+    /// line's own `next`, so the ordinary line-level `PageDown` right below
+    /// this call in `apply_text_movement` picks up from there exactly as
+    /// before T172).
+    ///
+    /// *Known follow-up gap (MINOR 6, flagged for a future ux-review
+    /// finding, not fixed by this task):* only `PageDown`/`PageUp`
+    /// themselves call this - `LineDown`/`LineUp`, and the `Line`-unit wheel
+    /// notches built from them (`scroll::wheel_moves`), still move by whole
+    /// display lines even within a tall line, so a `LineDown` press on a
+    /// line several pages tall jumps straight past all of it in one step
+    /// rather than advancing one row. T172's own task text only ever names
+    /// `PageDown`/`PageUp`, so this is out of scope here.
+    fn step_tall_line_down(&mut self) -> bool {
+        let total_rows = self.layout.top_line_rows as u64;
+        let capacity = self.layout.row_capacity.max(1) as u64;
+        let remaining = total_rows.saturating_sub(self.text_row_offset);
+        if remaining > capacity {
+            self.text_row_offset += capacity;
+            self.action_error_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// [`Viewer::step_tall_line_down`]'s own reverse (T172, F36 Finding 60),
+    /// tried first by `PageUp` in [`Viewer::apply_text_movement`]: if
+    /// `text_row_offset` is still past 0 - meaning the last render showed
+    /// some chunk of the tall line at `top` other than its first - steps it
+    /// back by one page's worth of rows (never underflowing past 0) and
+    /// returns `true`, leaving `top` unchanged. Returns `false` once back at
+    /// this line's own first chunk (`text_row_offset` already 0, whether
+    /// because it was never a tall line or because this has already walked
+    /// all the way back to its start), leaving the ordinary line-level
+    /// `PageUp` right below this call to step `top` back to the *previous*
+    /// display line exactly as before T172 - landing on that previous
+    /// line's own first chunk, not its last, if it too turns out to be
+    /// taller than the content area.
+    ///
+    /// *Scope note (review round 1, MINOR 5):* landing on the first chunk
+    /// rather than the last is a deliberate choice to keep this task's own
+    /// scope narrow, not a hard requirement of the egui-free arithmetic
+    /// itself - knowing how many chunks an as-yet-unvisited line has does
+    /// require actually rendering it, which this function cannot do without
+    /// a render in between, but a cheap, render-free workaround (e.g. a
+    /// sentinel `text_row_offset` value such as `u64::MAX`, resolved to a
+    /// real offset by `layout_text_page` the next time that line is
+    /// actually rendered) would make this symmetric without much added
+    /// complexity. Left for a future task/ux-review finding to weigh
+    /// whether that symmetry is worth it - the current narrower behaviour
+    /// (the next `PageDown`/`PageUp` pair, once that line has been rendered
+    /// once, pages through it exactly as it would any other tall line) is
+    /// acceptable either way.
+    fn step_tall_line_up(&mut self) -> bool {
+        if self.text_row_offset > 0 {
+            let capacity = self.layout.row_capacity.max(1) as u64;
+            self.text_row_offset = self.text_row_offset.saturating_sub(capacity);
+            self.action_error_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Records a move's outcome (shared by `apply_text_movement` and
     /// [`Viewer::scroll_to_fraction`]'s own Text-mode branch, T132's own task
     /// text): `Ok` moves `top` there and clears `error`; `Err` sets `error`
     /// to F36.9's message and leaves `top` where it was. Also maintains
     /// `action_error_pending` (T132 fix round 3, code review MAJOR: its own
     /// doc comment has why) in step with `error` itself.
-    fn finish_move(&mut self, result: io::Result<u64>) {
+    ///
+    /// *Changed by T172 (F36, Finding 60):* an `Ok` outcome whose `top`
+    /// actually changes also resets `text_row_offset` to 0 - every caller of
+    /// this function that actually moves `top` moves it to a (new) display
+    /// line's own start, never mid-line, so any row offset a previous
+    /// `PageDown` left mid-line no longer applies. The only moves that
+    /// change `text_row_offset` without going through this function at all
+    /// are [`Viewer::step_tall_line_down`]/[`Viewer::step_tall_line_up`]
+    /// themselves, which leave `top` unchanged.
+    ///
+    /// *Changed by review round 1 (code, MAJOR 2):* an `Ok` outcome whose
+    /// `top` actually differs from the current one also resets
+    /// `layout.top_line_rows` to 1 - the geometry it describes belongs to
+    /// the *previous* line at `top`, which this move is leaving, so it must
+    /// not be reused by `step_tall_line_down`/`step_tall_line_up` if a
+    /// second `PageDown`/`PageUp` runs in the same frame right after this
+    /// one moved `top` onto a different line, before the next render has
+    /// re-measured it for real. Left alone when `top` is confirmed
+    /// unchanged (e.g. `eof_visible`'s own no-op `Ok(self.top)`): the line
+    /// at `top` is still the same one, so its geometry is not actually
+    /// stale.
+    ///
+    /// *Changed by UX review round 1 (NEW MAJOR, alongside T172's own code
+    /// review):* `text_row_offset` used to be reset to 0 on every `Ok`
+    /// outcome unconditionally, even one that resolves to the *same* `top`
+    /// the caller already had (most commonly `PageDown`/`LineDown`/`Bottom`
+    /// at EOF, each with their own explicit `Ok(self.top)` no-op arm in
+    /// [`Viewer::apply_text_movement`]) - on a tall last line, this made a
+    /// second `PageDown` (or End, or a wheel notch down) jump backward from
+    /// the line's last chunk to its first and flip-flop on every further
+    /// press, since nothing else ever moved `text_row_offset` back up again.
+    /// Now takes `force_reset_offset` (only ever `true` for `Top`/Home,
+    /// [`Viewer::apply_text_movement`]'s own call has why) so the common
+    /// case - `top` genuinely unchanged - leaves `text_row_offset` alone,
+    /// while `Top` still always seeks to the line's own first chunk even if
+    /// `top` itself happened to already be 0.
+    fn finish_move(&mut self, result: io::Result<u64>, force_reset_offset: bool) {
         match result {
             Ok(top) => {
+                let top_changed = top != self.top;
+                if top_changed {
+                    self.layout.top_line_rows = 1;
+                }
+                if top_changed || force_reset_offset {
+                    self.text_row_offset = 0;
+                }
                 self.top = top;
                 self.error = None;
                 self.action_error_pending = false;
@@ -633,7 +887,14 @@ impl Viewer {
                         text::line_start_containing(&mut self.source, offset.min(len - 1))
                     }
                 };
-                self.finish_move(result);
+                // Never forces a reset (unlike `Top`/Home,
+                // `apply_text_movement`'s own call) - dragging the scroll
+                // bar's thumb back onto a line it's already resolved to
+                // (most plausibly the very top or bottom, where repeated
+                // small drags can keep landing on the same line) should
+                // leave whatever chunk of a tall line is currently showing
+                // alone, exactly like `PageDown`/`Bottom`'s own no-op case.
+                self.finish_move(result, false);
             }
             ViewMode::Hex => {
                 let len = self.source.len();
@@ -664,6 +925,12 @@ impl Viewer {
             // through `set_visible_columns`, mirroring
             // `compare::ModeState::note_layout`'s own reason.
             visible_columns: self.layout.visible_columns,
+            // T172: left as whatever it already was, for the same reason -
+            // set separately through `set_tall_line_geometry` by the
+            // Text-mode renderer, which is the only one that ever measures
+            // it.
+            top_line_rows: self.layout.top_line_rows,
+            row_capacity: self.layout.row_capacity,
         };
     }
 
@@ -673,6 +940,19 @@ impl Viewer {
     /// `compare::ModeState::set_visible_columns`.
     pub fn set_visible_columns(&mut self, visible_columns: usize) {
         self.layout.visible_columns = visible_columns;
+    }
+
+    /// Text only (T172, F36 Finding 60): records how many wrapped rows the
+    /// display line at `top` has, and how many rows of text fit the content
+    /// area, as just measured by the renderer -
+    /// [`PageLayout::top_line_rows`]/[`PageLayout::row_capacity`]'s own doc
+    /// comments. Mirrors [`Viewer::set_visible_columns`]'s own shape; both
+    /// are clamped to at least 1 (a line always has at least one row, and a
+    /// window always fits at least one row of it, however little of that
+    /// row's own height may be clipped away).
+    pub fn set_tall_line_geometry(&mut self, top_line_rows: usize, row_capacity: usize) {
+        self.layout.top_line_rows = top_line_rows.max(1);
+        self.layout.row_capacity = row_capacity.max(1);
     }
 }
 
@@ -847,6 +1127,52 @@ mod tests {
         viewer.apply(ViewerAction::PageDown);
         assert_eq!(viewer.top, 80);
         assert!(viewer.error.is_none());
+    }
+
+    /// Review round 2 (code, MINOR 2): isolates `apply_text_movement`'s own
+    /// early-return arm (review round 1, MAJOR 1) on its own - the
+    /// `ui/viewer_view.rs` test
+    /// `a_second_page_down_in_the_same_frame_near_the_tall_lines_end_does_
+    /// not_jump_backward` only pins that arm together with `finish_move`'s
+    /// own `top_changed` rule (review round 2's NEW MAJOR), since there
+    /// `layout.page_end` only ever goes stale-*equal* to `top`, which
+    /// `top_changed` alone already makes a no-op. Here `layout.page_end`
+    /// is stale and *behind* `top` instead - as if an earlier same-frame
+    /// `Bottom`/`LineDown` had already moved `top` past a `page_end` noted
+    /// before that move - so falling through to the line-level rule would
+    /// make `top` actually change (backward), which `top_changed` cannot
+    /// tell apart from a real move. Only the early-return arm itself
+    /// catches this.
+    #[test]
+    fn page_down_with_a_stale_page_end_behind_top_does_not_move_top_backward() {
+        let mut viewer = hundred_lines();
+        viewer.top = 80;
+        viewer.note_layout(10, 0, false); // Stale: page_end left behind top.
+        viewer.apply(ViewerAction::PageDown);
+        assert_eq!(
+            viewer.top, 80,
+            "a stale page_end behind top must not move top backward"
+        );
+    }
+
+    /// Tester (T172), independent of the test just above: a different
+    /// `top` (400, not 80) and a different stale `page_end` (160, not 0 -
+    /// still behind `top`, but not the degenerate "left at the file's very
+    /// start" case either) and a different `page_lines` (5, not 10), to
+    /// confirm `apply_text_movement`'s own early-return arm (review round 1,
+    /// code MAJOR 1) is a general rule and not one only checked against the
+    /// reviewer's own exact numbers.
+    #[test]
+    fn page_down_with_a_different_stale_page_end_behind_a_different_top_does_not_move_top_backward()
+    {
+        let mut viewer = hundred_lines();
+        viewer.top = 400;
+        viewer.note_layout(5, 160, false); // Stale: page_end left behind top.
+        viewer.apply(ViewerAction::PageDown);
+        assert_eq!(
+            viewer.top, 400,
+            "a stale page_end behind top must not move top backward"
+        );
     }
 
     /// Once `eof_visible` is noted, `LineDown`/`PageDown` do nothing
@@ -1165,5 +1491,137 @@ mod tests {
         viewer.apply(ViewerAction::ToggleMode); // Text -> Hex.
         assert_eq!(viewer.mode, ViewMode::Hex);
         assert_eq!(viewer.h_offset, 2, "still the same value it left off at");
+    }
+
+    /// Review round 1 (code, MINOR 4): pure arithmetic coverage for
+    /// `step_tall_line_down`/`step_tall_line_up` directly, independent of
+    /// any real render - `Viewer::set_tall_line_geometry` stands in for
+    /// what a render would have measured.
+    #[test]
+    fn step_tall_line_down_and_up_on_an_exact_multiple_of_row_capacity() {
+        let mut viewer = viewer_over(b"x");
+        viewer.set_tall_line_geometry(30, 10); // Exactly 3 capacities, no remainder.
+
+        assert!(viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 10);
+        assert!(viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 20);
+        // Remaining (30 - 20 = 10) exactly equals capacity - already this
+        // line's own last chunk, nothing left to step to.
+        assert!(!viewer.step_tall_line_down());
+        assert_eq!(
+            viewer.text_row_offset, 20,
+            "no overshoot past the last chunk"
+        );
+
+        assert!(viewer.step_tall_line_up());
+        assert_eq!(viewer.text_row_offset, 10);
+        assert!(viewer.step_tall_line_up());
+        assert_eq!(viewer.text_row_offset, 0);
+        assert!(!viewer.step_tall_line_up(), "already at the first chunk");
+        assert_eq!(viewer.text_row_offset, 0);
+    }
+
+    /// Review round 1 (code, MINOR 4): one row past an exact capacity - the
+    /// smallest possible second chunk.
+    #[test]
+    fn step_tall_line_down_and_up_with_one_row_more_than_a_single_capacity() {
+        let mut viewer = viewer_over(b"x");
+        viewer.set_tall_line_geometry(11, 10); // capacity + 1 row.
+
+        assert!(viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 10);
+        // Remaining (11 - 10 = 1) fits well within capacity - last chunk.
+        assert!(!viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 10);
+
+        assert!(viewer.step_tall_line_up());
+        assert_eq!(viewer.text_row_offset, 0);
+        assert!(!viewer.step_tall_line_up());
+        assert_eq!(viewer.text_row_offset, 0);
+    }
+
+    /// Review round 1 (code, MINOR 4): the default, never-yet-rendered (or
+    /// "fits in one page") geometry must never page within the line at all.
+    #[test]
+    fn step_tall_line_down_and_up_are_no_ops_at_the_default_one_by_one_geometry() {
+        let mut viewer = viewer_over(b"x");
+        assert_eq!(viewer.layout.top_line_rows, 1);
+        assert_eq!(viewer.layout.row_capacity, 1);
+
+        assert!(!viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 0);
+        assert!(!viewer.step_tall_line_up());
+        assert_eq!(viewer.text_row_offset, 0);
+    }
+
+    /// Review round 1 (code, MINOR 4): `row_capacity` changing between two
+    /// steps (a window resize between renders) must change how far the
+    /// *next* step moves - neither function may cache an earlier capacity.
+    #[test]
+    fn step_tall_line_down_uses_the_current_row_capacity_not_one_cached_from_an_earlier_step() {
+        let mut viewer = viewer_over(b"x");
+        viewer.set_tall_line_geometry(30, 10);
+        assert!(viewer.step_tall_line_down());
+        assert_eq!(viewer.text_row_offset, 10);
+
+        // Neither `Viewer::finish_move` nor `Viewer::toggle_mode` ran here,
+        // so `text_row_offset` itself is untouched by this - only
+        // `row_capacity` changes, exactly as a render measuring a resized
+        // window would feed back through `set_tall_line_geometry` on its
+        // own, without any movement action in between.
+        viewer.set_tall_line_geometry(30, 5);
+        assert!(viewer.step_tall_line_down());
+        assert_eq!(
+            viewer.text_row_offset, 15,
+            "must step by the *current* row_capacity (5), not the 10 it \
+             was first set to"
+        );
+    }
+
+    /// UX review round 1 (NEW MAJOR, found alongside T172's own code
+    /// review): on a tall line at EOF already showing its own last chunk, a
+    /// further `PageDown`, `Bottom` (End), or a `Line`-unit wheel notch's
+    /// own `LineDown`s (3 of them, same as every other wheel-notch test in
+    /// this codebase) must all stay a true no-op - previously, `finish_
+    /// move(Ok(top))`'s *unconditional* `text_row_offset = 0` reset made
+    /// each of them jump backward from the line's last chunk to its first,
+    /// flip-flopping on every further press since nothing else ever moved
+    /// it back up again. `Top`/Home, in contrast, must still force the
+    /// reset even though `top` itself does not need to move to get there.
+    #[test]
+    fn page_down_end_and_repeated_line_down_at_eof_do_not_reset_a_tall_lines_mid_chunk_offset() {
+        let bytes = b"tail\n".to_vec();
+        let mut viewer = viewer_over(&bytes);
+        viewer.set_tall_line_geometry(28, 10); // several chunks tall.
+        viewer.text_row_offset = 20; // already past the first two chunks.
+        viewer.note_layout(1, bytes.len() as u64, true); // EOF fully visible.
+
+        for action in [ViewerAction::PageDown, ViewerAction::Bottom] {
+            viewer.apply(action);
+            assert_eq!(viewer.top, 0, "{action:?} must not move top at EOF");
+            assert_eq!(
+                viewer.text_row_offset, 20,
+                "{action:?} must not reset text_row_offset back to 0 - the \
+                 exact flip-flop this test guards against"
+            );
+        }
+
+        for _ in 0..3 {
+            viewer.apply(ViewerAction::LineDown);
+        }
+        assert_eq!(viewer.top, 0);
+        assert_eq!(
+            viewer.text_row_offset, 20,
+            "a wheel notch's own LineDowns are just as much a no-op at EOF"
+        );
+
+        viewer.apply(ViewerAction::Top);
+        assert_eq!(viewer.top, 0);
+        assert_eq!(
+            viewer.text_row_offset, 0,
+            "Top/Home must still force the reset even though top was \
+             already 0"
+        );
     }
 }

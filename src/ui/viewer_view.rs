@@ -854,17 +854,46 @@ fn split_content_and_scrollbar(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 /// is deliberately kept out of `lines` so it plays no part in `page_end`,
 /// `eof_visible`, or the `page_lines` count derived from `lines.len()` -
 /// `top` still lands on exactly this line on the next `PageDown`.
+///
+/// `first_line_rows`/`row_capacity` (T172, F36 Finding 60): how many
+/// wrapped rows the display line at `top` has, and how many rows of text
+/// fit `content_rect` at this same layout - fed back through
+/// [`Viewer::set_tall_line_geometry`] regardless of whether that line
+/// turned out to be taller than one page, so a line that used to be tall
+/// and has since shrunk (a window resize, say) is not left looking tall to
+/// a later `PageDown`/`PageUp`.
 struct TextPage {
     lines: Vec<(egui::Pos2, Arc<egui::Galley>, bool)>,
     deferred: Option<(egui::Pos2, Arc<egui::Galley>, bool)>,
     page_end: u64,
     eof_visible: bool,
     bottom_y: f32,
+    first_line_rows: usize,
+    row_capacity: usize,
 }
 
+/// *Changed by T172 (F36, Finding 60):* now takes `row_offset`, how many of
+/// the display line at `top`'s own wrapped rows to skip before painting it
+/// (`viewer.text_row_offset`'s own value for the real render; always 0 for
+/// a freshly recomputed `top`, see [`show_text_content`]'s own call sites),
+/// rather than always starting from its first row (the pre-T172 behaviour,
+/// and until this task forever stuck there), so a display line taller than
+/// `content_rect` is paged through row-by-row across repeated calls: when
+/// that line's total rows minus `row_offset` still exceed how many rows fit
+/// the content area, this lays it out shifted up by the skipped rows' own
+/// height - clipped at the top by the caller's own `content_rect` clip,
+/// exactly like [`TextPage::deferred`] is already clipped at the bottom -
+/// and leaves `page_end`/`cursor` unchanged, so [`Viewer::step_tall_line_
+/// down`] advancing `text_row_offset` is what the next `PageDown` actually
+/// pages by, not a whole-line skip. Once the remaining rows from `row_
+/// offset` *do* fit (the line's own last chunk), this lays out just that
+/// remainder and otherwise treats the line exactly like any other that fits
+/// in one page - advancing `page_end`/`cursor` past it and continuing the
+/// loop, so whatever follows it can still share the same page.
 fn layout_text_page(
     viewer: &mut Viewer,
     top: u64,
+    row_offset: u64,
     content_rect: egui::Rect,
     font_id: &egui::FontId,
     text_color: egui::Color32,
@@ -876,6 +905,32 @@ fn layout_text_page(
     let mut cursor = top;
     let mut page_end = top;
     let mut read_error: Option<io::Error> = None;
+    let mut first_line_rows = 1usize;
+    // T172: rows per page is pure row-count arithmetic, mirroring Hex
+    // mode's own `page_rows` (`show_hex_content`) - `row_height` is the
+    // same value `fffd_text_format` already pins every row's own
+    // `line_height` to (this function's own doc comment on that call has
+    // why), so every row of every galley this function builds is exactly
+    // this tall.
+    //
+    // *Changed by UX review round 1 (NEW MINOR, alongside T172's own code
+    // review):* this generic font-metrics estimate is only the initial
+    // value now - a default for a top line with just 1 row, where there is
+    // no second row to measure a real pitch from and the exact number
+    // cannot change anything this render (`is_top_line && total_rows >
+    // row_capacity`, this function's own next real use of it, can never
+    // hold for a 1-row line regardless). Once the top line's own galley is
+    // built below, a top line with 2+ rows overwrites this with the real,
+    // measured row-to-row pitch that *exact* galley uses - which can
+    // disagree with `fonts.row_height(font_id)` by a sub-pixel amount
+    // (measured: a 559px content height fits 37 real rows, not the 36 this
+    // formula alone gives), enough for a tall line's own last chunk to
+    // land one row short and visibly repeat that row at the top of the
+    // next `PageDown`'s chunk rather than advancing past it.
+    let mut row_capacity = {
+        let row_height = painter.fonts_mut(|f| f.row_height(font_id)).max(1.0);
+        ((content_rect.height() / row_height).floor() as usize).max(1)
+    };
 
     // T141 fix (code review MINOR, Finding 40): a hard-split line's own
     // marker (`paint_hard_split_marker`) is painted right after its last
@@ -952,6 +1007,65 @@ fn layout_text_page(
             fffd_format.clone(),
             wrap_width,
         ));
+        let total_rows = galley.rows.len().max(1);
+        let is_top_line = cursor == top;
+        if is_top_line {
+            first_line_rows = total_rows;
+            if total_rows >= 2 {
+                // UX review round 1 (NEW MINOR): the real spacing between
+                // this exact galley's own first two rows - not a separate,
+                // generic font-metrics query - is the pitch the renderer
+                // is actually about to paint every row of this page at
+                // (every row of every galley this function builds shares
+                // the same pinned `line_height`, this function's own doc
+                // comment on `row_capacity`'s initial value above has why
+                // that can still disagree with the font-metrics estimate).
+                let pitch = (galley.rows[1].rect().top() - galley.rows[0].rect().top()).max(1.0);
+                row_capacity = ((content_rect.height() / pitch).floor() as usize).max(1);
+            }
+        }
+
+        if is_top_line && total_rows > row_capacity {
+            // T172 (F36, Finding 60): this line alone is taller than the
+            // content area - page through it row-by-row instead of either
+            // requiring it to fit whole (the pre-T172 behaviour: clipped,
+            // and permanently stuck, since `page_end` never advanced past
+            // it) or skipping it whole.
+            let offset = row_offset.min(total_rows as u64 - 1) as usize;
+            let row_top = galley
+                .rows
+                .get(offset)
+                .map(|row| row.rect().top())
+                .unwrap_or(0.0);
+            let remaining_rows = total_rows - offset;
+            let chunk_height = galley.size().y - row_top;
+            // Shifted up by this chunk's own skipped rows, so the caller's
+            // `content_rect` clip crops away everything before `offset`
+            // above the content area, and (when there is more past this
+            // chunk) everything past `row_capacity` more rows below it -
+            // exactly the same clip [`TextPage::deferred`] already relies
+            // on for a whole line that doesn't fit.
+            lines.push((
+                egui::pos2(content_rect.left(), y - row_top),
+                galley,
+                hard_split,
+            ));
+            y += chunk_height;
+            if remaining_rows > row_capacity {
+                // Not this line's last chunk yet: `page_end`/`cursor` stay
+                // put, so `Viewer::step_tall_line_down` advancing
+                // `text_row_offset` - not a line-level `PageDown` - is what
+                // reaches the rest of it.
+                break;
+            }
+            // The last chunk: the rest of the line now fits from here, so
+            // treat it exactly like any other line that fits in one page -
+            // advance past it and keep laying out whatever follows.
+            page_end = display_line.next;
+            cursor = display_line.next;
+            continue;
+        }
+
         let line_height = galley.size().y;
         let fits = y + line_height <= content_rect.bottom();
         if !lines.is_empty() && !fits {
@@ -969,7 +1083,13 @@ fn layout_text_page(
         cursor = display_line.next;
         if !fits {
             // F36.6: "A first line taller than the area is still drawn,
-            // clipped, and counts as 1" - nothing else can follow it.
+            // clipped, and counts as 1" - nothing else can follow it. (Not
+            // reachable for the top line anymore when it is taller than
+            // `row_capacity` rows - the branch above handles that case now -
+            // but still reachable for a top line that fits by row count yet
+            // whose own `line_height` overshoots `content_rect.bottom()` by
+            // a fraction of a row, e.g. a tiny rounding gap between
+            // `row_capacity`'s own `floor` and the real galley height.)
             break;
         }
     }
@@ -983,6 +1103,8 @@ fn layout_text_page(
             page_end,
             eof_visible,
             bottom_y: y,
+            first_line_rows,
+            row_capacity,
         },
         read_error,
     )
@@ -1227,8 +1349,22 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     let painter = ui.painter().clone();
 
     let mut top = viewer.top;
-    let (mut page, mut read_error) =
-        layout_text_page(viewer, top, content_rect, &font_id, text_color, &painter);
+    // T172 (F36, Finding 60): `row_offset` only ever applies to `top`'s own,
+    // real, as-yet-unchanged line - every place below that recomputes `top`
+    // to a *different* candidate (the fast-path jump and the
+    // backward-correction loop, both just below) resets it to 0 for that
+    // new candidate, since a row offset measured against one line is
+    // meaningless against another.
+    let mut row_offset = viewer.text_row_offset;
+    let (mut page, mut read_error) = layout_text_page(
+        viewer,
+        top,
+        row_offset,
+        content_rect,
+        &font_id,
+        text_color,
+        &painter,
+    );
 
     // T132 fix round 3 (performance, code review MINOR): if `top` is
     // already at or past the file's current end - discovered, if it just
@@ -1256,8 +1392,16 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         match text::clamp_top_into(&mut viewer.source, top) {
             Ok(t) if t != top => {
                 top = t;
-                let (new_page, err) =
-                    layout_text_page(viewer, top, content_rect, &font_id, text_color, &painter);
+                row_offset = 0;
+                let (new_page, err) = layout_text_page(
+                    viewer,
+                    top,
+                    row_offset,
+                    content_rect,
+                    &font_id,
+                    text_color,
+                    &painter,
+                );
                 page = new_page;
                 read_error = err;
             }
@@ -1286,6 +1430,7 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
         let (new_page, err) = layout_text_page(
             viewer,
             new_top,
+            0, // T172: a different candidate line - no row offset applies.
             content_rect,
             &font_id,
             text_color,
@@ -1305,9 +1450,25 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
             break;
         }
         top = new_top;
+        row_offset = 0;
         page = new_page;
     }
     viewer.top = top;
+    // T172 fix (review MAJOR 2, Finding 60): save back the *effective*
+    // offset, not necessarily `row_offset` itself - `0` once the line at
+    // `top` no longer needs chunking at all (`first_line_rows <=
+    // row_capacity`, e.g. a window resize/widen made it fit since the
+    // offset was last set), so a stale non-zero offset cannot silently make
+    // a later `PageUp` decrement a value the renderer has stopped looking
+    // at (`layout_text_page` only honours `row_offset` for a line taller
+    // than `row_capacity` in the first place); otherwise clamped to this
+    // line's own last row, in case it shrank (rather than disappeared)
+    // since `row_offset` was set.
+    viewer.text_row_offset = if page.first_line_rows <= page.row_capacity {
+        0
+    } else {
+        row_offset.min(page.first_line_rows as u64 - 1)
+    };
 
     // T132 fix round 4 (code review MAJOR): this render's own read result
     // decides `error` only when there is no still-pending *movement*
@@ -1347,6 +1508,10 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     let previous_layout = viewer.layout;
     let page_lines = page.lines.len().max(1);
     viewer.note_layout(page_lines, page.page_end, page.eof_visible);
+    // T172 (F36, Finding 60): fed back regardless of whether the line at
+    // `top` turned out to be taller than one page this render - see
+    // `TextPage`'s own doc comment on these two fields for why.
+    viewer.set_tall_line_geometry(page.first_line_rows, page.row_capacity);
     if viewer.layout != previous_layout {
         // T132 fix round 3 (code review + UX review MINOR): the content
         // just laid out above and the status bar's `%` below are both
@@ -2770,8 +2935,15 @@ mod tests {
             let content_rect =
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2000.0));
 
-            let (page, err) =
-                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            let (page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                0,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
             assert!(err.is_none(), "{err:?}");
             let (pos, galley, hard_split) =
                 page.lines.first().expect("the page must have a first line");
@@ -2864,8 +3036,15 @@ mod tests {
                 egui::vec2(width, n as f32 * line_height + sliver),
             );
 
-            let (page, err) =
-                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            let (page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                0,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
             assert!(err.is_none(), "{err:?}");
             assert_eq!(
                 page.lines.len(),
@@ -2921,8 +3100,15 @@ mod tests {
                 egui::vec2(width, n as f32 * line_height + sliver),
             );
 
-            let (page, err) =
-                layout_text_page(&mut viewer, 0, content_rect, &font_id, text_color, &painter);
+            let (page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                0,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
             assert!(err.is_none(), "{err:?}");
             assert_eq!(
                 page.lines.len(),
@@ -3420,6 +3606,885 @@ mod tests {
                  the time EOF is reached"
             );
         }
+    }
+
+    /// T172 (F36, Finding 60): a single Text-mode display line whose
+    /// wrapped height is several content-areas tall - this test's own
+    /// fixture, a 1024-byte all-TAB hard split (one of the two shapes
+    /// T172's own task text names, "to exercise TAB-expansion"; the other,
+    /// a long word-wrap-gap run, is `show_one`'s own doc comment's
+    /// `"a"*28 + " "` example, which only overflows the 480x560 minimum by
+    /// 36px - nowhere near "several times", unlike a TAB run, which this
+    /// same doc comment measures at over 1100px even at the viewer's
+    /// *default* 900x640 size) - must be fully reachable row by row across
+    /// repeated `PageDown`, each step advancing by exactly one content-
+    /// area's-worth of rows within the line (`Viewer::text_row_offset`)
+    /// rather than skipping the whole line in one step or stalling
+    /// (`PageDown` leaving both `top` and `text_row_offset` unchanged while
+    /// bytes remain) - the structural gap T164's own, narrower, fixed-
+    /// minimum-height fix could not close (`show_one`'s own doc comment has
+    /// why no fixed minimum ever can). `PageUp` must then retrace the exact
+    /// same sequence of offsets, in reverse, back to the line's own first
+    /// row.
+    ///
+    /// A deliberately narrow window (500px wide, given through `screen_rect`
+    /// exactly like `hard_split_marker_sits_on_the_last_visual_row_in_a_
+    /// narrow_window`'s own doc comment explains - height stays at the
+    /// embedded-window fallback's own default/initial 640px regardless of
+    /// the tall 1000px screen, while width shrinks to fit) keeps `row_
+    /// capacity` the same as the default-size case (height-driven) while
+    /// roughly doubling `top_line_rows` (fewer character columns fit per
+    /// row), comfortably clearing the "several times" bar this test checks
+    /// for up front rather than assuming.
+    #[test]
+    fn a_tab_heavy_hard_split_line_pages_row_by_row_across_repeated_page_down_and_up() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        // Followed by enough ordinary short lines (not just one) that the
+        // leftover room after the tall line's own last chunk cannot fit
+        // all of them - so reaching EOF still takes further, genuine
+        // line-level `PageDown`s past this line, rather than the whole
+        // rest of the file happening to fit in that one chunk's own
+        // leftover space (which would reach EOF - and so correctly stop
+        // `PageDown` there, F36.5's own rule - before `top` ever had to
+        // move at all, proving nothing about whether `top` *can* move past
+        // this line).
+        let mut bytes = vec![b'\t'; text::MAX_LINE_BYTES];
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("line {n:03}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Warm-up pass, same reasoning as the other narrow/minimum-size
+        // tests in this module (e.g. `hard_split_line_fully_fits_the_
+        // content_area_at_the_new_minimum_window_size`'s own doc comment):
+        // the very first pass of a freshly opened viewport can measure
+        // slightly different metrics than later, settled ones - this test
+        // depends on `row_capacity` staying exactly the same across every
+        // later frame it drives.
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > 3 * row_capacity,
+            "need a line several content-areas tall for this test to mean \
+             anything: {total_rows} rows at a capacity of {row_capacity} \
+             rows per page"
+        );
+
+        // Page forward through the line, one `PageDown` at a time, until
+        // the chunk just shown is its last (`remaining rows <= row_
+        // capacity`, the same condition `layout_text_page` itself uses to
+        // decide a chunk is final) - every step along the way must leave
+        // `top` unchanged (still this same line, not skipped past or
+        // stalled) and must advance `text_row_offset` by exactly one page's
+        // worth of rows.
+        let mut offsets = vec![0u64];
+        while total_rows - *offsets.last().expect("non-empty") > row_capacity {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+            assert_eq!(
+                state.viewers[0].top, 0,
+                "must still be paging within the same line, not skipped \
+                 past it"
+            );
+            let new_offset = state.viewers[0].text_row_offset;
+            assert_eq!(
+                new_offset,
+                offsets.last().expect("non-empty") + row_capacity,
+                "each PageDown must advance by exactly one page's worth of \
+                 rows within the line, not the whole line at once"
+            );
+            offsets.push(new_offset);
+            assert!(offsets.len() < 1000, "must not stall: {offsets:?}");
+        }
+        assert!(
+            offsets.len() > 2,
+            "this fixture must need more than one PageDown to page \
+             through, or this test is not exercising the chunked path at \
+             all: got {offsets:?}"
+        );
+
+        // `PageUp` must retrace the exact same offsets, in reverse, back
+        // down to the line's own first row - `top` staying at 0 throughout,
+        // confirming it pages back through this tall line step-by-step
+        // rather than jumping straight to its start or stalling. The
+        // current offset (`offsets`'s own last entry) is already on
+        // screen, so the first `PageUp` press must land on the
+        // *second-to-last* entry.
+        for &expected in offsets.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(state.viewers[0].top, 0, "must still be the same line");
+            assert_eq!(
+                state.viewers[0].text_row_offset, expected,
+                "PageUp must retrace PageDown's own offsets in reverse, \
+                 got {offsets:?}"
+            );
+        }
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        // Finally, forward again all the way past the line this time,
+        // confirming `top` itself eventually moves past it (not just the
+        // leftover space its own last chunk happens to paint ahead of it)
+        // and reaches the real EOF - `line 199` (the file's actual last
+        // line) becomes visible, and `eof_visible` is set, exactly like any
+        // other file fully paged to its end.
+        let mut pages = 0;
+        loop {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let texts = render(&ctx, &mut state, &mut theme_sync, input);
+            if state.viewers[0].layout.eof_visible {
+                assert!(
+                    texts.iter().any(|t| t == "line 199"),
+                    "the file's own last line must be visible once EOF is \
+                     reached: got {texts:?}"
+                );
+                break;
+            }
+            pages += 1;
+            assert!(pages < 1000, "must not stall");
+        }
+        assert!(
+            state.viewers[0].top > 0,
+            "top must have actually moved past the tall line by the time \
+             EOF is reached"
+        );
+    }
+
+    /// Review round 1 (code, MAJOR 1): a second `PageDown` delivered in the
+    /// *same frame* right after a first one already advanced `text_row_
+    /// offset` onto what `layout` - not yet re-rendered against that new
+    /// offset - still considers a non-final chunk of the tall line at `top`
+    /// must be a true no-op, not a jump backward toward the line's own
+    /// first row. `viewer_key_actions`'s own doc comment confirms both key
+    /// events in one frame's input batch are applied, in order, before any
+    /// render happens (`two_f2_events_in_one_frame_both_toggle_the_mode`
+    /// above exercises that same ordering for `ToggleMode`), which is
+    /// exactly the shape this bug needed: `Viewer::apply_text_movement`'s
+    /// own `layout.page_end` fallback only goes stale between renders, not
+    /// within one.
+    ///
+    /// Review round 2 (code, MINOR): this test alone pins only the
+    /// *combination* of MAJOR 1's early-return arm and review round 2's
+    /// NEW MAJOR fix to `finish_move` (which skips the `text_row_offset`
+    /// reset once `top` turns out not to have changed) - removing MAJOR
+    /// 1's arm on its own still leaves this test passing, because by the
+    /// time it runs, `finish_move`'s own `top_changed` check already makes
+    /// a same-value stale `page_end` harmless. See `apply_text_movement`'s
+    /// doc comment, and `page_down_with_a_stale_page_end_behind_top_does_
+    /// not_move_top_backward` in `src/viewer/mod.rs`, for the narrower case
+    /// (`page_end` stale and *behind* `top`, not merely equal to it) that
+    /// does isolate MAJOR 1's arm on its own.
+    #[test]
+    fn a_second_page_down_in_the_same_frame_near_the_tall_lines_end_does_not_jump_backward() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = vec![b'\t'; text::MAX_LINE_BYTES];
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("line {n:03}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > 3 * row_capacity,
+            "need a line several content-areas tall: {total_rows} rows at \
+             a capacity of {row_capacity}"
+        );
+
+        // Single `PageDown`s, one render per press, until exactly one more
+        // single step would land on the line's own last chunk
+        // (`row_capacity < remaining <= 2 * row_capacity`).
+        loop {
+            let remaining = total_rows - state.viewers[0].text_row_offset;
+            if remaining <= 2 * row_capacity {
+                break;
+            }
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        }
+        let before = state.viewers[0].text_row_offset;
+        let remaining_before = total_rows - before;
+        assert!(
+            remaining_before > row_capacity && remaining_before <= 2 * row_capacity,
+            "must be exactly one single step away from the line's own \
+             last chunk for this test to mean anything: {remaining_before} \
+             rows remaining at a capacity of {row_capacity}"
+        );
+        let expected_final_offset = before + row_capacity;
+
+        // Two `PageDown`s delivered in the *same* frame: the first reaches
+        // the line's own last chunk; the second, evaluated against the
+        // still-stale `layout` from the render *before* this frame (which
+        // still thought the chunk at `before` was not yet final), must be
+        // a true no-op.
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "still paging within the same line, not skipped past it"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, expected_final_offset,
+            "a second PageDown in the same frame, right at the line's own \
+             last chunk, must not reset text_row_offset back toward 0 - \
+             got {} instead of the expected {expected_final_offset}",
+            state.viewers[0].text_row_offset
+        );
+    }
+
+    /// Review round 1 (code, MAJOR 2): a stale, non-zero `text_row_offset`
+    /// left over from paging partway into a tall line must not survive once
+    /// that same line, still at `top`, no longer needs chunking at all
+    /// (here: a window resize, after which the TAB-heavy line that used to
+    /// need two pages fits in one) - and, in particular, must not make the
+    /// very next `PageUp` a silent no-op (decrementing an offset the
+    /// renderer has stopped looking at, instead of actually moving `top`
+    /// back to the previous line, exactly what `TextPage`'s own doc comment
+    /// on `first_line_rows`/`row_capacity` already promises).
+    ///
+    /// The tall line is placed *after* a handful of short header lines, not
+    /// at the file's very start - unlike the row-by-row paging test above -
+    /// so there is a genuine *previous* line for a bug-free `PageUp` to land
+    /// on; if the tall line sat at `top == 0` there would be nothing for
+    /// `PageUp` to move to even without this bug, proving nothing.
+    ///
+    /// Modelling the resize itself takes a second, fresh `egui::Context`,
+    /// not a second frame on the same one: `egui`'s own `EmbeddedWindow`
+    /// fallback this test suite runs under establishes a viewport's size
+    /// once from whatever `screen_rect` its first-ever frame gives it and
+    /// then only ever *shrinks* it on a later frame's smaller `screen_rect`
+    /// (`hard_split_marker_sits_on_the_last_visual_row_in_a_narrow_window`'s
+    /// own doc comment above already documents the height half of this;
+    /// measuring directly here found width behaves the same way) - it never
+    /// grows a later frame's *larger* `screen_rect` back out again, so there
+    /// is no `screen_rect` sequence on one `Context` that reproduces "the
+    /// window got bigger". A fresh `Context` has no such memory, so its own
+    /// first-ever frame is free to establish whatever size its own
+    /// `screen_rect` gives it - while `state` (and so `viewer.top`/
+    /// `text_row_offset`/every other field this task touches) is the same
+    /// Rust value carried over unchanged, exactly modelling "the same open
+    /// viewer, now shown in a differently-sized window" from the
+    /// application's own point of view.
+    #[test]
+    fn a_stale_row_offset_does_not_survive_a_resize_that_makes_the_tall_line_fit() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 560.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("head {n:03}\n").as_bytes());
+        }
+        bytes.extend_from_slice(&vec![b'\t'; 270]);
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("line {n:03}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "must still be at the header lines right after warm-up"
+        );
+
+        // The header lines all fit in one page, so the TAB-heavy line right
+        // after them is too tall to also fit and gets deferred whole
+        // (T163's own existing rule) - one line-level PageDown moves `top`
+        // onto it.
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        let tab_line_top = state.viewers[0].top;
+        assert!(
+            tab_line_top > 0,
+            "PageDown must have moved top past the header lines onto the \
+             TAB-heavy line"
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity,
+            "the TAB-heavy line must actually be tall at this narrow \
+             width: {total_rows} rows at a capacity of {row_capacity}"
+        );
+
+        // Page partway into the tall line - not to its last chunk, just
+        // enough that `text_row_offset` is unambiguously non-zero.
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        assert_eq!(state.viewers[0].top, tab_line_top, "still the same line");
+        assert!(
+            state.viewers[0].text_row_offset > 0,
+            "must be mid-chunk for this test to mean anything"
+        );
+
+        // The "resize": a fresh `Context`, with the full default size
+        // (`windowed_input`, the embedded fallback's own 900x640 preferred
+        // size) from its own first-ever frame - `state`, including the
+        // `Viewer`'s own stale `text_row_offset`, carries over unchanged.
+        let fresh_ctx = egui::Context::default();
+        let _ = render(&fresh_ctx, &mut state, &mut theme_sync, windowed_input());
+        assert_eq!(
+            state.viewers[0].top, tab_line_top,
+            "the resize alone must not move top"
+        );
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "the TAB-heavy line must now fit in one page at the full \
+             default size: {} rows at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 0,
+            "the stale offset must not survive the line no longer needing \
+             to be chunked"
+        );
+
+        // The real regression check: `PageUp` now must actually move `top`
+        // back to the previous (header) line, not silently consume a stale
+        // offset while leaving `top` exactly where it was.
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+        let _ = render(&fresh_ctx, &mut state, &mut theme_sync, input);
+        assert!(
+            state.viewers[0].top < tab_line_top,
+            "PageUp must move top back to a previous line, not stay stuck \
+             at {tab_line_top} ({})",
+            state.viewers[0].top
+        );
+    }
+
+    /// Review round 1 (code, MAJOR 3): the row-by-row paging test above
+    /// (`a_tab_heavy_hard_split_line_pages_row_by_row_across_repeated_page_
+    /// down_and_up`) only ever asserts on `Viewer::text_row_offset`, never
+    /// on what [`layout_text_page`] actually painted - mutating the
+    /// row-shift line inside this function (`y - row_top` back to plain
+    /// `y`) still passes every assertion that test makes, even though every
+    /// `PageDown` would then visibly paint the exact same first rows again,
+    /// the exact stall this task exists to fix. This calls
+    /// [`layout_text_page`] directly instead (the same style as the other
+    /// direct tests in this module, e.g. `hard_split_marker_is_not_clipped_
+    /// when_the_last_row_would_otherwise_be_exactly_full` above), with a
+    /// non-zero `row_offset` into a line taller than one page, and checks
+    /// the real paint position and `page_end`, not just `text_row_offset`.
+    #[test]
+    fn layout_text_page_row_offset_shifts_a_tall_lines_chunk_and_sets_page_end_on_its_last_chunk() {
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let painter = ui.painter().clone();
+
+            let content_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0));
+
+            let mut bytes = vec![b'\t'; text::MAX_LINE_BYTES];
+            bytes.extend_from_slice(b"tail\n");
+            let mut viewer = viewer_over(1, &bytes);
+
+            let (first_page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                0,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            assert!(err.is_none(), "{err:?}");
+            let row_capacity = first_page.row_capacity as u64;
+            let total_rows = first_page.first_line_rows as u64;
+            assert!(
+                total_rows > 2 * row_capacity,
+                "need a line several pages tall for this test to mean \
+                 anything: {total_rows} rows at a capacity of {row_capacity}"
+            );
+
+            // A middle chunk - neither this line's first (`row_offset = 0`,
+            // already covered by every other direct test above) nor its
+            // last (checked separately below).
+            let row_offset = row_capacity;
+            let (page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                row_offset,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            assert!(err.is_none(), "{err:?}");
+            let (pos, galley, _hard_split) =
+                page.lines.first().expect("the page must have a first line");
+            let row = galley
+                .rows
+                .get(row_offset as usize)
+                .expect("row_offset must still be within this line's own rows");
+            assert_eq!(
+                pos.y,
+                content_rect.top() - row.rect().top(),
+                "the chunk must be shifted up by exactly its own skipped \
+                 rows' own height"
+            );
+            assert!(
+                (pos.y + row.rect().top() - content_rect.top()).abs() < 0.01,
+                "row {row_offset} of the galley must land exactly at \
+                 content_rect's own top once painted at this shifted \
+                 position - got top {}",
+                pos.y + row.rect().top()
+            );
+            assert_eq!(
+                page.page_end, 0,
+                "not yet this line's last chunk - page_end must not have \
+                 advanced past top"
+            );
+
+            // The line's own last chunk: the smallest offset where the
+            // remaining rows fit within one page (`layout_text_page`'s own
+            // condition for a final chunk).
+            let last_offset = total_rows - row_capacity;
+            let (last_page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                last_offset,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            assert!(err.is_none(), "{err:?}");
+            let expected_next = text::line_at(&mut viewer.source, 0)
+                .expect("line_at(0) must succeed - this file was just read above")
+                .next;
+            assert_eq!(
+                expected_next,
+                text::MAX_LINE_BYTES as u64,
+                "sanity: the hard split boundary is exactly MAX_LINE_BYTES"
+            );
+            assert_eq!(
+                last_page.page_end, expected_next,
+                "the line's own last chunk must advance page_end to the \
+                 line's own `next`, not leave it stuck at top"
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// UX review round 1 (NEW MINOR, alongside T172's own code review):
+    /// `row_capacity`'s own, generic, up-front `fonts.row_height(font_id)`
+    /// estimate can disagree with the real row-to-row pitch a tall line's
+    /// own galley actually uses by a sub-pixel amount (reviewer-measured:
+    /// 36 computed vs 37 real rows for a 559px content height / 15.0px real
+    /// pitch) - this directly checks that [`layout_text_page`]'s own
+    /// `row_capacity`, once a tall top line's galley is actually built, is
+    /// derived from *that* galley's own measured row pitch, not the earlier
+    /// generic estimate alone: `floor(content_rect.height() / pitch)`,
+    /// where `pitch` is independently recomputed here from the same
+    /// returned galley's own first two rows, must match exactly.
+    ///
+    /// This *does* reproduce the reviewer's own mismatch headless, just not
+    /// at their exact numbers: mutation-testing this fix by reverting
+    /// `row_capacity` to the old, generic-estimate-only formula while
+    /// writing this test found this font backend's own `fonts.row_height`
+    /// and the real per-row pitch disagree enough, at this exact content
+    /// height, to change the floored row count by one (19 real vs 20
+    /// estimated) - this test's own content height (300px) was kept rather
+    /// than adjusted once that was found, specifically so this assertion
+    /// keeps failing against that reverted formula.
+    #[test]
+    fn row_capacity_is_derived_from_the_tall_lines_own_measured_row_pitch() {
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+            let text_color = ui.visuals().text_color();
+            let painter = ui.painter().clone();
+
+            let content_rect =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0));
+            let mut viewer = viewer_over(1, &vec![b'\t'; text::MAX_LINE_BYTES]);
+
+            let (page, err) = layout_text_page(
+                &mut viewer,
+                0,
+                0,
+                content_rect,
+                &font_id,
+                text_color,
+                &painter,
+            );
+            assert!(err.is_none(), "{err:?}");
+            let (_, galley, _) = page.lines.first().expect("the page must have a first line");
+            assert!(
+                galley.rows.len() >= 2,
+                "need a multi-row galley to measure a real pitch from"
+            );
+            let pitch = galley.rows[1].rect().top() - galley.rows[0].rect().top();
+            let expected_capacity = ((content_rect.height() / pitch).floor() as usize).max(1);
+            assert_eq!(
+                page.row_capacity, expected_capacity,
+                "row_capacity must be derived from this exact galley's own \
+                 real row pitch ({pitch}px), not a separate, generic \
+                 font-metrics query alone"
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Tester (T172), independent of the programmer's own row-by-row
+    /// paging test above: a deliberately different fixture - a 900-TAB (not
+    /// 1024) line, with no trailing short lines (the tall line *is* the
+    /// file's own last line, with no trailing LF, so `eof_visible` becomes
+    /// true the instant its own last chunk is shown, rather than only after
+    /// further line-level `PageDown`s past it as in the other test above) -
+    /// at the real viewer minimum window size (480x560, `VIEWER_MIN_INNER_
+    /// SIZE`), not the 500x1000/500x560 the programmer's own tests use.
+    /// Confirms the same row-by-row paging/retracing the acceptance
+    /// criterion requires, plus the round-1 UX MAJOR fix (a further
+    /// `PageDown`, `End`, or a `Page`-unit mouse-wheel notch at EOF must not
+    /// jump back toward the tall line's own first chunk) through the real
+    /// render/key/wheel pipeline, on a structurally different file shape
+    /// than any existing T172 test exercises.
+    #[test]
+    fn a_tab_heavy_line_directly_at_eof_pages_row_by_row_and_does_not_flip_back_at_the_end() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 560.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"start\n".to_vec();
+        bytes.extend_from_slice(&vec![b'\t'; 900]);
+        assert!(
+            bytes.len() < text::MAX_LINE_BYTES + 6,
+            "sanity: the TAB run alone must stay under MAX_LINE_BYTES, so \
+             this is a genuine last-line-at-EOF, not a hard split"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, 0, "must still be at the header line");
+
+        // One line-level PageDown moves top off the short header line and
+        // onto the TAB-heavy line (deferred whole on the previous page,
+        // T163's own existing rule, since it cannot fit).
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        let tall_line_top = state.viewers[0].top;
+        assert_eq!(tall_line_top, 6, "must have moved onto the TAB-heavy line");
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > 2 * row_capacity,
+            "need a line several content-areas tall for this test to mean \
+             anything: {total_rows} rows at a capacity of {row_capacity} \
+             rows per page"
+        );
+
+        // Page forward row-by-row until the chunk just shown reaches EOF -
+        // every step must stay on the same line and advance text_row_offset
+        // by exactly one page's worth of rows.
+        let mut offsets = vec![0u64];
+        loop {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(
+                state.viewers[0].top, tall_line_top,
+                "must still be paging within the same line, not skipped \
+                 past it"
+            );
+            let new_offset = state.viewers[0].text_row_offset;
+            assert_eq!(
+                new_offset,
+                offsets.last().expect("non-empty") + row_capacity,
+                "each PageDown must advance by exactly one page's worth of \
+                 rows within the line"
+            );
+            offsets.push(new_offset);
+            assert!(offsets.len() < 1000, "must not stall: {offsets:?}");
+            if state.viewers[0].layout.eof_visible {
+                break;
+            }
+        }
+        assert!(
+            offsets.len() > 2,
+            "this fixture must need more than one PageDown to page through, \
+             or this test is not exercising the chunked path at all: got \
+             {offsets:?}"
+        );
+        let final_offset = *offsets.last().expect("non-empty");
+
+        // Regression (round 1 UX MAJOR): a further PageDown, End, and a
+        // Page-unit mouse-wheel notch down must all be true no-ops at EOF -
+        // none may jump the tall line's own chunk back toward its first row.
+        for _ in 0..2 {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(state.viewers[0].top, tall_line_top);
+            assert_eq!(
+                state.viewers[0].text_row_offset, final_offset,
+                "a further PageDown at EOF must not jump back toward the \
+                 tall line's own first chunk"
+            );
+        }
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::End, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        assert_eq!(state.viewers[0].top, tall_line_top);
+        assert_eq!(
+            state.viewers[0].text_row_offset, final_offset,
+            "End at EOF must not jump back toward the tall line's own first \
+             chunk"
+        );
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        assert_eq!(state.viewers[0].top, tall_line_top);
+        assert_eq!(
+            state.viewers[0].text_row_offset, final_offset,
+            "a Page-unit mouse-wheel notch down at EOF must not jump back \
+             toward the tall line's own first chunk"
+        );
+
+        // PageUp must retrace the exact same offsets, in reverse, back to
+        // this line's own first row.
+        for &expected in offsets.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            assert_eq!(
+                state.viewers[0].top, tall_line_top,
+                "must still be the same line"
+            );
+            assert_eq!(
+                state.viewers[0].text_row_offset, expected,
+                "PageUp must retrace PageDown's own offsets in reverse, got \
+                 {offsets:?}"
+            );
+        }
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+    }
+
+    /// Tester (T172), independent of the programmer's own window-resize
+    /// test above (`a_stale_row_offset_does_not_survive_a_resize_that_makes_
+    /// the_tall_line_fit`): a different fixture (7 header lines instead of
+    /// 5, a 400-TAB line instead of 270, 150 trailing lines instead of 200)
+    /// and a different initial narrow window (480x600, not the programmer's
+    /// own 500x560). The grown window is still `windowed_input`'s own
+    /// 900x640 - confirmed directly (feeding a much bigger 1000x1000
+    /// `screen_rect` measured the exact same `row_capacity` as 900x640) to
+    /// be the largest the viewer window ever actually reaches, since
+    /// `show_one`'s own `.with_inner_size([900.0, 640.0])` call fixes it
+    /// there regardless of how much bigger `screen_rect` is - not a
+    /// limitation of this test's own choice. Confirms review round 1's code
+    /// MAJOR 2 fix (a stale, non-zero `text_row_offset` left over from
+    /// paging partway into a tall line must not survive once that line no
+    /// longer needs chunking, and the very next `PageUp` must actually move
+    /// `top` back to the previous line) is not keyed to the programmer's own
+    /// specific narrow-window size or file shape.
+    #[test]
+    fn a_stale_row_offset_does_not_survive_a_different_resize_to_a_different_larger_window() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 600.0),
+                )),
+                ..Default::default()
+            }
+        }
+        // The viewer window's own `.with_inner_size([900.0, 640.0])` call
+        // (`show_one`) means 900x640 is the largest size it ever actually
+        // reaches - a bigger `screen_rect` than that does not grow it any
+        // further (confirmed directly: feeding 1000x1000 here measured the
+        // exact same `row_capacity` as 900x640), so `windowed_input` (the
+        // embedded fallback's own 900x640 preferred size, already defined
+        // above in this module) is the only available "grown" target, not a
+        // limitation of this test's own choice.
+        let large_input = windowed_input;
+
+        let mut bytes = Vec::new();
+        for n in 0..7u32 {
+            bytes.extend_from_slice(format!("intro {n:03}\n").as_bytes());
+        }
+        bytes.extend_from_slice(&vec![b'\t'; 400]);
+        bytes.push(b'\n');
+        for n in 0..150u32 {
+            bytes.extend_from_slice(format!("row {n:03}\n").as_bytes());
+        }
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(
+            state.viewers[0].top, 0,
+            "must still be at the header lines right after warm-up"
+        );
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        let tab_line_top = state.viewers[0].top;
+        assert!(
+            tab_line_top > 0,
+            "PageDown must have moved top past the header lines onto the \
+             TAB-heavy line"
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity,
+            "the TAB-heavy line must actually be tall at this narrow width: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+
+        let mut input = narrow_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+        assert_eq!(state.viewers[0].top, tab_line_top, "still the same line");
+        assert!(
+            state.viewers[0].text_row_offset > 0,
+            "must be mid-chunk for this test to mean anything"
+        );
+
+        let fresh_ctx = egui::Context::default();
+        let _ = render(&fresh_ctx, &mut state, &mut theme_sync, large_input());
+        assert_eq!(
+            state.viewers[0].top, tab_line_top,
+            "the resize alone must not move top"
+        );
+        assert!(
+            state.viewers[0].layout.top_line_rows <= state.viewers[0].layout.row_capacity,
+            "the TAB-heavy line must now fit in one page at the larger \
+             window: {} rows at a capacity of {}",
+            state.viewers[0].layout.top_line_rows,
+            state.viewers[0].layout.row_capacity
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 0,
+            "the stale offset must not survive the line no longer needing \
+             to be chunked"
+        );
+
+        let mut input = large_input();
+        input
+            .events
+            .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+        let _ = render(&fresh_ctx, &mut state, &mut theme_sync, input);
+        assert!(
+            state.viewers[0].top < tab_line_top,
+            "PageUp must move top back to a previous line, not stay stuck \
+             at {tab_line_top} ({})",
+            state.viewers[0].top
+        );
     }
 
     /// Tester (T164), independent of the two acceptance tests above: a

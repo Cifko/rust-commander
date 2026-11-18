@@ -2286,3 +2286,75 @@ colour and the panel as active.
   see `docs/DESIGN.md`'s T177 entry and its 5.19 "Drag out" wording, amended to defer
   `drag_source.run` by one shown frame, only if the button is still down. No separate task
   needed.)*
+
+### 66. After T172, a tall Text-mode line pages forward cleanly with PageDown, but the other ways of moving through it skip or rewind it, and nothing on screen shows how far into the line you are (Low; measured headlessly during T172's UX review)
+
+**Context:** T172 lets PageDown step through one display line taller than the content area,
+one content-area of rows at a time (`Viewer::text_row_offset`). I measured it headlessly
+(`egui::Context::run`, 500x640 viewer, ppp 1.0, 15px row pitch, `row_capacity` 36) on three
+lines: a 1024-byte `\tA\tB...` hard split (71 rows), an all-TAB hard split (142 rows), and a
+tall line at EOF. Forward paging is correct: every chunk's first row sits exactly at the content
+top (y 41.0), and the last chunk hands off to the following lines with the usual deferred-line
+sliver. The gaps below are left over, and T172's own scope did not cover them:
+
+1. **PageUp is not the inverse of PageDown when it enters a tall line from below.** Take a file
+   with 5 short lines, the 71-row line, and then short lines. The PageDown tops go: line 0, then
+   the tall line (offset 0), then the tall line (offset 36), then `after 003` (byte 1099). From
+   1099, one PageUp steps back `page_lines` = 37 *lines*. That passes the tall line and lands at
+   byte 0. Rows 33..70 of the tall line, the page the user just read before the current one,
+   never come back while paging up. Even a one-line step back would land on the line's *first*
+   chunk, not its last. That is the deliberate choice noted in `step_tall_line_up`'s doc
+   comment. From the user's side, PageUp should show what was directly above the current page,
+   which is the line's last chunk.
+2. **The wheel and arrow keys still move by whole display lines, even mid-line.** From chunk 2
+   of the 142-row all-TAB line, one ArrowDown or one wheel notch moves `top` to the next line.
+   That skips chunks 3 and 4 (72 rows). A mouse-only user can never see anything past the first
+   chunk of a tall line. The wheel only ever jumps over it.
+3. **End does not reach the end of a file whose last line is tall.** With 100 short lines and
+   then a 70-row final line, End lands at `top` 704 (51%). The final line's first 1-2 rows are
+   peeking in at the bottom, `eof_visible` is false, and the file's real end is two PageDowns
+   further on.
+4. **There is no progress cue while paging inside the line.** Between chunks, `top` and
+   `page_end` do not change. So the status bar `%` (`page_end / len`) and the scroll bar thumb
+   (`top / len`) both stay still until the line's last chunk. On an all-TAB line every chunk is
+   blank, so 3 PageDowns in a row show three identical frames: 0%, the same thumb, an empty
+   page. That looks exactly like a stall.
+5. **One row repeats at each chunk boundary.** `row_capacity` is computed as
+   `floor(559 / fonts.row_height)` = 36 (`viewer_view.rs`, `layout_text_page`'s `row_capacity`).
+   The galley's real row pitch is 15.0px, so 37 rows fit completely. Row 36 is fully visible at
+   the bottom of chunk 1 (y 581..596) and shows again at the top of chunk 2. Ordinary line paging
+   has no overlap (`page_lines` 37). This is harmless, but it is inconsistent.
+
+**Why it matters:** T172 fixed the main complaint: the content can now be reached. But it can
+only be reached one way, forward with PageDown. Every other movement either jumps over the line
+(PageUp, wheel, arrows) or stops short of the end (End). With no progress cue, a user paging
+through blank or repetitive content cannot tell the viewer is moving at all.
+
+**Proposed fix:** let the renderer resolve row-level targets that the egui-free `Viewer` cannot
+compute by itself:
+- PageUp, and LineUp at offset 0, set a "land on last chunk" request
+  (`text_row_offset = u64::MAX`). `layout_text_page` already clamps `row_offset`, so it would
+  resolve this to `((total_rows - 1) / row_capacity) * row_capacity`, which is the same chunk
+  sequence PageDown produces. Line-level PageUp should also count rows, not lines, when the page
+  it walks back over includes a tall line, so it stops on that line instead of passing it.
+- Make LineDown/LineUp (and so the wheel) step `text_row_offset` by one row while the line at
+  `top` is taller than the page. Move to the next line only at its last chunk, the same way
+  `step_tall_line_down` already works for PageDown.
+- Bottom/End lands on the last chunk of the final line when that line is tall.
+- Compute `%` and the scroll bar thumb from the byte offset of the first *visible* row
+  (`top` plus the galley's char-to-byte offset at `row_offset`), not from `top`. Then both move
+  on every chunk.
+- Derive `row_capacity` from the galley's real row pitch (or count the rows whose bottom is at or
+  above `content_rect.bottom()`), not from `fonts.row_height`.
+
+- [ ] T190 (F36, Finding 66): Make every Text-mode movement handle a display line taller than
+  the content area consistently with T172's PageDown. PageUp (and LineUp at offset 0) entering
+  such a line from below lands on its last chunk (the same chunk sequence PageDown produces,
+  resolved by the renderer). LineDown/LineUp and the wheel step one row at a time inside it, not
+  one whole line. End lands on the final line's last chunk, so EOF is visible. The status bar
+  `%` and the scroll bar thumb follow the byte offset of the first visible row, so they move
+  between chunks. `row_capacity` uses the galley's real row pitch, so there is no repeated row
+  at chunk boundaries. Headless test: on 5 short lines + a 71-row line + 200 short lines at
+  500x640, the sequence of PageUp positions is the exact reverse of the PageDown sequence. End
+  on a file ending with a 70-row line sets `eof_visible`. Three wheel notches from chunk 1 of a
+  142-row line leave `top` unchanged and `text_row_offset` = 9.

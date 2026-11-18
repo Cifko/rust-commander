@@ -14626,7 +14626,7 @@ earlier one landing differently than planned.
   findings - bounded to one frame of delay, one-shot, no reordering. Tester RESULT: PASS - all
   four measured scenarios plus 2 independently-fixtured tests, 62/62 `dialog_tab_order_tests`,
   full workspace build/test/clippy/fmt clean.)*
-- [ ] T172 (F36, Finding 60): Let a single Text-mode display line whose wrapped height exceeds
+- [x] T172 (F36, Finding 60): Let a single Text-mode display line whose wrapped height exceeds
   the content area be paged row-by-row across multiple PageDown/PageUp steps, instead of
   requiring the whole wrapped line to fit within one page. This closes the TAB-expansion,
   word-wrap-gap, and random-binary-content gaps that T164's minimum-height increase could not
@@ -14635,6 +14635,29 @@ earlier one landing differently than planned.
   the content area's height (e.g. a long run of `"a"*28 + " "` or an all-TAB line) is fully
   reachable via repeated PageDown, each step advancing by one content-area's-worth of rows within
   the line rather than skipping the whole line or stalling.
+  *(Done - `Viewer::text_row_offset` plus `step_tall_line_down`/`step_tall_line_up` let
+  PageDown/PageUp step through a tall line's own rows without moving `top`, falling through to
+  ordinary line-level paging once the line's last chunk is reached; `layout_text_page` takes a
+  `row_offset` and shifts/clips the galley accordingly. `src/viewer/mod.rs` +
+  `src/ui/viewer_view.rs`. Review round 1 (code, MAJOR x3): a stale `page_end` causing a second
+  same-frame PageDown to jump backward (fixed with an early-return guard); a stale
+  `text_row_offset`/`top_line_rows` surviving a line that's no longer tall after a resize,
+  silently no-op'ing PageUp (fixed by saving an effective offset and resetting geometry on `top`
+  change); the acceptance test only asserting on `text_row_offset`, never on what's painted
+  (fixed with a direct `layout_text_page` pixel-math test). Review round 1 (ux, MAJOR): PageDown/
+  End/wheel at EOF on a tall last line flip-flopped back to the line's first chunk, because
+  `finish_move` unconditionally reset the offset even on a no-op move - fixed with a
+  `force_reset_offset` parameter, only true for Top/Home. Also fixed in round 1: one row
+  repeating at each chunk boundary (`row_capacity` now derived from the galley's own measured row
+  pitch, not `fonts.row_height`'s estimate). Review round 2 (code, MINOR x2, non-blocking
+  APPROVE): a stale comment and a test that didn't pin its own finding in isolation - both fixed.
+  Review round 2 (ux): APPROVE, no findings - EOF flip-flop and row-repeat both reconfirmed fixed
+  headlessly. Tester RESULT: PASS - verified with independent fixtures/window sizes (different
+  TAB counts, a tall line directly at EOF with no padding, a different resize target), full
+  workspace build/test/clippy/fmt clean. ux-review filed non-blocking Finding 66/T190 for
+  follow-up: PageUp/LineUp/wheel/End still move by whole lines or stop short inside a tall line,
+  and there's no progress cue mid-line - out of scope for this task, which only required PageDown
+  reachability.)*
 - [x] T173 (F23, Finding 61): Give a share root (`\\srv\share\`) a `[..]` row, reversing Q131's
   assumption. Enter, double-click and Ctrl+PageDown on that row go up to the server's share list
   (`\\srv`), exactly as Backspace and Ctrl+PageUp already do there (F23.15) - same background
