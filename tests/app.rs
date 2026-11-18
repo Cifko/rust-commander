@@ -18923,3 +18923,198 @@ fn enter_on_inner_zip_inside_an_archive_gives_f40_13s_nested_message() {
 
     assert_archive_unchanged(&zip_path, &before);
 }
+
+// ---- T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10,
+// Q216) ----------------------------------------------------------------
+
+/// F40.10/Q216: a drop on a panel showing a folder inside an archive shows
+/// `copy_into_message(Copy, <shown path>)` as an Error - mirroring
+/// `drop_on_a_share_list_panel_shows_the_f39_5_error_and_still_activates_it`
+/// above, the panel still becomes active even though the drop is refused
+/// (F39.5's "always wins" pattern, reused here per F40.10's own text), shown
+/// here by switching the active side away first. No job is ever queued, and
+/// the archive file's own bytes/modification time are unchanged afterward.
+///
+/// Review MINOR (T187, non-blocking): the message is also checked against
+/// the literal `Cannot copy into "...": the archive is read-only.` template,
+/// spelled out here rather than only through `copy_into_message` itself (the
+/// same way `drag_out_failed_shows_f39_9_exact_wording` above pins F39.9's
+/// own wording independently of its message helper) - so a future accidental
+/// wording change inside `copy_into_message` would be caught by this
+/// end-to-end test too, not just silently "still matching itself".
+#[test]
+fn drop_on_an_archive_panel_shows_copy_into_message_and_still_activates_it() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right, "sanity: right is now active");
+
+    let source = right_dir.path().join("x.txt");
+    File::create(&source).expect("create file");
+
+    let expected_shown = state.display_path(&state.left.path);
+    state.drop_files(Side::Left, vec![source]);
+
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "F40.10/F39.5: the panel still becomes active even though the drop is refused"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, &copy_into_message(OpKind::Copy, &expected_shown));
+            assert_eq!(
+                message,
+                &format!("Cannot copy into \"{expected_shown}\": the archive is read-only.")
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.10/F40.14/Q216 combined (mirroring
+/// `an_archive_under_a_fake_share_shows_the_unc_path_and_ctrl_backslash_goes_to_the_share_root`'s
+/// own fake-share seam): a drop on a panel inside an archive that itself
+/// lives in an open share shows `copy_into_message`'s Error with the full
+/// `\\srv\share\pack.zip\docs`-style UNC shown path, not the share's local
+/// backing folder - proving `drop_files`'s new archive guard reads the
+/// *displayed* path (`self.display_path`), which already combines both
+/// dimensions, rather than the panel's raw (locally-backed) `path`.
+#[test]
+fn drop_on_an_archive_panel_inside_a_share_shows_the_unc_shown_path() {
+    let mut net = net_rig(None, false);
+    let share_dir = mount_share_directly(&mut net, srv_share());
+    let share_root = share_dir.path().to_path_buf();
+    let zip_path = share_root.join("pack.zip");
+    build_f40_example_zip(&zip_path);
+    let before = archive_snapshot(&zip_path);
+
+    net.state
+        .navigate(Side::Left, zip_path.clone(), Landing::Top)
+        .expect("starts");
+    await_result(&mut net, 1);
+    assert!(
+        net.state.left.archive.is_some(),
+        "sanity: now in the archive"
+    );
+
+    net.state.left.cursor = row_named(&net.state, Side::Left, "docs");
+    net.state.dispatch(Command::Enter);
+    assert_eq!(
+        net.state.display_path(&net.state.left.path),
+        r"\\srv\share\pack.zip\docs",
+        "sanity: the panel now shows the UNC-style path inside the archive"
+    );
+
+    net.state.dispatch(Command::SwitchPanel);
+    assert_eq!(net.state.active, Side::Right, "sanity: right is now active");
+
+    let local = tempfile::tempdir().expect("tempdir");
+    let source = local.path().join("x.txt");
+    File::create(&source).expect("create file");
+
+    net.state.drop_files(Side::Left, vec![source]);
+
+    assert_eq!(
+        net.state.active,
+        Side::Left,
+        "F40.10/F39.5: the panel still becomes active even though the drop is refused"
+    );
+    match &net.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                r#"Cannot copy into "\\srv\share\pack.zip\docs": the archive is read-only."#
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(net.state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.10/Q216: a drop of several paths at once (two files and a folder)
+/// onto a panel inside an archive is refused as a whole, exactly like the
+/// single-file case above - no partial processing: no job is queued, no
+/// dialog other than the one Error appears, and the archive is untouched.
+/// The archive guard in `drop_files` runs before `paths` is ever inspected
+/// per-item, so this holds regardless of how many paths were dropped or
+/// what they are.
+#[test]
+fn drop_of_several_paths_at_once_on_an_archive_panel_is_refused_as_a_whole() {
+    let (_left_dir, right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(state.active, Side::Right, "sanity: right is now active");
+
+    let file_one = right_dir.path().join("one.txt");
+    let file_two = right_dir.path().join("two.txt");
+    let sub_folder = right_dir.path().join("sub");
+    File::create(&file_one).expect("create one.txt");
+    File::create(&file_two).expect("create two.txt");
+    std::fs::create_dir(&sub_folder).expect("mkdir sub");
+
+    let expected_shown = state.display_path(&state.left.path);
+    state.drop_files(Side::Left, vec![file_one, sub_folder, file_two]);
+
+    assert_eq!(
+        state.active,
+        Side::Left,
+        "F40.10/F39.5: the panel still becomes active even though the drop is refused"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                &format!("Cannot copy into \"{expected_shown}\": the archive is read-only.")
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(
+        state.ops.queued.is_empty(),
+        "no job must be queued for any of the dropped paths"
+    );
+    assert_archive_unchanged(&zip_path, &before);
+}
+
+/// F40.10/Q216: "archive refusal always wins", the same precedent F39.5's
+/// share-list check already set (`dnd::tests::
+/// share_list_error_wins_even_when_every_dropped_path_is_already_in_the_
+/// folder`) - a drop on an archive panel still shows `copy_into_message`'s
+/// Error even when every dropped path's parent already equals the panel's
+/// own shown folder (the F39.4 "dropping files back where they came from"
+/// case). It must not fall through to `plan_drop`'s own `Ignore`: the
+/// archive guard in `drop_files` is checked, and returns, before `plan_drop`
+/// is even called.
+#[test]
+fn drop_on_an_archive_panel_still_refuses_even_when_the_dropped_paths_parent_is_the_same_folder() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    let before = archive_snapshot(&zip_path);
+
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"));
+
+    // The dropped path's parent is exactly the panel's own shown folder.
+    let source = zip_path.join("docs").join("a.txt");
+
+    let expected_shown = state.display_path(&state.left.path);
+    state.drop_files(Side::Left, vec![source]);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(message, &copy_into_message(OpKind::Copy, &expected_shown))
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(state.ops.queued.is_empty());
+    assert_archive_unchanged(&zip_path, &before);
+}

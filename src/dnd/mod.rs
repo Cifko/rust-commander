@@ -305,6 +305,48 @@ mod tests {
         assert_eq!(drag_out_items(&panel, row, false), None);
     }
 
+    /// T187 own coverage: `archive_row_is_not_draggable` above only marks the
+    /// single row that is also the pressed row, so it cannot tell "an
+    /// archive panel is never draggable" apart from "a *single* marked row's
+    /// drag is still refused by the archive check before the mark-set branch
+    /// below it ever runs" - this test marks more than one row (a genuine
+    /// marked *selection*, pressing a third, unmarked row) in an archive
+    /// panel and checks the drag is still `None`. The exclusion sits before
+    /// `panel.is_marked`/the marked-rows collection in `drag_out_items`
+    /// itself, so this passes unconditionally - but it is cheap to pin
+    /// directly rather than only inferred from reading the source.
+    #[test]
+    fn marked_selection_in_an_archive_panel_is_not_draggable() {
+        let (_dir, mut panel) = open_panel_with_files(&["x.txt", "y.txt", "z.txt"]);
+        let x = row_of(&panel, "x.txt");
+        let y = row_of(&panel, "y.txt");
+        let z = row_of(&panel, "z.txt");
+        panel.toggle_mark_at(x);
+        panel.toggle_mark_at(y);
+        panel.archive = Some(std::sync::Arc::new(
+            crate::archive::ArchiveIndex::from_members(
+                PathBuf::from(r"C:\dl\pack.zip"),
+                crate::archive::ArchiveFormat::Zip,
+                vec![crate::archive::RawMember {
+                    index: 0,
+                    name: "C:evil.exe".to_string(),
+                    is_dir: false,
+                    size: 1,
+                    modified: None,
+                    encrypted: false,
+                    skip: false,
+                }],
+            ),
+        ));
+
+        // Press the unmarked z.txt, which outside an archive would drag the
+        // marked selection (x and y, per `marked_pressed_row_drags_every_
+        // marked_row` above) - inside one it must still be None.
+        assert_eq!(drag_out_items(&panel, z, false), None);
+        // Pressing a marked row itself must also still be None.
+        assert_eq!(drag_out_items(&panel, x, false), None);
+    }
+
     /// F39.6's "These are not draggable" list names `[..]`, empty space, the
     /// headers/status line and share-list rows - but not folders. A plain
     /// subfolder row must drag exactly like a file row.

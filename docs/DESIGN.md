@@ -15293,7 +15293,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   failing) - found nothing further. RESULT: PASS. One explicitly optional item remains: a manual
   check that Enter on a member opens a real external program, which needs the user's explicit
   permission first and is not required to consider this task done.)*
-- [ ] T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10, Q216).
+- [x] T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10, Q216).
   - In `dnd/mod.rs` and `app.rs`:
     - a drop on a panel inside an archive gives `copy_into_message(Copy, <shown path>)`, as an
       Error dialog, and the panel still becomes active (the F39.5 share-list pattern);
@@ -15302,6 +15302,33 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   - If T177's wiring makes the row-draggability check live in `ui/panel_view.rs` rather than
     `drag_out_items`, this task touches `src/ui/**` and needs the ux-reviewer's APPROVE too.
   Deps: T177, T184, T185.
+  *(Done - half of this task shipped early, as a security hotfix during T184's own fix round:
+  `drag_out_items` returning `None` for an archive panel (`panel.archive.is_some()`), closing a
+  live, exploitable gap the moment archive navigation went in. The remaining half - a drop onto
+  an archive panel - is a one-line early guard in `AppState::drop_files`, right after
+  `activate_panel` and before `plan_drop`/`share_list_server` are even computed, deliberately
+  kept out of the egui-free `plan_drop` function (which is specifically about share-list
+  semantics, a different concept). Confirmed the row-draggability check lives entirely inside
+  `drag_out_items`, never duplicated in `ui/panel_view.rs`, so this task - unlike most of
+  F39/F40 - needed no ux-reviewer gate at all. One review round (APPROVE, no blocking findings;
+  confirmed the two states - inside-an-archive and inside-a-share-list - are structurally
+  mutually exclusive for any real panel, so the guards' ordering can't matter; confirmed the
+  "dropped paths' parent equals the archive folder" case - which would otherwise give `Ignore`
+  - still correctly refuses, because the guard returns before `plan_drop` is ever reached, not
+  because of some coincidental same-looking outcome) plus a tester's own pass (UNC-plus-archive
+  combined, multi-item drops, marked-selection drag-out) found nothing further. RESULT: PASS.
+  
+  **This closes F40 (read-only Zip/7z archive browsing) - all 8 tasks (T180-T187) are implemented,
+  reviewed, and tested.** Across the feature's history, the same "drive-prefixed archive member
+  name escapes via `Path::join`'s Windows drive-prefix quirk" bug was found and independently
+  fixed **six separate times** (T180's planning layer, T183's extraction, T184's navigation
+  *and* a live hotfix to already-shipped F39 drag-out code, T185's `confirm_dialog`/
+  `normalize_lexically` *twice*), two of which actually wrote a real file to disk during review
+  or testing before being caught. A final cross-feature grep sweep (T187's own testing pass)
+  found no remaining untested instance. T175 and T177 (the two F39 tasks this feature's
+  navigation/drag work depends on) remain implemented, reviewed, and tested but not yet checked
+  off - each is waiting only on the user's explicit permission for one or more real-mouse manual
+  checks, unrelated to F40 itself.)*
 
 Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not** re-added here.
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt

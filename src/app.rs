@@ -2924,16 +2924,34 @@ impl AppState {
     /// Otherwise activates `side` exactly like a click (F39.3), but leaves
     /// the cursor and both panels' marks untouched - unlike `click_row`,
     /// which is why this calls `activate_panel` directly rather than
-    /// `click_row` itself - then turns [`plan_drop`]'s answer into a dialog
-    /// or nothing: `Copy` opens the existing F3 Copy dialog (reusing
-    /// `Dialog::Transfer`/`confirm_dialog` unchanged, per F39.3's "From here
-    /// everything is F3"), `Error` shows F39.5's message, and `Ignore` does
-    /// nothing (F39.4).
+    /// `click_row` itself.
+    ///
+    /// F40.10/Q216 (T187): `side`'s panel being inside an archive "always
+    /// wins", exactly like F39.5's share-list check below - it is checked
+    /// first, before `plan_drop` is even called, and shows
+    /// `copy_into_message(Copy, <shown path>)` as an Error (the same message
+    /// and wording F5/F6 already use for a Copy/Move into an archive,
+    /// `Command::Copy`/`Command::Move` above) rather than going through
+    /// `plan_drop`'s own F39.4 "already here" check - an archive is a
+    /// different concept `plan_drop` was never designed to know about, so
+    /// this guard sits in `app.rs` only and leaves `plan_drop` itself
+    /// untouched.
+    ///
+    /// Otherwise turns [`plan_drop`]'s answer into a dialog or nothing:
+    /// `Copy` opens the existing F3 Copy dialog (reusing `Dialog::Transfer`/
+    /// `confirm_dialog` unchanged, per F39.3's "From here everything is
+    /// F3"), `Error` shows F39.5's message, and `Ignore` does nothing
+    /// (F39.4).
     pub fn drop_files(&mut self, side: Side, paths: Vec<PathBuf>) {
         if self.dialog.is_some() {
             return;
         }
         self.activate_panel(side);
+        if self.side_panel(side).archive.is_some() {
+            let shown = self.display_path(&self.side_panel(side).path);
+            self.show_error(copy_into_message(OpKind::Copy, &shown));
+            return;
+        }
         let folder = self.side_panel(side).path.clone();
         let folder_display = self.display_path(&folder);
         let share_list_server = self.share_list_server(side);
