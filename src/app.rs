@@ -11,11 +11,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::archive::extract::extract_job;
+use crate::archive::temp::TempFiles;
 use crate::archive::worker::{self as archive_worker, ArchiveJob, ArchiveOutcome, ArchiveResult};
 use crate::archive::{
     archive_candidates, copy_into_message, format_of_name, nested_message, read_only_message,
@@ -678,6 +680,15 @@ pub struct AppState {
     /// confused with a later one's. `AppState::new`/`new_with_repaint` start
     /// this at 1.
     next_viewer_id: u64,
+    /// T186 (F40.8, Q208): allocates the temporary files an archive member's
+    /// View/Open unpacks into (`start_unpack`). `new`/`new_with_repaint`
+    /// default this to the real process-wide `archive::temp::session_dir()`
+    /// (harmless to construct - it only stores a path, never touches disk on
+    /// its own), the same "real-but-safe default" shape `net_timeout` already
+    /// has; a test that actually drives an Unpack to completion overwrites
+    /// this with its own tempdir root first, for isolation, the same way a
+    /// test overwrites `launcher`/`trasher_factory`.
+    pub temp_files: TempFiles,
     /// F37 (T155): every currently open compare window, each a separate OS
     /// window (`ui/compare_view.rs::show_windows`), mirroring `viewers`
     /// above - any number can be open at once, several on the same pair of
@@ -1273,6 +1284,18 @@ enum PendingKind {
     /// (`share_of`), which - unlike `List`'s own pending - has no `ShareName`
     /// of its own to fall back on.
     Archive(PathBuf),
+    /// Extracting one archive member to a temporary file, for F3's `View` or
+    /// Enter/F38's `Open` (T186, F40.8, 5.20 "Unpack"). Exempt from the
+    /// F23.9 timeout and `net_repaint_after`, same reason as `Archive`
+    /// (Q209): a large member's own extraction may legitimately take a
+    /// while. `shown` is the member's own display path inside the archive -
+    /// `start_unpack`'s `Unpacking <name>...` status (`<name>` is `shown`'s
+    /// own file name) and `apply_archive_result`'s `Cannot open "<shown>":
+    /// <reason>` error both read it. The actual cancellation flag lives on
+    /// the owning `PendingNav`'s own `unpack_cancel` guard, not here, so this
+    /// variant stays plain data and `PendingKind` keeps deriving `Clone`/
+    /// `PartialEq`/`Eq` like every other variant.
+    Unpack { for_: UnpackFor, shown: PathBuf },
 }
 
 impl PendingKind {
@@ -1283,15 +1306,46 @@ impl PendingKind {
             PendingKind::List(share) => &share.server,
             PendingKind::Open(unc) => &unc.share.server,
             PendingKind::Shares(server) => server,
-            // Never actually reached: an `Archive` pending is excluded from
-            // the F23.9 timeout loop (the only caller that is not itself
-            // guarded by `pending.creds.is_some()`, which is always `false`
-            // for an `Archive` pending) - kept so this match stays
+            // Never actually reached: an `Archive`/`Unpack` pending is
+            // excluded from the F23.9 timeout loop (the only caller that is
+            // not itself guarded by `pending.creds.is_some()`, which is
+            // always `false` for either of them) - kept so this match stays
             // exhaustive as new `PendingKind` variants are added.
             PendingKind::Archive(_) => {
                 unreachable!("an Archive pending never reaches a call to server()")
             }
+            PendingKind::Unpack { .. } => {
+                unreachable!("an Unpack pending never reaches a call to server()")
+            }
         }
+    }
+}
+
+/// Which of F40.8's two triggers a [`PendingKind::Unpack`]'s result goes on
+/// to do with the temporary file, once extraction succeeds (5.20 "Unpack"):
+/// F3's `View` (the built-in viewer, or F22's launcher) or Enter/F38's
+/// `Open` (`open_entered_file`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnpackFor {
+    View,
+    Open,
+}
+
+/// T186's cancel-on-drop guard for a background `Unpack` (F40.8, 5.20
+/// "Unpack"): sets `cancel` the moment this is dropped, so a `PendingNav`
+/// that owns one, once superseded (a new navigation, or another F3/Enter on
+/// the same panel - every one of those replaces `net_pending[slot]`, the
+/// same "drop the old pending read first" rule every other kind already
+/// gets from `navigate`/`start_archive_read`), stops `unpack_member`'s
+/// worker-thread loop at its next chunk boundary. Lives on `PendingNav`
+/// itself (not inside `PendingKind::Unpack`), which stays plain data so
+/// `PendingKind` keeps deriving `Clone`/`PartialEq`/`Eq` like every other
+/// variant - `PendingNav` itself derives none of those.
+struct UnpackCancelGuard(Arc<AtomicBool>);
+
+impl Drop for UnpackCancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1320,6 +1374,13 @@ struct PendingNav {
     /// set only when credentials were tried"), and to remember accepted
     /// credentials in `session_credentials` on success.
     creds: Option<Credentials>,
+    /// T186 (F40.8): set only for a `PendingKind::Unpack` entry -
+    /// `start_unpack` sets this right after construction, the same way
+    /// `start_open`/`start_share_list` set `creds` afterwards. Dropping it
+    /// (superseded by a new navigation, or another F3/Enter on the same
+    /// panel) sets the worker's own cancel flag - see [`UnpackCancelGuard`]'s
+    /// own doc comment. `None` for every other kind.
+    unpack_cancel: Option<UnpackCancelGuard>,
 }
 
 impl PendingNav {
@@ -1344,6 +1405,7 @@ impl PendingNav {
             focus,
             status,
             creds: None,
+            unpack_cancel: None,
         }
     }
 
@@ -1541,6 +1603,7 @@ impl AppState {
             queue_focus_request: false,
             viewers: Vec::new(),
             next_viewer_id: 1,
+            temp_files: TempFiles::new(crate::archive::temp::session_dir()),
             compares: Vec::new(),
             next_compare_id: 1,
             exit_approved: false,
@@ -2004,7 +2067,18 @@ impl AppState {
                 }
             }
             // F22.1-F22.4: F3 and F4 open the cursor's file (5.8 "Dispatch").
-            Command::View => self.open_cursor_file(OpenKey::View),
+            // T186/5.20 "Dispatch guards": inside an archive, F3 starts an
+            // Unpack for `UnpackFor::View` instead - F4 needs no such split,
+            // since `Edit` is already one of `is_blocked_in_archive`'s
+            // commands and never reaches here from inside an archive at all.
+            Command::View => {
+                let side = self.active;
+                if self.active_panel().archive.is_some() {
+                    self.start_unpack(side, UnpackFor::View);
+                } else {
+                    self.open_cursor_file(OpenKey::View);
+                }
+            }
             Command::Edit => self.open_cursor_file(OpenKey::Edit),
             // F24.1: Ctrl+D's toggle (5.10 "Dispatch").
             Command::BookmarkMenu => self.toggle_bookmark_menu(),
@@ -2296,10 +2370,15 @@ impl AppState {
         let name = entry.name.clone();
         let cwd = panel.path.clone();
         // T184 review MAJOR: `child_path`, not a bare `Path::join` - see
-        // `PanelState::targets`'s own doc comment. View/Edit's real archive
-        // handling (Unpack, or the read-only block) is T185/T186's job;
-        // until then this simply reports "does not exist" for a member,
-        // exactly as it did before, but without the drive-escape risk.
+        // `PanelState::targets`'s own doc comment. This function itself is
+        // no longer reachable at all for a cursor row inside an archive:
+        // `Command::View`'s dispatch arm now starts an `Unpack` instead
+        // (T186, 5.20 "Dispatch guards") whenever the active panel is
+        // inside one, and `Command::Edit` is blocked even earlier, by
+        // `is_blocked_in_archive`, before `dispatch`'s own match is ever
+        // reached. `child_path` is kept here anyway as a second line of
+        // defence (T184's own review finding), not because either caller
+        // can still reach it with `panel.archive.is_some()`.
         let path = panel.child_path(&name);
         if !path.is_file() {
             self.show_error(format!("The file \"{}\" does not exist.", path.display()));
@@ -2996,6 +3075,16 @@ impl AppState {
         // an archive already, F40.13's "nested archive" message.
         if let Some(name) = cursor_file.filter(|name| format_of_name(name).is_some()) {
             if panel.archive.is_some() {
+                // Review MINOR 1: this is a no-op press as far as the
+                // listing goes, but F40.8's own text has "another F3/Enter
+                // there" cancel a pending Unpack - so clear a stale one here
+                // too, the same way `start_unpack`'s own early returns now
+                // do, rather than leaving a stale extraction running after
+                // the user's attention has already moved to this
+                // nested-archive row. An unrelated pending navigation (not
+                // an Unpack) is left alone - see `cancel_stale_unpack`'s own
+                // doc comment (review MINOR 1, round 3).
+                self.cancel_stale_unpack(side);
                 self.show_error(nested_message(&name));
             } else {
                 let target = panel.path.join(&name);
@@ -3011,22 +3100,18 @@ impl AppState {
             .get(panel.cursor)
             .is_some_and(|entry| entry.kind == EntryKind::File);
         if on_file_row {
-            // T184 review MAJOR: a non-archive file inside an archive used
-            // to fall through to `open_entered_file` below, built from
-            // `panel.path.join(&entry.name)`. 5.20's own text says this case
-            // "starts an Unpack for `UnpackFor::Open` instead of
-            // `open_entered_file`" (T186's job, not yet wired up) - it never
-            // said to fall through to the real-filesystem open. For an
-            // ordinarily-named member the fall-through only gave a harmless
-            // "does not exist" (the joined path isn't real), but for a
+            // T184 review MAJOR, now wired up by T186: a non-archive file
+            // inside an archive used to fall through to `open_entered_file`
+            // below, built from `panel.path.join(&entry.name)` - for a
             // member named like `C:calc.exe`, `Path::join` on Windows
             // discards `panel.path` entirely and returns the drive-relative
             // `C:calc.exe`, which can resolve to, and silently launch, a
-            // real file on the real filesystem. Until T186 wires up the
-            // real `UnpackFor::Open` pending, make this a clean no-op
-            // instead - never call `open_entered_file` on a path that was
-            // never a real filesystem path to begin with.
+            // real file on the real filesystem. 5.20's own text says this
+            // case "starts an Unpack for `UnpackFor::Open` instead of
+            // `open_entered_file`" - never falls through to the
+            // real-filesystem open at all.
             if panel.archive.is_some() {
+                self.start_unpack(side, UnpackFor::Open);
                 return;
             }
             let entry = &panel.entries[panel.cursor];
@@ -3315,6 +3400,102 @@ impl AppState {
         archive_worker::spawn(id, side, job, self.archive_tx.clone(), self.repaint.clone());
     }
 
+    /// Review MINOR 1 (round 3): drops `side`'s pending slot only when what
+    /// is actually sitting there is a stale `PendingKind::Unpack` - never an
+    /// unrelated in-flight `List`/`Open`/`Shares`/`Archive` navigation that
+    /// merely happens to be pending on the same side. `start_unpack`'s own
+    /// early-return cancel and `enter_row`'s nested-archive branch both call
+    /// this instead of clearing the slot unconditionally: `net_pending` is
+    /// shared infrastructure (T184), so an unconditional clear there would
+    /// also silently cancel that unrelated navigation, contradicting 5.20's
+    /// "a folder row, `[..]` or an empty panel does nothing, as F22.1 says" -
+    /// a normal (non-archive) panel's F3 on an equivalent row leaves any
+    /// pending entry alone, and this should too. `start_archive_read`'s own
+    /// unconditional replace (the normal "drop whatever was pending first"
+    /// rule every navigation kind already gets when it actually starts a new
+    /// one) is untouched by this - it only narrows the two call sites that
+    /// fire for a press that may turn out to be a no-op.
+    fn cancel_stale_unpack(&mut self, side: Side) {
+        let is_unpack = matches!(
+            self.net_pending[net_slot(side)].as_ref().map(|p| &p.kind),
+            Some(PendingKind::Unpack { .. })
+        );
+        if is_unpack {
+            self.net_pending[net_slot(side)] = None;
+        }
+    }
+
+    /// F40.8 (T186, 5.20 "Unpack"): starts extracting `side`'s cursor
+    /// file - already known to be a member of an open archive - to a fresh
+    /// temporary file, in the panel's pending slot. Clears that slot up
+    /// front when a stale Unpack is sitting there (the same "drop whatever
+    /// was pending there first" rule `navigate`/`start_open`/
+    /// `start_share_list` each apply at their own top), so a new navigation,
+    /// or another F3/Enter on this same panel - even one of this function's
+    /// own early returns below - drops an already-pending Unpack, and so its
+    /// `UnpackCancelGuard`, promptly (review MINOR 1: F40.8's own text -
+    /// "another F3/Enter there cancels the extraction" - reads as applying
+    /// even when this particular press turns out to be a no-op, not only
+    /// when it starts a new Unpack). An unrelated pending navigation (not an
+    /// Unpack) is left alone - see `cancel_stale_unpack`'s own doc comment
+    /// (review MINOR 1, round 3).
+    /// Marks are ignored (F40.8's own "as for F3 and F38" rule): this always
+    /// acts on the cursor row, never on marked targets. A folder row, `[..]`
+    /// or an empty panel does nothing beyond that cancellation (F22.1/
+    /// F40.4), mirroring `open_cursor_file`'s own identical early return for
+    /// a non-file cursor row.
+    fn start_unpack(&mut self, side: Side, for_: UnpackFor) {
+        self.cancel_stale_unpack(side);
+        let panel = self.side_panel(side);
+        let Some(ix) = panel.archive.clone() else {
+            return;
+        };
+        let Some(entry) = panel.entries.get(panel.cursor) else {
+            return;
+        };
+        if entry.kind != EntryKind::File {
+            return;
+        }
+        let name = entry.name.clone();
+        let shown = panel.child_path(&name);
+        let mut inner = relative_parts(&panel.path, &ix.file);
+        inner.push(name.clone());
+        // Defensive, mirroring `confirm_dialog`'s own identical guard around
+        // `ix.plan` (T185 review round 2): can't currently happen, since the
+        // cursor row always comes from a real `ix.list` entry in the first
+        // place, but surfaced as an explicit error instead of silently doing
+        // nothing if it ever did.
+        let Some(member) = ix.member(&inner) else {
+            let shown_text = self.display_path(&shown);
+            self.show_error(format!(
+                "\"{shown_text}\" could not be resolved inside the archive"
+            ));
+            return;
+        };
+
+        let dest = self.temp_files.alloc(&name);
+        let status = format!("Unpacking {name}...");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut pending = PendingNav::new(
+            PendingKind::Unpack {
+                for_,
+                shown: shown.clone(),
+            },
+            self.display_path(&shown),
+            Landing::Top,
+            None,
+            status,
+        );
+        pending.unpack_cancel = Some(UnpackCancelGuard(cancel.clone()));
+        let job = ArchiveJob::Unpack {
+            index: ix,
+            member,
+            dest,
+            cancel,
+        };
+        self.start_archive_read(side, job, pending);
+    }
+
     /// The share that `path` is in: its open mount's share, or the share its
     /// UNC text names (F23.1). `Err` is the F23.1 text for a path that names no
     /// share.
@@ -3482,11 +3663,15 @@ impl AppState {
                                 panel.focus_name(name);
                             }
                         }
-                        // An `Archive` pending's result always arrives on
-                        // `archive_rx`, not here (see `apply_archive_result`
-                        // below) - kept so this match stays exhaustive.
+                        // An `Archive`/`Unpack` pending's result always
+                        // arrives on `archive_rx`, not here (see
+                        // `apply_archive_result` below) - kept so this match
+                        // stays exhaustive.
                         PendingKind::Archive(_) => unreachable!(
                             "an Archive pending's result arrives via archive_rx, not net_rx"
+                        ),
+                        PendingKind::Unpack { .. } => unreachable!(
+                            "an Unpack pending's result arrives via archive_rx, not net_rx"
                         ),
                     }
                 }
@@ -3595,10 +3780,13 @@ impl AppState {
                                 self.show_error(message);
                             }
                         }
-                        // Same as the `Ok` match above: an `Archive`
-                        // pending's result never arrives here.
+                        // Same as the `Ok` match above: an `Archive`/
+                        // `Unpack` pending's result never arrives here.
                         PendingKind::Archive(_) => unreachable!(
                             "an Archive pending's result arrives via archive_rx, not net_rx"
+                        ),
+                        PendingKind::Unpack { .. } => unreachable!(
+                            "an Unpack pending's result arrives via archive_rx, not net_rx"
                         ),
                     }
                 }
@@ -3614,13 +3802,16 @@ impl AppState {
 
         for side in [Side::Left, Side::Right] {
             let slot = net_slot(side);
-            // F23.9's timeout never applies to an `Archive` pending (Q209):
-            // a large local 7z header or a 100,000-entry zip central
-            // directory can legitimately take a while, and there is no
-            // server to time out against anyway.
+            // F23.9's timeout never applies to an `Archive`/`Unpack`
+            // pending (Q209): a large local 7z header, a 100,000-entry zip
+            // central directory, or a huge member's own extraction can
+            // legitimately take a while, and there is no server to time out
+            // against anyway.
             let expired = self.net_pending[slot].as_ref().is_some_and(|pending| {
-                !matches!(pending.kind, PendingKind::Archive(_))
-                    && now.saturating_duration_since(pending.started) >= self.net_timeout
+                !matches!(
+                    pending.kind,
+                    PendingKind::Archive(_) | PendingKind::Unpack { .. }
+                ) && now.saturating_duration_since(pending.started) >= self.net_timeout
             });
             if !expired {
                 continue;
@@ -3645,7 +3836,10 @@ impl AppState {
     /// - `Plain`: applied exactly as an ordinary `NetJob::List` result is
     ///   applied today, including its own error texts, with `archive = None`.
     /// - `OpenFailed`: `Cannot open "<shown file>": <reason>` (F40.12).
-    /// - `Unpacked`: T186's own job; never produced by this task's `Open` job.
+    /// - `Unpacked` (T186, F40.8): `Ok(file)` goes on to `finish_unpack`;
+    ///   `Err(e)` shows `Cannot open "<shown>": <e.reason()>`, where `shown`
+    ///   is the member's own archive path (`PendingKind::Unpack`'s own
+    ///   field), never the temporary file's.
     fn apply_archive_result(&mut self, result: ArchiveResult) {
         let slot = net_slot(result.side);
         let is_current = self.net_pending[slot]
@@ -3711,9 +3905,54 @@ impl AppState {
                 let shown = self.display_path(&file);
                 self.show_error(format!("Cannot open \"{shown}\": {}", error.reason()));
             }
-            ArchiveOutcome::Unpacked(_) => {
-                unreachable!("T186's own job; no ArchiveJob::Unpack is ever started yet")
+            ArchiveOutcome::Unpacked(result) => {
+                let PendingKind::Unpack { for_, shown } = pending.kind else {
+                    unreachable!("apply_archive_result only ever handles an Unpack pending here")
+                };
+                match result {
+                    Ok(file) => self.finish_unpack(for_, file, shown),
+                    Err(error) => {
+                        let shown_text = self.display_path(&shown);
+                        self.show_error(format!(
+                            "Cannot open \"{shown_text}\": {}",
+                            error.reason()
+                        ));
+                    }
+                }
             }
+        }
+    }
+
+    /// F40.8's own success path (T186, 5.20 "Unpack"): what happens with the
+    /// freshly extracted temporary `file` once an `Unpack` succeeds,
+    /// depending on which of F3/Enter started it (`for_`). `shown` is the
+    /// member's own display path inside the archive (Q178's title format).
+    /// - `View`: the built-in viewer when the `Viewer` setting is empty
+    ///   (`Viewer::open_shown`, keeping `shown` - not `file` - as the title's
+    ///   path), otherwise F22's own launcher-request mechanism with `file`
+    ///   and its own parent folder as `cwd` - exactly the path a real file's
+    ///   F3 already takes with an external viewer set (`open_cursor_file`'s
+    ///   own tail), just fed the temporary file's path instead of a real
+    ///   one.
+    /// - `Open`: F38's own `open_entered_file(file, <file's own folder>)`.
+    fn finish_unpack(&mut self, for_: UnpackFor, file: PathBuf, shown: PathBuf) {
+        let cwd = file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| file.clone());
+        match for_ {
+            UnpackFor::View => {
+                let setting = self.settings.programs.viewer.clone();
+                if launch::program_text(&setting).is_none() {
+                    self.open_internal_viewer_shown(file, shown);
+                } else {
+                    let request = launch::file_request(&setting, &file, &cwd);
+                    if let Err(message) = self.launcher.launch(&request) {
+                        self.show_error(message);
+                    }
+                }
+            }
+            UnpackFor::Open => self.open_entered_file(file, cwd),
         }
     }
 
@@ -3745,9 +3984,14 @@ impl AppState {
         self.net_pending
             .iter()
             .flatten()
-            // Q209: an `Archive` pending never times out, so it must not
-            // force a repaint scheduled against `net_timeout` either.
-            .filter(|pending| !matches!(pending.kind, PendingKind::Archive(_)))
+            // Q209: an `Archive`/`Unpack` pending never times out, so
+            // neither must force a repaint scheduled against `net_timeout`.
+            .filter(|pending| {
+                !matches!(
+                    pending.kind,
+                    PendingKind::Archive(_) | PendingKind::Unpack { .. }
+                )
+            })
             .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))
             .min()
     }
@@ -4930,6 +5174,27 @@ impl AppState {
         match Viewer::open(id, path.clone()) {
             Ok(viewer) => self.viewers.push(viewer),
             Err(e) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
+        }
+    }
+
+    /// T186's own counterpart to [`AppState::open_internal_viewer`] (F40.8):
+    /// opens the built-in viewer on `file` (an archive member's freshly
+    /// extracted temporary copy), with `shown` - the member's own archive
+    /// path - recorded separately via `Viewer::open_shown` (Q178's title
+    /// format, `ui/viewer_view.rs::viewer_title`). On the (practically
+    /// unreachable, since `file` was just written successfully) `Err` case,
+    /// shows `Cannot open "<shown>": <reason>`, consistently with every
+    /// other F40.8 error - never the real temporary path, which would be
+    /// meaningless to the user.
+    fn open_internal_viewer_shown(&mut self, file: PathBuf, shown: PathBuf) {
+        let id = self.next_viewer_id;
+        self.next_viewer_id += 1;
+        match Viewer::open_shown(id, file, shown.clone()) {
+            Ok(viewer) => self.viewers.push(viewer),
+            Err(e) => self.show_error(format!(
+                "Cannot open \"{}\": {e}",
+                self.display_path(&shown)
+            )),
         }
     }
 
@@ -7733,5 +7998,313 @@ mod tests {
             None => panic!("expected a pending Shares read on the dest side"),
         }
         assert_eq!(state.active, Side::Right);
+    }
+
+    // ---- T186 review MAJOR (F40.8): `UnpackCancelGuard` genuinely sets
+    // the cancel flag ----------------------------------------------------
+    //
+    // `tests/app.rs`'s own `a_new_navigation_while_an_unpack_is_pending_
+    // cancels_it_with_no_viewer_opening` only proves the pre-existing
+    // stale-id-drop mechanism (already true from T184 onward, whether or
+    // not `UnpackCancelGuard::drop` does anything at all): a mutation that
+    // made that `drop` impl a no-op still left the whole suite green.
+    // These three tests instead read the cancel flag directly off the
+    // (private) `PendingNav::unpack_cancel` field, which only a unit test
+    // inside this module can reach - proving the flag itself, not just its
+    // downstream effect, actually flips.
+
+    /// A minimal, in-memory one-file archive index (never written to disk):
+    /// every assertion below runs synchronously, before any real background
+    /// `Unpack` job could finish, so there is nothing for a worker thread to
+    /// read.
+    fn one_file_archive_index(dir: &Path, member: &str) -> Arc<ArchiveIndex> {
+        let file = dir.join("pack.zip");
+        let members = vec![crate::archive::RawMember {
+            index: 0,
+            name: member.to_string(),
+            is_dir: false,
+            size: 4,
+            modified: None,
+            encrypted: false,
+            skip: false,
+        }];
+        Arc::new(ArchiveIndex::from_members(
+            file,
+            crate::archive::ArchiveFormat::Zip,
+            members,
+        ))
+    }
+
+    /// Puts `state`'s left panel inside `index`'s own root listing - exactly
+    /// what `apply_archive_result`'s `Opened` arm does once a real
+    /// `navigate` into the archive lands, just applied synchronously with
+    /// no worker thread - cursor on `member`'s row.
+    fn enter_archive_index(state: &mut AppState, index: &Arc<ArchiveIndex>, member: &str) {
+        let entries = index.list(&[]).expect("root must resolve");
+        let path = archive_path(&index.file, &[]);
+        state.left.archive = Some(index.clone());
+        state.left.apply_listing(path, entries, Landing::Top);
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == member)
+            .unwrap_or_else(|| panic!("{member} must be listed at the archive's root"));
+    }
+
+    /// The cancel flag of whichever `Unpack` is currently pending for the
+    /// left panel - panics if none is (every test below starts one first).
+    fn unpack_cancel_flag(state: &AppState) -> Arc<AtomicBool> {
+        state.net_pending[net_slot(Side::Left)]
+            .as_ref()
+            .and_then(|pending| pending.unpack_cancel.as_ref())
+            .map(|guard| guard.0.clone())
+            .expect("an Unpack must be pending with its own cancel guard")
+    }
+
+    #[test]
+    fn unpack_cancel_flag_starts_false_and_flips_true_when_a_navigation_supersedes_it() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        state.dispatch(Command::View);
+        let flag = unpack_cancel_flag(&state);
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "the flag must not be set while this Unpack is still the current pending one"
+        );
+
+        // A navigation away from the panel (GoUp, out of the archive's own
+        // root) supersedes the pending Unpack.
+        state.dispatch(Command::GoUp);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a navigation superseding the pending Unpack must set its cancel flag"
+        );
+    }
+
+    #[test]
+    fn unpack_cancel_flag_flips_true_when_a_second_view_supersedes_it() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        state.dispatch(Command::View);
+        let flag = unpack_cancel_flag(&state);
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // A second View on the very same row starts a brand-new Unpack,
+        // which must drop - and so cancel - the first one.
+        state.dispatch(Command::View);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a second View on the same panel must cancel the first Unpack"
+        );
+    }
+
+    /// Review MINOR 1: F40.8's own text - "another F3/Enter there cancels
+    /// the extraction" - applies even when that second press turns out to
+    /// be a no-op (here, F3 on the archive root's own `[..]` row), not only
+    /// when it starts a fresh Unpack. `start_unpack` now clears the pending
+    /// slot unconditionally, before any of its own early returns.
+    #[test]
+    fn f3_on_a_noop_row_in_the_same_panel_still_cancels_a_pending_unpack() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        state.dispatch(Command::View);
+        let flag = unpack_cancel_flag(&state);
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // Move the cursor to the `[..]` row - a no-op for F3 (F22.1/F40.4).
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("the archive root has a `[..]` row");
+        state.dispatch(Command::View);
+
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "F3 on a no-op row must still cancel a pending Unpack in the same panel"
+        );
+        assert!(
+            state.left.archive.is_some(),
+            "a no-op F3 press must not otherwise change the panel"
+        );
+    }
+
+    /// Review MINOR 1 (round 3): the fix narrows `start_unpack`'s clear to a
+    /// stale `PendingKind::Unpack` only - an unrelated pending navigation
+    /// (here, a `List` read already in flight on the very same side, as if
+    /// GoUp had just started reading the archive's share-hosted holding
+    /// folder before it resolved) must survive an F3 press on a no-op row
+    /// (the archive root's own `[..]`) in the same archive panel, exactly as
+    /// a normal (non-archive) panel's F3 on an equivalent row would leave it
+    /// alone (F22.1) - the unconditional clear from the previous round would
+    /// have wrongly cancelled it.
+    #[test]
+    fn f3_on_a_noop_row_leaves_an_unrelated_pending_navigation_alone() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        let share = ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        };
+        state.net_pending[net_slot(Side::Left)] = Some(pending_for_test(share.clone(), 7, None));
+
+        // Move the cursor to the `[..]` row - a no-op for F3 (F22.1/F40.4).
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("the archive root has a `[..]` row");
+        state.dispatch(Command::View);
+
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(
+                pending.kind,
+                PendingKind::List(share),
+                "an unrelated pending navigation must survive a no-op F3 press \
+                 on the same panel"
+            ),
+            None => panic!("a no-op F3 press must not clear an unrelated pending navigation"),
+        }
+    }
+
+    /// `cancel_stale_unpack`'s own boundary (tester follow-up to review MINOR
+    /// 1, round 3): the one existing test above only tries a stale
+    /// `PendingKind::List` sitting in the slot. A `PendingKind::Open` can
+    /// plausibly be the one actually pending at the moment of a no-op F3
+    /// press too - e.g. a share connect started for an archive reached
+    /// through `\\srv\share\pack.zip`, not yet resolved, while the user
+    /// presses F3 on the `[..]` row of an *already*-open archive on the same
+    /// panel's other side... in practice `navigate`'s own synchronous-apply
+    /// rule means an already-open archive panel's pending slot is only ever
+    /// genuinely free or holding its own `Unpack`, never a live `Open` at
+    /// the same time - but `cancel_stale_unpack`'s own `matches!` guard must
+    /// still get this right regardless of how the slot got into that shape,
+    /// since nothing enforces that invariant structurally. Same assertion
+    /// shape as the `List` version: the `Open` pending must survive.
+    #[test]
+    fn f3_on_a_noop_row_leaves_an_open_pending_navigation_alone() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        let share = ShareName {
+            server: "srv".to_string(),
+            share: "share".to_string(),
+        };
+        let unc = UncPath {
+            share: share.clone(),
+            rest: Vec::new(),
+        };
+        state.net_pending[net_slot(Side::Left)] =
+            Some(pending_for_test(share, 9, Some(unc.clone())));
+
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("the archive root has a `[..]` row");
+        state.dispatch(Command::View);
+
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(
+                pending.kind,
+                PendingKind::Open(unc),
+                "an unrelated pending Open navigation must survive a no-op F3 press"
+            ),
+            None => panic!("a no-op F3 press must not clear an unrelated pending Open"),
+        }
+    }
+
+    /// `cancel_stale_unpack`'s own boundary, continued: a stale
+    /// `PendingKind::Shares` (F23.14's own server-shares listing) sitting in
+    /// the slot - the scenario the task text raises explicitly ("starting to
+    /// connect to a share, then entering an archive on that share, then
+    /// pressing a no-op F3 before the connect finishes" is this shape, one
+    /// step earlier than `Open`) - must survive a no-op F3 press on the same
+    /// panel exactly like `List`/`Open` do above.
+    #[test]
+    fn f3_on_a_noop_row_leaves_a_shares_pending_navigation_alone() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        let mut pending = PendingNav::new(
+            PendingKind::Shares("srv".to_string()),
+            "\\\\srv".to_string(),
+            Landing::Top,
+            None,
+            "Reading \\\\srv...".to_string(),
+        );
+        pending.id = 11;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("the archive root has a `[..]` row");
+        state.dispatch(Command::View);
+
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(
+                pending.kind,
+                PendingKind::Shares("srv".to_string()),
+                "an unrelated pending Shares navigation must survive a no-op F3 press"
+            ),
+            None => panic!("a no-op F3 press must not clear an unrelated pending Shares"),
+        }
+    }
+
+    /// `cancel_stale_unpack`'s own boundary, continued: a stale
+    /// `PendingKind::Archive` (T184's own "locating and reading an archive"
+    /// pending, e.g. for a *second*, not-yet-resolved archive reached from
+    /// one of this archive's own rows, or from the other panel racing on the
+    /// same side - however it got there) must survive a no-op F3 press too.
+    #[test]
+    fn f3_on_a_noop_row_leaves_an_archive_pending_navigation_alone() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        enter_archive_index(&mut state, &index, "readme.txt");
+
+        let other_archive = left_dir.path().join("other.zip");
+        let mut pending = PendingNav::new(
+            PendingKind::Archive(other_archive.clone()),
+            other_archive.display().to_string(),
+            Landing::Top,
+            None,
+            format!("Reading {}...", other_archive.display()),
+        );
+        pending.id = 13;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        state.left.cursor = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Parent)
+            .expect("the archive root has a `[..]` row");
+        state.dispatch(Command::View);
+
+        match &state.net_pending[net_slot(Side::Left)] {
+            Some(pending) => assert_eq!(
+                pending.kind,
+                PendingKind::Archive(other_archive),
+                "an unrelated pending Archive navigation must survive a no-op F3 press"
+            ),
+            None => panic!("a no-op F3 press must not clear an unrelated pending Archive"),
+        }
     }
 }

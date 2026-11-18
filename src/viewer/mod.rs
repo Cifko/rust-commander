@@ -125,6 +125,15 @@ impl Default for PageLayout {
 pub struct Viewer {
     pub id: u64,
     pub path: PathBuf,
+    /// T186 (F40.8, Q178): the path shown in the window title
+    /// (`ui/viewer_view.rs::viewer_title`), kept separate from `path` (the
+    /// real location `source` actually reads bytes from) for an archive
+    /// member's temporary extracted copy, where the two differ - here it is
+    /// the member's own path inside the archive. Equal to `path` for every
+    /// other caller (`Viewer::open`/`from_source`, both of which delegate to
+    /// [`Viewer::open_shown`]/[`Viewer::from_source_shown`] with `shown ==
+    /// path`), so their titles are unchanged by this field's addition.
+    pub shown_path: PathBuf,
     pub mode: ViewMode,
     pub source: FileSource,
     /// Set on construction (F36.4: "It gets keyboard focus when it opens"),
@@ -271,17 +280,39 @@ impl Viewer {
     /// caller (`AppState::open_internal_viewer`) to turn into that error
     /// message; no `Viewer` is created for it.
     pub fn open(id: u64, path: PathBuf) -> io::Result<Self> {
-        let source = FileSource::open(&path)?;
-        Ok(Self::from_source(id, path, source))
+        Self::open_shown(id, path.clone(), path)
+    }
+
+    /// T186 (F40.8): like [`Viewer::open`], but records `shown` - the path
+    /// shown in the window title (Q178) - separately from `file`, the real
+    /// path `source` reads bytes from. Used for an archive member's
+    /// temporary extracted copy, where the two differ; every other caller
+    /// (`Viewer::open`) passes the same path for both, which is exactly
+    /// `open`'s own previous behavior.
+    pub fn open_shown(id: u64, file: PathBuf, shown: PathBuf) -> io::Result<Self> {
+        let source = FileSource::open(&file)?;
+        Ok(Self::from_source_shown(id, file, shown, source))
     }
 
     /// The test seam: builds a [`Viewer`] over an already-built [`FileSource`]
     /// (e.g. one over a `Cursor<Vec<u8>>` or `SyntheticSource`), the same way
     /// `FileSource::new` is `FileSource::open`'s own test seam.
     pub fn from_source(id: u64, path: PathBuf, source: FileSource) -> Self {
+        Self::from_source_shown(id, path.clone(), path, source)
+    }
+
+    /// [`Viewer::from_source`]'s own `shown_path`-aware counterpart (T186),
+    /// mirroring [`Viewer::open_shown`]'s relationship to [`Viewer::open`].
+    pub fn from_source_shown(
+        id: u64,
+        path: PathBuf,
+        shown_path: PathBuf,
+        source: FileSource,
+    ) -> Self {
         Self {
             id,
             path,
+            shown_path,
             mode: ViewMode::Text,
             source,
             focus_pending: true,

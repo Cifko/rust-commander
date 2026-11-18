@@ -15231,7 +15231,7 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
     own root with zero remaining parts, and a drive-prefixed member target reached through a
     share-hosted archive (stacking both escape dimensions in one input) - and found nothing
     further. RESULT: PASS.)*
-- [ ] T186 (F40): View and open members (F40.8; 5.20 "Unpack", "The viewer's title",
+- [x] T186 (F40): View and open members (F40.8; 5.20 "Unpack", "The viewer's title",
   "Temporary files").
   - `PendingKind::Unpack` with cancel-on-drop; F3 and Enter on member files.
   - `Viewer::open_shown` and `shown_path`; `viewer_title` in `ui/viewer_view.rs` uses it.
@@ -15248,14 +15248,51 @@ APPROVE as well. T187 waits for F39's T177, so it never collides with F39's in-r
   - Touches `src/ui/**`, so it also needs the ux-reviewer's APPROVE.
   - A manual check that Enter on a member opens a real program is optional, and needs the user's
     explicit permission first (CLAUDE.md).
-  - **Advisory from T184's own review** (not a bug today, only because `unpack_member` already
-    rejects any `!name_ok` member before writing anything): `TempFiles::alloc` (`root.join(n).
-    join(name)`) would itself rebuild a drive-relative path for a drive-prefixed member name, the
-    same `Path::join` quirk fixed elsewhere in F40. Keep the `unpack_member`-rejects-first-
-    before-`alloc`'s-result-is-ever-used ordering intact; consider (cheap extra safety, not
-    required) building `alloc`'s own path as text instead of via `Path::join`, matching the
-    pattern this task's own `child_path`/`archive_path` helpers already established.
+  - **Upgraded from T184's own review from "consider, not required" to required**, given that
+    this exact bug class (a drive-prefixed archive member name escaping via `Path::join`'s
+    Windows quirk) has now been found and fixed six separate times across T180/T183/T184(x2)/
+    T185(x2), twice while actually writing a real file to disk during testing: `TempFiles::alloc`
+    (`root.join(n).join(name)`) has the identical quirk, currently safe only because
+    `unpack_member` already rejects any `!name_ok` member before writing anything. Build
+    `alloc`'s own path as text (never via `Path::join`/`PathBuf::push` on the member's own name)
+    the same way `archive_path`/`child_path` already do, rather than relying solely on the
+    reject-first ordering to stay safe - that ordering must still be kept intact regardless, as a
+    second line of defence.
   Deps: T183, T184.
+  *(Done - `PendingKind::Unpack`/`UnpackFor`/`UnpackCancelGuard` built on T184's own
+  background-worker pending-slot infrastructure (reused, not duplicated); `start_unpack`/
+  `finish_unpack` wired into `Command::View`'s dispatch and `enter_row`'s T184 no-op stopgap
+  (replaced with the real thing); `Viewer::shown_path`/`open_shown` (every existing caller keeps
+  `shown_path == path`, confirmed unchanged); `viewer_title` now reads `shown_path`
+  (`src/ui/viewer_view.rs`, the only `src/ui/**` file touched); `TempFiles::alloc` rebuilt as pure
+  text concatenation per the "required, not optional" advisory above - adversarially tested with
+  14+ drive-prefixed/colon-containing names across two separate review rounds and found genuinely
+  safe each time, making it the single most battle-tested function in the whole feature; no
+  seventh instance of the bug class found anywhere in this task despite that scrutiny. Two review
+  rounds plus a confirmation and a small cleanup round: round 1 found a real MAJOR - the new
+  cancel-on-drop guard's "the cancel flag is set" criterion was completely untested, and a
+  mutation proved it: disabling the guard outright left the entire suite passing, because the
+  existing test only exercised T184's older stale-id-drop mechanism, which works whether or not
+  the new guard does anything at all - fixed with tests that read the private `AtomicBool`
+  directly and prove it flips. Also found: a no-op F3/Enter press (on a folder row, `[..]`, or a
+  nested archive) didn't cancel a stale pending Unpack as F40.8's text requires - fixed, but the
+  first attempt cleared the shared pending slot unconditionally, silently cancelling an unrelated
+  in-flight navigation (a share connect, a different archive's read) that happened to be sitting
+  in the same slot - caught by the confirmation round and narrowed to only clear a genuine
+  `PendingKind::Unpack`. The confirmation round also found and fixed a real cross-platform build
+  break: an ungated `std::os::windows` import in code meant to also compile (with stub behavior)
+  on non-Windows targets - every other such import in this codebase was already `#[cfg(windows)]`
+  except this one. UX review: APPROVE on the one UI change (the viewer's title) with no findings,
+  after rendering it headlessly across plain/nested/long-path cases and the mid-extraction/
+  cancellation states - judged the title format change faithful to the design and visually clean.
+  Tester's own independent pass (beyond the reviewers' own 14+ adversarial `alloc` inputs) added
+  coverage for the narrowed pending-slot fix's remaining `PendingKind` variants, a rapid sequence
+  of View presses on different members (confirming only the last one's viewer opens and no temp
+  path collides with another), unusual-but-valid Unicode/spaced member names end to end, and a
+  deterministic trigger of `open_shown`'s own failure path (distinct from the Unpack itself
+  failing) - found nothing further. RESULT: PASS. One explicitly optional item remains: a manual
+  check that Enter on a member opens a real external program, which needs the user's explicit
+  permission first and is not required to consider this task done.)*
 - [ ] T187 (F40, F39): Drag-and-drop rules for archive panels (F40.10, Q216).
   - In `dnd/mod.rs` and `app.rs`:
     - a drop on a panel inside an archive gives `copy_into_message(Copy, <shown path>)`, as an

@@ -24,6 +24,7 @@ use commander::app::{
     BookmarkMenu, CloseDecision, Dialog, JobMeta, PathEdit, QuickSearch, SearchStatus,
     SettingsDraft, SettingsTab, Side,
 };
+use commander::archive::temp::TempFiles;
 use commander::archive::{
     copy_into_message, nested_message, read_only_message, COMPARE_IN_ARCHIVE_ERROR,
 };
@@ -17503,43 +17504,513 @@ fn child_path_outside_an_archive_matches_plain_path_join() {
     }
 }
 
-/// F38.2/F1.10: Enter always acts on the cursor row, but never moves the
-/// cursor by itself (only a mouse click does, before Enter/double-click
-/// runs - see `double_click_row`, which calls `click_row` first). The
-/// T184-review stopgap that makes Enter on a non-archive file row inside an
-/// archive panel a clean no-op (ahead of T186's real `UnpackFor::Open`) must
-/// still behave like every other "Enter does nothing more" case (F38.2's
-/// own "on an empty panel, nothing happens") - not silently also skip
-/// whatever cursor confirmation a plain Enter keypress already implies. This
-/// proves the no-op really is a no-op: no dialog, no panel/cursor change,
-/// nothing launched - matching a plain Enter on an ordinary file that no
-/// longer exists in spirit (F38.5), except here there is nothing to report
-/// at all because the path was never a real filesystem path to begin with.
+/// Installs a fresh tempdir `TempFiles` root on `state` (T186, 5.20
+/// "Temporary files"), for test isolation - the real default
+/// (`archive::temp::session_dir()`) would otherwise write into the real OS
+/// temp directory under `%TEMP%\Commander\<pid>`. Returns the `TempDir` so
+/// its own `Drop` cleans up afterwards.
+fn install_test_temp_files(state: &mut AppState) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("tempdir");
+    state.temp_files = TempFiles::new(root.path().to_path_buf());
+    root
+}
+
+/// F38.2/F1.10/T186 (F40.8): Enter always acts on the cursor row, but never
+/// moves the cursor by itself (only a mouse click does, before Enter/
+/// double-click runs - see `double_click_row`, which calls `click_row`
+/// first). This replaces the old T184-review stopgap test (a clean no-op,
+/// ahead of T186's real `UnpackFor::Open`) now that Enter on a member
+/// starts a real Unpack: the panel/cursor/listing still do not change while
+/// it is pending (same shape as the old no-op proved), and once it
+/// completes, F38's own `open_entered_file` opens the temporary file's
+/// association - sending the fake launcher an `Associated` request naming
+/// the real temporary file, never the virtual archive path (the drive-
+/// escape risk T184's review found if this ever fell through to a bare
+/// `panel.path.join(name)`).
 #[test]
-fn enter_on_a_non_archive_file_row_inside_an_archive_is_a_clean_no_op() {
-    let (_left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+fn enter_on_a_member_file_starts_an_unpack_then_opens_its_association() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
     enter_archive(&mut state, &count, "pack.zip");
+    let _temp_root = install_test_temp_files(&mut state);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
 
     let row = row_named(&state, Side::Left, "readme.txt");
     state.left.cursor = row;
     let before_path = state.left.path.clone();
     let before_entries = state.left.entries.clone();
-    let before_dialog = state.dialog.clone();
 
     state.dispatch(Command::Enter);
 
     assert_eq!(
-        state.dialog, before_dialog,
-        "no dialog at all - a clean no-op, not an error"
+        state.pending_status(Side::Left),
+        Some("Unpacking readme.txt...")
     );
     assert_eq!(
         state.left.cursor, row,
-        "the cursor stays exactly where Enter found it - keyboard Enter \
-         never moves the cursor on its own, only a preceding click does"
+        "Enter never moves the cursor on its own, only a preceding click does"
     );
-    assert_eq!(state.left.path, before_path, "the panel does not change");
+    assert_eq!(
+        state.left.path, before_path,
+        "the panel's listing does not change"
+    );
     assert_eq!(state.left.entries, before_entries);
     assert!(state.left.archive.is_some());
+
+    wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(state.pending_status(Side::Left), None);
+    let seen = requests.borrow();
+    assert_eq!(seen.len(), 1, "exactly one launch request: {seen:?}");
+    match &seen[0] {
+        LaunchRequest::Associated { file, cwd } => {
+            assert_ne!(
+                file,
+                &zip_path.join("readme.txt"),
+                "must be the real temporary file, never the virtual archive path"
+            );
+            assert_eq!(
+                std::fs::read(file).expect("read the temp file"),
+                vec![b'r'; 120]
+            );
+            assert_eq!(Some(cwd.as_path()), file.parent());
+        }
+        other => panic!("expected an Associated request, got {other:?}"),
+    }
+}
+
+/// F3/F22.4/T186 (F40.8): with a `Viewer` program explicitly set, F3 on a
+/// member starts an Unpack whose success sends the fake launcher a
+/// `Program` request naming the real temporary file's path (F22.4), not the
+/// virtual archive path - the exact same request shape an ordinary file's
+/// F3 already sends with a custom viewer (`view_with_a_custom_viewer_gets_
+/// a_program_file`), just fed the temporary file instead of a real one.
+#[test]
+fn view_with_a_viewer_program_set_sends_the_launcher_the_temp_files_path() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let _temp_root = install_test_temp_files(&mut state);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    state.settings.programs.viewer = "notepad.exe".to_string();
+
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::View);
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some("Unpacking readme.txt...")
+    );
+
+    wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(state.dialog, None);
+    assert_eq!(
+        state.viewers.len(),
+        0,
+        "the built-in viewer never opens too"
+    );
+    let seen = requests.borrow();
+    assert_eq!(seen.len(), 1, "exactly one launch request: {seen:?}");
+    match &seen[0] {
+        LaunchRequest::Program {
+            program,
+            args: LaunchArgs::File(file),
+            cwd,
+        } => {
+            assert_eq!(program, &PathBuf::from("notepad.exe"));
+            assert_ne!(
+                file,
+                &zip_path.join("readme.txt"),
+                "must be the real temporary file, never the virtual archive path"
+            );
+            assert_eq!(
+                std::fs::read(file).expect("read the temp file"),
+                vec![b'r'; 120]
+            );
+            assert_eq!(Some(cwd.as_path()), file.parent());
+        }
+        other => panic!("expected a Program request, got {other:?}"),
+    }
+}
+
+/// F40.8/5.20 "Unpack": starting a new navigation of the same panel while an
+/// Unpack is still pending for it cancels that Unpack cleanly - the
+/// cancel-on-drop guard (`UnpackCancelGuard`) fires the instant `navigate`
+/// drops the panel's old pending entry (its own unconditional `self.
+/// net_pending[..] = None` at the very top, same as every other kind of
+/// pending read it supersedes). No viewer ever opens (even once the worker
+/// thread's own late result arrives and is drained): its id no longer
+/// matches the panel's new pending slot, so `apply_archive_result`'s own id
+/// check drops it, exactly like a stale `List`/`Open`/`Archive` result
+/// already does today.
+#[test]
+fn a_new_navigation_while_an_unpack_is_pending_cancels_it_with_no_viewer_opening() {
+    let (left_dir, _right_dir, mut state, count, _zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let _temp_root = install_test_temp_files(&mut state);
+
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::View);
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some("Unpacking readme.txt...")
+    );
+
+    // Supersedes the pending Unpack read before it can ever be applied -
+    // `navigate`'s own unconditional drop of the old pending entry, the
+    // same mechanism every other kind of pending read already relies on.
+    state.dispatch(Command::GoUp);
+    assert_eq!(
+        state.left.path,
+        left_dir.path().to_path_buf(),
+        "GoUp from the archive's own root returns to the real holding folder"
+    );
+    assert!(state.left.archive.is_none());
+    assert_eq!(
+        state.pending_status(Side::Left),
+        None,
+        "the pending slot now belongs to (or is clear after) the new navigation, \
+         not the superseded Unpack"
+    );
+
+    // Let the superseded worker's own late result land and be drained,
+    // proving it is silently dropped rather than ever opening a viewer.
+    wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.viewers.len(),
+        0,
+        "no viewer ever opens for a cancelled Unpack"
+    );
+    assert_eq!(state.dialog, None);
+}
+
+/// F40.8/F40.12: an encrypted member gives the exact F40.12 wording through
+/// this new Unpack path, flowing end to end rather than reimplemented - the
+/// same text `tests/archive.rs`'s own `unpack_member` tests already pin at
+/// the lower level, now observed through `dispatch`/`poll_net`.
+#[test]
+fn view_on_an_encrypted_member_shows_f40_12s_exact_text() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("secret.zip");
+    {
+        let file = File::create(&zip_path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("secret.txt", opts).expect("start_file");
+        zip.write_all(&[b's'; 16]).expect("write_all");
+        zip.finish().expect("finish");
+    }
+    {
+        // Direct byte-patching (general-purpose bit 0, both headers) -
+        // mirrors `tests/archive.rs`'s own `patch_encrypted_flag` (Q210:
+        // this crate's `zip` feature set has no `aes-crypto` writer).
+        const LOCAL_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+        const CENTRAL_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+        let mut bytes = std::fs::read(&zip_path).expect("read");
+        let local = bytes
+            .windows(4)
+            .position(|w| w == LOCAL_SIG)
+            .expect("local file header signature");
+        bytes[local + 6] |= 0x01;
+        let central = bytes
+            .windows(4)
+            .position(|w| w == CENTRAL_SIG)
+            .expect("central directory header signature");
+        bytes[central + 8] |= 0x01;
+        std::fs::write(&zip_path, &bytes).expect("rewrite with the encrypted flag set");
+    }
+
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let _temp_root = install_test_temp_files(&mut state);
+
+    enter_archive(&mut state, &count, "secret.zip");
+    state.left.cursor = row_named(&state, Side::Left, "secret.txt");
+    state.dispatch(Command::View);
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some("Unpacking secret.txt...")
+    );
+
+    wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "Cannot open \"{}\": the file is encrypted. Encrypted archives are not supported",
+                zip_path.join("secret.txt").display()
+            ),
+        })
+    );
+    assert_eq!(state.viewers.len(), 0, "no viewer opens on a failed unpack");
+}
+
+/// F40.8/5.20 "Unpack": a rapid sequence of View presses on *different*
+/// member files in the same panel, none of them waited out before the
+/// next - not just one navigation superseding one Unpack
+/// (`a_new_navigation_while_an_unpack_is_pending_cancels_it_with_no_viewer_
+/// opening` above only tries that single-supersession shape). Only the
+/// *last* press's Unpack (the second `a.txt` press, after an intervening
+/// `b.md` press) may ever end up with a viewer open; no intermediate
+/// attempt's result - even the first `a.txt` attempt, which shares its
+/// member's own leaf name with the winning one - must ever flash one open,
+/// and `TempFiles::alloc` must hand out a genuinely fresh path to every one
+/// of the three attempts (checked here by reading the counter's own
+/// progress via two bracketing `alloc` probe calls - `state.temp_files` is
+/// a public `AppState` field precisely so a test can do this), not reuse
+/// the first `a.txt` attempt's path for the winning third one just because
+/// they share a name.
+#[test]
+fn a_rapid_sequence_of_views_on_different_members_only_lets_the_last_one_win() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let _temp_root = install_test_temp_files(&mut state);
+
+    // Into `docs`, synchronously (F40's own "already inside an open
+    // archive" navigate rule) - no extra wait needed.
+    state.left.cursor = row_named(&state, Side::Left, "docs");
+    state.dispatch(Command::Enter);
+    assert_eq!(state.left.path, zip_path.join("docs"), "sanity");
+
+    let probe_before = state.temp_files.alloc("zzz_probe_before.bin");
+    let n_before: u64 = probe_before
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse().ok())
+        .expect("alloc's own `<root>\\<n>\\<name>` shape must parse");
+
+    let baseline = count.load(Ordering::SeqCst);
+
+    // Attempt 1: View on `a.txt`.
+    state.left.cursor = row_named(&state, Side::Left, "a.txt");
+    state.dispatch(Command::View);
+    assert_eq!(
+        state.viewers.len(),
+        0,
+        "no viewer opens synchronously from dispatch alone"
+    );
+
+    // Attempt 2, immediately, on a *different* member (`b.md`) in the same
+    // panel - supersedes attempt 1 before it could ever be applied.
+    state.left.cursor = row_named(&state, Side::Left, "b.md");
+    state.dispatch(Command::View);
+    assert_eq!(state.viewers.len(), 0);
+
+    // Attempt 3, immediately, back on `a.txt` - the same leaf name as
+    // attempt 1, but it must get its own fresh temporary path, and this is
+    // the one that must actually win.
+    state.left.cursor = row_named(&state, Side::Left, "a.txt");
+    state.dispatch(Command::View);
+    assert_eq!(state.viewers.len(), 0);
+
+    // All three attempts' background jobs have had their own chance to run
+    // and repaint by now (whether any of the first two ever got that far on
+    // their own worker thread or were cancelled first) - draining the
+    // channel below must still apply only the one matching the current
+    // pending id (attempt 3's).
+    wait_until_repaint_count(&count, baseline + 3, Duration::from_secs(10));
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.viewers.len(),
+        1,
+        "exactly one viewer ever opens, for the last (winning) attempt only"
+    );
+    assert_eq!(
+        std::fs::read(&state.viewers[0].path).expect("read the temp file"),
+        vec![b'a'; 2_048],
+        "the winning viewer's bytes must be a.txt's own (not b.md's, and not a stale \
+         a.txt attempt's)"
+    );
+    assert_eq!(
+        state.viewers[0].shown_path,
+        zip_path.join("docs").join("a.txt")
+    );
+    assert_eq!(state.dialog, None);
+
+    let probe_after = state.temp_files.alloc("zzz_probe_after.bin");
+    let n_after: u64 = probe_after
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse().ok())
+        .expect("alloc's own `<root>\\<n>\\<name>` shape must parse");
+    assert!(
+        n_after - n_before >= 4,
+        "the counter must have advanced by at least one per View press (3) plus this \
+         closing probe itself (1): before={n_before} after={n_after} - a smaller gap would \
+         mean two attempts were handed the very same numbered path"
+    );
+}
+
+/// F40.8/Q178: `open_internal_viewer_shown`'s own `Err` branch - `Viewer::
+/// open_shown` failing for a reason distinct from the Unpack itself having
+/// failed (its doc comment calls this "practically unreachable, since
+/// `file` was just written successfully", but never structurally
+/// impossible: nothing stops something else - a locked-file security
+/// scanner, a concurrent cleanup, disk pressure - from touching the
+/// temporary file in the brief window between a successful Unpack and this
+/// call). Deterministically forced here by deleting the already-fully-
+/// written temporary file ourselves, on the test's own single thread, after
+/// `wait_until_repaint_count` has already observed the worker's completion
+/// (so the file is known to exist, fully written) but before `poll_net`
+/// ever applies that result - no real race with any other thread. Must show
+/// `Cannot open "<the member's own archive path>": <reason>`, the same
+/// F40.8 wording shape every other Unpack-related failure already uses,
+/// never the (meaningless to the user) temporary path, and open no viewer.
+#[test]
+fn open_shown_failing_after_a_successful_unpack_shows_the_f40_8_error_not_a_viewer() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    let temp_root = install_test_temp_files(&mut state);
+
+    state.left.cursor = row_named(&state, Side::Left, "readme.txt");
+    state.dispatch(Command::View);
+    assert_eq!(
+        state.pending_status(Side::Left),
+        Some("Unpacking readme.txt...")
+    );
+
+    wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+
+    // The worker thread has already finished and sent its result by now
+    // (the very invariant `wait_until_repaint_count` + `poll_net` already
+    // relies on everywhere else in this suite) - the temp file exists,
+    // fully written. Delete it ourselves before `poll_net` ever applies
+    // that result, forcing `Viewer::open_shown`'s own `FileSource::open`
+    // to fail for a reason that has nothing to do with the Unpack itself.
+    let dest = temp_root.path().join("0").join("readme.txt");
+    assert!(dest.is_file(), "sanity: the temp file must exist by now");
+    std::fs::remove_file(&dest).expect("remove the freshly-written temp file");
+
+    state.poll_net(Instant::now());
+
+    assert_eq!(
+        state.viewers.len(),
+        0,
+        "no viewer ever opens when open_shown itself fails"
+    );
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            let expected_prefix = format!(
+                "Cannot open \"{}\": ",
+                zip_path.join("readme.txt").display()
+            );
+            assert!(
+                message.starts_with(&expected_prefix),
+                "expected a message starting with {expected_prefix:?}, got {message:?}"
+            );
+        }
+        other => panic!("expected an Error dialog, got {other:?}"),
+    }
+}
+
+/// F40.8/F40.11/Q178: a member whose own name, while perfectly `name_ok`
+/// (F40.11 only bans a handful of ASCII punctuation characters, control
+/// characters and the reserved device names - never non-ASCII text, spaces
+/// or extra dots), is an unusual shape to become first a temporary file
+/// name (`TempFiles::alloc`) and then a viewer window's title
+/// (`viewer_title`/`shown_path`) - end to end through View, for several
+/// such names in turn: non-ASCII (accented Latin, a CJK ideograph and an
+/// emoji, so the bytes are genuinely multi-byte UTF-8, not just
+/// Latin-1-in-disguise), and a name with both embedded spaces and several
+/// dots. Each closes its own panel's Unpack and opens a correctly titled,
+/// correctly contentful viewer before the next name is tried, so the
+/// members never interact with each other.
+#[test]
+fn view_handles_unusual_but_valid_member_names_end_to_end() {
+    for (member_name, bytes) in [
+        (
+            "café \u{2615} \u{6f22}\u{5b57}.txt",
+            b"unicode bytes".as_slice(),
+        ),
+        (
+            "my notes v1.2.3 (final draft).txt",
+            b"dotted and spaced".as_slice(),
+        ),
+    ] {
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = left_dir.path().join("pack.zip");
+        {
+            let file = File::create(&zip_path).expect("create");
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file(member_name, opts).expect("start_file");
+            zip.write_all(bytes).expect("write_all");
+            zip.finish().expect("finish");
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        let mut state = AppState::new_with_repaint(
+            left,
+            right,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let _temp_root = install_test_temp_files(&mut state);
+
+        enter_archive(&mut state, &count, "pack.zip");
+        assert_eq!(
+            names_of(&state, Side::Left),
+            ["..", member_name],
+            "sanity: {member_name:?} must be listed under its own exact spelling"
+        );
+        state.left.cursor = row_named(&state, Side::Left, member_name);
+        state.dispatch(Command::View);
+        assert_eq!(
+            state.pending_status(Side::Left),
+            Some(format!("Unpacking {member_name}...").as_str())
+        );
+
+        wait_until_repaint_count(&count, 2, Duration::from_secs(10));
+        state.poll_net(Instant::now());
+
+        assert_eq!(state.dialog, None, "{member_name:?} must unpack cleanly");
+        assert_eq!(state.viewers.len(), 1, "{member_name:?}: viewer must open");
+        assert_eq!(
+            std::fs::read(&state.viewers[0].path).expect("read the temp file"),
+            bytes,
+            "{member_name:?}: the temp file's own bytes must be exact"
+        );
+        assert_eq!(
+            state.viewers[0].path.file_name().and_then(|n| n.to_str()),
+            Some(member_name),
+            "{member_name:?}: the temp file's own leaf name must be preserved exactly"
+        );
+        assert_eq!(
+            state.viewers[0].shown_path,
+            zip_path.join(member_name),
+            "{member_name:?}: the title path must be the member's own archive path"
+        );
+    }
 }
 
 /// F40.5/F40.16: entering the same archive again reads it again from disk -

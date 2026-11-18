@@ -5,9 +5,10 @@
 //! disk read that can be as slow as a 20,000-member Zip's own central
 //! directory (F40.15).
 //!
-//! `ArchiveJob::Unpack` and `ArchiveOutcome::Unpacked` are declared here
-//! already, with their final shape, but T184 never builds or produces one -
-//! that is T186's own job (F40.8, "Unpack").
+//! `ArchiveJob::Unpack`/`ArchiveOutcome::Unpacked` (F40.8, "Unpack"): `run`
+//! delegates straight to `extract::unpack_member`, the single-member
+//! extraction T183 built for exactly this purpose - this module adds no
+//! extraction logic of its own, only the worker-thread plumbing (T186).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use crate::app::Side;
 use crate::fs::Entry;
 use crate::net::worker::{list, NetFailure};
 
+use super::extract::unpack_member;
 use super::{
     archive_candidates, read_index, ArchiveError, ArchiveIndex, InnerError, PlannedMember,
 };
@@ -33,7 +35,6 @@ pub enum ArchiveJob {
     /// archive folder always gets a `[..]` row regardless (F40.3).
     Open { target: PathBuf, has_parent: bool },
     /// T186's own job (F40.8): extracts one member to `dest` for F3/Enter.
-    /// Never built or started by this task.
     Unpack {
         index: Arc<ArchiveIndex>,
         member: PlannedMember,
@@ -61,7 +62,11 @@ pub enum ArchiveOutcome {
     /// A candidate that really is a file could not be read as an archive
     /// (F40.12).
     OpenFailed { file: PathBuf, error: ArchiveError },
-    /// T186's own outcome. Never produced by this task's `Open` job.
+    /// T186's own outcome (F40.8): `Ok(dest)` once the member's bytes are
+    /// fully written to `dest`; `Err` for an encrypted/unsafe-named member
+    /// (rejected before any read) or a real read/write failure, including a
+    /// genuine cancellation (`ArchiveError::Cancelled`, from `unpack_member`'s
+    /// own `cancel` flag).
     Unpacked(Result<PathBuf, ArchiveError>),
 }
 
@@ -97,8 +102,13 @@ pub fn spawn(
 fn run(job: ArchiveJob) -> ArchiveOutcome {
     match job {
         ArchiveJob::Open { target, has_parent } => locate(&target, has_parent),
-        ArchiveJob::Unpack { .. } => {
-            unreachable!("T186's own job: no `ArchiveJob::Unpack` is ever started yet")
+        ArchiveJob::Unpack {
+            index,
+            member,
+            dest,
+            cancel,
+        } => {
+            ArchiveOutcome::Unpacked(unpack_member(&index, &member, &dest, &cancel).map(|()| dest))
         }
     }
 }
@@ -286,5 +296,98 @@ mod tests {
             }
             other => panic!("expected Opened on the inner archive, got {other:?}"),
         }
+    }
+
+    /// T186 (F40.8): `run`'s `Unpack` arm is a thin pass-through to
+    /// `extract::unpack_member` - this just proves the worker-thread
+    /// plumbing itself wires `index`/`member`/`dest`/`cancel` through
+    /// correctly and reports `dest` back on success, not a second copy of
+    /// `unpack_member`'s own (already thoroughly tested in `archive/
+    /// extract.rs` and `tests/archive.rs`) extraction logic.
+    #[test]
+    fn unpack_job_extracts_the_member_and_reports_dest_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pack.zip");
+        write_zip(&path, "readme.txt", b"hello unpack");
+        let index = Arc::new(read_index(&path).expect("read_index"));
+        let member = index
+            .member(&["readme.txt".to_string()])
+            .expect("readme.txt must resolve as a file");
+        let dest = dir.path().join("out").join("readme.txt");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let outcome = run(ArchiveJob::Unpack {
+            index,
+            member,
+            dest: dest.clone(),
+            cancel,
+        });
+
+        match outcome {
+            ArchiveOutcome::Unpacked(Ok(file)) => {
+                assert_eq!(file, dest);
+                assert_eq!(std::fs::read(&file).expect("read"), b"hello unpack");
+            }
+            other => panic!("expected Unpacked(Ok(dest)), got {other:?}"),
+        }
+    }
+
+    /// T186: an encrypted member is refused by `unpack_member` itself
+    /// (F40.12) before any read - `run`'s `Unpack` arm must surface that
+    /// `Err` unchanged, and never write a partial `dest`. The encrypted zip
+    /// is built by direct byte-patching, the same technique `tests/
+    /// archive.rs`'s own `patch_encrypted_flag` uses (Q210: this crate's
+    /// chosen `zip` feature set has no `aes-crypto` writer).
+    #[test]
+    fn unpack_job_reports_an_encrypted_members_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.zip");
+        write_zip(&path, "secret.txt", b"shh");
+        let mut bytes = std::fs::read(&path).expect("read");
+        patch_encrypted_flag(&mut bytes);
+        std::fs::write(&path, &bytes).expect("rewrite with the encrypted flag set");
+
+        let index = Arc::new(read_index(&path).expect("read_index"));
+        let member = index
+            .member(&["secret.txt".to_string()])
+            .expect("secret.txt must resolve as a file");
+        assert!(
+            member.encrypted,
+            "sanity: the member must be flagged encrypted"
+        );
+        let dest = dir.path().join("out").join("secret.txt");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let outcome = run(ArchiveJob::Unpack {
+            index,
+            member,
+            dest: dest.clone(),
+            cancel,
+        });
+
+        match outcome {
+            ArchiveOutcome::Unpacked(Err(ArchiveError::Encrypted)) => {}
+            other => panic!("expected Unpacked(Err(Encrypted)), got {other:?}"),
+        }
+        assert!(!dest.exists(), "an encrypted member must never be written");
+    }
+
+    /// Sets general-purpose bit 0 (encrypted) in both the local file header
+    /// and the central directory header of the archive's one entry -
+    /// mirrors `tests/archive.rs`'s own identical helper (same reason: this
+    /// crate's writer feature set has no `aes-crypto`, Q210).
+    fn patch_encrypted_flag(bytes: &mut [u8]) {
+        const LOCAL_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+        const CENTRAL_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+        let local = bytes
+            .windows(4)
+            .position(|w| w == LOCAL_SIG)
+            .expect("local file header signature");
+        bytes[local + 6] |= 0x01;
+        let central = bytes
+            .windows(4)
+            .position(|w| w == CENTRAL_SIG)
+            .expect("central directory header signature");
+        bytes[central + 8] |= 0x01;
     }
 }

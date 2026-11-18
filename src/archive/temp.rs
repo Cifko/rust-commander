@@ -4,6 +4,7 @@
 //! it, so a program that still holds an older copy of a same-named member
 //! open is never overwritten by a later request.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// `<std::env::temp_dir()>\Commander\<process id>` (Q208) - the one session
@@ -36,10 +37,33 @@ impl TempFiles {
     /// share a leaf name) never collide (Q208) - whoever actually writes the
     /// file (`archive::extract::write_chunked`, via `unpack_member`) creates
     /// `<root>\<n>` itself; this never touches the file system on its own.
+    ///
+    /// Built as plain text concatenation, the same way `app::archive_path`/
+    /// `app::child_path` already build an archive path, never through
+    /// `Path::join`/`PathBuf::push` on `name` - T186's own task text
+    /// upgraded this from "consider" to "required", given that the identical
+    /// `Path::join`-on-an-untrusted-component quirk (a drive-prefixed part
+    /// like `C:evil` discards everything already joined before it, on
+    /// Windows) has now been found and independently fixed six separate
+    /// times across this whole feature (T180/T183/T184 x2/T185 x2), twice
+    /// while actually writing a real file to disk during testing. `name`
+    /// reaches here *before* `unpack_member`'s own `encrypted`/`!name_ok`
+    /// rejection runs (that ordering is kept regardless, as a second line of
+    /// defence, per the same task text) - so this must stay safe for any
+    /// text at all, including an unsafe member name like `C:evil` or `a:b`,
+    /// not just an already-validated one.
     pub fn alloc(&mut self, name: &str) -> PathBuf {
         let n = self.next;
         self.next += 1;
-        self.root.join(n.to_string()).join(name)
+        let mut text: OsString = self.root.as_os_str().to_owned();
+        let ends_with_backslash = text.as_encoded_bytes().last() == Some(&b'\\');
+        if !ends_with_backslash {
+            text.push("\\");
+        }
+        text.push(n.to_string());
+        text.push("\\");
+        text.push(name);
+        PathBuf::from(text)
     }
 }
 
@@ -77,6 +101,37 @@ mod tests {
         assert_eq!(b.file_name().unwrap(), "readme.txt");
     }
 
+    /// Review MINOR 2 (round 3): `alloc`'s portable `as_encoded_bytes().
+    /// last() == Some(&b'\\')` replacement for the old `std::os::windows`-
+    /// only check must behave identically for a root that already ends in
+    /// `\` (no doubled separator) and one that doesn't (one inserted) -
+    /// exercised directly here, rather than only incidentally through
+    /// `tempdir()`'s own (never trailing-backslash) paths like the other
+    /// tests above do.
+    #[test]
+    fn alloc_handles_a_root_with_or_without_a_trailing_backslash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let mut plain = TempFiles::new(dir.path().to_path_buf());
+        let with_trailing =
+            TempFiles::new(PathBuf::from(format!("{}\\", dir.path().to_string_lossy())))
+                .alloc("a.bin");
+        let without_trailing = plain.alloc("a.bin");
+
+        assert_eq!(
+            with_trailing.file_name(),
+            without_trailing.file_name(),
+            "a trailing backslash on the root must not change the allocated file name"
+        );
+        assert!(with_trailing.starts_with(dir.path()));
+        assert!(without_trailing.starts_with(dir.path()));
+        assert!(
+            !with_trailing.as_os_str().to_string_lossy().contains("\\\\"),
+            "{with_trailing:?} must not have a doubled separator from the root's own \
+             trailing backslash"
+        );
+    }
+
     #[test]
     fn alloc_paths_are_all_under_the_given_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -85,6 +140,30 @@ mod tests {
         for _ in 0..5 {
             let p = files.alloc("a.bin");
             assert!(p.starts_with(dir.path()), "{p:?} must be under {dir:?}");
+        }
+    }
+
+    /// T186's own advisory (the identical drive-prefix `Path::join` escape
+    /// already found and fixed six separate times elsewhere across this
+    /// feature): a member name shaped like a Windows drive-relative path
+    /// (`C:evil.txt`) must still land *under* `root`, as plain text, never
+    /// discard it the way `root.join("C:evil.txt")` would. `unpack_member`
+    /// itself still refuses to ever read or write such a member (its own
+    /// `!name_ok` guard) - this test is about `alloc`'s own path
+    /// construction staying safe regardless, as the design's own "required,
+    /// not just a second line of defence" framing asks for.
+    #[test]
+    fn alloc_never_escapes_the_root_for_a_drive_prefixed_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = TempFiles::new(dir.path().to_path_buf());
+
+        for unsafe_name in ["C:evil.txt", "a:b", r"C:\evil.txt"] {
+            let p = files.alloc(unsafe_name);
+            assert!(
+                p.starts_with(dir.path()),
+                "{p:?} (from name {unsafe_name:?}) must stay under {dir:?}, not escape via a \
+                 drive-prefixed component"
+            );
         }
     }
 

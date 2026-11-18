@@ -551,7 +551,7 @@ fn show_one(
     let Some(viewer) = state.viewers.iter().find(|viewer| viewer.id == id) else {
         return false;
     };
-    let title = viewer_title(&viewer.path);
+    let title = viewer_title(&viewer.shown_path);
     let viewport_id = egui::ViewportId::from_hash_of(("viewer_window", id));
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
@@ -2209,6 +2209,153 @@ mod tests {
             Some(r"a.txt - D:\x - Viewer"),
             "T135: and that output must itself be the new \
              <file name> - <parent folder path> - Viewer format"
+        );
+    }
+
+    /// T186 (F40.8, Q178): end-to-end through `dispatch`/`poll_net`/
+    /// `show_windows` - F3 on a real archive member shows `Unpacking
+    /// readme.txt...` while the background extraction is pending, then,
+    /// once driven to completion, opens the built-in viewer whose real file
+    /// holds the member's exact bytes but whose *window title* uses the
+    /// member's own path inside the archive (`shown_path`), not the
+    /// temporary file's real path. This closes the gap the pure
+    /// `viewer_title` tests above - and `show_one_wires_viewer_title_into_
+    /// the_real_viewport_builder`, which only ever exercises `shown_path ==
+    /// path` - leave open: a regression that fed `Viewer::open_shown`'s
+    /// `file`/`shown` arguments the wrong way round, or that never called
+    /// `open_shown` at all, would still pass every one of those.
+    #[test]
+    fn f3_on_an_archive_member_opens_the_viewer_titled_with_its_archive_path() {
+        use crate::app::Side;
+        use crate::command::Command;
+        use std::sync::atomic::AtomicUsize;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        fn wait_until(count: &std::sync::Arc<AtomicUsize>, target: usize) {
+            let start = std::time::Instant::now();
+            while count.load(std::sync::atomic::Ordering::SeqCst) < target {
+                if start.elapsed() > std::time::Duration::from_secs(10) {
+                    panic!(
+                        "repaint count only reached {} of {target}",
+                        count.load(std::sync::atomic::Ordering::SeqCst)
+                    );
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = left_dir.path().join("pack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).expect("create");
+            let mut zip = ZipWriter::new(file);
+            zip.start_file("readme.txt", SimpleFileOptions::default())
+                .expect("start_file");
+            std::io::Write::write_all(&mut zip, b"hello from the archive").expect("write_all");
+            zip.finish().expect("finish");
+        }
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        let mut state = AppState::new_with_repaint(
+            left,
+            right,
+            std::sync::Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        let temp_root = tempfile::tempdir().expect("tempdir");
+        state.temp_files = crate::archive::temp::TempFiles::new(temp_root.path().to_path_buf());
+
+        let pack_row = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "pack.zip")
+            .expect("pack.zip row");
+        state.left.cursor = pack_row;
+        state.dispatch(Command::Enter);
+        wait_until(&count, 1);
+        state.poll_net(std::time::Instant::now());
+        assert!(
+            state.left.archive.is_some(),
+            "sanity: must now be inside the archive"
+        );
+
+        let readme_row = state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "readme.txt")
+            .expect("readme.txt row");
+        state.left.cursor = readme_row;
+        state.dispatch(Command::View);
+        assert_eq!(
+            state.pending_status(Side::Left),
+            Some("Unpacking readme.txt...")
+        );
+        wait_until(&count, 2);
+        state.poll_net(std::time::Instant::now());
+
+        assert_eq!(
+            state.viewers.len(),
+            1,
+            "sanity: the viewer must have opened"
+        );
+        assert_eq!(
+            std::fs::read(&state.viewers[0].path).expect("read the temp file"),
+            b"hello from the archive"
+        );
+
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let next_child_events: Rc<RefCell<Vec<egui::Event>>> = Rc::new(RefCell::new(Vec::new()));
+        let renderer_events = Rc::clone(&next_child_events);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 640.0),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .insert(ids.this, egui::ViewportInfo::default());
+            input.events = renderer_events.borrow_mut().drain(..).collect();
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+
+        let mut theme_sync = ThemeSync::new();
+        let viewer_id = state.viewers[0].id;
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            show_windows(&ctx, &mut state, &mut theme_sync);
+        });
+        out.textures_delta.clear();
+
+        let viewport_id = egui::ViewportId::from_hash_of(("viewer_window", viewer_id));
+        let viewport_output = out
+            .viewport_output
+            .get(&viewport_id)
+            .expect("show_one should have shown its own real viewport for this id this frame");
+
+        let expected_title = format!(r"readme.txt - {} - Viewer", zip_path.display());
+        assert_eq!(
+            viewport_output.builder.title.as_deref(),
+            Some(expected_title.as_str()),
+            "the title must use the member's own archive path (shown_path), not the \
+             temporary file's real path"
         );
     }
 

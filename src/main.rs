@@ -263,7 +263,7 @@ fn main() -> anyhow::Result<()> {
         }));
     }
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Commander",
         native_options,
         Box::new(|cc| {
@@ -447,6 +447,15 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to run commander: {e}"))
+    );
+
+    // T186 (F40.8, Q208, 5.20 "Temporary files"): best-effort removal of
+    // this process's whole F40.8 temp-file session, after the event loop
+    // has fully exited - whether it ran cleanly or returned an error below.
+    // A file still locked by another program, or a leftover from a crashed
+    // session, is an explicit non-goal; `cleanup_session` itself swallows
+    // its own errors.
+    commander::archive::temp::cleanup_session();
+
+    result.map_err(|e| anyhow::anyhow!("failed to run commander: {e}"))
 }
