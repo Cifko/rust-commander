@@ -4613,16 +4613,32 @@ fn apply_dialog_focus_move_hook(
 
     let focus_before_batch = ctx.memory(|m| m.focused());
 
+    // Finding 59/T171: whether whatever focus-move key this hook is still
+    // waiting to see land - whether it was split off into a held queue for
+    // a later call (T169/T170), or (new below) simply ran bare, with
+    // nothing behind it in that call's own batch to split off at all,
+    // because the next key arrived with no idle frame in between to let it
+    // settle - has not yet visibly taken effect. Guarded by `pre_focus.
+    // is_some()` so an empty/stale `dialog_focus_move_split_pre_focus` (the
+    // default, or left behind by a long-settled move) is never mistaken for
+    // something still pending just because it happens to equal this call's
+    // `focus_before_batch` (or that reads back `None`).
+    let split_not_yet_landed = state.dialog_focus_move_split_pre_focus.is_some()
+        && (focus_before_batch.is_none()
+            || focus_before_batch == state.dialog_focus_move_split_pre_focus);
+    if !split_not_yet_landed {
+        // Confirmed landed (or nothing was pending at all) - forget it, so
+        // a later, unrelated focus id can never coincidentally compare
+        // equal to a long-settled move's own stale `pre_focus` (dialogs
+        // with cyclic Tab order can and do reuse ids).
+        state.dialog_focus_move_split_pre_focus = None;
+    }
+
     // Finding 58/T170: whether the pass *this* call's splice is about to
     // feed into is itself still the previous split-off key's own landing
-    // pass - the same "has its move been visibly observed yet" test the
-    // grace check just below runs, but kept around (as opposed to only
-    // ever reusing it when the queue's very first event happens to be a
-    // focus-move key) so the trailing scan further down can also see it.
-    // Only meaningful when there *was* a held queue to splice from - with
-    // an empty queue, `dialog_focus_move_split_pre_focus` can still hold a
-    // stale id from a long-settled split, which must never be compared
-    // against this call's fresh, unrelated `focus_before_batch`.
+    // pass - kept around (as opposed to only ever reusing it when the
+    // queue's very first event happens to be a focus-move key) so the
+    // trailing scan further down can also see it.
     let mut still_settling_a_prior_split = false;
 
     if !state.deferred_dialog_focus_move_events.is_empty() {
@@ -4687,13 +4703,6 @@ fn apply_dialog_focus_move_hook(
             .deferred_dialog_focus_move_events
             .first()
             .is_some_and(|event| is_dialog_focus_move_key(event, false));
-        // Finding 58/T170: the same "has the previous split-off key's own
-        // move actually landed yet" test the `||` below already runs for
-        // the grace decision, pulled out so the trailing scan further down
-        // can reuse it too, rather than only ever checking it against the
-        // queue's own first event.
-        let split_not_yet_landed = focus_before_batch.is_none()
-            || focus_before_batch == state.dialog_focus_move_split_pre_focus;
         if !state.dialog_focus_move_split_grace_used
             && (focus_before_batch.is_none()
                 || (next_queued_is_also_a_focus_move && split_not_yet_landed))
@@ -4729,6 +4738,46 @@ fn apply_dialog_focus_move_hook(
         let rest = std::mem::take(&mut raw_input.events);
         raw_input.events = held;
         raw_input.events.extend(rest);
+    } else if !state.dialog_focus_move_split_grace_used
+        && split_not_yet_landed
+        && (focus_before_batch.is_none()
+            || raw_input
+                .events
+                .first()
+                .is_some_and(|event| is_dialog_focus_move_key(event, false)))
+    {
+        // Finding 59/T171: generalizes the grace above to a call that never
+        // held anything back in the first place. Strict one-key-per-frame
+        // delivery (a key arriving every frame, with no frame ever idle in
+        // between - a realistic condition under load, not just a same-
+        // frame-batch edge case) means a lone focus-move key, with nothing
+        // else in its own call's batch, never triggers `needs_split` below
+        // (there is nothing after it to split off) - it simply runs bare,
+        // in that call's own pass, and this hook still records it as
+        // "not yet confirmed landed" (see the bare-key bookkeeping further
+        // down). The *next* call then arrives with an empty queue - there
+        // was never anything to splice - even though that move may still
+        // not have landed. Mirrors the queue-based grace above exactly:
+        // unconditional whenever focus reads back `None` (a wrapping plain
+        // Tab, unsafe to feed *anything* - even plain text - into while
+        // still mid-flight, confirmed live: the mkdir dialog's own `[Tab,
+        // Tab, Tab, z, Enter]` test below, delivered this way, created `ab`
+        // instead of `abz` with this `None` clause absent, the `z` landing
+        // one call too early), and otherwise only when this call's own
+        // first (and, under strict delivery, only) event would itself
+        // contest the still-unlanded move (another focus-move key, confirmed
+        // live: the Copy dialog's own `[Tab, Shift+Tab, Tab, Tab, Enter]`
+        // test below ran the copy instead of ending on Cancel with this
+        // clause absent). Either way, one-shot: held, verbatim, for one more
+        // call, so the earlier move gets one full, uncontested pass first.
+        state.dialog_focus_move_split_grace_used = true;
+        state
+            .deferred_dialog_focus_move_events
+            .append(&mut raw_input.events);
+        ctx.request_repaint();
+        return;
+    } else {
+        state.dialog_focus_move_split_grace_used = false;
     }
 
     let text_field_has_focus =
@@ -4822,6 +4871,22 @@ fn apply_dialog_focus_move_hook(
             state.dialog_focus_move_split_pre_focus = focus_before_batch;
             state.dialog_focus_move_split_grace_used = false;
             ctx.request_repaint();
+        } else {
+            // Finding 59/T171: the move key runs bare, in this very pass -
+            // nothing here holds it back, unlike the two branches above.
+            // But whether its own focus move actually lands by the end of
+            // this pass, or only at the top of the next one, depends on
+            // which key it is (see this function's own big comment above),
+            // and this hook cannot tell which from here - so it is always
+            // recorded as "not yet confirmed landed" until some later
+            // call's own fresh `focus_before_batch` read proves otherwise
+            // (the `split_not_yet_landed` check at the top of this
+            // function), the same bookkeeping a split already gets. This is
+            // what lets the `else if` above (an empty queue, but a pending,
+            // possibly-still-unlanded bare move) ever have anything to
+            // check in the first place.
+            state.dialog_focus_move_split_pre_focus = focus_before_batch;
+            state.dialog_focus_move_split_grace_used = false;
         }
     }
 }
@@ -7382,6 +7447,26 @@ mod dialog_tab_order_tests {
         };
         let _ = frame(app, ctx, vec![key_event(egui::Key::Tab, modifiers)]);
         idle(app, ctx)
+    }
+
+    /// Finding 59/T171's own delivery mode: the keys in `events` arrive one
+    /// per frame, back-to-back, with *zero* idle frames in between - unlike
+    /// `tab`'s own one-idle-frame-after reference above, and unlike a
+    /// single-frame batch (every key delivered together via one `frame`
+    /// call). Plausible whenever keystrokes arrive faster than the frame
+    /// rate: a realistic condition on a slow machine or under load, not just
+    /// a same-frame-batch edge case. Returns the `FullOutput` of the frame
+    /// that delivered the *last* event in `events`.
+    fn strict_keys(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut last = None;
+        for event in events {
+            last = Some(frame(app, ctx, vec![event]));
+        }
+        last.expect("strict_keys needs at least one event")
     }
 
     /// Finding 57/T169's own comparison helper: runs idle frames until every
@@ -10532,6 +10617,104 @@ mod dialog_tab_order_tests {
         );
     }
 
+    /// Finding 59/T171 (code review MINOR follow-up): pins down the top-of-
+    /// function reset added for this task (`if !split_not_yet_landed {
+    /// state.dialog_focus_move_split_pre_focus = None; }`) - disabling it
+    /// alone still left all of this task's own tests passing (mutation-
+    /// tested by the code reviewer), since every existing test's next call
+    /// after a landed move either closes the dialog (which clears the field
+    /// through `confirm_dialog`/`cancel_dialog`/`replace_dialog` instead) or
+    /// presents a fresh focus-move key, which overwrites the field on its
+    /// own regardless of whether this reset ran. The gap it actually closes
+    /// is narrower: once a move has visibly landed, nothing but a *further*
+    /// focus-move key ever touches this field again - so without the reset,
+    /// a long-settled `pre_focus` id sits there stale until focus happens to
+    /// cycle back onto that exact same id some other way (cyclic Tab order
+    /// dialogs, like this one, can and do reuse ids), at which point `split_
+    /// not_yet_landed`'s own `focus_before_batch == pre_focus` check would
+    /// wrongly treat a brand new move as still being the old, already-landed
+    /// one, and the one-shot grace further down would wrongly hold a plain
+    /// Tab back for an extra frame instead of running it right away.
+    ///
+    /// Drives `apply_dialog_focus_move_hook` directly, the same way
+    /// `apply_dialog_focus_move_hook_checks_dialog_before_splicing_held_
+    /// events` just above does, forcing focus with `ctx.memory_mut(|m| m.
+    /// request_focus(..))` between calls instead of building real dialog
+    /// widgets - this hook only ever reads `ctx.memory(|m| m.focused())`, so
+    /// nothing here needs the field/button to be real, focusable egui
+    /// widgets at all.
+    #[test]
+    fn apply_dialog_focus_move_hook_resets_stale_pre_focus_once_a_move_lands() {
+        let (_dir, mut app) = app_rig();
+        let ctx = egui::Context::default();
+        let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+        let button_id = egui::Id::new("mkdir_dialog").with("ok_button");
+
+        app.state.dialog = Some(Dialog::MkDir {
+            text: "ab".to_string(),
+            error: None,
+        });
+
+        // The field is focused; a bare Tab arrives with nothing else in its
+        // own batch to split off, so it runs this very pass and is recorded
+        // as "not yet confirmed landed" (the bare-key branch at the bottom
+        // of the hook).
+        ctx.memory_mut(|m| m.request_focus(field_id));
+        let mut input = windowed_input();
+        input.events = vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)];
+        apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut input);
+        assert!(
+            app.state.deferred_dialog_focus_move_events.is_empty(),
+            "sanity: nothing behind the bare Tab to split off"
+        );
+        assert_eq!(
+            app.state.dialog_focus_move_split_pre_focus,
+            Some(field_id),
+            "sanity: the bare move is recorded as not yet confirmed landed"
+        );
+
+        // Egui applies the move: focus is now on the button. The next call
+        // (idle, nothing in its own batch) sees that `focus_before_batch` no
+        // longer matches the recorded `pre_focus`, confirming the move has
+        // landed - this is the reset under test.
+        ctx.memory_mut(|m| m.request_focus(button_id));
+        let mut idle_input = windowed_input();
+        apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut idle_input);
+        assert_eq!(
+            app.state.dialog_focus_move_split_pre_focus, None,
+            "pre_focus must be reset once the move it names is confirmed \
+             landed, not just left stale until the next focus-move key"
+        );
+
+        // Focus cycles back onto the very same id the long-settled move
+        // used to name - not through another focus-move key (which would
+        // overwrite `pre_focus` on its own either way), but some other way
+        // entirely (a click, a dialog default, ...), simulated directly.
+        // A fresh, unrelated Tab now arriving must run immediately: without
+        // the reset above, `pre_focus` would still read back `Some(field_
+        // id)`, `focus_before_batch == pre_focus` would hold by sheer
+        // coincidence, and the one-shot grace branch would wrongly hold this
+        // Tab back for an extra frame.
+        ctx.memory_mut(|m| m.request_focus(field_id));
+        let mut second_input = windowed_input();
+        second_input.events = vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)];
+        apply_dialog_focus_move_hook(&ctx, &mut app.state, &mut second_input);
+        assert!(
+            app.state.deferred_dialog_focus_move_events.is_empty(),
+            "a focus id coincidentally matching an old, already-landed \
+             pre_focus must not cause this Tab to be held"
+        );
+        assert!(
+            !app.state.dialog_focus_move_split_grace_used,
+            "no grace should have been spent holding back an unrelated move"
+        );
+        assert_eq!(
+            second_input.events.len(),
+            1,
+            "the Tab must stay in this frame's own input, to run right away"
+        );
+    }
+
     /// Finding 57/T169 (F32): `ab` typed and the field focused, one batch
     /// `[Tab, Shift+Tab, Tab, Enter]`. Typed one key at a time (via `tab`'s
     /// own built-in settle idle for each), the same four keys move focus
@@ -10799,6 +10982,483 @@ mod dialog_tab_order_tests {
         assert!(
             !batch_dir.path().join("dest").join("readme").exists(),
             "the batch must never copy `readme` into `dest`"
+        );
+    }
+
+    /// Finding 59/T171 (F32): the T169 "unsafe-direction" Copy case
+    /// (`[Tab, Shift+Tab, Tab, Tab, Enter]`), delivered via `strict_keys` -
+    /// one key per frame, *zero* idle frames in between, a delivery pattern
+    /// distinct from both this same dialog's own one-idle-frame reference
+    /// (`same_batch_tab_shift_tab_tab_tab_enter_on_transfer_dialog_matches_
+    /// one_key_per_frame` above) and a single-frame batch, and not covered
+    /// by any test before this task. Before the fix below, this diverged
+    /// from both: a lone focus-move key with nothing else in its own call's
+    /// events never triggered `needs_split` (nothing to split off), so it
+    /// simply ran bare every single call, back-to-back, with no grace ever
+    /// granted - the exact same stale-`had_focus_last_frame` staleness
+    /// T169/T170 already close for the batched/queued case, just never
+    /// detected here because no queue was ever created for the grace check
+    /// to key off (confirmed live: the dialog closed with the file actually
+    /// copied to `dest`, before this fix). Typed with no idle frames, the
+    /// same five keys must still move focus field -> OK (Tab) -> field
+    /// (Shift+Tab) -> OK (Tab) -> Cancel (Tab) and Enter confirms Cancel -
+    /// no transfer starts.
+    #[test]
+    fn strict_one_key_per_frame_no_idle_tab_shift_tab_tab_tab_enter_on_transfer_dialog_matches_one_key_per_frame(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context, dir: &std::path::Path) -> egui::Id {
+            std::fs::create_dir(dir.join("dest")).unwrap();
+            app.state.dialog = Some(Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![dir.join("readme")],
+                text: "dest".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("transfer_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused when Copy opens"
+            );
+            field_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx, seq_dir.path());
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_app.state.dialog.is_none(),
+            "sanity: one key per frame should land on Cancel and close the \
+             dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+        }
+        assert!(
+            seq_app.state.ops.queued.is_empty()
+                && seq_app.state.ops.running.is_none()
+                && seq_app.state.ops.finished.is_none(),
+            "sanity: one key per frame must start no transfer"
+        );
+        assert!(
+            !seq_dir.path().join("dest").join("readme").exists(),
+            "sanity: one key per frame must never copy `readme` into `dest`"
+        );
+
+        // The same five keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        setup(&mut strict_app, &strict_ctx, strict_dir.path());
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        assert!(
+            strict_app.state.dialog.is_none(),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and land on Cancel, closing the dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut strict_app, &strict_ctx);
+        }
+        assert!(
+            strict_app.state.ops.queued.is_empty()
+                && strict_app.state.ops.running.is_none()
+                && strict_app.state.ops.finished.is_none(),
+            "strict delivery must not start a transfer the same keys, \
+             delivered with idle frames, never would have"
+        );
+        assert!(
+            !strict_dir.path().join("dest").join("readme").exists(),
+            "strict delivery must never copy `readme` into `dest`"
+        );
+    }
+
+    /// Finding 59/T171 (F32): Create directory (`ab` typed, field focused),
+    /// `[Tab, Shift+Tab, Tab, Enter]` delivered via `strict_keys`. Before the
+    /// fix, this created nothing (mismatching the idle-frame reference,
+    /// which creates `ab`) - the wrap-around Tab's own held-back tail was
+    /// spliced in with no grace, same root cause as the Copy case above.
+    #[test]
+    fn strict_one_key_per_frame_no_idle_tab_shift_tab_tab_enter_on_mkdir_dialog_matches_one_key_per_frame(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "ab".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("ab").is_dir(),
+            "sanity: one key per frame should create `ab`"
+        );
+
+        // The same four keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        setup(&mut strict_app, &strict_ctx);
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        assert!(
+            strict_dir.path().join("ab").is_dir(),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and create `ab`"
+        );
+    }
+
+    /// Finding 59/T171 (F32): Create directory (`ab` typed, field focused),
+    /// `[Tab, Tab, Tab, z, Enter]` delivered via `strict_keys`. Before the
+    /// fix, this created `ab` instead of `abz` (mismatching the idle-frame
+    /// reference) - denied an uncontested pass, the wrap-around Tab's own
+    /// return to the field hadn't landed by the time `z` was typed, so `z`
+    /// never reached it.
+    #[test]
+    fn strict_one_key_per_frame_no_idle_tab_tab_tab_z_enter_on_mkdir_dialog_matches_one_key_per_frame(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "ab".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("z".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("abz").is_dir(),
+            "sanity: one key per frame should create `abz`"
+        );
+
+        // The same five keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        setup(&mut strict_app, &strict_ctx);
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("z".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        assert!(
+            strict_dir.path().join("abz").is_dir(),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and create `abz`"
+        );
+    }
+
+    /// Finding 59/T171 (F32): Credentials (user `bob` typed, Password
+    /// focused), `[Shift+Tab, Tab, Tab, Enter]` delivered via `strict_keys`.
+    /// Before the fix, this closed without connecting (mismatching the
+    /// idle-frame reference, which connects as `bob`) - same root cause as
+    /// the other three cases above.
+    #[test]
+    fn strict_one_key_per_frame_no_idle_shift_tab_tab_tab_enter_on_credentials_dialog_matches_one_key_per_frame(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::Credentials {
+                side: Side::Left,
+                target: UncTarget::Path(parse_unc(r"\\srv\share").unwrap()),
+                user: "bob".to_string(),
+                password: String::new(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let password_id = egui::Id::new("credentials_dialog").with("password");
+            assert_eq!(
+                focused(ctx),
+                Some(password_id),
+                "sanity: Password should be focused while User name is non-empty"
+            );
+            password_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (_seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        let seq_recorder = CredentialsRecorder::default();
+        seq_app.state.net_backend = Arc::new(seq_recorder.clone());
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            seq_recorder.last().map(|c| c.user),
+            Some("bob".to_string()),
+            "sanity: one key per frame should connect as bob"
+        );
+
+        // The same four keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (_strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        let strict_recorder = CredentialsRecorder::default();
+        strict_app.state.net_backend = Arc::new(strict_recorder.clone());
+        setup(&mut strict_app, &strict_ctx);
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        for _ in 0..20 {
+            let _ = idle(&mut strict_app, &strict_ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            strict_recorder.last().map(|c| c.user),
+            Some("bob".to_string()),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and connect as bob"
+        );
+    }
+
+    /// Tester-authored, independent of `strict_one_key_per_frame_no_idle_
+    /// tab_shift_tab_tab_tab_enter_on_transfer_dialog_matches_one_key_per_
+    /// frame` above: a different source file (`data.txt` instead of
+    /// `readme`) and a different, differently-named pre-existing
+    /// destination directory (`stage` instead of `dest`), to confirm the
+    /// T171 fix generalizes rather than being keyed to the implementer's
+    /// own literal fixture values. Strict `[Tab, Shift+Tab, Tab, Tab,
+    /// Enter]` (one key per frame, zero idle frames) must still match the
+    /// idle-frame reference and land on Cancel - no copy of `data.txt` into
+    /// `stage`.
+    #[test]
+    fn t171_independent_strict_tab_shift_tab_tab_tab_enter_on_transfer_dialog_with_different_field_values(
+    ) {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context, dir: &std::path::Path) -> egui::Id {
+            std::fs::write(dir.join("data.txt"), b"hi").unwrap();
+            std::fs::create_dir(dir.join("stage")).unwrap();
+            app.state.dialog = Some(Dialog::Transfer {
+                kind: OpKind::Copy,
+                sources: vec![dir.join("data.txt")],
+                text: "stage".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("transfer_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused when Copy opens"
+            );
+            field_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx, seq_dir.path());
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, true);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_app.state.dialog.is_none(),
+            "sanity: one key per frame should land on Cancel and close the \
+             dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut seq_app, &seq_ctx);
+        }
+        assert!(
+            !seq_dir.path().join("stage").join("data.txt").exists(),
+            "sanity: one key per frame must never copy `data.txt` into \
+             `stage`"
+        );
+
+        // The same five keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        setup(&mut strict_app, &strict_ctx, strict_dir.path());
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::SHIFT),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        assert!(
+            strict_app.state.dialog.is_none(),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and land on Cancel, closing the dialog"
+        );
+        for _ in 0..5 {
+            let _ = idle(&mut strict_app, &strict_ctx);
+        }
+        assert!(
+            !strict_dir.path().join("stage").join("data.txt").exists(),
+            "strict delivery must not copy `data.txt` into `stage` - the \
+             same keys, delivered with idle frames, never would have"
+        );
+    }
+
+    /// Tester-authored, independent of `strict_one_key_per_frame_no_idle_
+    /// tab_tab_tab_z_enter_on_mkdir_dialog_matches_one_key_per_frame` above:
+    /// a different starting name (`mn` instead of `ab`) and a different
+    /// inserted letter (`q` instead of `z`), to confirm the wrap-around
+    /// strict-delivery fix generalizes rather than being keyed to the
+    /// implementer's own literal fixture values. Strict `[Tab, Tab, Tab, q,
+    /// Enter]` (one key per frame, zero idle frames) must still match the
+    /// idle-frame reference and create `mnq`.
+    #[test]
+    fn t171_independent_strict_tab_tab_tab_q_enter_on_mkdir_dialog_with_different_field_values() {
+        fn setup(app: &mut CommanderApp, ctx: &egui::Context) -> egui::Id {
+            app.state.dialog = Some(Dialog::MkDir {
+                text: "mn".to_string(),
+                error: None,
+            });
+            open_and_settle(app, ctx);
+            let field_id = egui::Id::new("mkdir_dialog").with("text_field");
+            assert_eq!(
+                focused(ctx),
+                Some(field_id),
+                "sanity: the field should be focused with a non-empty name"
+            );
+            field_id
+        }
+
+        // One key per frame, one idle frame after each - the race-free
+        // reference behavior.
+        let (seq_dir, mut seq_app) = app_rig();
+        let seq_ctx = egui::Context::default();
+        setup(&mut seq_app, &seq_ctx);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = tab(&mut seq_app, &seq_ctx, false);
+        let _ = frame(
+            &mut seq_app,
+            &seq_ctx,
+            vec![egui::Event::Text("q".to_string())],
+        );
+        let _ = enter(&mut seq_app, &seq_ctx);
+        drain_dialog_input_queues(&mut seq_app, &seq_ctx);
+        assert!(
+            seq_dir.path().join("mnq").is_dir(),
+            "sanity: one key per frame should create `mnq`"
+        );
+
+        // The same five keys, delivered strictly: one key per frame, zero
+        // idle frames in between.
+        let (strict_dir, mut strict_app) = app_rig();
+        let strict_ctx = egui::Context::default();
+        setup(&mut strict_app, &strict_ctx);
+        let _ = strict_keys(
+            &mut strict_app,
+            &strict_ctx,
+            vec![
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("q".to_string()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        drain_dialog_input_queues(&mut strict_app, &strict_ctx);
+        assert!(
+            strict_dir.path().join("mnq").is_dir(),
+            "strict one-key-per-frame delivery must match the idle-frame \
+             reference and create `mnq`"
+        );
+        assert!(
+            !strict_dir.path().join("abz").exists(),
+            "the independent fixture must not accidentally reproduce the \
+             acceptance-criteria test's own literal `abz` result"
         );
     }
 

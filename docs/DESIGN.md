@@ -14604,7 +14604,7 @@ earlier one landing differently than planned.
   always terminates. Tester RESULT: PASS - verified all three acceptance scenarios independently
   with different fixture literals (not just the implementer's own), 55/55
   `dialog_tab_order_tests`, full workspace build/test/clippy/fmt clean.)*
-- [ ] T171 (F32, Finding 59): Investigate whether `apply_dialog_focus_move_hook`'s grace/split
+- [x] T171 (F32, Finding 59): Investigate whether `apply_dialog_focus_move_hook`'s grace/split
   mechanism (T169) generalizes to strict one-key-per-frame delivery (a key arriving every frame,
   with no frame ever idle in between) - a delivery pattern distinct from both the existing
   one-frame-batch and one-idle-frame-between-keys cases, not covered by any existing test.
@@ -14612,6 +14612,20 @@ earlier one landing differently than planned.
   neither the idle-frame reference nor the post-T169 batched result (both end on Cancel). Needs a
   new headless test-harness delivery mode (one key per frame, zero idle frames) to pin down the
   exact mismatches before deciding on a fix.
+  *(Done - confirmed the bug: under strict delivery every call carries exactly one event, so
+  T169/T170's batch/queue-based split-and-grace logic never has anything to key off, and a move
+  key always runs bare with no grace. Fixed by generalizing the existing
+  `dialog_focus_move_split_pre_focus`/`grace_used` bookkeeping to also record a bare move key as
+  "not yet confirmed landed"; a new `else if` arm parallel to the queue-based grace holds a call's
+  events for one more frame under the same two conditions T169/T170 already use (focus reads
+  `None`, or the new call's leading event is itself a move key). Added a `strict_keys` test-harness
+  helper (zero idle frames) and 6 tests total (4 acceptance + 2 independent, different fixture
+  literals). `src/ui/mod.rs` + doc-comment-only `src/app.rs`. Review round 1 (code, MINOR x2,
+  non-blocking APPROVE): an untested `pre_focus = None` reset (added a pinning test) and two
+  slightly-stale doc comments in `src/app.rs` (reworded). Review round 1 (ux): APPROVE, no
+  findings - bounded to one frame of delay, one-shot, no reordering. Tester RESULT: PASS - all
+  four measured scenarios plus 2 independently-fixtured tests, 62/62 `dialog_tab_order_tests`,
+  full workspace build/test/clippy/fmt clean.)*
 - [ ] T172 (F36, Finding 60): Let a single Text-mode display line whose wrapped height exceeds
   the content area be paged row-by-row across multiple PageDown/PageUp steps, instead of
   requiring the whole wrapped line to fit within one page. This closes the TAB-expansion,

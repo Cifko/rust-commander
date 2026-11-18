@@ -1148,26 +1148,50 @@ pub struct AppState {
     /// another focus-move key next in the held queue, means the pass that
     /// would let `id_previous_frame` catch up has not happened yet.
     ///
-    /// Only meaningful together with `dialog_focus_move_split_grace_used`
-    /// below and a non-empty `deferred_dialog_focus_move_events`; cleared
-    /// alongside both by the same sites that clear that queue (`raw_input_
-    /// hook`'s own two early-return cases, `confirm_dialog`, `cancel_dialog`
-    /// and `replace_dialog`), so it can never leak from one split, or one
-    /// dialog's lifetime, into another's. `AppState::new`/`new_with_repaint`
-    /// leave this `None`.
+    /// Finding 59/T171: originally only ever set alongside a non-empty
+    /// `deferred_dialog_focus_move_events` (a key actually split off into
+    /// the held queue), but strict one-key-per-frame delivery (a key
+    /// arriving every frame, with no frame ever idle in between) showed
+    /// that a *lone* focus-move key - nothing else in its own call's batch,
+    /// so `apply_dialog_focus_move_hook` never has anything to split off at
+    /// all - can just as easily still not have landed by the next call.
+    /// This field is now also set after that bare case (with
+    /// `deferred_dialog_focus_move_events` left empty), so the *next* call
+    /// can still tell a still-unlanded move apart from a settled one even
+    /// though no queue was ever created for it. Cleared at the top of
+    /// `apply_dialog_focus_move_hook` once that call's own check finds the
+    /// move it names has visibly landed (not only by the sites below that
+    /// clear the queue too) - so a later, unrelated focus id (dialogs with
+    /// cyclic Tab order can and do reuse ids) can never coincidentally
+    /// compare equal to a long-settled move's own stale id;
+    /// `dialog_focus_move_split_grace_used` is reset later in that same
+    /// call instead, not at that same point (see its own doc comment). Also
+    /// cleared alongside the queue itself, and alongside `dialog_focus_
+    /// move_split_grace_used`, by the same sites that clear that queue
+    /// (`raw_input_hook`'s own two early-return cases, `confirm_dialog`,
+    /// `cancel_dialog` and `replace_dialog`), so it can never leak from one
+    /// split, or one dialog's lifetime, into another's. `AppState::new`/
+    /// `new_with_repaint` leave this `None`.
     pub dialog_focus_move_split_pre_focus: Option<egui::Id>,
     /// Finding 57/T169 (F32): one-shot grace, mirroring `dialog_enter_focus_
     /// grace_used`/`resolve_dialog_enter_with_grace` (T114) exactly - the
     /// first time `apply_dialog_focus_move_hook` finds focus not yet safely
     /// landed (see `dialog_focus_move_split_pre_focus`'s own doc comment for
     /// the two different ways that can be true) on the call that would
-    /// otherwise replay `deferred_dialog_focus_move_events`, this is set and
-    /// the replay is held back for exactly one more frame instead of
-    /// happening right away. A second call in a row still finding the same
-    /// condition (nothing ever actually took the move) replays anyway
-    /// rather than waiting forever. Cleared everywhere `dialog_focus_move_
-    /// split_pre_focus` is. `AppState::new`/`new_with_repaint` leave this
-    /// `false`.
+    /// otherwise replay `deferred_dialog_focus_move_events` - or, Finding
+    /// 59/T171, on a call with nothing held at all, whose own leading event
+    /// would contest a *bare* key's still-unlanded move the same way -
+    /// this is set and the replay (or, in the bare case, this call's own
+    /// events) is held back for exactly one more frame instead of happening
+    /// right away. A second call in a row still finding the same condition
+    /// (nothing ever actually took the move) replays/proceeds anyway rather
+    /// than waiting forever. Reset later in the same `apply_dialog_focus_
+    /// move_hook` call whose top clears `dialog_focus_move_split_pre_focus`
+    /// (see that field's own doc comment for why the two are not cleared at
+    /// that same point there), and cleared alongside it everywhere else -
+    /// the sites that clear that field's queue (`raw_input_hook`'s own two
+    /// early-return cases, `confirm_dialog`, `cancel_dialog` and `replace_
+    /// dialog`). `AppState::new`/`new_with_repaint` leave this `false`.
     pub dialog_focus_move_split_grace_used: bool,
     /// 3rd T109 fix round (F32.7): the Settings window's own equivalent of
     /// `pending_dialog_enter` above - same reason (a Tab/Shift+Tab in the
