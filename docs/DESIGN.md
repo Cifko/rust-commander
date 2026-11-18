@@ -14658,6 +14658,16 @@ earlier one landing differently than planned.
   follow-up: PageUp/LineUp/wheel/End still move by whole lines or stop short inside a tall line,
   and there's no progress cue mid-line - out of scope for this task, which only required PageDown
   reachability.)*
+- [ ] T190 (F36, Finding 66): Make every Text-mode movement handle a display line taller than
+  the content area consistently with T172's PageDown. PageUp (and LineUp at offset 0) entering
+  such a line from below lands on its last chunk (the same chunk sequence PageDown produces,
+  resolved by the renderer). LineDown/LineUp and the wheel step one row at a time inside it, not
+  one whole line. End lands on the final line's last chunk, so EOF is visible. The status bar
+  `%` and the scroll bar thumb follow the byte offset of the first visible row, so they move
+  between chunks. Headless test: on 5 short lines + a 71-row line + 200 short lines at 500x640,
+  the sequence of PageUp positions is the exact reverse of the PageDown sequence. End on a file
+  ending with a 70-row line sets `eof_visible`. Three wheel notches from chunk 1 of a 142-row
+  line leave `top` unchanged and `text_row_offset` = 9.
 - [x] T173 (F23, Finding 61): Give a share root (`\\srv\share\`) a `[..]` row, reversing Q131's
   assumption. Enter, double-click and Ctrl+PageDown on that row go up to the server's share list
   (`\\srv`), exactly as Backspace and Ctrl+PageUp already do there (F23.15) - same background

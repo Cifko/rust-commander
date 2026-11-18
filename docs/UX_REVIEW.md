@@ -2319,11 +2319,10 @@ sliver. The gaps below are left over, and T172's own scope did not cover them:
    (`top / len`) both stay still until the line's last chunk. On an all-TAB line every chunk is
    blank, so 3 PageDowns in a row show three identical frames: 0%, the same thumb, an empty
    page. That looks exactly like a stall.
-5. **One row repeats at each chunk boundary.** `row_capacity` is computed as
-   `floor(559 / fonts.row_height)` = 36 (`viewer_view.rs`, `layout_text_page`'s `row_capacity`).
-   The galley's real row pitch is 15.0px, so 37 rows fit completely. Row 36 is fully visible at
-   the bottom of chunk 1 (y 581..596) and shows again at the top of chunk 2. Ordinary line paging
-   has no overlap (`page_lines` 37). This is harmless, but it is inconsistent.
+5. ~~One row repeats at each chunk boundary.~~ *(Resolved within T172 itself, round 1 fix:
+   `row_capacity` is now derived from the galley's own measured row-to-row pitch once it has 2+
+   rows, instead of `fonts.row_height`'s estimate - reconfirmed fixed in T172's round-2
+   ux-review. No longer part of T190's scope below.)*
 
 **Why it matters:** T172 fixed the main complaint: the content can now be reached. But it can
 only be reached one way, forward with PageDown. Every other movement either jumps over the line
@@ -2344,8 +2343,8 @@ compute by itself:
 - Compute `%` and the scroll bar thumb from the byte offset of the first *visible* row
   (`top` plus the galley's char-to-byte offset at `row_offset`), not from `top`. Then both move
   on every chunk.
-- Derive `row_capacity` from the galley's real row pitch (or count the rows whose bottom is at or
-  above `content_rect.bottom()`), not from `fonts.row_height`.
+
+Candidate task (merged into `docs/DESIGN.md` as T190 by the orchestrator):
 
 - [ ] T190 (F36, Finding 66): Make every Text-mode movement handle a display line taller than
   the content area consistently with T172's PageDown. PageUp (and LineUp at offset 0) entering
@@ -2353,8 +2352,7 @@ compute by itself:
   resolved by the renderer). LineDown/LineUp and the wheel step one row at a time inside it, not
   one whole line. End lands on the final line's last chunk, so EOF is visible. The status bar
   `%` and the scroll bar thumb follow the byte offset of the first visible row, so they move
-  between chunks. `row_capacity` uses the galley's real row pitch, so there is no repeated row
-  at chunk boundaries. Headless test: on 5 short lines + a 71-row line + 200 short lines at
+  between chunks. Headless test: on 5 short lines + a 71-row line + 200 short lines at
   500x640, the sequence of PageUp positions is the exact reverse of the PageDown sequence. End
   on a file ending with a 70-row line sets `eof_visible`. Three wheel notches from chunk 1 of a
   142-row line leave `top` unchanged and `text_row_offset` = 9.
