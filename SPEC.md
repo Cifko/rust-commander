@@ -65,15 +65,45 @@ Rust re-implementation of Total Commander, but only with basic functionality.
 
 38. Pressing Enter on the file under the cursor (when the command line is not focused) opens it: if the file is a program, it runs; otherwise it opens in its default application (its Windows file association), the same as double-clicking the file in Explorer. Enter already opens directories (item 1) and this does not change. Double-click on a file does the same thing, matching double-click's existing "acts like Enter" behavior for directories.
 
+39. SFTP, FTPS, and SCP servers can be opened by typing a URL such as `sftp://user@host/path`,
+    `ftps://user@host/path`, or `scp://user@host/path` in a panel's path (or with `cd` in the
+    command line), on Windows, macOS and Linux - the same entry point item 23 uses for
+    `\\server\share`. Once open, the remote path is handled like a local folder to the extent
+    each protocol supports (listing, copy, move, delete, view and edit for SFTP/SCP; FTPS the
+    same, modulo whatever its server actually implements). If the server asks for a password and
+    none was in the URL, the app asks for a username and password for that session, used for the
+    session only and not saved by default - matching item 23's own credential behavior - unless
+    the user explicitly saves the full URL as a bookmark (item 24), in which case saving the
+    password too is a separate, explicit choice the bookmark popup offers, never automatic. The
+    first time an SFTP or SCP server's host key is seen, the app shows its fingerprint and asks
+    the user to confirm before trusting it (and warns loudly, rather than silently continuing, if
+    a previously-trusted host's key ever changes); FTPS validates the server's TLS certificate the
+    same way a browser would, with no silent override for an invalid one. Plain, unencrypted FTP
+    remains out of scope. Typing just the server with no path (`sftp://host`) opens its
+    starting/home directory, the closest equivalent to item 23's bare-server share listing for a
+    protocol with no concept of multiple shares.
+
+40. When F3 (item 36's internal viewer) is asked to view a file type the internal viewer cannot
+    show at all (anything other than plain text/binary-as-hex - e.g. an image, video, or PDF),
+    and an "embed external viewers" setting is turned on (off by default), the viewer window
+    launches that file type's default external application (the same one item 22's Windows file
+    association would open) and tries to show its window embedded inside the viewer window's own
+    content area, in place of today's Text/Hex panes, rather than as a separate floating window.
+    This is best-effort: whenever embedding isn't possible (the app can't be found and reparented
+    in time, refuses it, or is a kind of app that can't be embedded this way, e.g. a modern
+    Windows Store app) the external app still opens, just as its own normal separate window,
+    exactly like item 22's existing default-application behavior - the viewer window itself then
+    shows a short message that it couldn't embed it rather than sitting blank. When the setting is
+    off (the default), or for a file type the setting doesn't apply to, F3 behaves exactly as it
+    does today.
+
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
 The copy should use always show progress in the app itself but in a non blocking way.
 
 ## Out of scope
-No plugins support, no ftp, sftp, ftps. Local drives and Samba (SMB) shares only (item 23).
-
-## Later (not this pass)
-FTP, SFTP, FTPS.
+No plugins support, no plain unencrypted FTP. Local drives, Samba (SMB) shares (item 23), and
+SFTP/FTPS/SCP (item 39) only.
 
 ## Fidelity
 The UI can be more up-to-date, but still have the same functionality as described and expected in this type of software.
