@@ -18024,7 +18024,7 @@ verifier). Each one must be noted and justified in that task's report.
     - `redact_urls` on `cd sftp://bob:pw@srv/x` and on two URLs in one line;
     - `format!("{:?}")` of a `RemoteUrl` that holds a password contains no password.
   Deps: none.
-- [ ] T195 (F41): The remote core types and session map in `remote/mod.rs` and `remote/localdir.rs`.
+- [x] T195 (F41): The remote core types and session map in `remote/mod.rs` and `remote/localdir.rs`.
   - `RemoteKind`, `RemoteMeta`, `RemoteEntry`, `RemoteListing`, `to_entries` (F41.6: `[..]`
     rule, no `.`/`..`, `hidden == false`);
   - `RemoteError` with `reason()`, `ConnectError`, `AuthInput`, `HostKeyInfo`;
@@ -18040,6 +18040,18 @@ verifier). Each one must be noted and justified in that task's report.
     - `Sessions` insert, get and drop behave as documented;
     - every message helper gives its exact text.
   Deps: T194.
+  Done: implemented RemoteKind/RemoteMeta/RemoteEntry/RemoteListing/to_entries, RemoteError,
+  ConnectError/AuthInput/HostKeyInfo, the RemoteFs/RemoteWriter traits (default `remove_tree`
+  skips `.`/`..`/slash-containing names before recursing, never follows links), RemoteConnector/
+  NoRemoteConnector/Sessions, the message helpers, and LocalDirFs + FakeConnector as the 5.21 test
+  seam, in `remote/mod.rs` and the new `remote/localdir.rs`. A field-less `KnownHosts` placeholder
+  stands in for T196's real trust store; `FakeConnector` scripts the offered/trusted host key
+  itself in the meantime (see the note added to T196 above). Both reviewer rounds and an
+  independent tester pass (6 new black-box escape/hostile-listing/end-to-end tests) found and
+  then confirmed the fix of: a `\`-component and trailing-dot/space path-escape hole in
+  `LocalDirFs`; the default `remove_tree` recursing into `.`/`..` rows from a hostile listing;
+  `FakeConnector` not being able to script host keys or an arbitrary `ConnectError` at all; and
+  several message-text/doc-comment inaccuracies. cargo build/test/clippy/fmt all clean.
 - [ ] T196 (F41): The trusted-key store in `remote/known_hosts.rs`.
   - `KnownHosts::{parse, serialise, load, check, trust}`, with F41.18's file rules (`.tmp` then
     rename; in memory when the path is `None`).
@@ -18049,6 +18061,11 @@ verifier). Each one must be noted and justified in that task's report.
     - `check` gives Known, Unknown and Changed, with the host compared ignoring case;
     - `trust` replaces the old key for the same host and port;
     - a save into an unwritable folder returns `Err` and keeps the in-memory trust.
+  - T195's `FakeConnector` (in `remote/localdir.rs`) currently decides Known/Unknown/Changed by
+    comparing its own scripted offered/trusted keys instead of calling a real trust store (T195
+    didn't have one yet). Once `KnownHosts::check` exists, switch `FakeConnector::connect` to call
+    it against the `trust: &KnownHosts` parameter it already receives, so later F41.23/F41.24
+    tests exercise the real trust-store logic rather than a copy of it.
   Deps: T195.
 - [ ] T197 (F41): The worker and the app wiring for opening, listing and navigating (F41.1-F41.3,
   F41.6-F41.8, F41.16's reconnect, F41.17's history redaction), egui-free.

@@ -9,13 +9,33 @@
 //! else).
 //!
 //! Nothing here touches the network, a crate beyond what the workspace
-//! already depends on, or `egui`. The session map, `RemoteFs` trait, the
-//! real connectors and the rest of F41's machinery are later tasks (T195
-//! onward, 5.21 "Key interfaces").
+//! already depends on, or `egui`. The real connectors
+//! (`remote::ssh`/`scp`/`ftps`) and the rest of F41's machinery are later
+//! tasks (T196 onward, 5.21 "Key interfaces").
+//!
+//! Task T195 adds the rest of this module's egui-free core: the listing
+//! types ([`RemoteKind`], [`RemoteMeta`], [`RemoteEntry`], [`RemoteListing`],
+//! [`to_entries`]), [`RemoteError`], the [`RemoteFs`]/[`RemoteWriter`]
+//! traits, the connect-time types ([`AuthInput`], [`HostKeyInfo`],
+//! [`ConnectError`]), the [`RemoteConnector`] trait with [`NoRemoteConnector`],
+//! the session map ([`Sessions`]) and the F41.8/F41.9/F41.15 message
+//! helpers. [`KnownHosts`] is only a placeholder here - see its own doc
+//! comment - until T196 gives it a real home in `remote/known_hosts.rs`.
+//! `remote/localdir.rs` (also T195) holds the test-seam `LocalDirFs` and
+//! `FakeConnector` that the rest of F41's tasks build their own tests on.
 
-use std::sync::OnceLock;
+pub mod localdir;
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use regex::Regex;
+use thiserror::Error;
+
+use crate::fs::{Entry, EntryKind};
+use crate::net::Credentials;
 
 /// Which of F41's three remote protocols a server speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1379,6 +1399,541 @@ pub fn redact_urls(text: &str) -> String {
         }
     }
     blind_redact_line(text)
+}
+
+// =====================================================================
+// T195: the remote core types and session map.
+// =====================================================================
+
+/// What a remote listing row or a `stat`/`lstat` result names (F41.6): a
+/// file or a directory. There is no separate "symbolic link" case -
+/// [`RemoteMeta::is_link`] carries that instead, so a link to a folder is
+/// still `Dir` (shown and walked as one) and a link to a file is still
+/// `File`, per F41.6's own symlink rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    File,
+    Dir,
+}
+
+/// One remote path's metadata, from `stat`/`lstat` or one row of a
+/// [`RemoteListing`] (F41.6). `size` is meaningless for a `Dir` - always 0,
+/// by convention ([`to_entries`] and every [`RemoteFs`] implementation keep
+/// this). `is_link` is true when the path itself (not what it points to) is
+/// a symbolic link; `kind`/`size`/`modified` already describe the *target*
+/// when there is one and it could be read - a broken or unreadable link
+/// instead gets `kind: File, size: 0` and the link's own `modified` (F41.6:
+/// "a broken link ... is listed as a file of size 0 with the link's own
+/// date").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteMeta {
+    pub kind: RemoteKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub is_link: bool,
+}
+
+/// One row of a [`RemoteListing`]: a bare name (no path) and its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub meta: RemoteMeta,
+}
+
+/// F41.19/F41.20: why some rows a `list` call saw are missing from
+/// [`RemoteListing::entries`]. The exact status-line wording for each case
+/// is `ui`'s job (T207); this only says which case applies, and how many
+/// rows it cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipKind {
+    /// `skipped` is always 0 here: every row the server sent was read.
+    None,
+    /// SCP only (F41.19): a name containing a line break cannot be parsed
+    /// out of `ls` output.
+    LineBreaks,
+    /// FTPS only (F41.20): a `MLSD`/`LIST` line the client could not parse.
+    UnparsableLines,
+}
+
+/// One folder's listing (F41.6), plus F41.19/F41.20's skipped-row counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteListing {
+    pub entries: Vec<RemoteEntry>,
+    pub skipped: usize,
+    pub skipped_kind: SkipKind,
+}
+
+/// F41.6: turns one folder's raw entries into panel rows - a leading
+/// `[..]` row when `has_parent`, then one row per entry, in `listing`'s own
+/// order (unsorted; `apply_listing`, not this function, sorts). A `.`/`..`
+/// name is dropped here rather than trusted never to appear, since F41.6
+/// says they are "never listed" regardless of what a given server actually
+/// sends. `Entry::hidden` is always `false` (Q231: a remote row is never
+/// considered hidden).
+pub fn to_entries(listing: Vec<RemoteEntry>, has_parent: bool) -> Vec<Entry> {
+    let mut entries = Vec::with_capacity(listing.len() + 1);
+    if has_parent {
+        entries.push(Entry {
+            name: "..".to_string(),
+            kind: EntryKind::Parent,
+            size: 0,
+            modified: None,
+            hidden: false,
+        });
+    }
+    for item in listing {
+        if item.name == "." || item.name == ".." {
+            continue;
+        }
+        let kind = match item.meta.kind {
+            RemoteKind::Dir => EntryKind::Dir,
+            RemoteKind::File => EntryKind::File,
+        };
+        let size = if kind == EntryKind::Dir {
+            0
+        } else {
+            item.meta.size
+        };
+        entries.push(Entry {
+            name: item.name,
+            kind,
+            size,
+            modified: item.meta.modified,
+            hidden: false,
+        });
+    }
+    entries
+}
+
+/// Why a [`RemoteFs`] call failed (F41.8-F41.20). For the variants that
+/// carry a `String`, that text already IS the `<reason>` F41.8's error
+/// texts and F41.9-F41.20's per-file errors build on ("`<reason>` is the
+/// library's or the server's own text") - [`RemoteError::reason`] passes it
+/// straight through rather than wrapping it in another sentence of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RemoteError {
+    #[error("the file does not exist")]
+    NotFound,
+    #[error("it is not a directory")]
+    NotDir,
+    #[error("it already exists")]
+    Exists,
+    #[error("{0}")]
+    PermissionDenied(String),
+    /// `0` is the operation/command name (F41.20: "the server does not
+    /// support this (`<command>`)").
+    #[error("the server does not support this ({0})")]
+    Unsupported(String),
+    #[error("{0}")]
+    ConnectionLost(String),
+    /// F41.14/F41.16's exact per-file text for a job whose reconnect would
+    /// need a dialog - a job never opens one.
+    #[error("the server needs you to sign in again; open it in a panel first")]
+    NeedsSignIn,
+    #[error("{0}")]
+    Io(String),
+    #[error("{0}")]
+    ShellMissing(String),
+    /// SCP only (F41.19): a name `posix_quote` refuses outright (it
+    /// contains NUL or a line break).
+    #[error("the name cannot be sent to the server")]
+    NameNotSupported,
+}
+
+impl RemoteError {
+    /// The `<reason>` text for F41.8's `Cannot open "...": <reason>` family
+    /// and F41.9-F41.20's per-file `(shown path, reason)` errors. Just this
+    /// enum's own `Display`, derived by `thiserror` from the `#[error(...)]`
+    /// attributes above (the `archive::ArchiveError::reason` pattern).
+    pub fn reason(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// A remote file being written (F41.9's upload direction, F41.13, F41.14).
+/// `Write` streams the bytes; `finish` commits it (e.g. SFTP's
+/// `set_metadata(mtime)`, after `create`'s own `size`/`modified` upfront
+/// hint). Dropping without calling `finish` aborts: the destination is left
+/// as whatever was written, uncommitted - callers remove it themselves,
+/// best effort (F3.9).
+pub trait RemoteWriter: Write + Send {
+    fn finish(self: Box<Self>) -> Result<(), RemoteError>;
+}
+
+/// One open remote session (F41.16). Synchronous by design (Q219): every
+/// implementation blocks its own calling thread until the call completes,
+/// rather than exposing `async` here, so a worker/job thread is the only
+/// thing that ever waits on the network - never the UI thread (F41.21).
+/// `Send + Sync` because one session is shared by both panels and every job
+/// that uses that server (F41.16).
+pub trait RemoteFs: Send + Sync {
+    fn home(&self) -> Result<RemotePath, RemoteError>;
+    /// Follows links. `Ok(None)` means nothing exists there.
+    fn stat(&self, p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError>;
+    /// Does not follow the final component (F41.11's delete planning):
+    /// [`RemoteMeta::is_link`] is `true` for a link, whatever its target's
+    /// own kind, per [`RemoteMeta`]'s own doc comment.
+    fn lstat(&self, p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError>;
+    /// Implementations must drop `.` and `..` rows themselves (F41.6: "never
+    /// listed" - a typical SFTP `READDIR` and FTPS `LIST -a` both include
+    /// them) rather than relying on a caller to filter them out: both
+    /// [`to_entries`] and [`RemoteFs::remove_tree`]'s default below also
+    /// filter defensively, but `remove_tree`'s `p.child(&entry.name)` on an
+    /// unfiltered `".."` would otherwise target `p`'s own PARENT - the
+    /// shared delete path for every backend (F41.11), so this is not merely
+    /// cosmetic.
+    fn list(&self, dir: &RemotePath) -> Result<RemoteListing, RemoteError>;
+    fn open_read(&self, p: &RemotePath) -> Result<Box<dyn Read + Send>, RemoteError>;
+    /// `size`/`modified` are given up front: SCP's `scp -t` protocol needs
+    /// the size before the first byte (F41.19).
+    fn create(
+        &self,
+        p: &RemotePath,
+        size: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<Box<dyn RemoteWriter>, RemoteError>;
+    fn mkdir(&self, p: &RemotePath) -> Result<(), RemoteError>;
+    /// Also removes a symbolic link (never its target).
+    fn remove_file(&self, p: &RemotePath) -> Result<(), RemoteError>;
+    /// `p` must already be an empty folder.
+    fn remove_dir(&self, p: &RemotePath) -> Result<(), RemoteError>;
+
+    /// Deletes `p`, recursively for a folder (F41.11). The default walks
+    /// with [`RemoteFs::lstat`] and [`RemoteFs::list`] and never follows a
+    /// link: a link row - whatever [`RemoteMeta::kind`] its target made it
+    /// list as - is removed with [`RemoteFs::remove_file`], exactly like a
+    /// plain file, never recursed into with another `remove_tree` call.
+    /// This is what keeps a symlink pointing outside the deleted tree
+    /// untouched, however deep it sits.
+    ///
+    /// `.`/`..` rows, and any row whose name contains `/`, are skipped
+    /// defensively, even though [`RemoteFs::list`]'s own contract already
+    /// says implementations must drop `.`/`..` themselves: a `.`/`..` row
+    /// that got through anyway would otherwise resolve, via
+    /// [`RemotePath::child`], to `p` itself or to `p`'s own PARENT - this is
+    /// the shared delete path for every backend, so a real server sending
+    /// `.`/`..` on an `ls -a`-equivalent listing (typical for SFTP/FTPS)
+    /// must never be able to walk this up and out of the tree being
+    /// deleted. A `/`-containing name is skipped for the same reason:
+    /// `RemotePath::child` does not fold it, so trusting it could silently
+    /// target a path nested somewhere else entirely.
+    fn remove_tree(&self, p: &RemotePath) -> Result<(), RemoteError> {
+        let Some(meta) = self.lstat(p)? else {
+            return Ok(());
+        };
+        if meta.is_link || meta.kind == RemoteKind::File {
+            return self.remove_file(p);
+        }
+        for entry in self.list(p)?.entries {
+            if entry.name == "." || entry.name == ".." || entry.name.contains('/') {
+                continue;
+            }
+            let child = p.child(&entry.name);
+            if entry.meta.is_link || entry.meta.kind == RemoteKind::File {
+                self.remove_file(&child)?;
+            } else {
+                self.remove_tree(&child)?;
+            }
+        }
+        self.remove_dir(p)
+    }
+    fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<(), RemoteError>;
+    /// A second, independent connection to the same server, for a job that
+    /// must not block the panels' own listings (FTPS, Q226). Every other
+    /// backend just hands back `self`.
+    fn fork(self: Arc<Self>) -> Result<Arc<dyn RemoteFs>, RemoteError>;
+    /// Closes the session, best effort (F41.16's exit): never blocks long,
+    /// and never fails visibly.
+    fn close(&self);
+}
+
+/// What `RemoteConnector::connect` tries for credentials (F41.5): nothing
+/// yet (go straight to the dialog) or a user name and password.
+/// `net::Credentials`'s own `Debug` already redacts the password, so
+/// deriving `Debug` here is still F41.23-safe.
+#[derive(Debug, Clone)]
+pub enum AuthInput {
+    None,
+    Password(Credentials),
+}
+
+/// One SSH host key, as offered or trusted (F41.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyInfo {
+    pub key_type: String,
+    pub key_base64: String,
+    /// `"SHA256:..."`, shown in both host-key dialogs.
+    pub fingerprint: String,
+}
+
+/// Why `RemoteConnector::connect` failed (F41.4, F41.5, F41.8, F41.19,
+/// F41.20).
+#[derive(Debug, Clone)]
+pub enum ConnectError {
+    Unreachable(String),
+    Timeout,
+    Handshake(String),
+    /// Boxed (and `HostKeyChanged`'s two fields too): `HostKeyInfo` is three
+    /// `String`s, and an unboxed pair of them here would make every
+    /// `Result<_, ConnectError>` carry that size on every call, even the
+    /// overwhelmingly more common variants that need none of it (clippy's
+    /// `result_large_err`).
+    HostKeyUnknown(Box<HostKeyInfo>),
+    HostKeyChanged {
+        trusted: Box<HostKeyInfo>,
+        offered: Box<HostKeyInfo>,
+    },
+    /// No usable credentials were given at all (no user anywhere, or a user
+    /// with no password and nothing saved/remembered for it).
+    NeedsCredentials,
+    /// Credentials were sent and refused.
+    AuthFailed,
+    /// SSH only (F41.5): the server's allowed authentication methods have
+    /// neither `password` nor `keyboard-interactive`.
+    NoPasswordMethods(Vec<String>),
+    /// SFTP only (F41.8): the server does not offer the `sftp` subsystem.
+    NoSftp(String),
+    /// SCP only (F41.19): the server's shell cannot run the commands
+    /// `scp://` needs.
+    ShellMissing(String),
+    /// FTPS only (F41.20): the server refused `AUTH TLS`.
+    TlsRefused,
+    /// FTPS only (F41.20): the certificate could not be trusted.
+    Certificate(String),
+    Other(String),
+}
+
+/// Placeholder for T196's trusted-host-key store (`remote/known_hosts.rs`,
+/// `KnownHosts::{parse, serialise, load, check, trust}`, F41.18): only
+/// [`RemoteConnector::connect`]'s signature needs the type to exist this
+/// early, since this file (T195) depends only on T194, not T196.
+/// [`NoRemoteConnector`] never looks at `trust` at all. The test-seam
+/// `FakeConnector` (`remote::localdir`) does NOT call anything on this
+/// placeholder either - it has no `check` method yet to call - but it is
+/// NOT meant to stay that way: `FakeConnector::connect` currently derives
+/// Known/Unknown/Changed from its own small, separate scripted record of
+/// "what key is offered" vs "what key has been trusted" (see its own doc
+/// comment), as a stand-in for the real thing. Once T196 gives this type a
+/// working `check`, T197's own worker-wiring work (or T196 itself) should
+/// change `FakeConnector::connect` to call `trust.check(..)` against the
+/// real `KnownHosts` it is given instead, so app-level tests exercise the
+/// real trust-store logic too, not just a parallel copy of it.
+///
+/// Because of this, callers outside this module must use
+/// `KnownHosts::default()` to get a value, never the bare unit-struct
+/// literal `KnownHosts` - `#[derive(Default)]` keeps working once T196 adds
+/// real fields, where a literal would not. T196 should move this type to
+/// `remote/known_hosts.rs` and `pub use known_hosts::KnownHosts;` from this
+/// file, so `super::KnownHosts`/`crate::remote::KnownHosts` keep resolving
+/// for every caller already written against that path.
+#[derive(Debug, Clone, Default)]
+pub struct KnownHosts;
+
+/// The seam between the app and the real network code (5.21 "Test seam"):
+/// `connect` does the whole handshake - TCP, the host-key or certificate
+/// check against `trust` (never writing to it; the caller decides
+/// whether/when to call `KnownHosts::trust`, after the user accepts a
+/// dialog), authentication and opening the subsystem - blocking the
+/// caller's own (worker) thread throughout. `shutdown` closes whatever
+/// process-wide resource the real implementation owns (Q219's
+/// `tokio::runtime::Runtime`), within the given best-effort budget (F41.16's
+/// exit).
+pub trait RemoteConnector: Send + Sync + 'static {
+    fn connect(
+        &self,
+        server: &ServerKey,
+        auth: &AuthInput,
+        trust: &KnownHosts,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError>;
+    fn shutdown(&self, budget: Duration);
+}
+
+/// The text every platform/test without a real connector refuses with.
+/// `AppState::new`/`new_with_repaint` install [`NoRemoteConnector`]; only
+/// `main.rs` installs the real one, so no test can ever open a network
+/// connection to a real server (5.21 "Test seam").
+const NO_REMOTE_CONNECTOR_TEXT: &str =
+    "Remote servers are disabled in this build (no remote connector configured).";
+
+/// The default connector: refuses every server.
+pub struct NoRemoteConnector;
+
+impl RemoteConnector for NoRemoteConnector {
+    fn connect(
+        &self,
+        _server: &ServerKey,
+        _auth: &AuthInput,
+        _trust: &KnownHosts,
+    ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+        Err(ConnectError::Other(NO_REMOTE_CONNECTOR_TEXT.to_string()))
+    }
+
+    fn shutdown(&self, _budget: Duration) {}
+}
+
+/// Recovers a `Mutex`'s guard even if a previous holder panicked while
+/// holding it - the `jobs.rs` "documented justified exception" to CLAUDE.md's
+/// no-`unwrap`-on-fallible-paths rule for lock results: the map guarded here
+/// holds plain data with no invariant a panic mid-update could leave broken
+/// in a way that matters, so recovering and carrying on beats poisoning
+/// every later call for the rest of the session. `pub(crate)` so
+/// `remote::localdir`'s own test-seam `Mutex`es can share it too, rather
+/// than each duplicating the same one-line idiom.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The open remote sessions of this app run (F41.16): shared by `AppState`
+/// (the UI thread) and every worker/job thread that uses a server, so a
+/// session opened by one panel's navigation is immediately available to the
+/// other panel and to every transfer job that reaches the same server.
+#[derive(Default)]
+pub struct Sessions {
+    sessions: Mutex<HashMap<ServerKey, Arc<dyn RemoteFs>>>,
+}
+
+impl Sessions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &ServerKey) -> Option<Arc<dyn RemoteFs>> {
+        lock(&self.sessions).get(key).cloned()
+    }
+
+    /// Replaces any existing session for `key`. The caller (`poll_net`)
+    /// always stores a newly-opened session, even for a stale result, so
+    /// the latest one is always the one kept open and, eventually, closed.
+    pub fn insert(&self, key: ServerKey, fs: Arc<dyn RemoteFs>) {
+        lock(&self.sessions).insert(key, fs);
+    }
+
+    /// Drops the session for `key` (F41.16: after a `ConnectionLost`), so
+    /// the next request on that server reconnects instead of reusing it.
+    pub fn drop_session(&self, key: &ServerKey) {
+        lock(&self.sessions).remove(key);
+    }
+
+    pub fn is_open(&self, key: &ServerKey) -> bool {
+        lock(&self.sessions).contains_key(key)
+    }
+
+    /// Takes every open session out at once (F41.16's exit), for the caller
+    /// to call `close` on - this never calls `close` itself, so `Sessions`
+    /// stays free of any blocking/network concern of its own.
+    pub fn close_all(&self) -> Vec<Arc<dyn RemoteFs>> {
+        lock(&self.sessions).drain().map(|(_, fs)| fs).collect()
+    }
+}
+
+/// F41.15's compare refusal (`open_compare`), next to F40's archive one.
+pub const COMPARE_REMOTE_ERROR: &str =
+    "Files on a remote server cannot be compared. Copy them to a local folder first (F5).";
+
+/// `": <reason>"`, or nothing when `reason` is empty (the `net::mod`
+/// `with_reason` pattern, repeated here rather than made `pub(crate)` there,
+/// since F41's own texts are the only other place this exact shape is
+/// needed).
+fn with_reason(reason: &str) -> String {
+    if reason.is_empty() {
+        String::new()
+    } else {
+        format!(": {reason}")
+    }
+}
+
+/// F41.8's connect-time Error dialog text, for the [`ConnectError`] variants
+/// `poll_net` does not turn into a dialog of their own. `HostKeyUnknown`,
+/// `HostKeyChanged`, `NeedsCredentials` and `AuthFailed` open
+/// `Dialog::HostKey`/`Dialog::RemoteCredentials` instead (5.21 "Rules");
+/// this function is never called for those in practice, but still gives
+/// each a sensible, redaction-safe text of its own rather than panicking,
+/// since nothing here can see that calling convention to enforce it.
+pub fn connect_error_message(err: &ConnectError, server: &ServerKey) -> String {
+    let host = &server.host_shown;
+    match err {
+        ConnectError::Unreachable(reason) | ConnectError::Other(reason) => {
+            format!("Cannot reach the server \"{host}\"{}", with_reason(reason))
+        }
+        ConnectError::Timeout => {
+            format!("The server \"{host}\" did not respond within 20 seconds.")
+        }
+        ConnectError::Handshake(reason) => {
+            format!(
+                "Cannot connect securely to \"{host}\"{}",
+                with_reason(reason)
+            )
+        }
+        ConnectError::HostKeyUnknown(_) => {
+            format!("The host key of \"{host}\" must be confirmed before connecting.")
+        }
+        ConnectError::HostKeyChanged { .. } => {
+            format!(
+                "The host key of \"{host}\" has changed and must be confirmed before connecting."
+            )
+        }
+        // F41.5's exact dialog text uses the scheme-and-host address, not
+        // the bare host name `connect_error_message`'s other arms use.
+        ConnectError::NeedsCredentials => {
+            format!(
+                "The server \"{}\" needs a user name and password.",
+                server.address()
+            )
+        }
+        // F41.5's exact `error_text` line for a refused sign-in has no
+        // "for \"<server>\"" suffix at all.
+        ConnectError::AuthFailed => "The user name or password was not accepted.".to_string(),
+        ConnectError::NoPasswordMethods(methods) => format!(
+            "The server \"{host}\" does not accept password sign-in (it allows: {}). \
+Signing in with a key is not supported yet.",
+            methods.join(", ")
+        ),
+        ConnectError::NoSftp(reason) => format!(
+            "The server \"{host}\" does not offer SFTP{}. Try scp:// instead.",
+            with_reason(reason)
+        ),
+        ConnectError::ShellMissing(reason) => format!(
+            "The server \"{host}\" could not run the commands scp:// needs (a POSIX shell \
+with ls, rm, mv, mkdir and scp){}. Try sftp:// instead.",
+            with_reason(reason)
+        ),
+        ConnectError::TlsRefused => format!(
+            "The server \"{host}\" does not support FTPS (it refused AUTH TLS). \
+Plain FTP is not supported."
+        ),
+        ConnectError::Certificate(reason) => format!(
+            "The server \"{host}\" presented a certificate that cannot be trusted{}. \
+The connection was not made.",
+            with_reason(reason)
+        ),
+    }
+}
+
+/// F41.8's listing/read Error dialog text, once a session is open. `shown`
+/// is the attempted location's F41.3 display text.
+pub fn folder_error_message(err: &RemoteError, shown: &str) -> String {
+    match err {
+        RemoteError::NotFound => format!("The directory \"{shown}\" does not exist."),
+        RemoteError::NotDir => format!("\"{shown}\" is not a directory."),
+        other => format!("Cannot open \"{shown}\": {}", other.reason()),
+    }
+}
+
+/// F41.13's "remote archive" refusal (Enter/F38 on a `.zip`/`.7z` name in a
+/// remote panel): `name` is the entry's own name.
+pub fn remote_archive_message(name: &str) -> String {
+    format!("\"{name}\" is on a remote server. Copy it to a local folder first (F5) to open it.")
+}
+
+/// F41.9's "the target's server is not open" dialog text (the F23.6
+/// pattern), for a `Transfer` target typed as URL text.
+pub fn not_open_message(server: &ServerKey) -> String {
+    format!(
+        "The server \"{}\" is not open. Open it in a panel first.",
+        server.address_with_user()
+    )
 }
 
 #[cfg(test)]
@@ -2993,5 +3548,556 @@ mod tests {
             "the real password must still be redacted: {redacted}"
         );
         assert_eq!(redacted, "sftp://opZ@zzz.example/path");
+    }
+
+    // ---- T195: to_entries ------------------------------------------------
+
+    fn flat_meta(kind: RemoteKind, size: u64) -> RemoteMeta {
+        RemoteMeta {
+            kind,
+            size,
+            modified: None,
+            is_link: false,
+        }
+    }
+
+    #[test]
+    fn to_entries_drops_dot_and_dot_dot_adds_parent_row_and_never_marks_hidden() {
+        let listing = vec![
+            RemoteEntry {
+                name: ".".to_string(),
+                meta: flat_meta(RemoteKind::Dir, 0),
+            },
+            RemoteEntry {
+                name: "..".to_string(),
+                meta: flat_meta(RemoteKind::Dir, 0),
+            },
+            RemoteEntry {
+                name: "docs".to_string(),
+                meta: flat_meta(RemoteKind::Dir, 4096),
+            },
+            RemoteEntry {
+                name: "notes.txt".to_string(),
+                meta: flat_meta(RemoteKind::File, 12),
+            },
+        ];
+
+        let entries = to_entries(listing, true);
+        assert_eq!(entries.len(), 3, "the server's own '.'/'..' are dropped");
+        assert_eq!(entries[0].kind, EntryKind::Parent);
+        assert_eq!(entries[0].name, "..");
+        assert_eq!(entries[1].name, "docs");
+        assert_eq!(entries[1].kind, EntryKind::Dir);
+        assert_eq!(entries[1].size, 0, "a Dir's size is always 0");
+        assert_eq!(entries[2].name, "notes.txt");
+        assert_eq!(entries[2].size, 12);
+        assert!(entries.iter().all(|e| !e.hidden), "Q231: never hidden");
+    }
+
+    #[test]
+    fn to_entries_with_no_parent_and_an_empty_listing_is_empty() {
+        assert!(to_entries(Vec::new(), false).is_empty());
+    }
+
+    // ---- T195: RemoteError::reason ---------------------------------------
+
+    #[test]
+    fn remote_error_reason_matches_the_designs_exact_fixed_wordings() {
+        assert_eq!(
+            RemoteError::NeedsSignIn.reason(),
+            "the server needs you to sign in again; open it in a panel first"
+        );
+        assert_eq!(
+            RemoteError::Unsupported("RNFR".to_string()).reason(),
+            "the server does not support this (RNFR)"
+        );
+        assert_eq!(
+            RemoteError::PermissionDenied("Access is denied.".to_string()).reason(),
+            "Access is denied."
+        );
+    }
+
+    // ---- T195: message helpers' exact texts -------------------------------
+
+    fn srv(host: &str) -> ServerKey {
+        ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: host.to_string(),
+            host_shown: host.to_string(),
+            port: 22,
+        }
+    }
+
+    #[test]
+    fn connect_error_message_f41_8_exact_texts() {
+        let server = srv("srv");
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::Unreachable("The network path was not found.".to_string()),
+                &server
+            ),
+            "Cannot reach the server \"srv\": The network path was not found."
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::Unreachable(String::new()), &server),
+            "Cannot reach the server \"srv\""
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::Timeout, &server),
+            "The server \"srv\" did not respond within 20 seconds."
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::Handshake("protocol error".to_string()),
+                &server
+            ),
+            "Cannot connect securely to \"srv\": protocol error"
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::Handshake(String::new()), &server),
+            "Cannot connect securely to \"srv\"",
+            "no dangling ': ' when the reason is empty"
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::NoPasswordMethods(vec!["publickey".to_string()]),
+                &server
+            ),
+            "The server \"srv\" does not accept password sign-in (it allows: publickey). \
+Signing in with a key is not supported yet."
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::NoSftp("subsystem request failed".to_string()),
+                &server
+            ),
+            "The server \"srv\" does not offer SFTP: subsystem request failed. \
+Try scp:// instead."
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::NoSftp(String::new()), &server),
+            "The server \"srv\" does not offer SFTP. Try scp:// instead.",
+            "no dangling ': ' when the reason is empty"
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::ShellMissing("no POSIX shell".to_string()),
+                &server
+            ),
+            "The server \"srv\" could not run the commands scp:// needs (a POSIX shell with \
+ls, rm, mv, mkdir and scp): no POSIX shell. Try sftp:// instead."
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::ShellMissing(String::new()), &server),
+            "The server \"srv\" could not run the commands scp:// needs (a POSIX shell with \
+ls, rm, mv, mkdir and scp). Try sftp:// instead.",
+            "no dangling ': ' when the reason is empty"
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::TlsRefused, &server),
+            "The server \"srv\" does not support FTPS (it refused AUTH TLS). \
+Plain FTP is not supported."
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::Certificate("self-signed".to_string()),
+                &server
+            ),
+            "The server \"srv\" presented a certificate that cannot be trusted: self-signed. \
+The connection was not made."
+        );
+        assert_eq!(
+            connect_error_message(&ConnectError::Certificate(String::new()), &server),
+            "The server \"srv\" presented a certificate that cannot be trusted. \
+The connection was not made.",
+            "no dangling ': ' when the reason is empty"
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::Other(NO_REMOTE_CONNECTOR_TEXT.to_string()),
+                &server
+            ),
+            "Cannot reach the server \"srv\": \
+Remote servers are disabled in this build (no remote connector configured)."
+        );
+    }
+
+    #[test]
+    fn connect_error_message_host_key_credentials_and_auth_exact_texts() {
+        let server = srv("srv");
+        let info = HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "AAAA".to_string(),
+            fingerprint: "SHA256:AAAA1111".to_string(),
+        };
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::HostKeyUnknown(Box::new(info.clone())),
+                &server
+            ),
+            "The host key of \"srv\" must be confirmed before connecting."
+        );
+        assert_eq!(
+            connect_error_message(
+                &ConnectError::HostKeyChanged {
+                    trusted: Box::new(info.clone()),
+                    offered: Box::new(info.clone()),
+                },
+                &server
+            ),
+            "The host key of \"srv\" has changed and must be confirmed before connecting."
+        );
+        // F41.5's exact dialog text: the scheme-and-host address, not the
+        // bare host name every other arm above uses.
+        assert_eq!(
+            connect_error_message(&ConnectError::NeedsCredentials, &server),
+            "The server \"sftp://srv\" needs a user name and password."
+        );
+        // F41.5's exact `error_text` line: no "for \"<server>\"" suffix.
+        assert_eq!(
+            connect_error_message(&ConnectError::AuthFailed, &server),
+            "The user name or password was not accepted."
+        );
+    }
+
+    #[test]
+    fn folder_error_message_f41_8_exact_texts() {
+        assert_eq!(
+            folder_error_message(&RemoteError::NotFound, "sftp://bob@srv/home/bob/nope"),
+            "The directory \"sftp://bob@srv/home/bob/nope\" does not exist."
+        );
+        assert_eq!(
+            folder_error_message(&RemoteError::NotDir, "sftp://bob@srv/home/bob/notes.txt"),
+            "\"sftp://bob@srv/home/bob/notes.txt\" is not a directory."
+        );
+        assert_eq!(
+            folder_error_message(
+                &RemoteError::PermissionDenied("Access is denied.".to_string()),
+                "sftp://bob@srv/etc/secret"
+            ),
+            "Cannot open \"sftp://bob@srv/etc/secret\": Access is denied."
+        );
+    }
+
+    #[test]
+    fn remote_archive_message_f41_13_exact_text() {
+        assert_eq!(
+            remote_archive_message("pack.zip"),
+            "\"pack.zip\" is on a remote server. Copy it to a local folder first (F5) to open it."
+        );
+    }
+
+    #[test]
+    fn not_open_message_f41_9_exact_text() {
+        assert_eq!(
+            not_open_message(&srv("srv")),
+            "The server \"sftp://bob@srv\" is not open. Open it in a panel first."
+        );
+    }
+
+    #[test]
+    fn compare_remote_error_f41_15_exact_text() {
+        assert_eq!(
+            COMPARE_REMOTE_ERROR,
+            "Files on a remote server cannot be compared. Copy them to a local folder first (F5)."
+        );
+    }
+
+    // ---- T195: Sessions ----------------------------------------------------
+
+    struct DummyFs;
+
+    impl RemoteFs for DummyFs {
+        fn home(&self) -> Result<RemotePath, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn stat(&self, _p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn lstat(&self, _p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn list(&self, _dir: &RemotePath) -> Result<RemoteListing, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn open_read(&self, _p: &RemotePath) -> Result<Box<dyn Read + Send>, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn create(
+            &self,
+            _p: &RemotePath,
+            _size: u64,
+            _modified: Option<SystemTime>,
+        ) -> Result<Box<dyn RemoteWriter>, RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn mkdir(&self, _p: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn remove_file(&self, _p: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn remove_dir(&self, _p: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn rename(&self, _from: &RemotePath, _to: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by the Sessions tests")
+        }
+        fn fork(self: Arc<Self>) -> Result<Arc<dyn RemoteFs>, RemoteError> {
+            Ok(self)
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn sessions_insert_get_is_open_and_drop_session() {
+        let sessions = Sessions::new();
+        let key = srv("srv");
+        assert!(sessions.get(&key).is_none());
+        assert!(!sessions.is_open(&key));
+
+        sessions.insert(key.clone(), Arc::new(DummyFs));
+        assert!(sessions.is_open(&key));
+        assert!(sessions.get(&key).is_some());
+
+        sessions.drop_session(&key);
+        assert!(!sessions.is_open(&key));
+        assert!(sessions.get(&key).is_none());
+    }
+
+    #[test]
+    fn sessions_insert_replaces_the_entry_for_the_same_key() {
+        let sessions = Sessions::new();
+        let key = srv("srv");
+        let first = Arc::new(DummyFs);
+        let second = Arc::new(DummyFs);
+        sessions.insert(key.clone(), first.clone());
+        sessions.insert(key.clone(), second.clone());
+
+        let closed = sessions.close_all();
+        assert_eq!(closed.len(), 1, "the second insert replaced the first");
+    }
+
+    #[test]
+    fn sessions_close_all_takes_every_open_session_and_empties_the_map() {
+        let sessions = Sessions::new();
+        sessions.insert(srv("a"), Arc::new(DummyFs));
+        sessions.insert(srv("b"), Arc::new(DummyFs));
+
+        let closed = sessions.close_all();
+        assert_eq!(closed.len(), 2);
+        assert!(!sessions.is_open(&srv("a")));
+        assert!(!sessions.is_open(&srv("b")));
+        assert!(sessions.close_all().is_empty(), "already drained");
+    }
+
+    // ---- T195: RemoteFs::remove_tree's default, in isolation --------------
+    //
+    // `remote::localdir`'s own test proves this against a real, OS-backed
+    // symlink - but creating one needs a privilege not every account/CI
+    // environment has, so that test skips itself (with a note) when it
+    // can't. This one exercises the exact same default method
+    // deterministically, with no OS or privilege dependency at all, so the
+    // "never follow a link" guarantee always has at least one test that
+    // actually ran.
+
+    /// A tiny in-memory tree: `Dir` holds its children's names, `Link`
+    /// marks a name as a link without saying anything about what it
+    /// "points to" (nothing here represents that at all) - if
+    /// `remove_tree`'s default ever tried to recurse into one, `list`
+    /// would be asked for a path this map has no entry for, and `list`
+    /// below turns that into `RemoteError::NotDir` (never a panic), which
+    /// would fail the test loudly rather than silently doing the wrong
+    /// thing.
+    #[derive(Clone)]
+    enum Node {
+        Dir(Vec<String>),
+        File,
+        Link(RemoteKind),
+    }
+
+    struct TreeFs {
+        nodes: Mutex<HashMap<String, Node>>,
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl TreeFs {
+        fn new(nodes: HashMap<String, Node>) -> Self {
+            TreeFs {
+                nodes: Mutex::new(nodes),
+                removed: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn meta_of(node: &Node) -> RemoteMeta {
+            match node {
+                Node::Dir(_) => flat_meta(RemoteKind::Dir, 0),
+                Node::File => flat_meta(RemoteKind::File, 0),
+                Node::Link(kind) => RemoteMeta {
+                    kind: *kind,
+                    size: 0,
+                    modified: None,
+                    is_link: true,
+                },
+            }
+        }
+    }
+
+    impl RemoteFs for TreeFs {
+        fn home(&self) -> Result<RemotePath, RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn stat(&self, _p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn lstat(&self, p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError> {
+            Ok(lock(&self.nodes).get(p.as_str()).map(Self::meta_of))
+        }
+        fn list(&self, dir: &RemotePath) -> Result<RemoteListing, RemoteError> {
+            let nodes = lock(&self.nodes);
+            let Some(Node::Dir(children)) = nodes.get(dir.as_str()) else {
+                return Err(RemoteError::NotDir);
+            };
+            let entries = children
+                .iter()
+                .map(|name| {
+                    // A real server's listing can itself include these two
+                    // (F41.6 says implementations must drop them - this
+                    // fake deliberately does NOT, to prove `remove_tree`'s
+                    // own defensive skip works). Reported as a plain `Dir`
+                    // with no backing node of their own: their exact meta
+                    // never matters, since `remove_tree` must skip them by
+                    // NAME before ever looking at it or recursing.
+                    let meta = if name == "." || name == ".." {
+                        Self::meta_of(&Node::Dir(Vec::new()))
+                    } else {
+                        let child_path = dir.child(name);
+                        let node = nodes
+                            .get(child_path.as_str())
+                            .expect("every listed child has its own node");
+                        Self::meta_of(node)
+                    };
+                    RemoteEntry {
+                        name: name.clone(),
+                        meta,
+                    }
+                })
+                .collect();
+            Ok(RemoteListing {
+                entries,
+                skipped: 0,
+                skipped_kind: SkipKind::None,
+            })
+        }
+        fn open_read(&self, _p: &RemotePath) -> Result<Box<dyn Read + Send>, RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn create(
+            &self,
+            _p: &RemotePath,
+            _size: u64,
+            _modified: Option<SystemTime>,
+        ) -> Result<Box<dyn RemoteWriter>, RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn mkdir(&self, _p: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn remove_file(&self, p: &RemotePath) -> Result<(), RemoteError> {
+            lock(&self.nodes).remove(p.as_str());
+            lock(&self.removed).push(p.as_str().to_string());
+            Ok(())
+        }
+        fn remove_dir(&self, p: &RemotePath) -> Result<(), RemoteError> {
+            lock(&self.nodes).remove(p.as_str());
+            lock(&self.removed).push(p.as_str().to_string());
+            Ok(())
+        }
+        fn rename(&self, _from: &RemotePath, _to: &RemotePath) -> Result<(), RemoteError> {
+            unimplemented!("not exercised by this test")
+        }
+        fn fork(self: Arc<Self>) -> Result<Arc<dyn RemoteFs>, RemoteError> {
+            Ok(self)
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn remove_tree_default_never_recurses_into_a_link_whatever_its_apparent_kind() {
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "/folder".to_string(),
+            Node::Dir(vec!["link".to_string(), "file.txt".to_string()]),
+        );
+        // Looks like a directory per F41.6's listing rule, but must still
+        // never be recursed into.
+        nodes.insert("/folder/link".to_string(), Node::Link(RemoteKind::Dir));
+        nodes.insert("/folder/file.txt".to_string(), Node::File);
+        let fs = TreeFs::new(nodes);
+
+        fs.remove_tree(&RemotePath::root().child("folder"))
+            .expect("remove_tree");
+
+        assert_eq!(
+            lock(&fs.removed).clone(),
+            vec![
+                "/folder/link".to_string(),
+                "/folder/file.txt".to_string(),
+                "/folder".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_tree_default_skips_dot_and_dot_dot_rows_from_list() {
+        let mut nodes = HashMap::new();
+        // A typical SFTP READDIR/FTPS `LIST -a` sends these two rows too
+        // (F41.6 says implementations must drop them, but this proves the
+        // default `remove_tree` does not simply trust that).
+        nodes.insert(
+            "/folder".to_string(),
+            Node::Dir(vec![
+                ".".to_string(),
+                "..".to_string(),
+                "file.txt".to_string(),
+            ]),
+        );
+        nodes.insert("/folder/file.txt".to_string(), Node::File);
+        // Deliberately no "/folder/." or "/folder/.." node, and no "/" (the
+        // real parent `..` would resolve to) node either - if `remove_tree`
+        // ever tried to recurse into either, `list`/`lstat` would be asked
+        // for a path this map has no entry for at all, which fails loudly
+        // (`NotDir`/`None`) rather than silently reaching outside `/folder`.
+        let fs = TreeFs::new(nodes);
+
+        fs.remove_tree(&RemotePath::root().child("folder"))
+            .expect("remove_tree");
+
+        assert_eq!(
+            lock(&fs.removed).clone(),
+            vec!["/folder/file.txt".to_string(), "/folder".to_string()],
+            "only the folder's own real contents (and the folder itself) were removed"
+        );
+    }
+
+    #[test]
+    fn remove_tree_on_a_missing_path_is_a_no_op() {
+        let fs = TreeFs::new(HashMap::new());
+        fs.remove_tree(&RemotePath::root().child("gone"))
+            .expect("remove_tree on a missing path does nothing");
+        assert!(lock(&fs.removed).is_empty());
+    }
+
+    #[test]
+    fn remove_tree_on_a_link_itself_removes_the_link_not_its_apparent_contents() {
+        let mut nodes = HashMap::new();
+        nodes.insert("/link".to_string(), Node::Link(RemoteKind::Dir));
+        let fs = TreeFs::new(nodes);
+
+        fs.remove_tree(&RemotePath::root().child("link"))
+            .expect("remove_tree");
+
+        assert_eq!(lock(&fs.removed).clone(), vec!["/link".to_string()]);
     }
 }
