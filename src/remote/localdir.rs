@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use super::{
     lock, AuthInput, ConnectError, Endpoint, HostKeyInfo, KnownHosts, RemoteConnector, RemoteEntry,
     RemoteError, RemoteFs, RemoteKind, RemoteListing, RemoteMeta, RemotePath, RemoteWriter,
-    ServerKey, SkipKind,
+    ServerKey, SkipKind, Trust,
 };
 use crate::net::{os_text, Credentials};
 
@@ -413,15 +413,10 @@ struct FakeServer {
     /// The host key the (fake) server currently offers, as F41.4's real
     /// handshake would report it. `None` means no host-key step at all
     /// (FTPS has none; an SSH test that hasn't scripted one yet also
-    /// starts here).
+    /// starts here). `connect` checks this against the real `trust:
+    /// &KnownHosts` argument it is given (T196) to decide Known/Unknown/
+    /// Changed - see [`FakeConnector`]'s own doc comment.
     offered_host_key: Option<HostKeyInfo>,
-    /// The host key currently considered trusted for this server, as if it
-    /// came from a real `KnownHosts` - `None` until
-    /// [`FakeConnector::trust_host_key`] is called. `connect` compares this
-    /// against `offered_host_key` to decide Known/Unknown/Changed, exactly
-    /// the shape the real check (T196/T203) will use once it exists - see
-    /// [`FakeConnector`]'s own doc comment.
-    trusted_host_key: Option<HostKeyInfo>,
     /// Checked first, before the host-key/credential steps: any
     /// `ConnectError` a test wants `connect` to fail with outright (F41.8's
     /// `Timeout`/`Handshake`, F41.19/F41.20's `ShellMissing`/`TlsRefused`/
@@ -444,26 +439,17 @@ struct FakeState {
 /// Credentials and any outright [`ConnectError`] are scripted directly by
 /// the test that sets them up. The host key is scripted one level more
 /// indirectly, to keep the F41.4 reconnect flow (fail `HostKeyUnknown`/
-/// `HostKeyChanged` -> the app calls something equivalent to
-/// `KnownHosts::trust` -> reconnect -> now succeeds) genuinely exercisable
-/// end to end: a test sets what key the (fake) server currently *offers*
-/// ([`FakeConnector::set_host_key`]), `connect` compares that against this
-/// connector's own small record of what is currently *trusted* for that
-/// server to decide Known/Unknown/Changed, and
-/// [`FakeConnector::trust_host_key`] (the stand-in for the app's own
-/// `known_hosts.trust(..)` call once a dialog is accepted) moves the
-/// offered key into that trusted record.
-///
-/// This connector's own trusted-key record is NOT [`KnownHosts`] - that
-/// type is still only T195's field-less placeholder (see its own doc
-/// comment), with no `check`/`trust` of its own yet to call. The `trust`
-/// argument `connect` is given is accepted (so the signature matches
-/// [`RemoteConnector`]) but otherwise unused. Once T196 gives `KnownHosts`
-/// a real `check`, `connect` below should be changed to call it against
-/// that real argument instead of this connector's own parallel record, so
-/// app-level tests exercise the real trust-store logic too - this is a
-/// known, deliberate gap for right now, not a design the rest of F41
-/// should keep copying.
+/// `HostKeyChanged` -> the app calls `KnownHosts::trust` -> reconnect -> now
+/// succeeds) genuinely exercisable end to end, and to exercise the real
+/// trust store rather than a parallel copy of its logic (T196): a test sets
+/// what key the (fake) server currently *offers*
+/// ([`FakeConnector::set_host_key`]), and `connect` checks that offered key
+/// against whatever the caller's own `trust: &KnownHosts` argument reports
+/// via [`KnownHosts::check`] - the same real call the app's own worker
+/// wiring (T197) makes. A test drives the "Trust"/"Replace" step itself, by
+/// calling `KnownHosts::trust` on the `KnownHosts` value it then passes into
+/// the next `connect`, exactly as the app calls it once a host-key dialog is
+/// accepted.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FakeConnector {
@@ -487,7 +473,6 @@ impl FakeConnector {
                 home,
                 accepted: None,
                 offered_host_key: None,
-                trusted_host_key: None,
                 scripted_error: None,
             },
         );
@@ -504,24 +489,13 @@ impl FakeConnector {
 
     /// Sets the host key `key`'s (fake) server currently offers (F41.4):
     /// `None` means no host-key step (FTPS, or "go back to not having
-    /// one"). `connect` compares this against whatever is currently
-    /// trusted (see [`FakeConnector::trust_host_key`]) to decide
-    /// Known/Unknown/Changed - see this type's own doc comment for why
-    /// that comparison, not a direct "script the outcome" call, is what
-    /// this takes.
+    /// one"). `connect` checks this against the caller's own `trust:
+    /// &KnownHosts` argument (via `KnownHosts::check`, T196) to decide
+    /// Known/Unknown/Changed - a test drives "Trust"/"Replace" itself, by
+    /// calling `KnownHosts::trust` on the value it passes in.
     pub fn set_host_key(&self, key: &Endpoint, offered: Option<HostKeyInfo>) {
         if let Some(server) = lock(&self.state).servers.get_mut(key) {
             server.offered_host_key = offered;
-        }
-    }
-
-    /// F41.4's "Trust"/"Replace" outcome: trusts whatever key is currently
-    /// offered for `key` (via [`FakeConnector::set_host_key`]), so the next
-    /// `connect` for it finds a match and proceeds. The stand-in for the
-    /// app calling `known_hosts.trust(..)` once a dialog is accepted.
-    pub fn trust_host_key(&self, key: &Endpoint) {
-        if let Some(server) = lock(&self.state).servers.get_mut(key) {
-            server.trusted_host_key = server.offered_host_key.clone();
         }
     }
 
@@ -551,7 +525,7 @@ impl RemoteConnector for FakeConnector {
         &self,
         server: &ServerKey,
         auth: &AuthInput,
-        _trust: &KnownHosts,
+        trust: &KnownHosts,
     ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
         let endpoint = Endpoint {
             scheme: server.scheme,
@@ -570,15 +544,22 @@ impl RemoteConnector for FakeConnector {
             return Err(err.clone());
         }
         if let Some(offered) = &found.offered_host_key {
-            match &found.trusted_host_key {
-                None => return Err(ConnectError::HostKeyUnknown(Box::new(offered.clone()))),
-                Some(trusted) if trusted != offered => {
+            match trust.check(
+                &server.host,
+                server.port,
+                &offered.key_type,
+                &offered.key_base64,
+            ) {
+                Trust::Known => {}
+                Trust::Unknown => {
+                    return Err(ConnectError::HostKeyUnknown(Box::new(offered.clone())))
+                }
+                Trust::Changed { trusted } => {
                     return Err(ConnectError::HostKeyChanged {
-                        trusted: Box::new(trusted.clone()),
+                        trusted: Box::new(trusted),
                         offered: Box::new(offered.clone()),
                     });
                 }
-                Some(_) => {}
             }
         }
         match (&found.accepted, auth) {
@@ -915,16 +896,10 @@ mod tests {
         }
     }
 
-    /// MINOR 5 (reviewer, round 1): `KnownHosts` is a unit struct only
-    /// because T195 has nothing real to put in it yet - T196 gives it real
-    /// fields, at which point the bare literal `KnownHosts` these tests
-    /// used to write would stop compiling. `KnownHosts::default()` keeps
-    /// working either way, so every test below goes through this helper
-    /// rather than writing the literal directly. `default_constructed_unit_structs`
-    /// fires because, TODAY, `KnownHosts` has nothing to default-construct -
-    /// that is exactly the temporary state this is deliberately written to
-    /// survive past.
-    #[allow(clippy::default_constructed_unit_structs)]
+    /// `KnownHosts` has no public, braced constructor (its fields are
+    /// private to `remote::known_hosts`) - every test below that does not
+    /// care about host keys at all goes through this empty store rather
+    /// than constructing one by hand.
     fn known_hosts() -> KnownHosts {
         KnownHosts::default()
     }
@@ -999,10 +974,14 @@ mod tests {
             .is_ok());
     }
 
+    /// A distinct `key_base64` per `fingerprint` (T196: `KnownHosts::check`
+    /// compares key type and key material, not the caller's own fingerprint
+    /// text, so two calls with different `fingerprint` arguments must carry
+    /// different key material too for a test to tell them apart).
     fn host_key(fingerprint: &str) -> HostKeyInfo {
         HostKeyInfo {
             key_type: "ED25519".to_string(),
-            key_base64: "AAAA".to_string(),
+            key_base64: format!("KEY-{fingerprint}"),
             fingerprint: fingerprint.to_string(),
         }
     }
@@ -1017,16 +996,17 @@ mod tests {
         let k1 = host_key("SHA256:AAAA1111");
         connector.set_host_key(&endpoint("srv"), Some(k1.clone()));
 
-        let err = connect_err(connector.connect(
-            &server_key("srv", "bob"),
-            &AuthInput::None,
-            &known_hosts(),
-        ));
+        let mut trust = known_hosts();
+        let err =
+            connect_err(connector.connect(&server_key("srv", "bob"), &AuthInput::None, &trust));
         assert!(matches!(err, ConnectError::HostKeyUnknown(k) if *k == k1));
 
-        connector.trust_host_key(&endpoint("srv"));
+        // T196: the real trust store, not `FakeConnector` itself, is what
+        // the "Trust" step updates - exactly as the app calls
+        // `KnownHosts::trust` once the dialog is accepted.
+        trust.trust("srv", 22, &k1).expect("trust (in memory)");
         assert!(connector
-            .connect(&server_key("srv", "bob"), &AuthInput::None, &known_hosts())
+            .connect(&server_key("srv", "bob"), &AuthInput::None, &trust)
             .is_ok());
     }
 
@@ -1044,26 +1024,25 @@ mod tests {
         let k1 = host_key("SHA256:AAAA1111");
         let k2 = host_key("SHA256:BBBB2222");
         connector.set_host_key(&endpoint("srv"), Some(k1.clone()));
-        connector.trust_host_key(&endpoint("srv"));
+        let mut trust = known_hosts();
+        trust.trust("srv", 22, &k1).expect("trust k1 (in memory)");
 
         // The server now offers a different key than the one trusted.
         connector.set_host_key(&endpoint("srv"), Some(k2.clone()));
-        let err = connect_err(connector.connect(
-            &server_key("srv", "bob"),
-            &AuthInput::None,
-            &known_hosts(),
-        ));
+        let err =
+            connect_err(connector.connect(&server_key("srv", "bob"), &AuthInput::None, &trust));
         assert!(matches!(
             err,
             ConnectError::HostKeyChanged { trusted, offered }
-                if *trusted == k1 && *offered == k2
+                if trusted.key_type == k1.key_type && trusted.key_base64 == k1.key_base64
+                    && *offered == k2
         ));
 
         // Replacing (trusting the newly-offered key) resolves it, exactly
         // as trusting the first one did.
-        connector.trust_host_key(&endpoint("srv"));
+        trust.trust("srv", 22, &k2).expect("trust k2 (in memory)");
         assert!(connector
-            .connect(&server_key("srv", "bob"), &AuthInput::None, &known_hosts())
+            .connect(&server_key("srv", "bob"), &AuthInput::None, &trust)
             .is_ok());
     }
 

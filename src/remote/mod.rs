@@ -11,7 +11,7 @@
 //! Nothing here touches the network, a crate beyond what the workspace
 //! already depends on, or `egui`. The real connectors
 //! (`remote::ssh`/`scp`/`ftps`) and the rest of F41's machinery are later
-//! tasks (T196 onward, 5.21 "Key interfaces").
+//! tasks (T197 onward, 5.21 "Key interfaces").
 //!
 //! Task T195 adds the rest of this module's egui-free core: the listing
 //! types ([`RemoteKind`], [`RemoteMeta`], [`RemoteEntry`], [`RemoteListing`],
@@ -19,12 +19,20 @@
 //! traits, the connect-time types ([`AuthInput`], [`HostKeyInfo`],
 //! [`ConnectError`]), the [`RemoteConnector`] trait with [`NoRemoteConnector`],
 //! the session map ([`Sessions`]) and the F41.8/F41.9/F41.15 message
-//! helpers. [`KnownHosts`] is only a placeholder here - see its own doc
-//! comment - until T196 gives it a real home in `remote/known_hosts.rs`.
-//! `remote/localdir.rs` (also T195) holds the test-seam `LocalDirFs` and
-//! `FakeConnector` that the rest of F41's tasks build their own tests on.
+//! helpers. `remote/localdir.rs` (also T195) holds the test-seam
+//! `LocalDirFs` and `FakeConnector` that the rest of F41's tasks build their
+//! own tests on.
+//!
+//! Task T196 gives [`KnownHosts`] its real home in `remote/known_hosts.rs`
+//! (re-exported here so `remote::KnownHosts` keeps resolving for every
+//! caller already written against this path), with a real `check`/`trust`
+//! that `FakeConnector::connect` now calls too, instead of its own earlier
+//! scripted stand-in.
 
+pub mod known_hosts;
 pub mod localdir;
+
+pub use known_hosts::{KnownHosts, Trust};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -1702,32 +1710,6 @@ pub enum ConnectError {
     Certificate(String),
     Other(String),
 }
-
-/// Placeholder for T196's trusted-host-key store (`remote/known_hosts.rs`,
-/// `KnownHosts::{parse, serialise, load, check, trust}`, F41.18): only
-/// [`RemoteConnector::connect`]'s signature needs the type to exist this
-/// early, since this file (T195) depends only on T194, not T196.
-/// [`NoRemoteConnector`] never looks at `trust` at all. The test-seam
-/// `FakeConnector` (`remote::localdir`) does NOT call anything on this
-/// placeholder either - it has no `check` method yet to call - but it is
-/// NOT meant to stay that way: `FakeConnector::connect` currently derives
-/// Known/Unknown/Changed from its own small, separate scripted record of
-/// "what key is offered" vs "what key has been trusted" (see its own doc
-/// comment), as a stand-in for the real thing. Once T196 gives this type a
-/// working `check`, T197's own worker-wiring work (or T196 itself) should
-/// change `FakeConnector::connect` to call `trust.check(..)` against the
-/// real `KnownHosts` it is given instead, so app-level tests exercise the
-/// real trust-store logic too, not just a parallel copy of it.
-///
-/// Because of this, callers outside this module must use
-/// `KnownHosts::default()` to get a value, never the bare unit-struct
-/// literal `KnownHosts` - `#[derive(Default)]` keeps working once T196 adds
-/// real fields, where a literal would not. T196 should move this type to
-/// `remote/known_hosts.rs` and `pub use known_hosts::KnownHosts;` from this
-/// file, so `super::KnownHosts`/`crate::remote::KnownHosts` keep resolving
-/// for every caller already written against that path.
-#[derive(Debug, Clone, Default)]
-pub struct KnownHosts;
 
 /// The seam between the app and the real network code (5.21 "Test seam"):
 /// `connect` does the whole handshake - TCP, the host-key or certificate

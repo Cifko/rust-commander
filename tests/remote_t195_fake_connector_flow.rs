@@ -4,9 +4,14 @@
 //! angle the task asked for, as opposed to the programmer's own narrower,
 //! one-concern-at-a-time unit tests in `localdir.rs`'s own test module.
 //!
+//! Updated for T196: `connect`'s host-key step now checks a real
+//! `KnownHosts` (`src/remote/known_hosts.rs`) rather than a scripted
+//! stand-in, so the "Trust"/"Replace" steps below call `KnownHosts::trust`
+//! directly, exactly as the app does once a host-key dialog is accepted.
+//!
 //! This walks one simulated F41.24-style reconnect story for a single
-//! server from start to finish, through `FakeConnector`, `LocalDirFs` and
-//! `Sessions` together (all three are T195's own pieces), checking:
+//! server from start to finish, through `FakeConnector`, `LocalDirFs`,
+//! `KnownHosts` and `Sessions` together, checking:
 //! - the connect-time ordering `connect` itself documents (scripted error,
 //!   then host key, then credentials) holds even when every later gate
 //!   WOULD otherwise succeed, not just when they are left unscripted;
@@ -51,17 +56,16 @@ fn server_key(user: &str) -> ServerKey {
     }
 }
 
+/// A distinct `key_base64` per `fingerprint` (T196: `KnownHosts::check`
+/// compares key type and key material, not the caller's own fingerprint
+/// text, so `k1`/`k2` below need genuinely different key material to be
+/// told apart).
 fn host_key(fingerprint: &str) -> HostKeyInfo {
     HostKeyInfo {
         key_type: "ED25519".to_string(),
-        key_base64: "AAAA".to_string(),
+        key_base64: format!("KEY-{fingerprint}"),
         fingerprint: fingerprint.to_string(),
     }
-}
-
-#[allow(clippy::default_constructed_unit_structs)]
-fn trust() -> KnownHosts {
-    KnownHosts::default()
 }
 
 /// `Result::unwrap_err`/`expect_err` need `T: Debug`, which `Arc<dyn
@@ -95,16 +99,22 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
     connector.set_host_key(&endpoint(), Some(k1.clone()));
     connector.require_credentials(&endpoint(), bob_creds.clone());
 
+    // T196: a real `KnownHosts`, not `FakeConnector` itself, now holds the
+    // trust `connect` checks against - exactly the argument the app's own
+    // worker wiring (T197) will pass in.
+    let mut trust = KnownHosts::default();
+
     // Step 1: nothing trusted yet -> HostKeyUnknown, even with no
     // credentials offered at all (the host-key gate comes first).
-    let err = expect_connect_err(connector.connect(&server_key("bob"), &AuthInput::None, &trust()));
+    let err = expect_connect_err(connector.connect(&server_key("bob"), &AuthInput::None, &trust));
     assert!(matches!(err, ConnectError::HostKeyUnknown(k) if *k == k1));
 
-    // Step 2: the user accepts the dialog ("Trust").
-    connector.trust_host_key(&endpoint());
+    // Step 2: the user accepts the dialog ("Trust") - the app's own
+    // `known_hosts.trust(..)` call.
+    trust.trust("srv", 22, &k1).expect("trust k1 (in memory)");
 
     // Step 3: host key now resolved, but no credentials given -> NeedsCredentials.
-    let err = expect_connect_err(connector.connect(&server_key("bob"), &AuthInput::None, &trust()));
+    let err = expect_connect_err(connector.connect(&server_key("bob"), &AuthInput::None, &trust));
     assert!(matches!(err, ConnectError::NeedsCredentials));
 
     // Step 4: a wrong password -> AuthFailed.
@@ -115,7 +125,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
     let err = expect_connect_err(connector.connect(
         &server_key("bob"),
         &AuthInput::Password(wrong),
-        &trust(),
+        &trust,
     ));
     assert!(matches!(err, ConnectError::AuthFailed));
 
@@ -124,7 +134,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
         .connect(
             &server_key("bob"),
             &AuthInput::Password(bob_creds.clone()),
-            &trust(),
+            &trust,
         )
         .expect("connect with correct credentials");
     assert_eq!(fs.home().expect("home"), home);
@@ -168,22 +178,23 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
     let err = expect_connect_err(connector.connect(
         &server_key("bob"),
         &AuthInput::Password(bob_creds.clone()),
-        &trust(),
+        &trust,
     ));
     assert!(matches!(
         err,
         ConnectError::HostKeyChanged { trusted, offered }
-            if *trusted == k1 && *offered == k2
+            if trusted.key_type == k1.key_type && trusted.key_base64 == k1.key_base64
+                && *offered == k2
     ));
 
     // Step 10: "Replace" - trust the new key - then the same correct
     // credentials succeed again.
-    connector.trust_host_key(&endpoint());
+    trust.trust("srv", 22, &k2).expect("trust k2 (in memory)");
     let fs2 = connector
         .connect(
             &server_key("bob"),
             &AuthInput::Password(bob_creds.clone()),
-            &trust(),
+            &trust,
         )
         .expect("connect after trusting the rotated key");
     sessions.insert(server_key("bob"), fs2.clone());
@@ -196,7 +207,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
     let err = expect_connect_err(connector.connect(
         &server_key("bob"),
         &AuthInput::Password(bob_creds.clone()),
-        &trust(),
+        &trust,
     ));
     assert!(matches!(err, ConnectError::Timeout));
 
@@ -205,7 +216,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
         .connect(
             &server_key("bob"),
             &AuthInput::Password(bob_creds.clone()),
-            &trust(),
+            &trust,
         )
         .is_ok());
 
@@ -218,7 +229,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
         .connect(
             &server_key("alice"),
             &AuthInput::Password(bob_creds.clone()),
-            &trust(),
+            &trust,
         )
         .is_ok());
     let alice_creds = Credentials {
@@ -228,7 +239,7 @@ fn fake_connector_end_to_end_reconnect_story_with_sessions_and_a_real_backend() 
     let err = expect_connect_err(connector.connect(
         &server_key("alice"),
         &AuthInput::Password(alice_creds),
-        &trust(),
+        &trust,
     ));
     assert!(
         matches!(err, ConnectError::AuthFailed),

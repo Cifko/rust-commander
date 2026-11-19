@@ -18052,7 +18052,7 @@ verifier). Each one must be noted and justified in that task's report.
   `LocalDirFs`; the default `remove_tree` recursing into `.`/`..` rows from a hostile listing;
   `FakeConnector` not being able to script host keys or an arbitrary `ConnectError` at all; and
   several message-text/doc-comment inaccuracies. cargo build/test/clippy/fmt all clean.
-- [ ] T196 (F41): The trusted-key store in `remote/known_hosts.rs`.
+- [x] T196 (F41): The trusted-key store in `remote/known_hosts.rs`.
   - `KnownHosts::{parse, serialise, load, check, trust}`, with F41.18's file rules (`.tmp` then
     rename; in memory when the path is `None`).
   - Tests:
@@ -18067,6 +18067,22 @@ verifier). Each one must be noted and justified in that task's report.
     it against the `trust: &KnownHosts` parameter it already receives, so later F41.23/F41.24
     tests exercise the real trust-store logic rather than a copy of it.
   Deps: T195.
+  Done: implemented KnownHosts::{parse, serialise, load, check, trust} and Trust in the new
+  `remote/known_hosts.rs`, with case-insensitive host comparison, a `.tmp`+rename+fsync atomic
+  save, `check` scanning every stored entry for a host+port (not just the first, so multi-key-type
+  files from `ssh-keyscan`-style seeding resolve correctly), a leading UTF-8 BOM stripped on parse,
+  and each parsed line's original text preserved verbatim through save (comments, casing) except
+  for the one host+port a `trust()` call actually replaces. `load` returns `path: None` on any
+  read error other than "not found", so a file that couldn't be confirmed good is never silently
+  overwritten. `FakeConnector::connect` (`remote/localdir.rs`) now calls the real `check` against
+  a real `KnownHosts` instead of its own scripted comparison; the dead scripted-trust field/method
+  were removed. Two reviewer rounds found and confirmed the fix of: an overwrite-on-unreadable-file
+  data-loss bug, a false "key changed" warning when a host has more than one stored key type, a
+  BOM-handling gap, and hand-edited lines/comments being silently canonicalized away on save. An
+  independent tester pass added 5 new acceptance tests (hand-seeded multi-key-type file round-trip,
+  save-failure-preserves-in-memory-trust via the public API only, and an end-to-end connect flow
+  through FakeConnector+LocalDirFs). New deps: `base64` (direct), `sha2` (already transitive, now
+  pinned) for the OpenSSH `SHA256:` fingerprint. cargo build/test (1972 tests)/clippy/fmt all clean.
 - [ ] T197 (F41): The worker and the app wiring for opening, listing and navigating (F41.1-F41.3,
   F41.6-F41.8, F41.16's reconnect, F41.17's history redaction), egui-free.
   - `remote/worker.rs` with the `Open`, `List` and `CheckTarget` jobs.
