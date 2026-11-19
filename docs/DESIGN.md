@@ -18415,7 +18415,19 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
       does not.
   - Needs ux-reviewer APPROVE.
   Deps: none.
-- [ ] T218 (F44): The `KEY_HELP` table and its coverage test.
+- [x] T218 (F44): The `KEY_HELP` table and its coverage test.
+  Done: `src/ui/key_help.rs` (new) transcribes 5.23's 14-section table exactly; the coverage test
+  checks both F44.8 directions over `Key::ALL` x 7 modifier sets, with `Chords::Letters` folded
+  into both directions and `Chords::Unchecked` exempt by construction (per design). Drift-guard
+  doc comments added to every `map_*` function and every ad-hoc key handler. Hand-proved the
+  guard catches an unlisted mapping (temporarily added, confirmed the coverage test fails,
+  reverted). Code review: APPROVE (ran 6 of its own mutation tests). UX review: APPROVE, but
+  found the table's text itself needs polish - filed as Finding 73/T224 (chord-spelling
+  inconsistencies, a `,,` typo, an overly-wide key column, some jargon-y action text) - merged
+  into the task list as T224, before T219, so T219's layout review measures the final label
+  widths. Final independent tester pass (own mutations on untested mappers, obscure-key coverage
+  check, new permanent regression tests for 3 sections' exact text): RESULT: PASS. `cargo build`/
+  `cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean.
   - New `src/ui/key_help.rs` with the types and the exact rows of 5.23 "KEY_HELP's rows";
     `map_key_help_key` and `KeyHelpAction` in `ui/keys.rs`.
   - The doc-comment lines of 5.23 "Doc comments" on every mapper and every ad-hoc key handler.
@@ -18426,6 +18438,37 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
     revert it.
   - Needs ux-reviewer APPROVE (row texts and grouping).
   Deps: T217 (the F1 rows rely on `map_key` mapping F1).
+- [ ] T224 (F44): Make `KEY_HELP`'s texts consistent (merged from ux-reviewer Finding 73, filed
+  during T218's UX review; see docs/UX_REVIEW.md for the full reasoning). Update 5.23's
+  "KEY_HELP's rows" and `src/ui/key_help.rs` together, so they stay the same text:
+  - Chord spelling: write `Alt+letter` consistently (the quick-search title and its Panels/
+    Command-line rows all currently spell it differently, and the Command line row has a `,,`
+    typo). Use `/` only when the action itself is split the same way ("respectively" - e.g.
+    `Home` / `End` -> first / last row); use `, ` between keys that do the exact same thing (e.g.
+    `Ctrl+Up, Ctrl+Down` -> `Open the command history`), and always repeat the modifier (never
+    `Ctrl+F3 / F4`, which reads as a bare `F4`).
+  - Split the rows this created ambiguity in: the Ctrl+F3-F6 sort row (one row per key, in both
+    the Panels and Command line sections), the Shift+Up/Down/PageUp/PageDown mark row (one row
+    for moving one row, one for moving one page), and the Command line catch-all row
+    (`Ctrl+D, Ctrl+,, Ctrl+Shift+Enter, Alt+F1, Alt+F2`) into one row per key, naming each
+    action directly (`Ctrl+D` -> `Open the bookmark popup`, etc.), each still noting the command
+    line keeps its text.
+  - Reword, per Finding 73's exact suggested text: the drive-menu `Alt+F1 / Alt+F2` row (say
+    which key does what, not just "close, or move"); the command-line `Enter` row (replace
+    "here"/"the terminal" with what actually happens: `cd <path>` changes this panel's folder,
+    anything else runs in a new terminal window, F21.2); the embedded-viewer row (`Embedded
+    program` as the key label, condition-then-result order); Settings `Enter`/`Esc` (say what
+    happens to the user's changes, not just name the button); bookmark popup `Insert` (say the
+    folder becomes a bookmark).
+  - Update F44.4's section title list (the `Quick search (Alt + letters)` title) and the
+    `section_order_and_titles_match_f44_4` test to match the new title text. The coverage test
+    checks chords, not label text, so it should stay green without changes to its own logic -
+    confirm this rather than assuming it.
+  - Best done before T219, so T219's layout/width review measures the final widest label, not a
+    since-shortened one.
+  Needs ux-reviewer APPROVE (it is itself a UX-text fix - the reviewer who filed Finding 73
+  should confirm their own proposed wording landed as intended).
+  Deps: T218.
 - [ ] T219 (F44): The Keyboard shortcuts window in `ui/key_help_view.rs`.
   - `show_window` per 5.23 "The window"; wired into `ui/mod.rs`'s frame like the Queue window;
     the approved-exit path closes it.
@@ -18441,7 +18484,7 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
     - at the minimum size (480 x 360) no row overflows horizontally: the key column keeps its
       width and actions wrap.
   - Needs ux-reviewer APPROVE (layout, contrast, hint format, the F44.5 spacing).
-  Deps: T217, T218.
+  Deps: T217, T218, T224.
 - [ ] T220 (F44): F1 from the viewer, compare, Settings and Queue windows (F44.2).
   - In each window's own key reading: `is_key_help_key` first, consume, `state.open_key_help()`.
   - Embedded viewer (F42.6): if T213 has landed, add the same check in its embedded key path

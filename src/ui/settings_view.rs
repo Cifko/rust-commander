@@ -197,6 +197,9 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
                 false
             });
 
+        // Listed as an unchecked row ("Enter"/"Esc") in the `Settings
+        // window` section of `ui/key_help.rs::KEY_HELP` (F44) - update it
+        // by hand.
         let (enter, esc) = if popup_open {
             (false, false)
         } else {

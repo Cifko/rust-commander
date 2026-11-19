@@ -7,6 +7,7 @@ pub mod command_line;
 pub mod compare_view;
 pub mod dialogs;
 pub mod icons;
+pub mod key_help;
 pub mod keys;
 pub mod ops_strip;
 pub mod palette;
@@ -5404,6 +5405,8 @@ fn handle_keyboard(ctx: &egui::Context, state: &mut AppState) {
             });
         }
 
+        // Listed as an unchecked row ("Enter"/"Esc") in the `Dialogs`
+        // section of `ui/key_help.rs::KEY_HELP` (F44) - update it by hand.
         let (enter, esc) = ctx.input_mut(|input| {
             (
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
@@ -6000,6 +6003,10 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         // system menu. Leaving the event (and its Event::
                         // Text(" "), via the guard below) unconsumed lets
                         // Windows/winit handle Alt+Space purely natively.
+                        //
+                        // Listed as an unchecked row ("Alt+ a letter or
+                        // digit") in `ui/key_help.rs::KEY_HELP` (F44) -
+                        // update it by hand.
                         armed = Some(key);
                         false
                     } else if let Some(cmd) = keys::map_key(key, modifiers) {
@@ -6009,6 +6016,9 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         true
                     }
                 }
+                // Listed as an unchecked row ("Letters and digits") in the
+                // `Quick search` section of `ui/key_help.rs::KEY_HELP`
+                // (F44) - update it by hand.
                 egui::Event::Text(text) if state.search.is_some() || armed.is_some() => {
                     for c in text.chars().filter(|c| !c.is_control()) {
                         state.dispatch(Command::QuickSearchType(c));
@@ -6035,6 +6045,10 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                 // key, in the same input batch, would still get appended to
                 // `state.command_line` and steal focus for the field even
                 // though a dialog is now open.
+                //
+                // Listed as an unchecked row ("Any other character") in the
+                // `Panels` section of `ui/key_help.rs::KEY_HELP` (F44) -
+                // update it by hand.
                 egui::Event::Text(text)
                     if state.dialog.is_none() && text.chars().any(|c| !c.is_whitespace()) =>
                 {
@@ -6334,6 +6348,9 @@ fn apply_bookmark_menu_outcome(state: &mut AppState, choice: Option<usize>, dism
 /// also narrows what's queued at all: mouse/pointer events are never queued,
 /// replayable or not (UX review MAJOR, same round) - see that function's doc
 /// comment.
+///
+/// Listed as an unchecked row in `ui/key_help.rs::KEY_HELP` (F44) - update
+/// it by hand.
 fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F11.3/F12.3: every key this function handles is an ordinary command
     // (or acts like one) as far as a Shift sweep is concerned, so this ends
@@ -6516,6 +6533,9 @@ fn handle_command_line_keyboard(ctx: &egui::Context, state: &mut AppState) {
 /// dropped outright, never queued - it was already fully processed against
 /// this frame's real pointer state, so replaying it risks a phantom second
 /// click next frame.
+///
+/// Listed as an unchecked row in `ui/key_help.rs::KEY_HELP` (F44) - update
+/// it by hand.
 fn handle_path_edit_keyboard(ctx: &egui::Context, state: &mut AppState) {
     // F7.4/F11.3-style: every key this function handles on its own (Enter/
     // Esc/Tab) acts like an ordinary command as far as a Shift sweep is

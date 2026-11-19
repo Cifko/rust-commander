@@ -2498,3 +2498,88 @@ passes. Optional - only worth doing once T219 makes the window visible; leaving 
 remains a defensible choice.
 
 - [ ] T223 (F44): Plain F1 in the drive menu, the bookmark popup and the history popup closes the popup and opens (or focuses) the Keyboard shortcuts window, via `Command::ShowKeyHelp` in `map_drive_menu_key`/`map_bookmark_menu_key`/`map_history_menu_key`; the path field and modal dialogs still ignore F1 (Q247). Updates Q247, F44.1, F44.9's "drive menu open" example, `KEY_HELP` and their tests. Deps: T219.
+
+### 73. `KEY_HELP`'s key labels mix three formats, and a few action texts need prior knowledge to read (Low; found during T218's UX review)
+
+**Context:** T218 copies 5.23's "KEY_HELP's rows" into `src/ui/key_help.rs` word for word (checked
+row by row). Its coverage tests pass (`cargo test --lib key_help`: 24 passed). The window that
+draws the table (T219) does not exist yet, so the column widths below are estimates (about 7 px a
+character in the 14 px body font). T219's review should measure them.
+
+**What's wrong:**
+1. *Chord spelling.* The same chord is written three ways: `Quick search (Alt + letters)` (the
+   title), `Alt+ a letter or digit` (Panels row) and `Alt+F1` everywhere else. `Ctrl+D, Ctrl+,,
+   Ctrl+Shift+Enter, ...` (Command line) shows `,,`, which looks like a typo. `/` usually means
+   "each in turn" (`Home / End` = first / last row), but `Ctrl+Up / Ctrl+Down` -> `Open the
+   command history` uses it for keys that do the same thing. Other rows use `,` for that (`Up,
+   Ctrl+Up`, `Esc, Ctrl+D`).
+2. *Shortened modifiers read as plain keys.* `Ctrl+F3 / F4 / F5 / F6` sits two rows below plain
+   `F4` = `Edit the file`. A user scanning the list can read `F4` here as plain F4. The same goes
+   for `Shift+Up / Down / PageUp / PageDown` against plain `Down`. Other rows repeat the
+   modifier (`Ctrl+Left / Ctrl+Right`, `Alt+F1 / Alt+F2`), so the list is not consistent either.
+3. *Key column width.* F44.5 makes the key column as wide as the widest label. The widest label is
+   the 48-character Command line row `Ctrl+D, Ctrl+,, Ctrl+Shift+Enter, Alt+F1, Alt+F2`, about
+   340 px. That leaves about 270 px for actions at the default 640 px width and about 110 px at the
+   480 px minimum. The longest actions, such as the embedded-viewer row, would then wrap to 5 or 6
+   lines. The next widest labels are about 36 characters.
+4. *Actions that need prior knowledge:*
+   - Drive menu `Alt+F1 / Alt+F2` -> `Close, or move the menu to the other panel`: the text does
+     not say which key does which.
+   - Command line `Enter` -> `Run the command: cd <path> here, anything else in the terminal`:
+     "here" and "the terminal" are unclear. The app has no terminal of its own; it opens a new
+     window (F21.2).
+   - Viewer `(embedded application)` -> `Only Esc and F1 act, once a click on the status bar
+     gives the viewer the keyboard back`: the key label is not a key, and the sentence puts the
+     condition after the result.
+   - Settings `Enter` -> `OK` / `Esc` -> `Cancel`: these name buttons instead of saying what
+     happens to the user's changes.
+   - Bookmark popup `Insert` -> `Add the panel's folder`: it does not say the folder becomes a
+     bookmark.
+
+**Why it matters:** this window is where a user who does not know the key scheme learns it.
+Formatting that makes `F4` look like a plain key, or a key column that leaves 110 px for actions,
+works against that purpose. These are text-only changes to one table and to 5.23, and the
+coverage test checks chords, not labels, so it stays green.
+
+**Grouping and completeness:** both are fine. No row is in the wrong section. Ctrl+, is correctly
+under Panels and Command line, not Everywhere, because it does not work in the other windows.
+Nothing from the app's key scheme is missing: the Queue window can only be opened with the mouse
+(F16.1, Q50), and the mouse is out of scope for this list. `Everywhere` slightly overstates F1,
+which does nothing in popups, dialogs or the path field. Finding 72 / T223 already covers that.
+
+**Proposed fix (5.23 and `KEY_HELP` together):**
+- Write the quick-search chord `Alt+letter` in both the title and the row:
+  `Quick search (Alt+letter)` and `Alt+letter, Alt+digit`.
+- Use `/` only when the action is split the same way ("respectively"). Use `, ` between keys
+  that do the same thing, and always repeat the modifier. For example: `Ctrl+Up, Ctrl+Down` ->
+  `Open the command history`; `Up, Down, Home, End` -> `Move the highlight`.
+- Split the long rows:
+  - sorting into four rows, `Ctrl+F3` `Sort by name (press again to reverse)` and the same for
+    Ctrl+F4, Ctrl+F5 and Ctrl+F6;
+  - `Shift+Up / Shift+Down` and `Shift+PageUp / Shift+PageDown` (`Mark or unmark while moving one
+    row / one page`);
+  - the Command line catch-all into one row per key, each `As in the panels; the command line
+    keeps its text`, or name the action instead (`Ctrl+D` -> `Open the bookmark popup`, ...).
+- Reword:
+  - drive menu `Alt+F1 / Alt+F2` -> `On the menu's own side: close it; on the other side: move
+    it there`;
+  - command line `Enter` -> `Run the command (cd <path> changes this panel's folder; anything
+    else runs in a new terminal window)`;
+  - viewer row: keys `Embedded program`, action `After you click into it, keys go to the program;
+    click the viewer's status bar to get Esc and F1 back`;
+  - Settings `Enter` -> `Save and close (OK)`, `Esc` -> `Close without saving (Cancel)`;
+  - bookmark `Insert` -> `Bookmark the panel's folder`.
+
+Best merged before T219, so T219's layout review measures the final widest label.
+
+- [ ] T224 (F44): Make `KEY_HELP`'s texts consistent (5.23 and `src/ui/key_help.rs` together):
+  - Write chords one way: `Alt+letter` in both the quick-search title and its Panels row. Use `/`
+    only for "respectively" and `, ` for keys that do the same thing. Always repeat the modifier
+    (no `Ctrl+F3 / F4`).
+  - Split the long rows into separate rows: sorting (one row per Ctrl+F3-F6), Shift-marking
+    (rows vs pages) and the Command line `Ctrl+D, Ctrl+,, ...` catch-all.
+  - Reword the drive-menu Alt+F1/Alt+F2 row, the command-line Enter row, the embedded-viewer row,
+    Settings Enter/Esc and bookmark Insert as in finding 73.
+  - Update F44.4's section title list and the `section_order_and_titles_match_f44_4` test to
+    match.
+  - Deps: T218. Merge before T219.

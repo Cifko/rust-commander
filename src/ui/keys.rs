@@ -5,6 +5,9 @@
 //! `egui::InputState` before building widgets, per the "Keyboard" rule in
 //! DESIGN.md section 5, now passing the *real* modifiers through instead of
 //! forcing `Modifiers::NONE` (T23).
+//!
+//! Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+//! coverage test fails otherwise.
 
 use egui::{Key, Modifiers};
 
@@ -38,6 +41,9 @@ use crate::viewer::ViewerAction;
 /// Shift+anything-but-the-four-movement-keys, ...) maps to `None` here -
 /// quick search's own key handling (F8) lives in `map_search_key`/
 /// `handle_keyboard`, not here.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
     // Alt (only): F20.1's drive menus, Alt+F1 for the left panel and Alt+F2
     // for the right. Every other Alt key stays unmapped here (Q71), and
@@ -177,6 +183,9 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// `map_key`'s own exact-Shift branch maps it to `Command::Compare`, but
 /// this function leaves it for the field, so Shift+F2 types nothing (Shift
 /// alone does not produce a character) and keeps the field's focus.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::NONE) {
         return match key {
@@ -253,6 +262,47 @@ pub fn is_key_help_key(key: Key, mods: Modifiers) -> bool {
     key == Key::F1 && mods.matches_exact(Modifiers::NONE)
 }
 
+/// What a key press does inside the Keyboard shortcuts window (F44.3/F44.6),
+/// read by that window's own input the same way [`map_viewer_key`]/
+/// [`map_compare_key`] are - the window takes every key for itself, so there
+/// is no further fall-through for `None` here either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyHelpAction {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    Close,
+}
+
+/// Maps one key press to a [`KeyHelpAction`] inside the Keyboard shortcuts
+/// window (F44.6, T218), read from that window's own input exactly as
+/// [`map_viewer_key`] is. Plain Up/Down scroll by one row, plain PageUp/
+/// PageDown by a page, Home/End go to the top/bottom, and Esc closes the
+/// window; every other key (Tab, Enter, F1 included, and every modified
+/// combination) gives `None` ("Tab, Enter, F1 and every other key do
+/// nothing", F44.6).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
+pub fn map_key_help_key(key: Key, mods: Modifiers) -> Option<KeyHelpAction> {
+    if !mods.matches_exact(Modifiers::NONE) {
+        return None;
+    }
+    match key {
+        Key::ArrowUp => Some(KeyHelpAction::LineUp),
+        Key::ArrowDown => Some(KeyHelpAction::LineDown),
+        Key::PageUp => Some(KeyHelpAction::PageUp),
+        Key::PageDown => Some(KeyHelpAction::PageDown),
+        Key::Home => Some(KeyHelpAction::Top),
+        Key::End => Some(KeyHelpAction::Bottom),
+        Key::Escape => Some(KeyHelpAction::Close),
+        _ => None,
+    }
+}
+
 /// Maps one key press to a [`Command`] while a drive menu (F20) is open, per
 /// DESIGN.md 5.8 "Keyboard (F20-F22)" step 3 and F20.3. The menu takes every
 /// key press and every typed character; this maps only the keys it uses:
@@ -260,6 +310,9 @@ pub fn is_key_help_key(key: Key, mods: Modifiers) -> bool {
 /// letter `A`-`Z` chooses its drive (returned uppercase), and Alt+F1/Alt+F2
 /// open the left/right menu (the menu's own panel's key closes it, the other
 /// panel's key moves it). Everything else gives `None`.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_drive_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::ALT) {
         return match key {
@@ -302,6 +355,9 @@ fn drive_menu_letter(key: Key) -> Option<char> {
 /// key, no type-to-filter (Q98), and Alt+F1/Alt+F2 are deliberately *not*
 /// mapped here (F24.3: "no drive menu" while the popup is open) - every other
 /// key, including those two, gives `None`.
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_bookmark_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
@@ -344,6 +400,9 @@ pub fn map_bookmark_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// etc.) is consumed and does nothing while the popup is open; everything
 /// else - typed text, Backspace, arrow-left/right, Home/End, and so on - is
 /// left queued for the field's own `TextEdit` to handle (F30.5).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_history_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.matches_exact(Modifiers::NONE) {
         return match key {
@@ -381,6 +440,9 @@ pub fn map_history_menu_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// Every other key, including F3/F4 (so F3 never opens a second viewer from
 /// inside one, F36.4) and Tab/Enter, gives `None` ("Any other key does
 /// nothing", F36.5).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
@@ -425,6 +487,9 @@ pub fn map_viewer_key(key: Key, mods: Modifiers) -> Option<ViewerAction> {
 /// neither opens a second viewer or compare window from inside one, F37.3)
 /// and Enter/Space, gives `None` ("Tab and every other key do nothing",
 /// F37.10).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_compare_key(key: Key, mods: Modifiers) -> Option<CompareAction> {
     if mods.matches_exact(Modifiers::CTRL) {
         return match key {
@@ -465,6 +530,9 @@ pub fn map_compare_key(key: Key, mods: Modifiers) -> Option<CompareAction> {
 /// `handle_keyboard` falls through to `map_key` for it (F8.10/F8.11: Enter,
 /// Tab, Insert, Home/End, PageUp/PageDown, F5-F8, Delete, Shift+arrows and
 /// Ctrl+, all close the search first and then run their own normal command).
+///
+/// Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its
+/// coverage test fails otherwise.
 pub fn map_search_key(key: Key, mods: Modifiers) -> Option<Command> {
     if mods.shift || mods.ctrl {
         return None;
@@ -1549,5 +1617,61 @@ mod tests {
         assert_eq!(map_compare_key(Key::F2, Modifiers::SHIFT), None);
         assert_eq!(map_compare_key(Key::Enter, Modifiers::NONE), None);
         assert_eq!(map_compare_key(Key::Space, Modifiers::NONE), None);
+    }
+
+    /// F44.6/T218: the full `map_key_help_key` table - plain Up/Down/
+    /// PageUp/PageDown/Home/End/Esc.
+    #[test]
+    fn map_key_help_key_table() {
+        let none = Modifiers::NONE;
+        assert_eq!(
+            map_key_help_key(Key::ArrowUp, none),
+            Some(KeyHelpAction::LineUp)
+        );
+        assert_eq!(
+            map_key_help_key(Key::ArrowDown, none),
+            Some(KeyHelpAction::LineDown)
+        );
+        assert_eq!(
+            map_key_help_key(Key::PageUp, none),
+            Some(KeyHelpAction::PageUp)
+        );
+        assert_eq!(
+            map_key_help_key(Key::PageDown, none),
+            Some(KeyHelpAction::PageDown)
+        );
+        assert_eq!(map_key_help_key(Key::Home, none), Some(KeyHelpAction::Top));
+        assert_eq!(
+            map_key_help_key(Key::End, none),
+            Some(KeyHelpAction::Bottom)
+        );
+        assert_eq!(
+            map_key_help_key(Key::Escape, none),
+            Some(KeyHelpAction::Close)
+        );
+    }
+
+    /// F44.6: "Tab, Enter, F1 and every other key do nothing" - plain Tab,
+    /// Enter and F1 (so the window cannot reopen or close itself through
+    /// `ShowKeyHelp`'s own dispatch), and every key with a modifier held,
+    /// give `None`.
+    #[test]
+    fn map_key_help_key_gives_none_for_tab_enter_f1_and_modified_keys() {
+        assert_eq!(map_key_help_key(Key::Tab, Modifiers::NONE), None);
+        assert_eq!(map_key_help_key(Key::Enter, Modifiers::NONE), None);
+        assert_eq!(map_key_help_key(Key::F1, Modifiers::NONE), None);
+        for key in [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Home,
+            Key::End,
+            Key::Escape,
+        ] {
+            assert_eq!(map_key_help_key(key, Modifiers::SHIFT), None);
+            assert_eq!(map_key_help_key(key, Modifiers::CTRL), None);
+            assert_eq!(map_key_help_key(key, Modifiers::ALT), None);
+        }
     }
 }

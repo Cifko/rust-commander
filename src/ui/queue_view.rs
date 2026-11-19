@@ -102,6 +102,9 @@ pub fn show_window(
         // F16.7: Esc closes the window. No popup of this window's own for
         // F6.4's exception to protect (see this module's doc comment), so
         // this is read unconditionally.
+        //
+        // Listed as an unchecked row ("Esc") in the `Queue window` section
+        // of `ui/key_help.rs::KEY_HELP` (F44) - update it by hand.
         let esc = child_ctx
             .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
