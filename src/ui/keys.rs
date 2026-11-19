@@ -262,6 +262,43 @@ pub fn is_key_help_key(key: Key, mods: Modifiers) -> bool {
     key == Key::F1 && mods.matches_exact(Modifiers::NONE)
 }
 
+/// F44.2 (T220): checks `ctx`'s own input for a plain F1 press
+/// (`is_key_help_key`) and consumes it if found, before anything else reads
+/// this viewport's input - the viewer, compare, Settings and Queue windows
+/// each call this first, ahead of their own key mapper/ad hoc key handling
+/// (`map_viewer_key`/`map_compare_key`/Settings' Enter-Esc-Tab reading/
+/// Queue's Esc reading), so none of those ever also sees the F1 event, and
+/// call [`crate::app::AppState::open_key_help`] directly if this returns
+/// `true` - bypassing `AppState::dispatch` entirely, so a modal dialog open
+/// in the main window never blocks it (F44.2). Guarded to
+/// `ctx.current_pass_index() == 0`, the same guard `viewer_view::
+/// viewer_key_actions`/`compare_view::compare_key_actions` already apply to
+/// their own key reading (DESIGN.md 5.4 "Repeat passes (F13.4)").
+pub fn consume_key_help_key(ctx: &egui::Context) -> bool {
+    if ctx.current_pass_index() != 0 {
+        return false;
+    }
+    ctx.input_mut(|input| {
+        let mut requested = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if is_key_help_key(*key, *modifiers) {
+                    requested = true;
+                    return false;
+                }
+            }
+            true
+        });
+        requested
+    })
+}
+
 /// What a key press does inside the Keyboard shortcuts window (F44.3/F44.6),
 /// read by that window's own input the same way [`map_viewer_key`]/
 /// [`map_compare_key`] are - the window takes every key for itself, so there
@@ -1096,6 +1133,87 @@ mod tests {
         assert!(!is_key_help_key(Key::Escape, Modifiers::NONE));
     }
 
+    /// One bare key press, for [`consume_key_help_key`]'s own tests below -
+    /// mirrors `viewer_view.rs`'s/`compare_view.rs`'s own test-only
+    /// `key_event` helper.
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// T220: [`consume_key_help_key`] finds and consumes a plain F1 event
+    /// wherever it sits in the batch, leaving every other event (here, an
+    /// F2 press before it) untouched for the caller's own key mapper to see
+    /// afterward.
+    #[test]
+    fn consume_key_help_key_consumes_only_the_plain_f1_event() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![
+                key_event(Key::F2, Modifiers::NONE),
+                key_event(Key::F1, Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        let mut requested = false;
+        let mut remaining_keys = Vec::new();
+        let mut out = ctx.run_ui(input, |_ui| {
+            requested = consume_key_help_key(&ctx);
+            remaining_keys = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Key { key, .. } => Some(*key),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(requested, "a plain F1 press must be found and reported");
+        assert_eq!(
+            remaining_keys,
+            vec![Key::F2],
+            "F1 is consumed; every other event in the same batch is left alone"
+        );
+    }
+
+    /// T220: [`consume_key_help_key`] never matches F1 with any modifier
+    /// held, nor any other plain key - mirrors [`is_key_help_key_matches_
+    /// only_plain_f1`] through the actual event-consuming path the four
+    /// windows call.
+    #[test]
+    fn consume_key_help_key_ignores_modified_f1_and_other_keys() {
+        let ctx = egui::Context::default();
+        for (key, mods) in [
+            (Key::F1, Modifiers::ALT),
+            (Key::F1, Modifiers::SHIFT),
+            (Key::F1, Modifiers::CTRL),
+            (Key::F2, Modifiers::NONE),
+            (Key::Escape, Modifiers::NONE),
+        ] {
+            let input = egui::RawInput {
+                events: vec![key_event(key, mods)],
+                ..Default::default()
+            };
+            let mut requested = true;
+            let mut out = ctx.run_ui(input, |_ui| {
+                requested = consume_key_help_key(&ctx);
+            });
+            out.textures_delta.clear();
+            assert!(
+                !requested,
+                "{key:?} with {mods:?} must not be treated as the key-help key"
+            );
+        }
+    }
+
     /// F20.3: the full `map_drive_menu_key` table.
     #[test]
     fn map_drive_menu_key_table() {
@@ -1520,6 +1638,11 @@ mod tests {
         assert_eq!(map_viewer_key(Key::Enter, Modifiers::NONE), None);
         assert_eq!(map_viewer_key(Key::F2, Modifiers::ALT), None);
         assert_eq!(map_viewer_key(Key::F2, Modifiers::SHIFT), None);
+        // T220: unchanged by F1 now being intercepted, before this function
+        // ever sees it, by `viewer_view::show_one`'s own `consume_key_help_
+        // key` call - `map_viewer_key` itself still gives `None` for plain
+        // F1 if ever called with it directly.
+        assert_eq!(map_viewer_key(Key::F1, Modifiers::NONE), None);
     }
 
     /// F30.3/5.17: the other three popups' own key functions are unaffected
@@ -1617,6 +1740,11 @@ mod tests {
         assert_eq!(map_compare_key(Key::F2, Modifiers::SHIFT), None);
         assert_eq!(map_compare_key(Key::Enter, Modifiers::NONE), None);
         assert_eq!(map_compare_key(Key::Space, Modifiers::NONE), None);
+        // T220: unchanged by F1 now being intercepted, before this function
+        // ever sees it, by `compare_view::show_one`'s own `consume_key_help_
+        // key` call - `map_compare_key` itself still gives `None` for plain
+        // F1 if ever called with it directly.
+        assert_eq!(map_compare_key(Key::F1, Modifiers::NONE), None);
     }
 
     /// F44.6/T218: the full `map_key_help_key` table - plain Up/Down/

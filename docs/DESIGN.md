@@ -18522,7 +18522,25 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
       width and actions wrap.
   - Needs ux-reviewer APPROVE (layout, contrast, hint format, the F44.5 spacing).
   Deps: T217, T218, T224.
-- [ ] T220 (F44): F1 from the viewer, compare, Settings and Queue windows (F44.2).
+- [x] T220 (F44): F1 from the viewer, compare, Settings and Queue windows (F44.2).
+  Done: `keys::consume_key_help_key` (a generalization of T217's main-window `is_key_help_key`
+  check) is called in each of the 4 windows' own key-reading, before their own mapper/ad hoc
+  handling - F1 is consumed before `map_viewer_key`/`map_compare_key`/Settings'/Queue's own
+  tables ever see it, and the window it's pressed in stays otherwise unchanged. F42's embedded
+  viewer (T212/T213) doesn't exist in the codebase yet; the call site's placement (before every
+  key read in `show_one`) should cover it once that lands - whichever of T213/T220 lands second
+  must confirm. Code review: APPROVE (traced actual control flow, 4 mutation tests). UX review:
+  APPROVE, no findings on the task itself (one optional low-priority follow-up filed as
+  Finding 76/T228 about scroll-to-section, not blocking). Final independent tester pass (Text-
+  mode viewer, Hex-mode compare, and a full real end-to-end Settings flow - type, F1, Esc,
+  Cancel-discards - none previously covered this way): RESULT: PASS. `cargo build`/`cargo test`/
+  `cargo clippy -D warnings`/`cargo fmt --check` all clean.
+
+**F44 (F1 keyboard shortcuts) is now complete: T217-T220, T224 all done.** Deferred follow-ups
+remain optional and unassigned: T221 (derive map_* from KEY_HELP, needs user go-ahead), T222
+(F43's cursor-mode fallback message), T223 (F1 in the three popups), T225 (the Command-history
+popup title's own slash/comma spelling), T226 (spot-check tests for the 4 remaining Unchecked
+sections), T228 (scroll-to-section on F1 from another window).
   - In each window's own key reading: `is_key_help_key` first, consume, `state.open_key_help()`.
   - Embedded viewer (F42.6): if T213 has landed, add the same check in its embedded key path
     (next to Esc); if not, T213 must keep it. The reviewer of whichever lands second checks that

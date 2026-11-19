@@ -87,7 +87,7 @@ use eframe::egui;
 
 use crate::app::AppState;
 use crate::format::format_size;
-use crate::ui::keys::map_viewer_key;
+use crate::ui::keys::{consume_key_help_key, map_viewer_key};
 use crate::ui::palette::{blend_towards, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
 use crate::viewer::{
@@ -565,6 +565,20 @@ fn show_one(
 
         let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
         let palette = Palette::from(&built_with);
+
+        // F44.2 (T220): plain F1 opens (or focuses) the Keyboard shortcuts
+        // window, checked and consumed before `viewer_key_actions`/
+        // `map_viewer_key` ever sees the event - that mapper gains nothing
+        // from F1 (it still returns `None` for it). Called directly, not
+        // through `Command::ShowKeyHelp`'s normal dispatch, so a modal
+        // dialog open in the main window does not block it; nothing about
+        // this viewer (its mode, its position) is read or changed either
+        // way. Would equally cover an embedded viewer that has given the
+        // keyboard back (F42.6), but that mode does not exist yet (F42,
+        // T212/T213 are not implemented).
+        if consume_key_help_key(&child_ctx) {
+            state.open_key_help();
+        }
 
         let Some(viewer) = state.viewers.iter_mut().find(|viewer| viewer.id == id) else {
             // The viewer vanished while this very pass was running (not
@@ -3186,6 +3200,171 @@ mod tests {
         let _ = render(&ctx, &mut state, &mut theme_sync, input);
 
         assert_eq!(state.viewers[0].mode, ViewMode::Text);
+    }
+
+    /// F44.2 (T220): plain F1 in a viewer window - here in Hex mode,
+    /// scrolled away from the top - opens the Keyboard shortcuts window and
+    /// leaves the viewer's own mode and position completely unchanged ("a
+    /// viewer keeps its mode and position"). Also confirms `consume_key_
+    /// help_key` really consumed the event before `viewer_key_actions`/
+    /// `map_viewer_key` ever read it - not that it would have mattered here
+    /// (neither maps F1 to begin with), but it is what keeps the two
+    /// concerns (opening the help window, applying `ViewerAction`s) from
+    /// ever double-reacting to the same key press.
+    #[test]
+    fn f1_in_a_hex_mode_viewer_opens_key_help_without_changing_the_viewer() {
+        // Big enough (4096 bytes) that scrolling down actually moves `top` -
+        // mirrors `hex_down_moves_by_one_row_and_shows_its_bytes`'s own
+        // comment: otherwise `max_top` would be 0 (the whole file fits in
+        // one window) and the move would have nowhere to go.
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 256) as u8).collect();
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+
+        let mut down = windowed_input();
+        down.events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, down);
+
+        let mode_before = state.viewers[0].mode;
+        let top_before = state.viewers[0].top;
+        assert_eq!(mode_before, ViewMode::Hex, "sanity: really in Hex mode");
+        assert_eq!(top_before, 16, "sanity: really scrolled away from the top");
+        assert!(!state.key_help_window, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.key_help_window,
+            "F1 must open the Keyboard shortcuts window"
+        );
+        assert_eq!(state.viewers.len(), 1, "F44.2: the viewer stays open");
+        assert_eq!(state.viewers[0].mode, mode_before, "F44.2: mode unchanged");
+        assert_eq!(
+            state.viewers[0].top, top_before,
+            "F44.2: position unchanged"
+        );
+    }
+
+    /// Tester-only (T220 final acceptance pass): the same check as
+    /// `f1_in_a_hex_mode_viewer_opens_key_help_without_changing_the_viewer`
+    /// just above, but in the default **Text** mode instead - the existing
+    /// coverage only exercised Hex. A 1000-line file, scrolled down three
+    /// lines with plain ArrowDown (mirroring `text_content_shows_the_first_
+    /// line_and_down_moves_to_the_next`'s own fixture), confirms F1 opens
+    /// the Keyboard shortcuts window and leaves a Text-mode viewer's own
+    /// mode and scrolled position completely unchanged too.
+    #[test]
+    fn f1_in_a_text_mode_viewer_opens_key_help_without_changing_the_viewer() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &thousand_lines_bytes()));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut down = windowed_input();
+        for _ in 0..3 {
+            down.events
+                .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        }
+        let _ = render(&ctx, &mut state, &mut theme_sync, down);
+
+        let mode_before = state.viewers[0].mode;
+        let top_before = state.viewers[0].top;
+        assert_eq!(mode_before, ViewMode::Text, "sanity: really in Text mode");
+        assert_eq!(
+            top_before, 21,
+            "sanity: really scrolled down three lines of 7 bytes each"
+        );
+        assert!(!state.key_help_window, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.key_help_window,
+            "F1 must open the Keyboard shortcuts window"
+        );
+        assert_eq!(state.viewers.len(), 1, "F44.2: the viewer stays open");
+        assert_eq!(state.viewers[0].mode, mode_before, "F44.2: mode unchanged");
+        assert_eq!(
+            state.viewers[0].top, top_before,
+            "F44.2: position unchanged"
+        );
+    }
+
+    /// F44.2: a second F1 press, with the Keyboard shortcuts window already
+    /// open, asks the UI to bring it to the front (`key_help_focus_request`)
+    /// rather than opening a second one - `AppState::open_key_help`'s own
+    /// "already open" branch, reached here from the viewer window rather
+    /// than the main window.
+    #[test]
+    fn a_second_f1_in_the_viewer_asks_to_focus_the_already_open_key_help_window() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, b"hello"));
+        state.key_help_window = true;
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(!state.key_help_focus_request, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(state.key_help_focus_request);
+    }
+
+    /// F44.2: F1 in the viewer window opens the Keyboard shortcuts window
+    /// even while the main window has a modal dialog open -
+    /// `viewer_view::show_one`'s `consume_key_help_key` call does not
+    /// consult `state.dialog` at all, unlike `Command::ShowKeyHelp`'s
+    /// normal dispatch, which `AppState::dispatch`'s own preamble ignores
+    /// while one is open (F44.1). The dialog itself is left exactly as it
+    /// was.
+    #[test]
+    fn f1_in_the_viewer_opens_key_help_even_with_a_modal_dialog_open() {
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, b"hello"));
+        state.dialog = Some(crate::app::Dialog::Error {
+            message: "boom".to_string(),
+        });
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(
+            matches!(state.dialog, Some(crate::app::Dialog::Error { .. })),
+            "F44.2: the main window's own modal dialog is untouched"
+        );
     }
 
     /// F36.4: a `Close` action stops processing the rest of that frame's

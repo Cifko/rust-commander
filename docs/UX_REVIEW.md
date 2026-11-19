@@ -2699,3 +2699,35 @@ Home/End) still settles correctly with the taller titles. Remaining nits, not bl
 `src/ui/key_help_view.rs:248-249`'s doc comment still says "a strong `palette.text` title". The
 Light separator is still about 1.2:1 against the background, but the headings now carry the
 grouping, so that no longer matters.
+
+### 76. F1 from the Settings, Queue, viewer or compare window opens the shortcuts list at the top, so the section for the window you are in is 10-13 sections down (Low; found during T220's UX review)
+
+**How this was checked:** I read T220's diff and ran its headless tests (`cargo test --lib f1_` and
+`key_help`, 52 + 55 passed). The section order comes from F44.4 and the row geometry from
+Finding 75's T219 measurements: 21 px titles, about 18 px rows, 640x560 initial size. I did not
+render anything new, because T220 adds no visible UI.
+
+**What's wrong:** T220 makes plain F1 open the one shared Keyboard shortcuts window from four
+more windows. That part is right (see below). But the window always opens scrolled to the top,
+at `Everywhere` / `Panels`. The sections for the windows T220 adds come last: `Settings window`
+is 10th, `Queue window` 11th, `Viewer (F3)` 12th and `Compare (Shift+F2)` 13th. With the roughly
+100 rows above them, they are several 560 px pages down. So someone who presses F1 in the viewer
+first sees panel and command-line keys that do nothing in the window they just came from.
+
+**Why it matters:** in these four windows, F1 means "what can I press here?". With the list
+starting at the top, the user has to know the sections are ordered by window and scroll or page
+past about 9 sections to find the answer. The main window does not have this problem, because
+its sections come first.
+
+**Proposed fix:** keep the one shared window with every section (Q246/Q249 stand; this is not the
+rejected "only the active context's section" alternative). When the window is opened or brought
+to the front from one of these four windows, scroll it so that window's section title is at the
+top. F1 from the main window keeps today's behaviour. One way to do it: `open_key_help` takes an
+`Option<KeyHelpSection>`, which `key_help_view` reads once with `scroll_to_rect(.., Align::Min)`
+on that section's title and then clears. Keyboard scrolling (F44.6) is unchanged.
+
+- [ ] T228 (F44): Opening or focusing the Keyboard shortcuts window with F1 from the Settings,
+  Queue, viewer or compare window scrolls that window's own section (`Settings window`,
+  `Queue window`, `Viewer (F3)`, `Compare (Shift+F2)`) to the top of the list. F1 from the main
+  window keeps today's top-of-list behaviour. The section set and order (F44.4) are unchanged.
+  Needs ux-reviewer APPROVE. Deps: T220.

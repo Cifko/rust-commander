@@ -75,6 +75,7 @@ use crate::theme::{OsTheme, Rgb, ThemeColors, ThemeSel, BUILTIN_THEMES, SYSTEM_T
 use crate::ui::dialogs::{
     dialog_button_row, focused_button, DialogButton, DialogButtons, DialogOutcome,
 };
+use crate::ui::keys::consume_key_help_key;
 use crate::ui::palette::{
     set_list_selection, set_text_field_selection, Palette, ThemeSync, CONTROL_RADIUS,
 };
@@ -151,6 +152,16 @@ pub fn show_window(ctx: &egui::Context, state: &mut AppState, theme_sync: &mut T
 
         let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
         let palette = Palette::from(&built_with);
+
+        // F44.2 (T220): plain F1 opens (or focuses) the Keyboard shortcuts
+        // window, checked and consumed before this window's own Enter/Esc/
+        // Tab/Shift+Tab reading below ever sees the event. Called directly,
+        // not through `Command::ShowKeyHelp`'s normal dispatch, so a modal
+        // dialog open in the main window does not block it; the draft
+        // (`state.settings_window`) is not read or changed either way.
+        if consume_key_help_key(&child_ctx) {
+            state.open_key_help();
+        }
 
         // F6.4: while a popup that belongs to this window (a colour picker
         // or the theme combo list) is open, Enter/Esc are left for egui -

@@ -13457,6 +13457,87 @@ mod settings_window_tests {
             );
         }
     }
+
+    /// F44.2 (T220): plain F1 in the Settings window, driven directly
+    /// through `settings_view::show_window` ([`render_window`]), bypassing
+    /// `CommanderApp::frame`/`handle_keyboard` for the same reason
+    /// `settings_focus_tests`' own doc comment gives (under the headless
+    /// `EmbeddedWindow` fallback every test in this module runs on, the
+    /// Settings viewport shares the root's own `InputState`, so a plain F1
+    /// sent through the full pipeline would be consumed first by `handle_
+    /// keyboard`'s own `map_key` - see `settings_viewport_isolation_tests`'
+    /// own `f1_sent_only_to_the_settings_viewport_opens_key_help_even_with_
+    /// a_modal_dialog_open` for the genuine, real-viewport counterpart that
+    /// proves the main window's own dialog does not block it either).
+    #[cfg(test)]
+    mod key_help_tests {
+        use super::*;
+
+        #[test]
+        fn f1_opens_key_help_without_changing_the_draft() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            let original_mode = state
+                .settings_window
+                .as_deref()
+                .unwrap()
+                .settings
+                .quick_search
+                .mode;
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert!(!state.key_help_window, "sanity");
+
+            let mut input = windowed_input();
+            input
+                .events
+                .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, input);
+
+            assert!(
+                state.key_help_window,
+                "F1 must open the Keyboard shortcuts window"
+            );
+            assert!(
+                state.settings_window.is_some(),
+                "F44.2: the Settings window stays open"
+            );
+            assert_eq!(
+                state
+                    .settings_window
+                    .as_deref()
+                    .unwrap()
+                    .settings
+                    .quick_search
+                    .mode,
+                original_mode,
+                "F44.2: the draft is untouched"
+            );
+        }
+
+        /// F44.2: a second F1, with the Keyboard shortcuts window already
+        /// open, asks the UI to bring it to the front rather than opening a
+        /// second one - `AppState::open_key_help`'s own "already open"
+        /// branch.
+        #[test]
+        fn a_second_f1_asks_to_focus_the_already_open_key_help_window() {
+            let (_dir, mut state, mut theme_sync) = settings_rig(crate::app::SettingsTab::General);
+            state.key_help_window = true;
+            let ctx = egui::Context::default();
+
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+            assert!(!state.key_help_focus_request, "sanity");
+
+            let mut input = windowed_input();
+            input
+                .events
+                .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+            let _ = render_window(&ctx, &mut state, &mut theme_sync, input);
+
+            assert!(state.key_help_window);
+            assert!(state.key_help_focus_request);
+        }
+    }
 }
 
 /// T35 review, MINOR: every test above (and everywhere else in this file)
@@ -13695,6 +13776,65 @@ mod settings_viewport_isolation_tests {
         );
     }
 
+    /// F44.2 (T220): plain F1, sent only to the Settings viewport's own
+    /// input, opens the Keyboard shortcuts window, leaves the Settings
+    /// window (and its draft) exactly as it was, and works even while the
+    /// main window has a modal dialog open - genuine proof, through a real,
+    /// separate `InputState`, that `settings_view::show_window`'s own F1
+    /// interception does not consult `AppState::dialog` at all (unlike
+    /// `Command::ShowKeyHelp`'s normal dispatch, which `handle_keyboard`'s
+    /// own preamble ignores while one is open, F44.1 - the root pass gets no
+    /// events at all this frame, so the main window's `handle_keyboard`
+    /// never even sees this F1 press).
+    #[test]
+    fn f1_sent_only_to_the_settings_viewport_opens_key_help_even_with_a_modal_dialog_open() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let next_child_events = install_real_immediate_viewports(&ctx);
+        open_settings(&ctx, &mut app, &next_child_events);
+
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.settings.quick_search.mode = crate::settings::MatchMode::Regex;
+        }
+        app.state.dialog = Some(crate::app::Dialog::Error {
+            message: "boom".to_string(),
+        });
+        assert!(!app.state.key_help_window, "sanity");
+
+        *next_child_events.borrow_mut() = vec![key_event(egui::Key::F1, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.key_help_window,
+            "F1 sent to the Settings viewport must open the Keyboard shortcuts window"
+        );
+        assert!(
+            app.state.settings_window.is_some(),
+            "F44.2: the Settings window stays open"
+        );
+        assert_eq!(
+            app.state
+                .settings_window
+                .as_deref()
+                .unwrap()
+                .settings
+                .quick_search
+                .mode,
+            crate::settings::MatchMode::Regex,
+            "F44.2: the draft is untouched"
+        );
+        assert!(
+            matches!(app.state.dialog, Some(crate::app::Dialog::Error { .. })),
+            "F44.2: the main window's own modal dialog is untouched"
+        );
+    }
+
     /// A variant of `install_real_immediate_viewports` that also lets a test
     /// deliver a `ViewportEvent` (e.g. `Close`) on the Settings viewport's
     /// own `ViewportInfo`, rather than only plain key/text `Event`s -
@@ -13903,6 +14043,273 @@ mod settings_viewport_isolation_tests {
                 .contains(&egui::ViewportCommand::Focus),
             "F10.3: a second OpenSettings should send ViewportCommand::Focus \
              to the Settings viewport, to bring it to the front"
+        );
+    }
+
+    /// Tester-only (T220 final acceptance pass): a variant of
+    /// `install_real_immediate_viewports` that keeps the Settings viewport's
+    /// own input and the Keyboard shortcuts window's own input in two
+    /// separate queues, keyed by each window's own fixed `egui::ViewportId`
+    /// (`ViewportId::from_hash_of("settings_window")`/`"key_help_window"`,
+    /// the same hashes `settings_view::show_window`/`key_help_view::
+    /// show_window` use). Needed because both windows can be shown in the
+    /// *same* `CommanderApp::frame` call (Settings first, then Keyboard
+    /// shortcuts - `ui/mod.rs::frame`'s own ordering): the single shared
+    /// queue `install_real_immediate_viewports` drains for whichever
+    /// viewport's callback happens to run first would otherwise swallow an
+    /// event meant for the other window.
+    fn install_real_immediate_viewports_with_two_targets(
+        ctx: &egui::Context,
+        settings_events: &EventQueue,
+        key_help_events: &EventQueue,
+    ) {
+        ctx.set_embed_viewports(false);
+        let settings_id = egui::ViewportId::from_hash_of("settings_window");
+        let key_help_id = egui::ViewportId::from_hash_of("key_help_window");
+        let settings_events = Rc::clone(settings_events);
+        let key_help_events = Rc::clone(key_help_events);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let events = if ids.this == settings_id {
+                settings_events.borrow_mut().drain(..).collect()
+            } else if ids.this == key_help_id {
+                key_help_events.borrow_mut().drain(..).collect()
+            } else {
+                Vec::new()
+            };
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 640.0),
+                )),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .insert(ids.this, egui::ViewportInfo::default());
+            input.events = events;
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+    }
+
+    /// Tester-only (T220 final acceptance pass), independent of every test
+    /// above: a true end-to-end flow through two real, separate viewports
+    /// (Settings' own and the Keyboard shortcuts window's own - neither
+    /// shares the root's `InputState`, unlike the headless `EmbeddedWindow`
+    /// fallback every other module in this file runs on). Ctrl+, opens
+    /// Settings through the real keyboard path
+    /// (`handle_keyboard`/`AppState::dispatch`); typing real `Event::Text`
+    /// characters into the always-enabled `Programs` tab `Terminal`
+    /// `Program:` field (focused via `egui::Memory::request_focus`, the same
+    /// mechanism a real click would leave behind) leaves that text in the
+    /// draft; plain F1, sent only to the Settings viewport, opens the
+    /// Keyboard shortcuts window (F44.2) without disturbing the typed text;
+    /// a second F1 while it is already open (still sent only to Settings)
+    /// asks to focus it rather than opening a second one (F44.1's "there is
+    /// at most one", exercised here through the real multi-viewport pipeline
+    /// for Settings, rather than only the direct `render_window` calls
+    /// `key_help_tests` above uses); Esc, sent only to the Keyboard
+    /// shortcuts viewport, closes exactly that window and leaves Settings -
+    /// and its typed text - alone; and finally Esc sent to the Settings
+    /// viewport itself (F10.4: "acts exactly as Cancel") discards the typed
+    /// text, ordinary Cancel behaviour completely unaffected by the F1
+    /// detour (F44.10).
+    #[test]
+    fn settings_type_f1_esc_then_cancel_discards_the_typed_text_end_to_end() {
+        let (_dir, mut app) = app_over_one_dir();
+        let ctx = egui::Context::default();
+        let settings_events: EventQueue = Rc::new(RefCell::new(Vec::new()));
+        let key_help_events: EventQueue = Rc::new(RefCell::new(Vec::new()));
+        install_real_immediate_viewports_with_two_targets(&ctx, &settings_events, &key_help_events);
+
+        open_settings(&ctx, &mut app, &settings_events);
+
+        // Switch to the Programs tab by direct state mutation (like the
+        // modal-dialog test above mutates `quick_search.mode` directly) -
+        // this test is not about tab-row navigation - and focus its
+        // always-enabled `Terminal` `Program:` field.
+        {
+            let draft = app
+                .state
+                .settings_window
+                .as_deref_mut()
+                .expect("the Settings window should still be open");
+            draft.tab = crate::app::SettingsTab::Programs;
+        }
+        // `egui::Memory`'s focus map is scoped per `viewport_id` (egui
+        // 0.36's own multi-window support - each real OS window keeps its
+        // own focused widget), and that scope is whichever viewport's own
+        // pass most recently ran - not whichever viewport a test happens to
+        // call `request_focus` "from". A bare `ctx.memory_mut(|m| m.
+        // request_focus(field_id))` here, right after `open_settings`'s own
+        // outer root-viewport pass, would therefore (wrongly) focus the
+        // field for the *root* viewport, not Settings' own - so this runs
+        // one bare, otherwise empty pass scoped to the Settings viewport's
+        // own `egui::ViewportId` first (the same id `settings_view::show_
+        // window` uses), requesting focus from *inside* it, exactly the way
+        // a real click/Tab handled during that viewport's own real pass
+        // would.
+        let field_id = egui::Id::new("settings_programs_terminal");
+        let settings_viewport_id = egui::ViewportId::from_hash_of("settings_window");
+        let mut focus_input = egui::RawInput {
+            viewport_id: settings_viewport_id,
+            ..Default::default()
+        };
+        focus_input
+            .viewports
+            .insert(settings_viewport_id, egui::ViewportInfo::default());
+        let mut focus_out = ctx.run_ui(focus_input, |_ui| {
+            ctx.memory_mut(|m| m.request_focus(field_id));
+        });
+        focus_out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        // Real keystrokes, one `Event::Text` at a time, sent only to the
+        // Settings viewport.
+        *settings_events.borrow_mut() = ["c", "m", "d"]
+            .iter()
+            .map(|c| egui::Event::Text(c.to_string()))
+            .collect();
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert_eq!(
+            app.state
+                .settings_window
+                .as_deref()
+                .unwrap()
+                .settings
+                .programs
+                .terminal,
+            "cmd",
+            "sanity: the real keystrokes must reach the real field"
+        );
+        assert!(!app.state.key_help_window, "sanity");
+
+        // Plain F1, sent only to the Settings viewport.
+        settings_events.borrow_mut().clear();
+        key_help_events.borrow_mut().clear();
+        *settings_events.borrow_mut() = vec![key_event(egui::Key::F1, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.key_help_window,
+            "F1 sent to the Settings viewport must open the Keyboard \
+             shortcuts window (F44.2)"
+        );
+        assert_eq!(
+            app.state
+                .settings_window
+                .as_deref()
+                .unwrap()
+                .settings
+                .programs
+                .terminal,
+            "cmd",
+            "F44.2: the typed text must survive F1 completely untouched"
+        );
+        assert!(
+            !app.state.key_help_focus_request,
+            "the first F1 opened it - there was nothing yet to focus"
+        );
+
+        // A second F1, still sent only to the Settings viewport, with the
+        // Keyboard shortcuts window already open: exactly one logical
+        // window - a focus command sent to it, not a second window. Checked
+        // via the real `FullOutput::viewport_output`, not `key_help_focus_
+        // request` directly: within this very frame, `key_help_view::show_
+        // window` (called later in `CommanderApp::frame`, the same frame
+        // this second F1 is dispatched in) notices that flag and clears it
+        // itself right away (mirroring the main-window acceptance test's
+        // own "cleared again within that very frame" doc comment), so by
+        // the time this call returns the flag is legitimately `false` again
+        // - the `ViewportCommand::Focus` this produces is the real,
+        // outward proof that the request happened at all.
+        settings_events.borrow_mut().clear();
+        key_help_events.borrow_mut().clear();
+        *settings_events.borrow_mut() = vec![key_event(egui::Key::F1, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+        assert!(
+            app.state.key_help_window,
+            "still exactly one Keyboard shortcuts window"
+        );
+        assert!(
+            !app.state.key_help_focus_request,
+            "the real key_help_view::show_window must have cleared it \
+             already, this same frame"
+        );
+        let key_help_viewport_id = egui::ViewportId::from_hash_of("key_help_window");
+        let key_help_viewport_output = out.viewport_output.get(&key_help_viewport_id).expect(
+            "the Keyboard shortcuts viewport should have been shown this \
+             frame",
+        );
+        assert!(
+            key_help_viewport_output
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            "the second F1 must send ViewportCommand::Focus to the \
+             existing Keyboard shortcuts window, bringing it to the front \
+             rather than opening a second one"
+        );
+
+        // Esc, sent only to the Keyboard shortcuts viewport - the Settings
+        // viewport gets no events this frame, so it cannot also react to
+        // anything.
+        settings_events.borrow_mut().clear();
+        key_help_events.borrow_mut().clear();
+        *key_help_events.borrow_mut() = vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            !app.state.key_help_window,
+            "Esc in the Keyboard shortcuts window must close exactly that \
+             window"
+        );
+        assert!(
+            app.state.settings_window.is_some(),
+            "Settings must still be open, untouched by the Keyboard \
+             shortcuts window's own Esc"
+        );
+        assert_eq!(
+            app.state
+                .settings_window
+                .as_deref()
+                .unwrap()
+                .settings
+                .programs
+                .terminal,
+            "cmd",
+            "Settings' typed text must still be there after closing the \
+             Keyboard shortcuts window"
+        );
+
+        // Finally, Esc sent to the Settings viewport itself - ordinary
+        // Cancel behaviour (F10.4), completely unaffected by the F1 detour
+        // above (F44.10: "nothing changes in Settings").
+        settings_events.borrow_mut().clear();
+        key_help_events.borrow_mut().clear();
+        *settings_events.borrow_mut() = vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)];
+        let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.settings_window.is_none(),
+            "Esc in the Settings window must Cancel and close it"
+        );
+        assert_eq!(
+            app.state.settings.programs.terminal, "",
+            "Cancel must discard the typed text, not save it"
         );
     }
 }

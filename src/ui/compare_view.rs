@@ -72,7 +72,7 @@ use crate::compare::refine::{self, RefineCache};
 use crate::compare::text_rows::{self, TextPos};
 use crate::compare::{Compare, CompareAction, CompareStatus, ModeState};
 use crate::format::format_size;
-use crate::ui::keys::map_compare_key;
+use crate::ui::keys::{consume_key_help_key, map_compare_key};
 use crate::ui::palette::{diff_colors, Palette, ThemeSync, CONTROL_RADIUS};
 use crate::ui::scroll::{self, ScrollBarAction, WheelMove};
 use crate::viewer::hex::{offset_width, BYTES_PER_ROW};
@@ -135,6 +135,18 @@ fn show_one(
 
         let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
         let palette = Palette::from(&built_with);
+
+        // F44.2 (T220): plain F1 opens (or focuses) the Keyboard shortcuts
+        // window, checked and consumed before `compare_key_actions`/
+        // `map_compare_key` ever sees the event - mirrors `viewer_view::
+        // show_one`'s own handling exactly (see its doc comment). Called
+        // directly, not through `Command::ShowKeyHelp`'s normal dispatch, so
+        // a modal dialog open in the main window does not block it; nothing
+        // about this compare window (its mode, its position) is read or
+        // changed either way.
+        if consume_key_help_key(&child_ctx) {
+            state.open_key_help();
+        }
 
         let Some(compare) = state.compares.iter_mut().find(|compare| compare.id == id) else {
             // The compare vanished while this very pass was running - not
@@ -1995,6 +2007,214 @@ mod tests {
         assert!(
             state.compares[0].hex.is_some(),
             "F2 must start the Hex comparison (F37.12's lazy build)"
+        );
+    }
+
+    /// F44.2 (T220): plain F1 in a compare window - here scrolled away from
+    /// the top - opens the Keyboard shortcuts window and leaves the compare
+    /// window's own mode and position completely unchanged, mirroring
+    /// `viewer_view`'s own `f1_in_a_hex_mode_viewer_opens_key_help_without_
+    /// changing_the_viewer`.
+    #[test]
+    fn f1_in_a_compare_window_opens_key_help_without_changing_it() {
+        // 100 identical lines - enough that the window does not show the
+        // whole file at once, so `LineDown` has somewhere to go, mirroring
+        // `down_changes_the_top_row_of_both_panes`'s own comment. Applied
+        // directly (pure alignment arithmetic, unlike a viewer's Hex-mode
+        // movement, which needs a real render's own measured layout first).
+        let mut text = String::new();
+        for n in 0..100u32 {
+            text.push_str(&format!("line {n:02}\n"));
+        }
+        let bytes = text.into_bytes();
+        let mut compare = compare_with_alignment(1, bytes.clone(), bytes);
+        compare.apply(CompareAction::LineDown, Arc::new(|| {}));
+        let mut state = state_with_no_compares();
+        state.compares.push(compare);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Establish the window (and consume the one-shot focus request)
+        // before the key event that matters.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mode_before = state.compares[0].mode;
+        let top_before = state.compares[0].text.top;
+        assert_eq!(mode_before, ViewMode::Text, "sanity");
+        assert_eq!(
+            top_before,
+            TextPos { region: 0, at: 8 },
+            "sanity: really scrolled down"
+        );
+        assert!(!state.key_help_window, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.key_help_window,
+            "F1 must open the Keyboard shortcuts window"
+        );
+        assert_eq!(
+            state.compares.len(),
+            1,
+            "F44.2: the compare window stays open"
+        );
+        assert_eq!(state.compares[0].mode, mode_before, "F44.2: mode unchanged");
+        assert_eq!(
+            state.compares[0].text.top, top_before,
+            "F44.2: position unchanged"
+        );
+    }
+
+    /// Tester-only (T220 final acceptance pass): the same check as
+    /// `f1_in_a_compare_window_opens_key_help_without_changing_it` just
+    /// above, but in **Hex** mode instead - the existing coverage only
+    /// exercised Text. Two different (so `same_file` is false and a real
+    /// background `Job` is spawned, mirroring `f2_event_switches_to_hex_
+    /// mode`'s own setup) temp files with 4096 identical bytes each, large
+    /// enough that Hex mode does not already show the whole file, so
+    /// `LineDown` has somewhere to go once the comparison finishes.
+    #[test]
+    fn f1_in_a_hex_mode_compare_window_opens_key_help_without_changing_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let left = dir.path().join("left.bin");
+        let right = dir.path().join("right.bin");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 256) as u8).collect();
+        std::fs::write(&left, &bytes).expect("write left");
+        std::fs::write(&right, &bytes).expect("write right");
+        let compare = Compare::open(1, left, right, Arc::new(|| {})).expect("open compare");
+        let mut state = state_with_no_compares();
+        state.compares.push(compare);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Establish the window (and consume the one-shot focus request),
+        // still in Text mode.
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        // F2 switches to Hex mode and starts the (real, background) Hex
+        // comparison.
+        let mut to_hex = windowed_input();
+        to_hex
+            .events
+            .push(key_event(egui::Key::F2, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, to_hex);
+        assert_eq!(state.compares[0].mode, ViewMode::Hex, "sanity");
+
+        // Wait for the background Hex comparison to finish - needed so the
+        // alignment this file's own identical bytes produce is actually
+        // populated before `LineDown` tries to move through it.
+        let _ = render_until_status_shows(
+            &ctx,
+            &mut state,
+            &mut theme_sync,
+            "Identical",
+            Duration::from_secs(2),
+        );
+
+        // Scroll away from the top.
+        let mut down = windowed_input();
+        down.events
+            .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, down);
+
+        let mode_before = state.compares[0].mode;
+        let top_before = state.compares[0]
+            .hex
+            .as_ref()
+            .expect("Hex mode must have built its own ModeState")
+            .top;
+        assert_eq!(mode_before, ViewMode::Hex, "sanity: really in Hex mode");
+        assert!(
+            top_before.at > 0,
+            "sanity: really scrolled away from the top, got {top_before:?}"
+        );
+        assert!(!state.key_help_window, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.key_help_window,
+            "F1 must open the Keyboard shortcuts window"
+        );
+        assert_eq!(
+            state.compares.len(),
+            1,
+            "F44.2: the compare window stays open"
+        );
+        assert_eq!(state.compares[0].mode, mode_before, "F44.2: mode unchanged");
+        assert_eq!(
+            state.compares[0]
+                .hex
+                .as_ref()
+                .expect("Hex mode's own ModeState must still be there")
+                .top,
+            top_before,
+            "F44.2: position unchanged"
+        );
+    }
+
+    /// F44.2: a second F1 press, with the Keyboard shortcuts window already
+    /// open, asks the UI to bring it to the front rather than opening a
+    /// second one - mirrors `viewer_view`'s own `a_second_f1_in_the_viewer_
+    /// asks_to_focus_the_already_open_key_help_window`.
+    #[test]
+    fn a_second_f1_in_the_compare_window_asks_to_focus_the_already_open_key_help_window() {
+        let mut state = state_with_no_compares();
+        let (_dir, compare) = compare_over_identical_files(1);
+        state.compares.push(compare);
+        state.key_help_window = true;
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(!state.key_help_focus_request, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(state.key_help_focus_request);
+    }
+
+    /// F44.2: F1 in the compare window opens the Keyboard shortcuts window
+    /// even while the main window has a modal dialog open, which is left
+    /// exactly as it was - mirrors `viewer_view`'s own `f1_in_the_viewer_
+    /// opens_key_help_even_with_a_modal_dialog_open`.
+    #[test]
+    fn f1_in_the_compare_window_opens_key_help_even_with_a_modal_dialog_open() {
+        let mut state = state_with_no_compares();
+        let (_dir, compare) = compare_over_identical_files(1);
+        state.compares.push(compare);
+        state.dialog = Some(crate::app::Dialog::Error {
+            message: "boom".to_string(),
+        });
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(
+            matches!(state.dialog, Some(crate::app::Dialog::Error { .. })),
+            "F44.2: the main window's own modal dialog is untouched"
         );
     }
 

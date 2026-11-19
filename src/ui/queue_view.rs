@@ -56,6 +56,7 @@ use crate::app::{AppState, JobMeta, OpsStripState};
 use crate::format::format_size;
 use crate::jobs::{ConflictChoice, Progress};
 use crate::ops::OpKind;
+use crate::ui::keys::consume_key_help_key;
 use crate::ui::ops_strip::{
     finished_clean_text, finished_error_summary_text, operation_noun, progress_fraction,
     progress_unit_label, OpsStripAction,
@@ -98,6 +99,16 @@ pub fn show_window(
 
         let built_with = theme_sync.begin_pass(&child_ctx, &state.current_theme());
         let palette = Palette::from(&built_with);
+
+        // F44.2 (T220): plain F1 opens (or focuses) the Keyboard shortcuts
+        // window, checked and consumed before this window's own Esc reading
+        // below ever sees the event. Called directly, not through
+        // `Command::ShowKeyHelp`'s normal dispatch, so a modal dialog open
+        // in the main window does not block it; nothing in `state.ops` is
+        // read or changed either way.
+        if consume_key_help_key(&child_ctx) {
+            state.open_key_help();
+        }
 
         // F16.7: Esc closes the window. No popup of this window's own for
         // F6.4's exception to protect (see this module's doc comment), so
@@ -572,6 +583,133 @@ mod tests {
         });
         output.textures_delta.clear();
         collect_texts(&output.shapes)
+    }
+
+    /// An `AppState` with real panels (needed by `AppState::new`, unused by
+    /// `show_window` itself), `ops` as given, and the Queue window already
+    /// open (`queue_window: true`) - mirrors `viewer_view::tests::
+    /// state_with_no_viewers`/`compare_view::tests::state_with_no_compares`.
+    fn state_with_ops(ops: OpsStripState) -> AppState {
+        let dir = std::env::temp_dir();
+        let left = crate::panel::PanelState::open(dir.clone()).expect("open");
+        let right = crate::panel::PanelState::open(dir).expect("open");
+        let mut state = AppState::new(left, right);
+        state.ops = ops;
+        state.queue_window = true;
+        state
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Renders the Queue window through the real [`show_window`], mirroring
+    /// `viewer_view::tests::render`/`compare_view::tests::render` - unlike
+    /// [`render`]/[`render_with_input`] above, which call `show_content`
+    /// directly and so never exercise `show_window`'s own Esc/F1 reading.
+    fn render_window(
+        ctx: &egui::Context,
+        state: &mut AppState,
+        theme_sync: &mut ThemeSync,
+        input: egui::RawInput,
+    ) -> Vec<String> {
+        let mut out = ctx.run_ui(input, |_ui| {
+            show_window(ctx, state, theme_sync, Instant::now());
+        });
+        out.textures_delta.clear();
+        collect_texts(&out.shapes)
+    }
+
+    /// F44.2 (T220): plain F1 in the Queue window - with a real queued job -
+    /// opens the Keyboard shortcuts window and leaves `state.ops` completely
+    /// unchanged.
+    #[test]
+    fn f1_in_the_queue_window_opens_key_help_without_changing_the_queue() {
+        let job_meta = copy_meta_with_destination();
+        let ops = OpsStripState {
+            queued: vec![(fresh_job_id(), job_meta.clone())],
+            ..Default::default()
+        };
+        let mut state = state_with_ops(ops);
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(!state.key_help_window, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(
+            state.key_help_window,
+            "F1 must open the Keyboard shortcuts window"
+        );
+        assert!(state.queue_window, "F44.2: the Queue window stays open");
+        assert_eq!(state.ops.queued.len(), 1, "F44.2: the queue is untouched");
+        assert_eq!(
+            state.ops.queued[0].1, job_meta,
+            "F44.2: the queued job itself is untouched"
+        );
+    }
+
+    /// F44.2: a second F1, with the Keyboard shortcuts window already open,
+    /// asks the UI to bring it to the front rather than opening a second one
+    /// - `AppState::open_key_help`'s own "already open" branch.
+    #[test]
+    fn a_second_f1_in_the_queue_window_asks_to_focus_the_already_open_key_help_window() {
+        let mut state = state_with_ops(OpsStripState::default());
+        state.key_help_window = true;
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+        assert!(!state.key_help_focus_request, "sanity");
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(state.key_help_focus_request);
+    }
+
+    /// F44.2: F1 in the Queue window opens the Keyboard shortcuts window
+    /// even while the main window has a modal dialog open, which is left
+    /// exactly as it was - `show_window`'s own `consume_key_help_key` call
+    /// does not consult `state.dialog` at all.
+    #[test]
+    fn f1_in_the_queue_window_opens_key_help_even_with_a_modal_dialog_open() {
+        let mut state = state_with_ops(OpsStripState::default());
+        state.dialog = Some(crate::app::Dialog::Error {
+            message: "boom".to_string(),
+        });
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+        let mut input = windowed_input();
+        input
+            .events
+            .push(key_event(egui::Key::F1, egui::Modifiers::NONE));
+        let _ = render_window(&ctx, &mut state, &mut theme_sync, input);
+
+        assert!(state.key_help_window);
+        assert!(
+            matches!(state.dialog, Some(crate::app::Dialog::Error { .. })),
+            "F44.2: the main window's own modal dialog is untouched"
+        );
     }
 
     /// F16.4: the exact empty-state text shows when nothing is running,
