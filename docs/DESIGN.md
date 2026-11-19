@@ -6625,7 +6625,13 @@ Acceptance criteria:
       target text is treated as sensitive and blanked from the stored command (not scanned for a
       narrower password-shaped region within it, since nothing else on a `cd` line needs
       protecting from over-redaction). This is the exact, guaranteed case - F41.1's URL text
-      always reaches here as the one dequoted `cd` argument.*
+      always reaches here as the one dequoted `cd` argument. An accepted edge case of "exact":
+      when a successfully-parsed target's typed text has a password-looking fragment that F41.1's
+      own grammar reads as host/path instead of a password - e.g. `cd sftp://bob:1234/abc@srv`
+      parses as host `bob`, port `1234`, path `/abc@srv`, with NO password, because the `/` ends
+      the authority before the `@` - the rebuilt text equals the typed text verbatim, so it is
+      stored in history exactly as typed. This is intentional, not a leak (F41.1's grammar says
+      there was no password here to begin with), and not a narrower exception to F41.23's rule.*
     - *for anything else (a URL-shaped substring appearing elsewhere in a non-`cd` command, or
       free text around a `cd` this app doesn't otherwise recognise as a URL form), a best-effort
       pass still redacts an obvious `scheme://user:password@` pattern, but this is explicitly
@@ -17347,8 +17353,20 @@ The tasks that touch `src/ui/**` also need the ux-reviewer's APPROVE (CLAUDE.md)
 only in T203 (`tokio`, `russh`, `russh-sftp`) and T205 (`suppaftp`, `rustls`, plus the Q224
 verifier). Each one must be noted and justified in that task's report.
 
-- [ ] T194 (F41): The pure URL and path core in `remote/mod.rs`. No crate is added and nothing
+- [x] T194 (F41): The pure URL and path core in `remote/mod.rs`. No crate is added and nothing
   touches the network.
+  Done: implemented, then went through 9 review rounds plus a final polish round, each finding a
+  new variant of the same root cause - `parse_url` (parsing) and the redaction logic independently
+  deciding where a URL's userinfo/authority boundary falls, and eventually disagreeing on some
+  input, leaking a password fragment. Closed in round 9 by making `redact_for_error_message`
+  blind-redact the whole unbounded remainder first (an invariant that holds regardless of the
+  grammar), instead of trusting a grammar-aware split; the polish round removed the now-dead
+  fallback branch this left behind, renamed the misleading `quote_tail_has_no_host` flag to
+  `whole_text_is_one_url`, documented one accepted non-leak edge case in F41.17, and closed a
+  defensive gap in `parse_url`'s public no-scheme-marker path. Final independent review (its own
+  900k+-case fuzz harness): APPROVE, no 10th leak found. Final independent tester pass (fresh,
+  unshared test literals): RESULT: PASS. `cargo build`/`cargo test`/`cargo clippy -D warnings`/
+  `cargo fmt --check` all clean.
   - `Scheme`, `ServerKey` (with its Eq and Hash rule), `Endpoint`, `RemotePath`, `UrlPath`,
     `RemoteUrl` (with a redacting `Debug`), `looks_like_url`, `parse_url`, `resolve_typed`,
     `RemoteLoc::shown`, `redact_urls`.

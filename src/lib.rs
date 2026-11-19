@@ -23,6 +23,7 @@ pub mod launch;
 pub mod net;
 pub mod ops;
 pub mod panel;
+pub mod remote;
 pub mod search;
 pub mod settings;
 pub mod theme;
