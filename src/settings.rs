@@ -85,11 +85,19 @@ pub struct PanelSettings {
     pub drive_selector: DriveSelector,
 }
 
-/// The `[programs]` section of the settings file (F21.7, F21.8, F22.7): the
-/// program for F21's terminal (`terminal`, with `terminal_arguments` for a
-/// custom one), and the viewer and editor for F3 and F4. An empty string means
-/// the default: the default terminal, or the Windows file association. Any
-/// string is valid, and a missing key takes its default (F6.6).
+/// The `[programs]` section of the settings file (F21.7, F21.8, F22.7, F42.1):
+/// the program for F21's terminal (`terminal`, with `terminal_arguments` for
+/// a custom one), and the viewer and editor for F3 and F4. An empty string
+/// means the default: the default terminal, or the Windows file association.
+/// Any string is valid, and a missing key takes its default (F6.6).
+/// `embed_external_viewers` (F42.1) is the `Programs` tab's checkbox that
+/// lets F3 show images, video, audio, PDF and Office files inside the viewer
+/// window using their default application (F42.2-F42.11) instead of F36's
+/// Text mode, when `viewer` is empty; it has no effect when `viewer` is not
+/// empty. A non-boolean value makes the whole settings file invalid, the same
+/// general F6.6 rule `confirm_exit`'s `bool` already follows (no special
+/// handling is needed: `toml`/`serde` already reject a string or number where
+/// a `bool` is expected).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProgramSettings {
@@ -97,6 +105,7 @@ pub struct ProgramSettings {
     pub terminal_arguments: String,
     pub viewer: String,
     pub editor: String,
+    pub embed_external_viewers: bool,
 }
 
 impl Default for ProgramSettings {
@@ -106,6 +115,7 @@ impl Default for ProgramSettings {
             terminal_arguments: DEFAULT_TERMINAL_ARGUMENTS.to_string(),
             viewer: String::new(),
             editor: String::new(),
+            embed_external_viewers: false,
         }
     }
 }

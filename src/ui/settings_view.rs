@@ -409,7 +409,12 @@ fn show_content_with_ids(
     os_theme: OsTheme,
     settings_location: Option<&SettingsLocation>,
     palette: &Palette,
-) -> (Option<DialogOutcome>, egui::Id, Option<egui::Id>) {
+) -> (
+    Option<DialogOutcome>,
+    egui::Id,
+    Option<egui::Id>,
+    Option<egui::Id>,
+) {
     ui.set_min_width(360.0);
 
     show_tab_row(ui, draft, palette);
@@ -442,6 +447,7 @@ fn show_content_with_ids(
     );
 
     let mut general_checkbox_id = None;
+    let mut programs_embed_checkbox_id = None;
 
     // F14.1: only the selected tab's content scrolls, in whatever height is
     // actually left between the tab row above and the bottom bar below -
@@ -466,7 +472,9 @@ fn show_content_with_ids(
                     show_quick_search_section(ui, draft)
                 }
                 SettingsTab::Theme => show_theme_section(ui, draft, os_theme, palette),
-                SettingsTab::Programs => show_programs_section(ui, draft, palette),
+                SettingsTab::Programs => {
+                    programs_embed_checkbox_id = Some(show_programs_section(ui, draft, palette).id);
+                }
             });
     });
 
@@ -499,7 +507,12 @@ fn show_content_with_ids(
     buttons.push(&cancel_response, DialogButton::Cancel);
     buttons.store(ui.ctx(), settings_buttons_scope());
 
-    (outcome, ok_response.id, general_checkbox_id)
+    (
+        outcome,
+        ok_response.id,
+        general_checkbox_id,
+        programs_embed_checkbox_id,
+    )
 }
 
 /// F32 (5.18 "Dialog focus"): the `egui::Id` [`DialogButtons`] (`ui/
@@ -795,15 +808,34 @@ fn show_theme_section(
 /// `Editor (F4)` group, each with one `Program:` field. `Editor (F4)` keeps
 /// the F22.7 file-type hint; `Viewer (F3)`'s hint is F36.12's `Built-in
 /// viewer` (T131) instead, since F3 now opens the built-in viewer rather
-/// than a file association when this field is left empty.
+/// than a file association when this field is left empty. Right below the
+/// `Viewer (F3)` `Program:` field is T210/F42.1's checkbox, bound live to
+/// `draft.settings.programs.embed_external_viewers`, with its own
+/// `muted_text` hint below it, indented to start under the checkbox's own
+/// label rather than under its box (UX review round 2, MINOR 1 - every
+/// other hint in this tab is *not* tied to a checkbox, so only this one
+/// needs the indent to read as a note about the checkbox rather than a
+/// tab-wide one); it is always enabled (also while `Program:`
+/// holds text - F42.1: "It just has no effect then"), and sits right after
+/// `Program:` in Tab order simply because it is built right after it.
 /// Settings are bound live to `draft.settings.programs`, the same way the
-/// other tabs bind (F6.3); nothing is checked here or on OK (F21.8/F22.7).
+/// other tabs bind (F6.3); nothing is checked here or on OK (F21.8/F22.7,
+/// F42.1).
 ///
 /// Each enabled field is wrapped in its own `ui.scope` with
 /// `set_text_field_selection` (5.7, T54). The disabled `Arguments:` field is
 /// not wrapped, since a disabled field never takes focus or a selection.
 /// Every field has an explicit `egui::Id` so tests can read its `Response`.
-fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: &Palette) {
+/// Returns the `embed_external_viewers` checkbox's own `Response` - a
+/// `ui.checkbox` has no explicit `egui::Id` to give it (its id comes from
+/// `ui.next_auto_id()`, not from its label), so [`show_content_with_ids`]
+/// captures it here the same way it already does for the `General` tab's
+/// checkbox, for the Tab-order test below.
+fn show_programs_section(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    palette: &Palette,
+) -> egui::Response {
     ui.strong("Terminal");
     program_field(
         ui,
@@ -846,8 +878,52 @@ fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: 
         "Built-in viewer",
         palette,
     );
+    let embed_response = ui.checkbox(
+        &mut draft.settings.programs.embed_external_viewers,
+        "Show images, video, audio, PDF and Office files inside the viewer, using their \
+         default application",
+    );
+    // UX review (T210 round 2, MINOR 1): unlike every other hint in this
+    // tab (none of which is tied to a checkbox), this one belongs to the
+    // checkbox right above it, so it is indented to start under the
+    // checkbox's own *label* rather than under its box - lining up with
+    // the text it is a note about, not reading as a tab-wide note. The
+    // indent is `icon_width + icon_spacing` (egui's own checkbox layout: a
+    // zero-margin frame holding the box atom, then a gap, then the label -
+    // `egui::Checkbox`'s `checkbox_size: icon_width` and `AtomLayout`'s
+    // default inter-atom gap, `icon_spacing`), not a hard-coded pixel
+    // count, so this stays aligned with the checkbox's own label even if
+    // the theme's spacing ever changes. Built as a child `Ui` with its
+    // `max_rect` narrowed on the left only (rather than `ui.horizontal`,
+    // whose non-wrapping layout defaults `egui::Ui::wrap_mode` to `Extend`
+    // - the hint would then stop wrapping and run off past the window's
+    // right edge instead) - narrowing only the left edge keeps this a
+    // vertical layout, so `wrap_mode` still resolves to `Wrap`, exactly as
+    // it did before this indent.
+    let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    let hint_rect = {
+        let available = ui.available_rect_before_wrap();
+        egui::Rect::from_min_max(
+            egui::pos2(available.min.x + indent, available.min.y),
+            available.max,
+        )
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(hint_rect), |ui| {
+        ui.colored_label(
+            palette.muted_text,
+            "Only when Program is empty. If a program cannot be shown inside the viewer, it \
+             opens in its own window.",
+        );
+    });
 
-    ui.add_space(8.0);
+    // UX review (T210 round 2, MINOR 2): 6px rather than every other
+    // between-group gap's 8px - the checkbox+hint rows above made the tab
+    // about 2px taller than before, just enough to clip the Editor group's
+    // `Program:` field by that much at the Settings window's minimum size
+    // (420x360); trimmed back out of this one gap alone; it is small
+    // enough that the Viewer/Editor groups still read as visually
+    // separate.
+    ui.add_space(6.0);
     ui.strong("Editor (F4)");
     program_field(
         ui,
@@ -856,6 +932,8 @@ fn show_programs_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, palette: 
         "Default application for the file type",
         palette,
     );
+
+    embed_response
 }
 
 /// One `Program:` row of the `Programs` tab (F21.7, F22.7): a label, then an
@@ -2011,6 +2089,10 @@ mod layout_tests {
             "{command} is replaced by the text typed in the command line. When no quick search \
              or dialog is open, start typing in a file panel to open the hidden command line. \
              Ctrl+Up or Ctrl+Down opens it too, showing its command history.",
+            "Show images, video, audio, PDF and Office files inside the viewer, using their \
+             default application",
+            "Only when Program is empty. If a program cannot be shown inside the viewer, it \
+             opens in its own window.",
         ] {
             let rect = painted_rect(&output.shapes, text)
                 .unwrap_or_else(|| panic!("{text:?} should be painted"));
@@ -2019,6 +2101,69 @@ mod layout_tests {
                 "{text:?} should sit above OK without scrolling: text {rect:?}, OK {ok_rect:?}"
             );
         }
+    }
+
+    /// UX review (T210 round 2, MINOR 2): at the Settings window's minimum
+    /// size (420x360), the `Programs` tab's content - including the new
+    /// `embed_external_viewers` checkbox and its hint - must still fit
+    /// above OK/Cancel without needing to scroll, the same way
+    /// [`programs_tab_at_default_size_shows_all_fields_above_ok_cancel`]
+    /// checks at the default size. Catches a regression where the
+    /// checkbox+hint rows' own height pushes the `Editor (F4)` group's
+    /// `Program:` field below the scroll area's visible bottom.
+    #[test]
+    fn programs_tab_at_minimum_size_shows_the_editor_field_without_clipping() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        draft.settings.programs.terminal = "pwsh.exe".to_string();
+
+        let _ = render(&ctx, &mut draft, minimum_sized_input());
+        let output = render(&ctx, &mut draft, minimum_sized_input());
+
+        let ok_rect = painted_rect(&output.shapes, "OK").expect("OK should be painted");
+        let editor_response = ctx
+            .read_response(egui::Id::new("settings_programs_editor"))
+            .expect("the Editor (F4) Program: field should be laid out");
+        assert!(
+            editor_response.rect.bottom() <= ok_rect.top(),
+            "the Editor (F4) Program: field should sit above OK without \
+             scrolling at the Settings window's minimum size (420x360): \
+             field {:?}, OK {ok_rect:?}",
+            editor_response.rect
+        );
+    }
+
+    /// UX review (T210 round 2, MINOR 1): the `embed_external_viewers`
+    /// hint must start at the same x-offset as the checkbox's own label
+    /// text, not under the checkbox's box (every other hint in this tab is
+    /// not tied to a checkbox and stays flush with the box, but this one
+    /// is tied to the checkbox right above it).
+    #[test]
+    fn embed_external_viewers_hint_starts_under_the_checkbox_label() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let output = render(&ctx, &mut draft, default_sized_input());
+
+        let label_rect = painted_rect(
+            &output.shapes,
+            "Show images, video, audio, PDF and Office files inside the viewer, using their \
+             default application",
+        )
+        .expect("the checkbox's label should be painted");
+        let hint_rect = painted_rect(
+            &output.shapes,
+            "Only when Program is empty. If a program cannot be shown inside the viewer, it \
+             opens in its own window.",
+        )
+        .expect("the hint should be painted");
+
+        assert!(
+            (hint_rect.min.x - label_rect.min.x).abs() < 0.5,
+            "the hint should start at the same x-offset as the checkbox's \
+             own label: hint {hint_rect:?}, label {label_rect:?}"
+        );
     }
 
     /// 420x360 (F10.1's minimum), `Theme` tab: the content overflows, so the
@@ -2172,7 +2317,7 @@ mod layout_tests {
          -> (egui::FullOutput, egui::Id, Option<egui::Id>) {
             let mut ids = None;
             let mut output = ctx.run_ui(input, |ui| {
-                let (_, ok_id, general_checkbox_id) =
+                let (_, ok_id, general_checkbox_id, _) =
                     show_content_with_ids(ui, draft, OsTheme::Unknown, None, &palette);
                 ids = Some((ok_id, general_checkbox_id));
             });
@@ -2211,6 +2356,234 @@ mod layout_tests {
             Some(ok_id_after_tab),
             "Tab from the General tab's own (and only) checkbox should move \
              focus to OK, matching the on-screen top-to-bottom order"
+        );
+    }
+
+    /// T210/F42.1: clicking the `Viewer (F3)` group's
+    /// `embed_external_viewers` checkbox (or its label - the same one
+    /// `ui.checkbox` widget) toggles `draft.settings.programs.
+    /// embed_external_viewers`, the same two-pass synthetic-click pattern
+    /// `theme_wiring_tests::clicking_the_panels_tab_label_switches_to_it_
+    /// and_keeps_its_edit` uses: a layout pass records where the checkbox's
+    /// label painted, then a synthetic press-and-release lands on it.
+    #[test]
+    fn clicking_the_embed_external_viewers_checkbox_toggles_the_draft() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        assert!(
+            !draft.settings.programs.embed_external_viewers,
+            "starts unchecked by default (F42.1)"
+        );
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let settled = render(&ctx, &mut draft, default_sized_input());
+        let label_rect = painted_rect(
+            &settled.shapes,
+            "Show images, video, audio, PDF and Office files inside the viewer, using their \
+             default application",
+        )
+        .expect("the checkbox's label should be painted");
+
+        let mut click = default_sized_input();
+        let pos = label_rect.center();
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut draft, click);
+
+        assert!(
+            draft.settings.programs.embed_external_viewers,
+            "clicking the checkbox should toggle the draft's \
+             embed_external_viewers"
+        );
+    }
+
+    /// T210/F42.1 (code review, optional MINOR, round 2): the checkbox
+    /// must stay enabled and keep toggling even while the `Viewer`
+    /// `Program:` field is non-empty - F42.1: "The checkbox is always
+    /// enabled, also when `Program:` is not empty. It just has no effect
+    /// then." Guards against a future accidental `add_enabled` regression
+    /// that would only show up once a viewer program is actually set, the
+    /// one case [`clicking_the_embed_external_viewers_checkbox_toggles_the_draft`]
+    /// above (an empty `Program:` field) doesn't cover.
+    #[test]
+    fn clicking_the_embed_external_viewers_checkbox_toggles_the_draft_with_a_viewer_program_set() {
+        let ctx = egui::Context::default();
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        draft.settings.programs.viewer = "x".into();
+        assert!(
+            !draft.settings.programs.embed_external_viewers,
+            "starts unchecked by default (F42.1)"
+        );
+
+        let _ = render(&ctx, &mut draft, default_sized_input());
+        let settled = render(&ctx, &mut draft, default_sized_input());
+        let label_rect = painted_rect(
+            &settled.shapes,
+            "Show images, video, audio, PDF and Office files inside the viewer, using their \
+             default application",
+        )
+        .expect("the checkbox's label should be painted");
+
+        let mut click = default_sized_input();
+        let pos = label_rect.center();
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut draft, click);
+
+        assert!(
+            draft.settings.programs.embed_external_viewers,
+            "clicking the checkbox should toggle the draft's embed_external_viewers \
+             even while the Viewer Program: field holds text"
+        );
+    }
+
+    /// T210/F42.1: "F32's Tab order includes it, after `Program:`." With the
+    /// `Viewer (F3)` group's `Program:` field focused, pressing Tab must move
+    /// focus to the `embed_external_viewers` checkbox next, the same
+    /// widget-creation-order mechanism `tab_from_the_general_checkbox_
+    /// moves_focus_to_ok` above checks for `General`.
+    #[test]
+    fn tab_from_viewer_program_field_reaches_embed_external_viewers_checkbox_next() {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+
+        let render_with_ids = |ctx: &egui::Context,
+                               draft: &mut SettingsDraft,
+                               input: egui::RawInput|
+         -> Option<egui::Id> {
+            let mut checkbox_id = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let (_, _, _, programs_checkbox_id) =
+                    show_content_with_ids(ui, draft, OsTheme::Unknown, None, &palette);
+                checkbox_id = programs_checkbox_id;
+            });
+            output.textures_delta.clear();
+            checkbox_id
+        };
+
+        // Settle, then focus the viewer Program: field explicitly (as if the
+        // user had already tabbed/clicked their way there).
+        let _ = render_with_ids(&ctx, &mut draft, default_sized_input());
+        let viewer_field_id = egui::Id::new("settings_programs_viewer");
+        ctx.memory_mut(|m| m.request_focus(viewer_field_id));
+        let _ = render_with_ids(&ctx, &mut draft, default_sized_input());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(viewer_field_id),
+            "sanity: the viewer Program: field should actually be focused \
+             before Tab is pressed"
+        );
+
+        // A single Tab key press.
+        let mut tab_input = default_sized_input();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let checkbox_id = render_with_ids(&ctx, &mut draft, tab_input).expect(
+            "Programs' embed_external_viewers checkbox id should be \
+             captured while Programs is selected",
+        );
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(checkbox_id),
+            "Tab from the viewer Program: field should move focus to the \
+             embed_external_viewers checkbox next (F42.1)"
+        );
+    }
+
+    /// Tester independent check (T210/F42.1): the same Tab-order rule as
+    /// [`tab_from_viewer_program_field_reaches_embed_external_viewers_checkbox_next`],
+    /// but with the `Viewer (F3)` `Program:` field holding a non-empty
+    /// value (`"mpv.exe --fs"`, a different literal from every other test
+    /// in this file). F42.1 says the checkbox "is always enabled, also
+    /// when `Program:` is not empty" and that Tab order "includes it,
+    /// after `Program:`" - this guards against a regression where a
+    /// non-empty `Program:` field would disable (and so skip in Tab order)
+    /// the checkbox right after it, a case the empty-field test above does
+    /// not exercise.
+    #[test]
+    fn tab_from_viewer_program_field_reaches_embed_external_viewers_checkbox_next_with_a_viewer_program_set(
+    ) {
+        let ctx = egui::Context::default();
+        let palette = Palette::from(&LIGHT);
+        let mut draft = draft_with_tab(SettingsTab::Programs);
+        draft.settings.programs.viewer = "mpv.exe --fs".to_string();
+
+        let render_with_ids = |ctx: &egui::Context,
+                               draft: &mut SettingsDraft,
+                               input: egui::RawInput|
+         -> Option<egui::Id> {
+            let mut checkbox_id = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let (_, _, _, programs_checkbox_id) =
+                    show_content_with_ids(ui, draft, OsTheme::Unknown, None, &palette);
+                checkbox_id = programs_checkbox_id;
+            });
+            output.textures_delta.clear();
+            checkbox_id
+        };
+
+        let _ = render_with_ids(&ctx, &mut draft, default_sized_input());
+        let viewer_field_id = egui::Id::new("settings_programs_viewer");
+        ctx.memory_mut(|m| m.request_focus(viewer_field_id));
+        let _ = render_with_ids(&ctx, &mut draft, default_sized_input());
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(viewer_field_id),
+            "sanity: the viewer Program: field should actually be focused \
+             before Tab is pressed, even while it holds text"
+        );
+
+        let mut tab_input = default_sized_input();
+        tab_input.events.push(egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let checkbox_id = render_with_ids(&ctx, &mut draft, tab_input).expect(
+            "Programs' embed_external_viewers checkbox id should be \
+             captured while Programs is selected",
+        );
+
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(checkbox_id),
+            "Tab from a non-empty viewer Program: field should still move \
+             focus to the embed_external_viewers checkbox next, proof it \
+             was not skipped as disabled (F42.1)"
+        );
+        assert_eq!(
+            draft.settings.programs.viewer, "mpv.exe --fs",
+            "sanity: focus movement must not have altered the Program: \
+             field's own text"
         );
     }
 

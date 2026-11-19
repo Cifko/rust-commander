@@ -17549,7 +17549,7 @@ verifier). Each one must be noted and justified in that task's report.
 The tasks that touch `src/ui/**` (T210, T213) also need the ux-reviewer's APPROVE. No crate is
 added (Q240).
 
-- [ ] T210 (F42): The setting (F42.1).
+- [x] T210 (F42): The setting (F42.1).
   - `ProgramSettings::embed_external_viewers` (serde default `false`), the `[programs]` schema
     line, and the Programs-tab checkbox with its hint in `ui/settings_view.rs` (draft, OK, Cancel,
     Tab order).
@@ -17561,6 +17561,16 @@ added (Q240).
       it after `Program:`.
   - Needs ux-reviewer APPROVE.
   Deps: none.
+  *(Done - `src/settings.rs`, `src/ui/settings_view.rs`, `tests/settings.rs`, `tests/app.rs`.
+  Review round 1 (code): APPROVE, 1 optional MINOR (missing test that the checkbox stays enabled
+  while `Program:` is non-empty - added). Review round 1 (ux): APPROVE, 2 non-blocking MINORs -
+  the hint started under the checkbox's box instead of under its label text (fixed via a
+  narrowed child `Ui`, not `ui.horizontal`, which would have stopped the hint wrapping); a
+  possible 2px overflow at the Settings window's minimum size (420x360) - trimmed one `add_space`
+  by 2px, though the tester couldn't reproduce the overflow even pre-fix, so this may have been
+  measured under different conditions. Tester RESULT: PASS - independently verified round-trip
+  with a realistic multi-field older file and a different invalid-type literal (an integer, not
+  just a string), full workspace build/clippy/fmt clean.)*
 - [ ] T211 (F42): The egui-free embed core in `viewer/embed.rs`.
   - `is_embeddable_name` and the F42.3 list, including the test that no F22.3 program extension
     is in it.

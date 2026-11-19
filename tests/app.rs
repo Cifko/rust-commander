@@ -3883,6 +3883,82 @@ fn cancel_on_programs_tab_writes_nothing() {
     );
 }
 
+/// F42.1: OK after checking the `Viewer (F3)` group's
+/// `embed_external_viewers` checkbox writes it to `[programs]`, and it loads
+/// back as `true`.
+#[test]
+fn confirm_settings_after_checking_embed_external_viewers_writes_it() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Programs;
+        draft.settings.programs.embed_external_viewers = true;
+    }
+    state.confirm_settings();
+
+    assert!(
+        state.settings_window.is_none(),
+        "a successful OK closes the dialog with no error"
+    );
+    assert!(state.settings.programs.embed_external_viewers);
+    let text = std::fs::read_to_string(loc.file()).expect("settings file written");
+    assert!(
+        text.contains("embed_external_viewers = true"),
+        "the embed_external_viewers key should be written to [programs]: {text}"
+    );
+    match settings::load_from(&loc.file()) {
+        LoadOutcome::Loaded(saved) => {
+            assert!(
+                saved.programs.embed_external_viewers,
+                "embed_external_viewers should load back as true"
+            );
+        }
+        other => panic!("expected the settings file to load back, got {other:?}"),
+    }
+}
+
+/// F6.3/F42.1: Cancel on the `Programs` tab discards an
+/// `embed_external_viewers` edit too - `AppState::settings` keeps its
+/// (unchecked) default, and reopening Settings shows that default again, not
+/// the discarded edit.
+#[test]
+fn cancel_on_programs_tab_discards_embed_external_viewers_change() {
+    let (_left, _right, mut state) = two_panel_state();
+    let settings_dir = tempfile::tempdir().expect("tempdir");
+    let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+    state.settings_location = Some(loc.clone());
+
+    state.dispatch(Command::OpenSettings);
+    if let Some(draft) = state.settings_window.as_mut() {
+        draft.tab = SettingsTab::Programs;
+        draft.settings.programs.embed_external_viewers = true;
+    }
+    state.cancel_settings();
+
+    assert!(state.settings_window.is_none());
+    assert!(!state.settings.programs.embed_external_viewers);
+    assert!(
+        !loc.file().exists(),
+        "Cancel must not write the settings file"
+    );
+
+    // Reopening Settings must start the draft from the still-unchecked
+    // AppState::settings, not from the discarded edit.
+    state.dispatch(Command::OpenSettings);
+    match &state.settings_window {
+        Some(draft) => assert!(
+            !draft.settings.programs.embed_external_viewers,
+            "reopening Settings should show the old (unchecked) value, not \
+             the cancelled edit"
+        ),
+        None => panic!("expected settings_window to be open"),
+    }
+}
+
 /// F14.3: Settings still opens on `General` after the `Programs` tab was
 /// selected in a previous, cancelled session.
 #[test]

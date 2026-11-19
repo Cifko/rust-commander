@@ -999,8 +999,9 @@ fn default_settings_write_both_general_and_panels_tables() {
 
 // ---- T62 (F21.7, F21.8, F22.7): the `[programs]` table -------------------
 
-/// F21.8/F22.7: the defaults are an empty terminal, `/K {command}` as its
-/// arguments, and empty viewer and editor.
+/// F21.8/F22.7/F42.1: the defaults are an empty terminal, `/K {command}` as
+/// its arguments, empty viewer and editor, and `embed_external_viewers`
+/// unchecked.
 #[test]
 fn program_settings_defaults() {
     let expected = ProgramSettings {
@@ -1008,12 +1009,14 @@ fn program_settings_defaults() {
         terminal_arguments: "/K {command}".to_string(),
         viewer: String::new(),
         editor: String::new(),
+        embed_external_viewers: false,
     };
     assert_eq!(ProgramSettings::default(), expected);
     assert_eq!(Settings::default().programs, expected);
 }
 
-/// Saving and loading `[programs]` gives back the same values.
+/// Saving and loading `[programs]` gives back the same values, including
+/// `embed_external_viewers` (F42.1).
 #[test]
 fn programs_round_trip_through_toml() {
     let settings = Settings {
@@ -1022,11 +1025,112 @@ fn programs_round_trip_through_toml() {
             terminal_arguments: "-e {command}".to_string(),
             viewer: "notepad.exe".to_string(),
             editor: r"C:\Program Files\Editor\ed.exe".to_string(),
+            embed_external_viewers: true,
         },
         ..Default::default()
     };
     let text = to_toml_string(&settings);
     assert_eq!(from_toml_str(&text).expect("round trip"), settings);
+}
+
+/// F42.1/F6.8: a full round trip through TOML preserves
+/// `embed_external_viewers` for both `true` and `false`, independent of the
+/// other `[programs]` fields.
+#[test]
+fn embed_external_viewers_round_trip_through_toml() {
+    for embed_external_viewers in [true, false] {
+        let settings = Settings {
+            programs: ProgramSettings {
+                embed_external_viewers,
+                ..ProgramSettings::default()
+            },
+            ..Default::default()
+        };
+        let text = to_toml_string(&settings);
+        assert_eq!(
+            from_toml_str(&text).expect("round trip"),
+            settings,
+            "embed_external_viewers={embed_external_viewers}"
+        );
+    }
+}
+
+/// F42.1: an older settings file with a `[programs]` table but no
+/// `embed_external_viewers` key at all loads successfully, with the value
+/// defaulting to `false` - critical, since no settings file saved before this
+/// key existed has it.
+#[test]
+fn file_without_embed_external_viewers_key_loads_as_false() {
+    let loaded = from_toml_str(
+        "[programs]\nterminal = \"\"\nterminal_arguments = \"/K {command}\"\n\
+         viewer = \"\"\neditor = \"\"\n",
+    )
+    .expect("valid file");
+    assert!(!loaded.programs.embed_external_viewers);
+}
+
+/// Tester independent check (T210/F42.1): a more realistic pre-T210 file -
+/// several populated sections, non-empty `terminal`/`viewer` values (`wt.exe`
+/// and `irfanview.exe`, different literals from the all-empty-strings case
+/// [`file_without_embed_external_viewers_key_loads_as_false`] above already
+/// covers), and going through the real `load_from` file path rather than
+/// `from_toml_str` on an in-memory string - still loads successfully with
+/// `embed_external_viewers` defaulting to `false`, and leaves the file's
+/// other values untouched.
+#[test]
+fn realistic_older_file_on_disk_loads_with_embed_external_viewers_false() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(
+        &path,
+        "[general]\nconfirm_exit = true\n\n\
+         [programs]\nterminal = \"wt.exe\"\nterminal_arguments = \"-d {command}\"\n\
+         viewer = \"irfanview.exe\"\neditor = \"\"\n",
+    )
+    .expect("write settings");
+
+    match load_from(&path) {
+        LoadOutcome::Loaded(loaded) => {
+            assert!(
+                !loaded.programs.embed_external_viewers,
+                "a key missing from an on-disk pre-T210 file should default to false"
+            );
+            assert!(loaded.general.confirm_exit, "other sections load untouched");
+            assert_eq!(loaded.programs.terminal, "wt.exe");
+            assert_eq!(loaded.programs.viewer, "irfanview.exe");
+        }
+        other => panic!("expected the settings file to load, got {other:?}"),
+    }
+}
+
+/// F42.1/F6.6: a non-boolean `embed_external_viewers` value (here, a string)
+/// makes the whole settings file invalid, the same general rule
+/// `confirm_exit`'s `bool` already follows.
+#[test]
+fn embed_external_viewers_wrong_type_is_invalid() {
+    assert!(from_toml_str("[programs]\nembed_external_viewers = \"yes\"\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[programs]\nembed_external_viewers = \"yes\"\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
+}
+
+/// Tester independent check (T210/F42.1/F6.6): an integer literal (`1`), a
+/// different non-boolean type from the string literal
+/// [`embed_external_viewers_wrong_type_is_invalid`] above already checks,
+/// also makes the whole settings file invalid through the real `load_from`
+/// path, not just a weaker `from_toml_str`-only check. TOML's own bool type
+/// does not coerce from an integer (unlike some languages' "truthy" values),
+/// so this must fail the same way a string does.
+#[test]
+fn embed_external_viewers_integer_value_is_invalid() {
+    assert!(from_toml_str("[programs]\nembed_external_viewers = 1\n").is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SETTINGS_FILE_NAME);
+    fs::write(&path, "[programs]\nembed_external_viewers = 1\n").expect("write settings");
+    assert!(matches!(load_from(&path), LoadOutcome::Invalid { .. }));
 }
 
 /// F6.6: a file without `[programs]` (an older file) loads the defaults.
@@ -1062,6 +1166,7 @@ fn default_settings_write_the_programs_table() {
     );
     assert!(text.contains("viewer = \"\""), "{text}");
     assert!(text.contains("editor = \"\""), "{text}");
+    assert!(text.contains("embed_external_viewers = false"), "{text}");
 }
 
 // ---- T76 (F24, 5.10): the `[bookmarks]` table -----------------------------
