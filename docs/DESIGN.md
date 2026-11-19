@@ -17571,7 +17571,7 @@ added (Q240).
   measured under different conditions. Tester RESULT: PASS - independently verified round-trip
   with a realistic multi-field older file and a different invalid-type literal (an integer, not
   just a string), full workspace build/clippy/fmt clean.)*
-- [ ] T211 (F42): The egui-free embed core in `viewer/embed.rs`.
+- [x] T211 (F42): The egui-free embed core in `viewer/embed.rs`.
   - `is_embeddable_name` and the F42.3 list, including the test that no F22.3 program extension
     is in it.
   - The `ExternalAppHost` trait and its value types, `HostError`, `NoAppHost`, `EmbedSession` with
@@ -17585,6 +17585,20 @@ added (Q240).
     - `release` calls `host.release` only from `Embedded`;
     - `Closed` drops the handle without `release`.
   Deps: none.
+  *(Done - `src/viewer/embed.rs` (new) + `pub mod embed;` in `src/viewer/mod.rs`. Review round 1
+  (code, MAJOR x2): `on_launched` panicked (`unreachable!()`) on `HostError` variants the trait
+  doesn't actually forbid a host from returning - fixed by routing every variant to `Failed` with
+  a sensible message, never `Fallback` (which would falsely claim the file opened); `LaunchedApp`/
+  `EmbedHandle` were publicly constructible via struct literal and `EmbedHandle` was `Copy` -
+  both would have forced a breaking API change once T214 adds real private fields, and `Copy`
+  undermined `release`'s intended consume-once semantics - fixed with a private placeholder field
+  plus constructors, and dropping `Copy`. Review round 2 (code): APPROVE, 2 MINORs - the
+  `is_alive` 500ms-gate's own test didn't pin that `last_alive_check` actually advances (fixed);
+  `EmbedHandle` still derived `Clone`, undercutting its own anti-double-release doc comment
+  (removed, with the test fake's scripting reworked to not need it). Tester RESULT: PASS -
+  independent integration-test file confirming `EmbedHandle`'s privacy/non-Clone/non-Copy
+  guarantees from a genuinely separate crate via a temporary compile-fail probe, full workspace
+  build/test/clippy/fmt clean.)*
 - [ ] T212 (F42): App wiring (F42.2, F42.6's key filtering, F42.8).
   - `Viewer::embed`, and mode selection in `open_internal_viewer` and
     `open_internal_viewer_shown` (by the shown name).

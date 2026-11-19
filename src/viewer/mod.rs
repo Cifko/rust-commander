@@ -35,6 +35,7 @@
 //! files`) can be unit-tested with a plain temp directory - see that
 //! function's own doc comment for the exact file list and order.
 
+pub mod embed;
 pub mod fonts;
 pub mod hex;
 pub mod source;
