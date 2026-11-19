@@ -4887,6 +4887,14 @@ impl AppState {
                     }
                 }
                 self.exit_approved = true;
+                // 5.23 "The window (F44.3-F44.7)" is explicit, for T219
+                // specifically, that "the approved exit path sets
+                // `key_help_window = false`" - unlike Queue's own
+                // `queue_window` or Settings' own `settings_window`, which
+                // this same approved-exit path leaves untouched (F17's
+                // `has_work_in_progress` never looks at `key_help_window`
+                // either way, so it can never block the exit itself).
+                self.key_help_window = false;
                 self.dialog = None;
                 return;
             }
@@ -5490,6 +5498,11 @@ impl AppState {
             return CloseDecision::Wait;
         }
         self.exit_approved = true;
+        // See the matching note on `Dialog::ConfirmExit`'s Yes handling
+        // above: 5.23 explicitly sets `key_help_window = false` here too,
+        // for T219 specifically - it is not a general "every child window
+        // closes on exit" rule (Queue's and Settings' own windows do not).
+        self.key_help_window = false;
         CloseDecision::Close
     }
 

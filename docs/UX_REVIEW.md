@@ -2624,6 +2624,78 @@ free about 55 px for every action at the minimum width.
 
 - [ ] T225 (F44): Spell the command-history section title `Command history popup (Ctrl+Up,
   Ctrl+Down)` in F44.4, 5.23, `KEY_HELP` and `section_order_and_titles_match_f44_4`. This matches
-  the comma rule the table's rows now follow. If T219's layout review finds that actions wrap
-  badly at 480 px, also split the command line's `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row into
-  one row per key. Needs ux-reviewer APPROVE. Deps: T224.
+  the comma rule the table's rows now follow. (Narrowed after T219's re-review: the conditional
+  split of the command line's `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row is dropped - measured
+  layout at 480 px does not need it.) Needs ux-reviewer APPROVE. Deps: T224.
+
+### 75. Keyboard shortcuts window: section titles look exactly like key labels, so the 14 groups do not read as groups (Medium; found during T219's UX review - change requested on T219 itself)
+
+**How this was checked:** headless only. A scratch crate (outside the repo) drove
+`key_help_view::show_window` through a real, non-embedded immediate viewport with synthetic
+`RawInput` at 640x560, 480x360 and tall 640x2400 / 480x2900 (to get every row painted), Light
+and Dark, read every `Shape::Text` rect and colour, and software-rasterised the tessellated output
+to PNGs in the session scratchpad. No real window was opened.
+
+**What's wrong:** `src/ui/key_help_view.rs:257-261` paints each title as
+`RichText::new(title).strong().color(palette.text)`. In egui, `strong()` only changes the colour,
+and an explicit `.color(..)` replaces that colour. This app's strong colour is `text` anyway
+(`palette::visuals_for` sets every `fg_stroke` to `text`). So the measured title is identical to a
+key label: same x (8 px), same 15 px line height (body font), same colour (`#2B2824` Light,
+`#E7E4DD` Dark), and the same 18 px pitch down to its first row. At 640 px, the only cue is
+`Alt+F4` (text ends at y=59), a 1 px separator at y=63.5, and `Panels` (y=68). That is a 9 px gap
+where rows have 3 px. In Light, the separator `#E6E1D7` on `#F6F4F0` has a contrast of about
+1.2:1, which is barely visible.
+
+**Why it matters:** `Esc` appears in 10 of the 14 sections, with 10 different meanings, so the
+section is what tells the reader what a row means. In the rendered list, `Queue window` / `Esc` /
+`Close` looks like two key rows, one of them without an action. `Command line` / `Enter` / `Esc`
+looks like three keys. F44.5 asks for "strong" titles, but as written that gives them no emphasis.
+
+**Proposed fix (T219 rework):** draw titles in egui's `Heading` text style, as dialog titles do
+(`ui.heading(..)` in `dialogs.rs`): `RichText::new(title).heading().color(palette.text)`. Keep
+the separator, and add `ui.add_space(ui.spacing().item_spacing.y)` before each separator so a
+group break is clearly larger than a row break. F44.5 explicitly lets the UX review adjust the
+spacing. The widest title, `Command history popup (Ctrl+Up / Ctrl+Down)`, is 272 px in the body
+font, so about 390 px in Heading. That still fits the 464 px content width at the 480 px minimum.
+The designer should change F44.5's "strong" to "Heading text style", because `strong()` has no
+visible effect in this app.
+
+**Not changing:** key labels stay in `palette.text`. They are what a reader scans for, and muting
+them would make them harder to read while doing nothing for the grouping problem. Once titles are
+headings, the two columns are already clearly separated by the 24 px gap and the shared left edge
+of the action column.
+
+**Measurements for Findings 73/74 (estimates vs. real):** the widest key label,
+`Ctrl+PageUp / Ctrl+PageDown / Ctrl+\`, measures 219.4 px (Finding 74 estimated about 250). The
+next widest, `Shift+PageUp / Shift+PageDown`, is 187.7 px. Actions start at x=251.4 (8 margin +
+219.4 + 16 gap + 8 egui item spacing). The action column is about 380 px wide at 640 and about
+221 px at 480 (Finding 74 estimated about 190). At 640, 93 actions take one line and 4 take two.
+At 480, 73 take one line, 20 take two and 4 take three: `Compare two files...`, the command line
+`Enter`, the command line `Ctrl+Shift+Enter`, and `Embedded program`. The furthest right any text
+reaches is 472.4 px against a content edge of 472, so nothing overflows. Neither layout looks
+cramped, so **T225's conditional split of the `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row is not
+needed**. Splitting it would only gain about 32 px. T225 can be reduced to the title rename.
+
+- [ ] T227 (F44): (only if T219 is merged without Finding 75's fix) Draw each Keyboard shortcuts
+  section title in the `Heading` text style and add one `item_spacing.y` of space before each
+  section separator. Update F44.5's "strong" to "Heading text style". Needs ux-reviewer APPROVE.
+  Deps: T219.
+
+**T219 re-review (Finding 75 fixed in T219 itself; T227 is no longer needed):** checked headless
+again with the same scratch probe (real non-embedded immediate viewport, synthetic `RawInput`,
+640x560 / 480x360 / tall 640x2400 / 480x2900, Light and Dark, software-rasterised PNGs; no real
+window). Titles now paint with a 21 px line height against 15 px for rows (Heading vs Body). The
+measured ink cap height is 14 px for `Everywhere` and 10 px for a body row, so titles are about 1.4x
+larger and clearly read as group headers in both themes. Section breaks, measured in ink at 640x560:
+the last row's descender ends at y=63, the separator is at y=72, and the `Panels` cap starts at
+y=80. That is 8 px clear above the line and 7 px below it, so the line sits centred in the break.
+The title's baseline (y=93) is 9 px above its first row's ink (y=103), about the same as the 6-8 px
+gap between rows. The break between groups (16 px of ink gap plus the line) is about twice the
+break between rows. That is clearly visible without looking padded. The 480x360 layout gives the
+same numbers. The widest title, `Command history popup (Ctrl+Up / Ctrl+Down)`, measures 376.3 px
+(x 8.0-384.3; estimated at about 390), which leaves 88 px to the 472 px content edge at 480 wide.
+No text reaches past 472.4 px, the same as before. Keyboard scrolling (Up/Down/PageUp/PageDown/
+Home/End) still settles correctly with the taller titles. Remaining nits, not blocking:
+`src/ui/key_help_view.rs:248-249`'s doc comment still says "a strong `palette.text` title". The
+Light separator is still about 1.2:1 against the background, but the headings now carry the
+grouping, so that no longer matters.

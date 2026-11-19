@@ -17155,6 +17155,50 @@ fn show_key_help_closes_any_open_popup_via_dispatch() {
     assert!(state.key_help_window);
 }
 
+// ---- T219 (F44): the approved-exit path closes the Keyboard shortcuts
+// window, per 5.23's explicit instruction for this window specifically
+// (Queue's and Settings' own windows are left untouched by the same path) --
+
+/// 5.23 "The window (F44.3-F44.7)": `on_close_requested` finding nothing to
+/// ask about at all (F17.4 - no work in progress, `confirm_exit` off) closes
+/// the Keyboard shortcuts window too, not just the main one.
+#[test]
+fn on_close_requested_with_nothing_to_ask_closes_the_key_help_window() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.settings.general.confirm_exit = false;
+    state.key_help_window = true;
+
+    assert_eq!(state.on_close_requested(), CloseDecision::Close);
+
+    assert!(
+        !state.key_help_window,
+        "the approved-exit path must close the Keyboard shortcuts window too"
+    );
+}
+
+/// Same, via `Dialog::ConfirmExit`'s own Yes button (`confirm_dialog`,
+/// F17.2/F17.3 step 3) rather than `on_close_requested` approving the exit
+/// directly.
+#[test]
+fn confirm_exit_yes_closes_the_key_help_window() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.key_help_window = true;
+    assert_eq!(state.on_close_requested(), CloseDecision::Wait);
+    assert!(
+        matches!(state.dialog, Some(Dialog::ConfirmExit { .. })),
+        "sanity: the confirmation is open, got {:?}",
+        state.dialog
+    );
+
+    state.confirm_dialog();
+
+    assert!(state.exit_approved, "sanity: Yes approves the exit");
+    assert!(
+        !state.key_help_window,
+        "ConfirmExit's Yes must close the Keyboard shortcuts window too"
+    );
+}
+
 // ---- T174 (F39): the egui-free core of drag-and-drop, app-level wiring ---
 
 /// F39.3: a drop lands on the panel that was *not* active, which that drop

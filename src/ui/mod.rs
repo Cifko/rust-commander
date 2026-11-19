@@ -8,6 +8,7 @@ pub mod compare_view;
 pub mod dialogs;
 pub mod icons;
 pub mod key_help;
+pub mod key_help_view;
 pub mod keys;
 pub mod ops_strip;
 pub mod palette;
@@ -2625,6 +2626,14 @@ impl CommanderApp {
         // `queue_window` is `false`) is what closes the native window.
         if self.state.queue_window {
             queue_view::show_window(&ctx, &mut self.state, &mut self.theme_sync, now);
+        }
+
+        // F44/T219: the Keyboard shortcuts window (plain F1), the same shape
+        // again - see `ui/key_help_view.rs::show_window`'s own doc comment.
+        // Not calling it (because `key_help_window` is `false`) is what
+        // closes the native window.
+        if self.state.key_help_window {
+            key_help_view::show_window(&ctx, &mut self.state, &mut self.theme_sync);
         }
 
         // F36.10/T134 (Q177): the first frame any viewer window is open,
@@ -31023,18 +31032,54 @@ mod key_help_acceptance_tests {
         assert!(app.state.history_menu.is_none());
     }
 
-    /// Scenario 2: pressing F1 twice in a row (as two separate real key
-    /// presses, i.e. two separate frames) leaves exactly one "open" state -
-    /// `key_help_window` stays `true` throughout - and `key_help_focus_
-    /// request` is set only starting with the second press, mirroring
-    /// F10.3's Settings shortcut. A third press (after the simulated UI
-    /// consumes the first focus request, as `key_help_view::show_window`,
-    /// T219, will) checks the flag is set again rather than only once.
+    /// Installs a real (non-embedded) immediate-viewport renderer on `ctx` -
+    /// the same shape `settings_viewport_isolation_tests::install_real_
+    /// immediate_viewports` uses - needed below to prove a second/third F1
+    /// press both clears `key_help_focus_request` *and* sends a real
+    /// `ViewportCommand::Focus` to the Keyboard shortcuts viewport
+    /// (`FullOutput::viewport_output` has no "key_help_window" entry at all
+    /// under the default `EmbeddedWindow` fallback `frame`/`settle` above
+    /// use - `settings_view::show_window`'s own doc comment has why).
+    fn install_real_immediate_viewport(ctx: &egui::Context) {
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, immediate_viewport| {
+            let egui::ImmediateViewport {
+                ids,
+                builder: _,
+                mut viewport_ui_cb,
+            } = immediate_viewport;
+            let mut input = egui::RawInput {
+                viewport_id: ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                focused: true,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .insert(ids.this, egui::ViewportInfo::default());
+            let mut out = ctx.run_ui(input, |ui| viewport_ui_cb(ui));
+            out.textures_delta.clear();
+        });
+    }
+
+    /// Scenario 2: pressing F1 three times in a row (as three separate real
+    /// key presses, i.e. three separate frames) leaves exactly one "open"
+    /// state - `key_help_window` stays `true` throughout - and
+    /// `key_help_focus_request` is set, then cleared again within that very
+    /// frame by the real `key_help_view::show_window` (T219), from the
+    /// second press on, mirroring F10.3's Settings shortcut
+    /// (`settings_shortcut_tests::second_open_clears_the_focus_request_and_
+    /// sends_a_focus_command`): each of the second and third presses must
+    /// send a real `ViewportCommand::Focus`, read back here via
+    /// `FullOutput::viewport_output`, not just leave the flag set (which
+    /// `AppState::open_key_help` alone, with no egui `Context` to react
+    /// through, already covers - see this module's own header comment).
     #[test]
     fn two_f1_presses_keep_one_window_and_set_focus_request_from_the_second_on() {
         let (l_dir, r_dir) = tmp_pair();
         let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
         let ctx = egui::Context::default();
+        install_real_immediate_viewport(&ctx);
         settle(&ctx, &mut app, 1);
 
         frame(
@@ -31048,36 +31093,32 @@ mod key_help_acceptance_tests {
             "first press: nothing to focus yet"
         );
 
-        frame(
-            &ctx,
-            &mut app,
-            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
-        );
-        assert!(app.state.key_help_window, "still exactly one window open");
-        assert!(
-            app.state.key_help_focus_request,
-            "second press asks the UI to bring the window to the front"
-        );
+        let viewport_id = egui::ViewportId::from_hash_of("key_help_window");
+        let sent_focus_command = |out: &egui::FullOutput| {
+            out.viewport_output.get(&viewport_id).is_some_and(|o| {
+                o.commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::Focus))
+            })
+        };
 
-        // The real `key_help_view::show_window` (T219) would consume this
-        // and clear it; simulated here so the third press's own assertion
-        // below actually proves it gets set again, not that it never got
-        // cleared.
-        app.state.key_help_focus_request = false;
-
-        frame(
-            &ctx,
-            &mut app,
-            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
-        );
-        assert!(
-            app.state.key_help_window,
-            "a third press still keeps it open"
-        );
-        assert!(
-            app.state.key_help_focus_request,
-            "and asks for focus again, not just the one time"
-        );
+        for press in ["second", "third"] {
+            let out = frame(
+                &ctx,
+                &mut app,
+                vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            );
+            assert!(app.state.key_help_window, "still exactly one window open");
+            assert!(
+                !app.state.key_help_focus_request,
+                "the {press} press's own focus request must already be \
+                 cleared by `key_help_view::show_window`, this same frame"
+            );
+            assert!(
+                sent_focus_command(&out),
+                "the {press} press should have sent a real Focus command"
+            );
+        }
     }
 
     /// Scenario 3a: F1 is ignored while an `Error` dialog is open - the

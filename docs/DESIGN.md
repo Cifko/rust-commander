@@ -7445,8 +7445,11 @@ Acceptance criteria:
 - F44.5 **Layout.**
   - From top to bottom: the scrolling list, then a bottom bar with the hint `Esc: close` in the
     muted text colour, in the app's shared `Key: action` hint format (T136/T162).
-  - Each section title is `text` colour, strong. A section after the first is preceded by a
-    separator in `palette.border`.
+  - Each section title is `text` colour, Heading text style (egui's own `TextStyle::Heading`,
+    the same style this app's dialog titles use via `ui.heading`; `strong()` has no visible effect
+    distinct from body text in this app's theme, so it does not make a title stand out on its
+    own). A section after the first is preceded by extra spacing and a separator in
+    `palette.border`.
   - Each row has two columns. The key label is on the left, in a column as wide as the widest key
     label in the whole list plus 16 px. The action is on the right, in `text` colour, and wraps
     within the remaining width. A row is as tall as its wrapped action.
@@ -18490,7 +18493,20 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
   one more honest, non-blocking gap (no spot-check test for the 4 remaining all-`Unchecked`
   sections) - filed as deferred, low-priority T226. RESULT: PASS. `cargo build`/`cargo test`/
   `cargo clippy -D warnings`/`cargo fmt --check` all clean.
-- [ ] T219 (F44): The Keyboard shortcuts window in `ui/key_help_view.rs`.
+- [x] T219 (F44): The Keyboard shortcuts window in `ui/key_help_view.rs`.
+  Done: `show_window` follows the Queue window's pattern exactly (immediate viewport, focus
+  request, theme sync, close handling); renders all 14 KEY_HELP sections with Heading-style
+  titles, a whole-table-measured key column, wrapping actions, and keyboard scrolling clamped
+  per-key-event. Two review rounds: round 1 found the key-column-width calc and scroll-amount
+  assertions were untested (both fixed with mutation-proof), a misleading exit-path comment
+  (fixed with new tests), and - from ux-reviewer's own headless pixel measurements - that section
+  titles were visually indistinguishable from ordinary rows since `strong()` has no effect in
+  this theme (fixed with `.heading()`, confirmed by re-render in both themes at both sizes with
+  no new overflow). Round 2: both reviewers re-confirmed APPROVE independently, with their own
+  mutation tests reproducing every original bug. Final independent tester pass (3 new end-to-end
+  tests through the real keyboard path, including proving a second F1 press reuses the same
+  window rather than opening a fresh one): RESULT: PASS. `cargo build`/`cargo test`/
+  `cargo clippy -D warnings`/`cargo fmt --check` all clean.
   - `show_window` per 5.23 "The window"; wired into `ui/mod.rs`'s frame like the Queue window;
     the approved-exit path closes it.
   - Headless tests (the immediate-viewport pattern the Queue/viewer tests use; no real window):
