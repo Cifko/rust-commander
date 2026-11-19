@@ -441,6 +441,29 @@ browses it instead of opening it with its associated program (Q204).
 - Forwarding the viewer's own keys (F2, the arrows, PageUp/PageDown) to the embedded
   application, or the application's keys back to the viewer (F42.6).
 
+**Non-goals added with F43 (compare the marked files):**
+- Comparing more than two files at once, comparing folders, and a "pick the second file" dialog
+  (the F37 decision stands).
+- Combining marks from both panels, or pairing one marked file with the other panel's cursor
+  file (Q243, Q245).
+- Choosing which two of three or more marked files are compared, other than by marking only
+  those two. The order is the panel's shown order, not the order the marks were made (Q244).
+- Clearing the marks after a compare. Compare is not a file operation, so F1.16 does not apply.
+
+**Non-goals added with F44 (F1 keyboard shortcuts):**
+- Changing, adding or removing key bindings (no key-binding editor or settings).
+- Searching or filtering the list, printing or exporting it, and translating it.
+- Listing mouse actions (click, double-click, Ctrl+click, drag and drop). The list is keyboard
+  only (Q249).
+- A Help menu, a toolbar button or a hint that points at F1. F1 is the only way in (Q249).
+- Highlighting the section for the context the user came from. The window always shows the same
+  full list.
+- Remembering the window's position or size (Q42, Q46 and Q167 stand).
+- F1 while a modal dialog, the drive menu, the bookmark popup, the history popup or the path
+  field has the keyboard (Q247).
+- Deriving `map_key` and its companions from the help table in this pass. That refactor is the
+  deferred follow-up T221 (Q248).
+
 ## 2. Reference analysis
 
 Artifacts available: `reference/f1-screenshot.png`, `reference/f2-create_directory.png`,
@@ -1535,6 +1558,41 @@ Not observed: the wording for several items or for directories, a permanent-dele
     `<ComSpec> /C start "" "<file>"`, which gives no process handle. F42 therefore makes its own
     `ShellExecuteExW` call (Q235).
 
+### 2.36 Compare uses the marked files (F43). Source: SPEC item 41 and the user's request only
+- **No artifact.** Nothing in `reference/` shows the reference app's compare tool (2.x, F37), so
+  every rule below is ours (Q243-Q245).
+- **What the user fixed:** with two or more files marked, Shift+F2 compares two of them; more
+  than two means "just the first two"; none marked means exactly today's F37.1 behaviour.
+- **What the user left to the design, and the decisions:**
+  - Which marks count: the **active panel's** only (Q243). This is F1.13's existing rule for
+    every multi-item operation (F5, F6, F8): "selected" in this app has always meant the active
+    panel's marks, and the inactive panel's marks are never acted on anywhere.
+  - Which two, in what order: the active panel's marked **files** in the order the panel shows
+    them, top to bottom, which is the iteration `PanelState::targets()` (F1.13) already uses for
+    F5/F6/F8. Marks are a name set (`PanelState::marked: BTreeSet<String>`), so the app has no
+    "order the marks were made" to reuse anyway (Q244).
+  - Exactly one marked file: same as none, so the cursor files are compared (Q245).
+- **Under-documented, assumed:** what a marked *directory* does. Compare only works on files, so
+  marked directories are skipped when counting and choosing (Q243).
+
+### 2.37 F1 shows the keyboard shortcuts (F44). Source: SPEC item 42 and the user's request only
+- **No artifact.** Nothing in `reference/` shows the reference app's F1 behaviour. We do not copy
+  its help system, its texts or its layout. The list shows *this* app's keys only.
+- **Where the content comes from.** The bindings were compiled from the code at HEAD, not
+  invented: every function in `src/ui/keys.rs` (`map_key`, `map_command_line_key`,
+  `map_drive_menu_key`, `map_bookmark_menu_key`, `map_history_menu_key`, `map_viewer_key`,
+  `map_compare_key`, `map_search_key`, `alt_fallback_char`), plus the keys handled outside those
+  functions: the quick-search arming and typing in `ui/mod.rs::handle_panel_keyboard` (F8.1,
+  F8.2), typing into the command line (F12.2), the command line's Enter and Esc
+  (`handle_command_line_keyboard`, F12.5), the path field's Enter, Esc and Tab
+  (`handle_path_edit_keyboard`, F23.2), every modal dialog's Enter, Esc, Tab and Shift+Tab (5.4,
+  F32), the Settings window's Enter, Esc, Tab and Shift+Tab (`settings_view.rs`, F10.4, F14),
+  the Queue window's Esc (`queue_view.rs`, F16.7), the embedded viewer's key rules (F42.6), and
+  Alt+F4 (F17). Archive panels (F40) and remote panels (F41) add no keys of their own: they use
+  the panel keys (Enter, Ctrl+PageDown, Backspace and so on).
+- **Under-documented, assumed:** what the view looks like and where F1 works. Decided in
+  Q246-Q249.
+
 ## 3. Tech choices
 
 | Crate | Purpose / reason |
@@ -1789,6 +1847,9 @@ both read from any `Read + Seek`, so a local path and a UNC path work the same w
 - Background work uses `std::thread` and `std::sync::mpsc`, as `net/worker.rs` does.
 - Temporary files go under `std::env::temp_dir()`, so no `tempfile` crate is added to the normal
   dependencies.
+- **F43 and F44 add no crate.** F43 is a change to `AppState::open_compare` and one `PanelState`
+  helper. F44's window is plain egui (`egui::ScrollArea`, labels) in its own immediate viewport,
+  the Queue window's pattern (F16). Its key table is a `const` in our own code.
 
 Edition 2021, single crate with a library (`src/lib.rs`) and a binary (`src/main.rs`), so all
 non-GUI logic can be tested without a window.
@@ -4967,7 +5028,9 @@ Acceptance criteria:
   - Shift+F2 in the main window compares the file under the left panel's cursor with the file
     under the right panel's cursor. Only Shift counts (exact Shift).
   - The left panel's file is always in the left pane, whichever panel is active. Marks are
-    ignored in both panels.
+    ignored in both panels. *(Changed by F43: when the active panel has two or more marked
+    files, Shift+F2 compares the first two of them instead, and these two bullets apply only
+    otherwise. See F43.1.)*
   - A new compare window opens in Text mode, scrolled to the start, and gets keyboard focus.
   - Like F22.1 and F36.1:
     - Shift+F2 is ignored while a modal dialog is open or the command line has focus.
@@ -5282,7 +5345,8 @@ assumption, not a confirmed answer):
   - *Alternatives:* Ctrl+F2; a Settings entry for the key.
 - **Q180 - Invocation rules.** *Assumption:*
   - The left panel's file always goes in the left pane.
-  - Marks are ignored, as with F3.
+  - Marks are ignored, as with F3. *(Changed by F43, Q243-Q245: two or more marked files in the
+    active panel are compared instead; with fewer, marks are still ignored.)*
   - A cursor that is not on a file gives an error, rather than F3's silent no-op. Compare depends
     on the *inactive* panel's cursor too, which the user may not be looking at, so silence would
     look like a broken key.
@@ -7194,6 +7258,281 @@ Acceptance criteria:
 - **Q242 - Both features in one pass.** *Assumption:* F41 and F42 are independent, and their task
   lists may be interleaved. The only shared code is F41.13's use of F42 for downloaded files,
   which needs nothing extra: F42 keys off the shown name (5.22).
+
+### F43 - Compare uses the marked files (SPEC item 41)
+Source: SPEC item 41 and the user's request. Nothing in `reference/` covers compare (F37), so
+every rule here is our own choice (Q243-Q245).
+
+Shift+F2 (F37) now looks at the active panel's marks first. With two or more marked files there,
+it compares the first two of them. Otherwise it does exactly what F37.1 does today: it compares
+the two panels' cursor files. Everything about the compare window itself (F37.3-F37.16) is
+unchanged.
+
+Acceptance criteria:
+- F43.1 **Which two files.**
+  - Shift+F2's invocation rules are F37.1's, unchanged: exact Shift only; ignored while a modal
+    dialog is open, while the command line has focus, and while the drive menu, the bookmark
+    popup or the history popup is open; it ends a Shift sweep and closes an open quick search
+    first. Ending a sweep never changes marks (F7).
+  - *M* is the list of the **active** panel's marked **files** (`EntryKind::File`), in the order
+    the panel shows them, top to bottom. This is the same iteration as F1.13's operation targets
+    (`PanelState::targets()`), with marked directories left out. `[..]` can never be marked
+    (F1.12). The inactive panel's marks are never used (Q243).
+  - **Marked mode:** if *M* has 2 or more entries, the compare is *M*[0] against *M*[1].
+    *M*[0] (the one shown higher) goes in the left pane and *M*[1] in the right pane, whichever
+    panel is active. Every later entry of *M* is ignored (Q244).
+  - **Cursor mode:** if *M* has 0 or 1 entries, F37.1 and F37.2 apply exactly as before: the
+    left panel's cursor file against the right panel's cursor file, with marks ignored in both
+    panels (Q245).
+  - The sort order matters only through the shown order (F28.6): the same marks in a panel
+    sorted another way can pick a different pair.
+- F43.2 **Errors in marked mode.** These open the main window's Error dialog, and then no compare
+  window opens. The first failure wins, in this order:
+  1. the active panel is inside an archive: F40.10's
+     `Files inside an archive cannot be compared. Copy them out first (F5).`;
+  2. the active panel is a remote panel (F41): F41.15's
+     `Files on a remote server cannot be compared. Copy them to a local folder first (F5).`
+     (applies once F41's own compare refusal exists, see T216);
+  3. *M*[0] no longer exists: F22.6's `The file "<path>" does not exist.`;
+  4. *M*[1] no longer exists: the same message for it;
+  5. *M*[0], then *M*[1], cannot be opened for reading: F36.3's `Cannot open "<path>": <reason>`.
+
+  The inactive panel is not looked at in marked mode. Its cursor on `[..]` or on a directory, an
+  empty listing, a share list (F23.14), an archive or a server change nothing. F37.2's
+  `To compare, put the cursor on a file in both panels.` can never appear in marked mode.
+- F43.3 **After opening.**
+  - The window is F37.3's, titled `<M[0] name> - <M[1] name> - Compare`. The pane headers show
+    the two full paths (F37.11).
+  - The marks, both cursors, the active panel and the quick search state after the F43.1 close
+    are unchanged. Compare is not a file operation, so F1.16 does not run.
+  - Shift+F2 again with the same marks opens a second window for the same pair (F37.1's "any
+    number of compare windows").
+- F43.4 **Unchanged.** `map_key` keeps Shift+F2 -> `Command::Compare`, `map_command_line_key`
+  still does not map it, and Shift+F2 inside a viewer or compare window still does nothing
+  (F37.3). F3, F4 and Enter still use the cursor only (F22.1, F38).
+- F43.5 **Examples.** The left panel is active and shows `C:\t` at Name ascending:
+  `[..]`, `[sub]`, `a.txt`, `b.txt`, `c.txt`, `d.txt`. The right panel shows `C:\u` with its
+  cursor on `x.txt`.
+  - Nothing marked, left cursor on `c.txt`: compares `C:\t\c.txt` (left pane) with `C:\u\x.txt`,
+    as today.
+  - `b.txt` and `d.txt` marked, left cursor on `a.txt`: compares `C:\t\b.txt` (left pane) with
+    `C:\t\d.txt` (right pane). The title is `b.txt - d.txt - Compare`. Both marks stay.
+  - `d.txt`, `b.txt` and `a.txt` marked, in that order: compares `a.txt` with `b.txt` (shown
+    order, not marking order). `d.txt` is ignored.
+  - The same three marks after Ctrl+F3 (Name descending: `[..]`, `[sub]`, `d.txt`, `c.txt`,
+    `b.txt`, `a.txt`): compares `d.txt` with `b.txt`.
+  - `[sub]` and `c.txt` marked, left cursor on `a.txt`: one marked file, so cursor mode:
+    `a.txt` against `x.txt`.
+  - `[sub]` and `c.txt` marked, left cursor on `[sub]`: cursor mode, so F37.2's
+    `To compare, put the cursor on a file in both panels.`
+  - Only `c.txt` marked, left cursor on `a.txt`: cursor mode, `a.txt` against `x.txt`. The mark
+    is not used and stays.
+  - `b.txt` and `d.txt` marked in the **right** panel, nothing marked in the left (active) panel,
+    left cursor on `a.txt`, right cursor on `x.txt`: cursor mode, `a.txt` against `x.txt`.
+  - The right panel active with `y.txt` and `z.txt` marked in `C:\u`, left panel's cursor on
+    `[..]`: compares `C:\u\y.txt` (left pane) with `C:\u\z.txt` (right pane). The left panel's
+    `[..]` cursor does not matter.
+  - `b.txt` and `d.txt` marked, `d.txt` deleted outside the app since the last refresh:
+    `The file "C:\t\d.txt" does not exist.`, and no window.
+  - Cursor on `b.txt`, nothing marked; Shift+Down, Shift+Down (marks `b.txt` and `c.txt`, F7);
+    then F2 while Shift is still held: compares `b.txt` with `c.txt`.
+  - Inside `C:\dl\pack.zip\docs` (F40) with `a.txt` and `b.md` marked: the F40.10 archive
+    message, and no window.
+- F43.6 **Settings.** Nothing changes in Settings.
+
+Judgment calls (SPEC item 41 and the user's request leave these open; each is an assumption,
+not a confirmed answer):
+- **Q243 - Which marks count.** *Assumption:* the active panel's marked files only.
+  - F1.13 already defines "selected" for every multi-item command (F5 copy, F6 move, F8 delete):
+    the active panel's marks, or else its cursor item. The inactive panel's marks are never acted
+    on anywhere in the app. Reusing that keeps one meaning of "selected".
+  - F37.1/Q179/Q180 framed Compare as "the two panels" only because, without marks, the cursor
+    is the only per-panel pick. Q180 already listed "compare the two marked files when exactly
+    two are marked in one panel" as the alternative. F43 adopts that alternative, widened to "two
+    or more" by the user. Cursor mode keeps the two-panel framing unchanged.
+  - Marked directories are skipped instead of giving an error. Compare only works on files, and
+    F28.3 puts directories first, so an error for "the first two marks include a directory"
+    would block any mark set that contains a directory.
+  - *Alternatives:* both panels combined, left panel first (two-panel framing: one mark per
+    panel would compare across); active panel first, then the inactive panel; an error when any
+    marked item is a directory.
+- **Q244 - Which two, and their order.** *Assumption:* the first two in the panel's shown order,
+  the first in the left pane.
+  - Reused rule: `PanelState::targets()` (F1.13, `src/panel.rs`) walks `entries` (the shown,
+    sorted rows, F28.6) and keeps those whose name is in `marked`. F5/F6/F8 list their sources in
+    exactly that order. F43 reuses that walk (via a shared private helper, 5.23), filtered to
+    files.
+  - There is no marking-order to reuse: `marked` is a `BTreeSet<String>` of names, which is also
+    why marks survive re-sorting (F28.4). Recording a marking order would need a new data
+    structure and new rules for Shift sweeps, Ctrl+click and refreshes, for one command.
+  - Shown order is also what the user sees: "the first two" are the two highest marked files on
+    screen.
+  - *Alternatives:* marking order (needs new state); name order regardless of the sort; the
+    cursor's file first when it is marked.
+- **Q245 - Exactly one marked file.** *Assumption:* the same as none: cursor mode.
+  - The two remaining choices each invent a third mode. "The marked file against the other
+    panel's cursor file" needs a rule for which pane each goes in and for the case where the
+    other panel's cursor is not on a file. "The marked file against the active panel's own
+    cursor file" is easy to trigger by accident.
+  - Falling back keeps two well-defined modes, and a user who wants a specific pair can always
+    mark exactly those two.
+  - *Alternatives:* the one marked file against the other panel's cursor file; an error such as
+    `Mark two files to compare them.`
+
+### F44 - F1 shows the keyboard shortcuts (SPEC item 42)
+Source: SPEC item 42 and the user's request. Nothing in `reference/` covers it. Every layout and
+text choice is ours (Q246-Q249). Plain F1 was unmapped everywhere (checked against
+`src/ui/keys.rs` at HEAD: only Alt+F1 is mapped, to the left drive menu, F20.1).
+
+Plain F1 opens a separate, non-modal, read-only **Keyboard shortcuts** window. It lists every
+key binding the app has, grouped by where it applies. The list is one table in the code
+(`ui/key_help.rs::KEY_HELP`). A unit test checks it against every key-mapping function in
+`ui/keys.rs`, so a new or changed binding without a matching list entry fails `cargo test`
+(F44.8).
+
+Acceptance criteria:
+- F44.1 **Opening from the main window.** Plain F1 (exact `Modifiers::NONE`) opens the window,
+  or, if it is already open, brings it to the front. There is at most one.
+  - It works when the panels have the keyboard, with or without a quick search open, and when
+    the command line has focus (with the history popup closed).
+  - Like every other command, it ends a Shift sweep and closes an open quick search first (F7.4,
+    F8.11). Nothing else changes: no cursor, mark, path or popup.
+  - With the command line focused, the field keeps its text and its egui focus, as with Ctrl+D
+    (F24.1).
+  - It does nothing while a modal dialog is open (dispatch is ignored, as for every command),
+    while the drive menu, the bookmark popup or the history popup is open (they take every key,
+    as for Shift+F2 in F37.1), or while the path field (F23.2) has focus (the field keeps the
+    key, which types nothing) (Q247).
+  - Shift+F1, Ctrl+F1, Ctrl+Shift+F1 and Ctrl+Alt+F1 do nothing. Alt+F1 still opens the left
+    drive menu (F20.1).
+- F44.2 **Opening from the app's other windows.** Plain F1 while a viewer window (F36,
+  including an embedded viewer that has the keyboard back, F42.6), a compare window (F37), the
+  Settings window (F10) or the Queue window (F16) has the keyboard opens the Keyboard shortcuts
+  window, or brings it to the front. The window F1 was pressed in does not change in any other
+  way (a viewer keeps its mode and position, Settings keeps its draft). This works even while
+  the main window has a modal dialog open, because these windows are not blocked by it. F1 inside
+  the Keyboard shortcuts window itself does nothing.
+- F44.3 **The window.**
+  - A separate top-level OS window titled `Keyboard shortcuts`, non-modal in the same way as the
+    Queue window (F16.1): every other window keeps working, and keys pressed in it never reach
+    another window and the reverse.
+  - Initial content size 640 x 560, minimum 480 x 360. The OS places it. Its geometry is not
+    remembered.
+  - It follows the app's theme live (F10.5, F13).
+  - It closes with Esc pressed in it or its own close button. Closing the main window (after
+    F17, which does not count it) closes it without asking.
+- F44.4 **The content.** The sections, in this order, each with its title, then its rows in the
+  order 5.23 lists them:
+  1. `Everywhere`
+  2. `Panels`
+  3. `Quick search (Alt + letters)`
+  4. `Command line`
+  5. `Command history popup (Ctrl+Up / Ctrl+Down)`
+  6. `Drive menu (Alt+F1 / Alt+F2)`
+  7. `Bookmark popup (Ctrl+D)`
+  8. `Path field (click a panel's path)`
+  9. `Dialogs`
+  10. `Settings window`
+  11. `Queue window`
+  12. `Viewer (F3)`
+  13. `Compare (Shift+F2)`
+  14. `This window`
+
+  Each row is a key label and what it does. The exact texts are 5.23's table. Key labels use
+  `Ctrl+`, `Shift+` and `Alt+` prefixes and the key names `Up`, `Down`, `Left`, `Right`,
+  `PageUp`, `PageDown`, `Home`, `End`, `Enter`, `Esc`, `Tab`, `Space`, `Insert`, `Delete`,
+  `Backspace`, `F1`-`F8`.
+- F44.5 **Layout.**
+  - From top to bottom: the scrolling list, then a bottom bar with the hint `Esc: close` in the
+    muted text colour, in the app's shared `Key: action` hint format (T136/T162).
+  - Each section title is `text` colour, strong. A section after the first is preceded by a
+    separator in `palette.border`.
+  - Each row has two columns. The key label is on the left, in a column as wide as the widest key
+    label in the whole list plus 16 px. The action is on the right, in `text` colour, and wraps
+    within the remaining width. A row is as tall as its wrapped action.
+  - It uses egui's existing item spacing. No new spacing constants (F19.7); the UX review may
+    adjust.
+  - There is no horizontal scrolling. Below the minimum width, the key column keeps its width and
+    the action column wraps more.
+- F44.6 **Keys in the window.**
+  - Up and Down scroll by one row of the body font, and PageUp and PageDown by the visible height
+    minus one row. Home goes to the top and End to the bottom.
+  - The mouse wheel and the scroll bar work as usual.
+  - Esc closes the window.
+  - Tab, Enter, F1 and every other key do nothing.
+- F44.7 **Read-only.** Nothing in the list can be clicked, edited or selected. The window never
+  changes a binding or runs a command.
+- F44.8 **The list cannot silently drift.**
+  - `ui/key_help.rs::KEY_HELP` is the only place the list is written down. The window renders it
+    as it is.
+  - For each key-mapping function in `ui/keys.rs` and its section, a unit test tries every
+    `egui::Key` with each modifier set `NONE`, `SHIFT`, `CTRL`, `ALT`, `CTRL | SHIFT`,
+    `CTRL | ALT`, `SHIFT | ALT` (`NONE` only for `map_search_key`, which ignores Alt, F8.2). It
+    fails when:
+    - the function maps a key the section does not list (and `Everywhere` does not list either);
+    - or the section lists a checked key the function does not map.
+  - Example: adding `Key::F9 => Some(..)` to `map_key`'s plain branch without a `Panels` row makes
+    `cargo test` fail. Removing the `F7` row while `map_key` still maps F7 makes it fail too.
+  - Rows for keys handled outside these functions (5.23's "unchecked" rows) cannot be checked
+    this way. They carry a code comment naming the function that handles them, and every
+    `ui/keys.rs` mapper's doc comment says to update `KEY_HELP` with any change.
+- F44.9 **Examples.**
+  - Panels have the keyboard; F1: the Keyboard shortcuts window opens. F1 in the main window
+    again: still one window, brought to the front.
+  - Quick search `ab` open; F1: the search closes and the window opens.
+  - Command line focused with `dir` typed; F1: the window opens, and the field still shows `dir`
+    and has focus in the main window.
+  - Alt+F1: the left drive menu opens, and no Keyboard shortcuts window.
+  - The F5 Copy dialog open; F1: nothing.
+  - The drive menu open; F1: nothing, and the menu stays open.
+  - A viewer in Hex mode at offset `00000400`; F1: the window opens, and the viewer is still Hex
+    at `00000400`.
+  - In the Keyboard shortcuts window, PageDown scrolls the list; Esc closes it, and the main
+    window's state is unchanged.
+- F44.10 **Settings.** Nothing changes in Settings.
+
+Judgment calls (SPEC item 42 and the user's request leave these open; each is an assumption,
+not a confirmed answer):
+- **Q246 - A separate window, not a modal dialog.** *Assumption:* a non-modal top-level window
+  like Queue (F16), with Esc closing it like Queue (F16.7) and the viewer (F36.4).
+  - A modal `Dialog` would block the main window while open, so the user could not try a key with
+    the list in view. It also could not be opened from a viewer or compare window, which sit on
+    top of the main window, and a long list does not suit the modal overlay's fixed layout.
+  - The Queue window already sets the pattern: `queue_window: bool`, `queue_focus_request`,
+    `open_queue_window` (one instance, "already open -> bring to front"), Esc and the close
+    button close it.
+  - *Alternatives:* a modal `Dialog::KeyHelp` with one Close button (Enter or Esc closes); an
+    egui overlay inside the main window.
+- **Q247 - Where F1 works.** *Assumption:* wherever a key press reaches `map_key`,
+  `map_command_line_key` or one of the other windows' own key handling (viewer, compare,
+  Settings, Queue). Not in the three popups, the path field or a modal dialog.
+  - The popups take every key and give F1 no meaning, exactly as F37.1 decided for Shift+F2. A
+    modal dialog blocks dispatch for every command. The path field is a short-lived text field
+    that closes on any loss of focus (F23.2), and opening another window would close it.
+  - In the history popup, F1 falls under the existing rule for keys `map_command_line_key` maps:
+    consumed, and does nothing while the popup is open (5.17).
+  - *Alternatives:* make F1 work in the popups too (closing the popup first, like any other
+    dispatched command); also in the path field.
+- **Q248 - One source of truth, without a big refactor.** *Assumption:* a static table with
+  machine-checkable key chords, plus a coverage test against the existing mapper functions.
+  - Making `map_key` and its companions *read* their bindings from the table would mean rewriting
+    eight functions and their many tests (exact-modifier branches, `Side` and `SortColumn`
+    payloads, the drive menu's letter rule, and `map_search_key`'s Alt rule). That is too large
+    and too risky for this task.
+  - The coverage test gives the same protection for every binding those functions own, in both
+    directions, at no cost to them. Keys handled ad hoc in `ui/mod.rs`, `settings_view.rs` and
+    `queue_view.rs` stay as hand-maintained, labelled "unchecked" rows.
+  - The deferred follow-up T221 would move those ad-hoc keys into mapper functions so they can be
+    checked too.
+  - *Alternatives:* the full refactor now; a plain hand-written list with only a comment.
+- **Q249 - What the list shows.** *Assumption:* keyboard only, English, every context, no hint
+  elsewhere.
+  - The user asked for the keyboard shortcuts. Mouse actions (Ctrl+click and the rest) are left
+    out to keep the list to one subject.
+  - There is no `F1: help` hint in the main window. SPEC item 42 does not ask for one, and the
+    main window has no hint bar to put it in. The UX review may propose one as a separate task.
+  - *Alternatives:* a `Mouse` section; an `F1: keys` hint in the main window's status area; only
+    the active context's section.
 
 ## 5. Architecture
 
@@ -12652,6 +12991,298 @@ Rules:
   - The embedded body occupies exactly the content rect that Text and Hex use.
   - The status bar keeps its height.
 
+### 5.23 Additions and rules for F43 (compare the marked files) and F44 (keyboard shortcuts)
+
+New and changed files:
+
+```
+src/
+  panel.rs            # F43: marked_files(); targets() and marked_files() share one private walk
+  command.rs          # F44: Command::ShowKeyHelp
+  app.rs              # F43: open_compare's marked mode + open_compare_pair(); F44: key_help_window,
+                      #   key_help_focus_request, open_key_help(), close_key_help(), dispatch arm
+  ui/
+    keys.rs           # F44: plain F1 in map_key and map_command_line_key; is_key_help_key;
+                      #   map_key_help_key + KeyHelpAction; doc comments point at KEY_HELP
+    key_help.rs       # F44 (new): KEY_HELP table (data only) + the coverage tests (F44.8)
+    key_help_view.rs  # F44 (new): show_window(ctx, state, theme_sync), like queue_view.rs
+    mod.rs            # F44: frame shows key_help_view while key_help_window; exit closes it
+    viewer_view.rs    # F44 (T220): plain F1 -> state.open_key_help()
+    compare_view.rs   # F44 (T220): the same
+    settings_view.rs  # F44 (T220): the same
+    queue_view.rs     # F44 (T220): the same
+```
+
+```rust
+// panel.rs
+impl PanelState {
+    /// F43 (Q244): the active panel's marked *files* (`EntryKind::File`), in shown order -
+    /// the same walk `targets()` uses (F1.13), minus directories. Paths via `child_path`.
+    pub fn marked_files(&self) -> Vec<PathBuf>;
+    // private: fn marked_entries(&self) -> impl Iterator<Item = &Entry> + '_;
+    //   used by both targets() (unchanged output) and marked_files().
+}
+
+// command.rs
+pub enum Command { /* ... */ ShowKeyHelp }   // F44.1: plain F1
+
+// app.rs
+pub struct AppState {
+    pub key_help_window: bool,          // F44.3: the window is open
+    pub key_help_focus_request: bool,   // F44.1: bring it to the front (like queue_focus_request)
+    /* ... */
+}
+impl AppState {
+    pub fn open_key_help(&mut self);    // open, or set key_help_focus_request (open_queue_window's shape)
+    pub fn close_key_help(&mut self);   // Esc / close button in the window
+    // private, F43:
+    // fn open_compare(&mut self)       // marked mode first (F43.1), else today's cursor mode
+    // fn open_compare_pair(&mut self, first: PathBuf, second: PathBuf)
+    //   // shared tail: exists(first), exists(second), Compare::open - F37.2/F43.2 steps 3-5
+}
+
+// ui/keys.rs
+pub fn is_key_help_key(key: Key, mods: Modifiers) -> bool;   // key == F1 && mods.matches_exact(NONE)
+pub enum KeyHelpAction { LineUp, LineDown, PageUp, PageDown, Top, Bottom, Close }
+pub fn map_key_help_key(key: Key, mods: Modifiers) -> Option<KeyHelpAction>; // F44.6, plain keys only
+
+// ui/key_help.rs (data; uses egui::Key)
+pub enum Mods { None, Shift, Ctrl, Alt, CtrlShift }          // -> Modifiers::NONE/SHIFT/CTRL/ALT/CTRL|SHIFT
+pub enum Chords {
+    Keys(&'static [(egui::Key, Mods)]), // checked against the section's mapper
+    Letters(Mods),                      // every Key::A..=Key::Z with these modifiers (drive menu)
+    Unchecked,                          // handled outside ui/keys.rs; a comment names the handler
+}
+pub struct HelpRow { pub keys: &'static str, pub action: &'static str, pub chords: Chords }
+pub enum HelpContext { Everywhere, Panels, QuickSearch, CommandLine, HistoryPopup, DriveMenu,
+                       BookmarkPopup, PathField, Dialogs, Settings, Queue, Viewer, Compare, KeyHelp }
+pub struct HelpSection { pub title: &'static str, pub context: HelpContext,
+                         pub rows: &'static [HelpRow] }
+pub const KEY_HELP: &[HelpSection];
+```
+
+Rules:
+- **Compare (F43).**
+  - `open_compare` first computes `self.active_panel().marked_files()`. With 2 or more entries it
+    runs marked mode: the active panel's archive refusal (`COMPARE_IN_ARCHIVE_ERROR`), then its
+    remote refusal (`COMPARE_REMOTE_ERROR`, once F41's check exists), then
+    `open_compare_pair(m[0], m[1])`. The inactive panel is never read.
+  - Otherwise it runs today's cursor-mode code unchanged, which now ends in the same
+    `open_compare_pair(left, right)`.
+  - `Command::Compare`'s doc comment and `map_key`'s doc comment change from "the two panels'
+    cursor files" to "the active panel's first two marked files, or else the two panels' cursor
+    files (F43)". F37.1's text gains a "Changed by F43" note.
+  - No mark, cursor or `active` change in either mode (F43.3).
+- **Dispatch (F44).**
+  - `Command::ShowKeyHelp => self.open_key_help()`. It goes through the normal dispatch
+    preamble, so it is ignored while a dialog is open, ends a Shift sweep and closes a quick
+    search and any popup (5.2, 5.8, 5.10, 5.17). The keyboard never sends it while a popup is open
+    (Q247). It is not in `is_blocked_in_share_list`.
+  - The other windows (T220) do not dispatch. They call `state.open_key_help()` directly, so a
+    modal dialog in the main window does not block them (F44.2).
+- **Keyboard (F44),** changing 5.17 "Keyboard (F30)" and 5.8 "Keyboard (F20-F22)":
+  - `map_key`'s plain (`Modifiers::NONE`) branch gains `Key::F1 => Some(Command::ShowKeyHelp)`.
+    So it reaches the panels through the existing "all other cases" step, and with a quick search
+    open through the existing `map_search_key` -> `map_key` fall-through (F1 is not one of
+    `map_search_key`'s four keys).
+  - `map_command_line_key` gains `Key::F1` with exact `Modifiers::NONE` -> `ShowKeyHelp`. The
+    field keeps its text and focus (the dispatch arm never touches `command_line`). With the
+    history popup open, the existing rule consumes it and does nothing (5.17).
+  - `map_drive_menu_key`, `map_bookmark_menu_key`, `map_history_menu_key` and
+    `handle_path_edit_keyboard` do not change (Q247).
+  - Existing tests that assert plain F1 gives `None` in `map_key` or `map_command_line_key`
+    (`unmapped_keys_return_none`, `f1_f2_without_exact_alt_and_other_alt_keys_give_none`,
+    `map_command_line_key_maps_alt_f1_and_alt_f2`, and T61's "plain F1/F2 give `None`") change to
+    expect `ShowKeyHelp` for F1. Plain F2 stays `None`. `map_drive_menu_key(F1, NONE)` stays
+    `None`.
+  - Viewer, compare, Settings and Queue windows (T220): each window's own key reading checks
+    `is_key_help_key` on every key press first, consumes it, and calls `state.open_key_help()`.
+    `map_viewer_key` and `map_compare_key` are unchanged, so `ViewerAction`/`CompareAction` gain
+    nothing. In an embedded viewer (F42.6) this check sits next to the Esc handling that T213
+    keeps.
+- **The window (F44.3-F44.7).** `ui/key_help_view.rs::show_window` follows
+  `queue_view::show_window`:
+  - immediate viewport id `"key_help_window"`, `ViewportBuilder` with title
+    `Keyboard shortcuts`, `with_inner_size([640.0, 560.0])`, `with_min_inner_size([480.0, 360.0])`;
+  - `key_help_focus_request` -> `ViewportCommand::Focus`, then cleared;
+  - the theme comes from the shared `ThemeSync`, as for Queue;
+  - the native close request or `KeyHelpAction::Close` -> `state.close_key_help()`;
+  - the body is a bottom panel with the `Esc: close` hint, and a central
+    `ScrollArea::vertical()` that renders `KEY_HELP` as F44.5 says. The key column's width is
+    measured once per frame with `ui.painter().layout_no_wrap(..)` over every `HelpRow::keys`;
+  - the scroll offset for F44.6's keys is applied with `ScrollArea::vertical_scroll_offset`, from
+    the offset the area reported last frame, clamped to `[0, content height - visible height]`.
+  - `ui/mod.rs` calls it each frame while `state.key_help_window` is true. Not calling it is what
+    closes the native window, as for Queue. The approved-exit path sets `key_help_window = false`.
+    F17's `has_work_in_progress` does not look at it.
+- **KEY_HELP's rows.** The exact texts, in order. "Checked" chords are `Chords::Keys` (or
+  `Letters`) and are verified by the coverage test against the mapper named in the section
+  heading. "Unchecked" rows are `Chords::Unchecked`, with the handler named in a code comment.
+
+  **1. `Everywhere`** (no mapper; its chords are *allowed* in every other section's check, never
+  required):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `F1` | Show this list of keyboard shortcuts | `(F1, None)` |
+  | `Alt+F4` | Close the window (the main window may ask first) | Unchecked (OS close request, F17) |
+
+  **2. `Panels`** (`map_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Up` / `Down` | Move the cursor one row | `(ArrowUp, None)`, `(ArrowDown, None)` |
+  | `PageUp` / `PageDown` | Move the cursor one page | `(PageUp, None)`, `(PageDown, None)` |
+  | `Home` / `End` | Go to the first / last row | `(Home, None)`, `(End, None)` |
+  | `Tab` | Switch to the other panel | `(Tab, None)` |
+  | `Enter`, `Ctrl+PageDown` | Open the folder, archive or file under the cursor | `(Enter, None)`, `(PageDown, Ctrl)` |
+  | `Backspace`, `Ctrl+PageUp` | Go to the parent folder | `(Backspace, None)`, `(PageUp, Ctrl)` |
+  | `Ctrl+\` | Go to the root of the drive or share | `(Backslash, Ctrl)` |
+  | `Insert` | Mark or unmark, then move down | `(Insert, None)` |
+  | `Space` | Mark or unmark | `(Space, None)` |
+  | `Shift+Up` / `Down` / `PageUp` / `PageDown` | Mark or unmark while moving | `(ArrowUp, Shift)`, `(ArrowDown, Shift)`, `(PageUp, Shift)`, `(PageDown, Shift)` |
+  | `F3` | View the file | `(F3, None)` |
+  | `F4` | Edit the file | `(F4, None)` |
+  | `F5` | Copy to the other panel | `(F5, None)` |
+  | `F6` | Move to the other panel | `(F6, None)` |
+  | `F7` | Create a folder | `(F7, None)` |
+  | `F8`, `Delete` | Delete | `(F8, None)`, `(Delete, None)` |
+  | `Shift+F2` | Compare two files: the first two marked files, or else the files under both cursors | `(F2, Shift)` |
+  | `Ctrl+F3` / `F4` / `F5` / `F6` | Sort by name / extension / date / size (again: reverse the order) | `(F3, Ctrl)`, `(F4, Ctrl)`, `(F5, Ctrl)`, `(F6, Ctrl)` |
+  | `Ctrl+Left` / `Ctrl+Right` | Open the other panel's folder in the left / right panel | `(ArrowLeft, Ctrl)`, `(ArrowRight, Ctrl)` |
+  | `Ctrl+Shift+Enter` | Copy the full path of the item under the cursor | `(Enter, CtrlShift)` |
+  | `Alt+F1` / `Alt+F2` | Open the left / right drive menu | `(F1, Alt)`, `(F2, Alt)` |
+  | `Ctrl+D` | Open the bookmark popup | `(D, Ctrl)` |
+  | `Ctrl+Up` / `Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Ctrl+,` | Open Settings | `(Comma, Ctrl)` |
+  | `Alt+` a letter or digit | Start a quick search | Unchecked (`handle_panel_keyboard`, F8.1) |
+  | Any other character | Start typing a command | Unchecked (`handle_panel_keyboard`, F12.2) |
+
+  **3. `Quick search (Alt + letters)`** (`map_search_key`, modifiers `NONE` only):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | Letters and digits | Add to the search text (Alt may stay held) | Unchecked (`handle_panel_keyboard`, F8.2) |
+  | `Down` / `Up` | Next / previous match | `(ArrowDown, None)`, `(ArrowUp, None)` |
+  | `Backspace` | Delete the last search character | `(Backspace, None)` |
+  | `Esc` | Close the search | `(Escape, None)` |
+  | Any other key | Close the search, then do its usual action | Unchecked (dispatch rule, F8.10, F8.11) |
+
+  **4. `Command line`** (`map_command_line_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Enter` | Run the command: `cd <path>` here, anything else in the terminal | Unchecked (`handle_command_line_keyboard`, F12.5, F21) |
+  | `Esc` | Clear the command line | Unchecked (`handle_command_line_keyboard`) |
+  | `Tab` | Switch to the other panel | `(Tab, None)` |
+  | `Ctrl+PageUp` / `Ctrl+PageDown` / `Ctrl+\` | Parent folder / open / drive root, as in the panels | `(PageUp, Ctrl)`, `(PageDown, Ctrl)`, `(Backslash, Ctrl)` |
+  | `Ctrl+F3` / `F4` / `F5` / `F6` | Sort, as in the panels | `(F3, Ctrl)`, `(F4, Ctrl)`, `(F5, Ctrl)`, `(F6, Ctrl)` |
+  | `Ctrl+Up` / `Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Ctrl+D`, `Ctrl+,`, `Ctrl+Shift+Enter`, `Alt+F1`, `Alt+F2` | As in the panels; the command line keeps its text | `(D, Ctrl)`, `(Comma, Ctrl)`, `(Enter, CtrlShift)`, `(F1, Alt)`, `(F2, Alt)` |
+
+  **5. `Command history popup (Ctrl+Up / Ctrl+Down)`** (`map_history_menu_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Up`, `Ctrl+Up` | Older entry | `(ArrowUp, None)`, `(ArrowUp, Ctrl)` |
+  | `Down`, `Ctrl+Down` | Newer entry | `(ArrowDown, None)`, `(ArrowDown, Ctrl)` |
+  | `Enter` | Put the entry in the command line (it does not run) | `(Enter, None)` |
+  | `Esc` | Close | `(Escape, None)` |
+  | Typing | Filter the list | Unchecked (the command line's `TextEdit`, F30.5) |
+
+  **6. `Drive menu (Alt+F1 / Alt+F2)`** (`map_drive_menu_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Up` / `Down` / `Home` / `End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
+  | `Enter` | Go to the highlighted drive | `(Enter, None)` |
+  | `A`-`Z` | Go to that drive | `Letters(None)` |
+  | `Alt+F1` / `Alt+F2` | Close, or move the menu to the other panel | `(F1, Alt)`, `(F2, Alt)` |
+  | `Esc` | Close | `(Escape, None)` |
+
+  **7. `Bookmark popup (Ctrl+D)`** (`map_bookmark_menu_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Up` / `Down` / `Home` / `End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
+  | `Enter` | Go to the highlighted bookmark | `(Enter, None)` |
+  | `Insert` | Add the panel's folder | `(Insert, None)` |
+  | `Delete` | Remove the highlighted bookmark | `(Delete, None)` |
+  | `Ctrl+Up` / `Ctrl+Down` | Move the highlighted bookmark up / down | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Esc`, `Ctrl+D` | Close | `(Escape, None)`, `(D, Ctrl)` |
+
+  **8. `Path field (click a panel's path)`** (no mapper):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Enter` | Go to the typed path | Unchecked (`handle_path_edit_keyboard`, F23.2) |
+  | `Esc` | Cancel | Unchecked (same) |
+  | `Tab` | Cancel and switch to the other panel | Unchecked (same) |
+
+  **9. `Dialogs`** (no mapper):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Enter` | Press the default button | Unchecked (`handle_keyboard`'s dialog step, 5.4) |
+  | `Esc` | Cancel | Unchecked (same) |
+  | `Tab` / `Shift+Tab` | Next / previous button or field | Unchecked (egui focus traversal, F32) |
+
+  **10. `Settings window`** (no mapper):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Enter` | OK | Unchecked (`settings_view.rs`, F10.4) |
+  | `Esc` | Cancel | Unchecked (same) |
+  | `Tab` / `Shift+Tab` | Next / previous control | Unchecked (same, F14) |
+
+  **11. `Queue window`** (no mapper):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Esc` | Close | Unchecked (`queue_view.rs`, F16.7) |
+
+  **12. `Viewer (F3)`** (`map_viewer_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `F2` | Switch between Text and Hex | `(F2, None)` |
+  | `Up` / `Down` | Scroll one line | `(ArrowUp, None)`, `(ArrowDown, None)` |
+  | `PageUp` / `PageDown` | Scroll one page | `(PageUp, None)`, `(PageDown, None)` |
+  | `Home`, `Ctrl+Home` | Go to the start | `(Home, None)`, `(Home, Ctrl)` |
+  | `End`, `Ctrl+End` | Go to the end | `(End, None)`, `(End, Ctrl)` |
+  | `Left` / `Right` | Scroll sideways (Hex) | `(ArrowLeft, None)`, `(ArrowRight, None)` |
+  | `Esc` | Close the viewer | `(Escape, None)` |
+  | (embedded application) | Only `Esc` and `F1` act, once a click on the status bar gives the viewer the keyboard back | Unchecked (`viewer_view.rs`, F42.6) |
+
+  **13. `Compare (Shift+F2)`** (`map_compare_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `F2` | Switch between Text and Hex | `(F2, None)` |
+  | `N` / `P` | Next / previous difference | `(N, None)`, `(P, None)` |
+  | `Up` / `Down` | Scroll one line | `(ArrowUp, None)`, `(ArrowDown, None)` |
+  | `PageUp` / `PageDown` | Scroll one page | `(PageUp, None)`, `(PageDown, None)` |
+  | `Home`, `Ctrl+Home` | Go to the start | `(Home, None)`, `(Home, Ctrl)` |
+  | `End`, `Ctrl+End` | Go to the end | `(End, None)`, `(End, Ctrl)` |
+  | `Left` / `Right` | Scroll sideways (Hex) | `(ArrowLeft, None)`, `(ArrowRight, None)` |
+  | `Esc` | Close the compare window | `(Escape, None)` |
+
+  **14. `This window`** (`map_key_help_key`):
+  | Keys | Action | Chords |
+  |---|---|---|
+  | `Up` / `Down` | Scroll | `(ArrowUp, None)`, `(ArrowDown, None)` |
+  | `PageUp` / `PageDown` | Scroll one page | `(PageUp, None)`, `(PageDown, None)` |
+  | `Home` / `End` | Go to the top / bottom | `(Home, None)`, `(End, None)` |
+  | `Esc` | Close | `(Escape, None)` |
+
+- **The coverage test (F44.8),** in `ui/key_help.rs`'s `#[cfg(test)]` module:
+  - Iterate `egui::Key::ALL`. If the pinned egui has no `Key::ALL`, use an explicit list of
+    every arrow, navigation, editing, F1-F12, letter, digit and punctuation key, kept in that test.
+  - Modifier sets: `NONE`, `SHIFT`, `CTRL`, `ALT`, `CTRL | SHIFT`, `CTRL | ALT`, `SHIFT | ALT`.
+    For `QuickSearch`, `NONE` only.
+  - For each checked section: (a) every chord listed in the section maps to `Some`; (b) every
+    `(key, mods)` the mapper maps to `Some` is listed in the section or in `Everywhere`.
+  - Separately: `map_key(F1, NONE)` and `map_command_line_key(F1, NONE)` are
+    `Some(ShowKeyHelp)`; `is_key_help_key` is true only for `(F1, NONE)`.
+  - Structural checks: section order and titles as F44.4; no empty section; no duplicate chord
+    within a section; every `HelpRow::keys` and `action` is non-empty.
+- **Doc comments (drift guard for unchecked rows).** The module doc of `ui/keys.rs` and each
+  `map_*` function's doc comment gain one line:
+  "Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together; its coverage test fails
+  otherwise." `handle_command_line_keyboard`, `handle_path_edit_keyboard`, `handle_panel_keyboard`'s
+  Alt-arming and text steps, the dialog Enter/Esc step, `settings_view.rs`'s and
+  `queue_view.rs`'s key handling gain: "Listed as an unchecked row in `ui/key_help.rs::KEY_HELP`
+  (F44) - update it by hand."
+- **Spacing invariant (F19.7).** No existing spacing changes. The new window uses egui's existing
+  item spacing and the shared hint-bar pattern.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -17717,6 +18348,102 @@ added (Q240).
   - Write the findings into Q239. If item 2 fails, stop and ask the user (Q239).
   Deps: T213, T214.
 
+### Tasks for F43 (compare the marked files) and F44 (F1 keyboard shortcuts) (T216-T221)
+
+The user marked F43 and F44 as priority. They do not depend on any unfinished F41 or F42 task
+(except T220's embedded-viewer half, see there), so the orchestrator may run T216-T220 before the
+remaining T200-T215. Every task below touches `src/ui/**` (at least `ui/keys.rs`), so each one
+also needs the ux-reviewer's APPROVE, alongside the code review. No crate is added.
+
+- [ ] T216 (F43): Shift+F2 compares the active panel's first two marked files.
+  - `panel.rs`: a private `marked_entries()` walk shared by `targets()` (its output unchanged) and
+    the new `pub fn marked_files(&self) -> Vec<PathBuf>` (files only, shown order, `child_path`).
+  - `app.rs`: `open_compare` runs marked mode first (5.23 "Compare (F43)": active-panel archive
+    refusal, then remote refusal if `COMPARE_REMOTE_ERROR` exists yet, then
+    `open_compare_pair(m[0], m[1])`); cursor mode is unchanged and now ends in the same
+    `open_compare_pair`.
+  - Doc comments: `Command::Compare` (`command.rs`), `map_key`'s module/function doc in
+    `ui/keys.rs` (5.23). No behaviour change in `ui/keys.rs`.
+  - **F41 interplay:** if T202 (F41's `open_compare` remote refusal) has already landed, add the
+    active-panel remote check to marked mode here. If it has not, T202 must apply its refusal to
+    marked mode too (the active panel only); the reviewer of whichever of T202/T216 lands second
+    checks it.
+  - Tests (`tests/app.rs` and `panel.rs` unit tests):
+    - every F43.5 example, using real temp folders;
+    - `marked_files` order at Name ascending and descending (F28) and with a marked directory;
+    - `targets()` still returns the same paths in the same order as before (regression);
+    - marks, cursors and `active` unchanged after a compare (F43.3);
+    - the inactive panel's state is never consulted in marked mode (its cursor on `[..]`, an
+      empty listing, a share list);
+    - F43.2's order: archive refusal before the existence checks; `d.txt` deleted gives its
+      path; an unreadable first file is reported before the second.
+  - Needs ux-reviewer APPROVE (touches `src/ui/keys.rs`).
+  Deps: none.
+- [ ] T217 (F44): `Command::ShowKeyHelp`, its state, and plain F1 in the main window.
+  - `Command::ShowKeyHelp`; `AppState::key_help_window`, `key_help_focus_request`,
+    `open_key_help()`, `close_key_help()`; the dispatch arm (5.23 "Dispatch (F44)").
+  - `ui/keys.rs`: `Key::F1` with exact `NONE` in `map_key`'s plain branch and in
+    `map_command_line_key`; `is_key_help_key`. Update the existing tests that expect plain F1 to
+    give `None` (listed in 5.23 "Keyboard (F44)"); `map_drive_menu_key(F1, NONE)` stays `None`.
+  - Tests:
+    - `map_key`/`map_command_line_key` give `ShowKeyHelp` for plain F1, and `None` for Shift+F1,
+      Ctrl+F1, Ctrl+Shift+F1 and Ctrl+Alt+F1; Alt+F1 is still `DriveMenu(Left)`;
+    - dispatch: opens; a second dispatch sets the focus request and keeps one window; ignored with
+      a dialog open; closes a quick search; leaves `command_line` text untouched;
+    - headless `handle_keyboard` (the `ctx.run` + synthetic `RawInput` pattern): F1 with the
+      panels focused, with a search open, and with the command line focused (field keeps text and
+      focus) opens it; F1 with the drive menu, bookmark popup, history popup or path field active
+      does not.
+  - Needs ux-reviewer APPROVE.
+  Deps: none.
+- [ ] T218 (F44): The `KEY_HELP` table and its coverage test.
+  - New `src/ui/key_help.rs` with the types and the exact rows of 5.23 "KEY_HELP's rows";
+    `map_key_help_key` and `KeyHelpAction` in `ui/keys.rs`.
+  - The doc-comment lines of 5.23 "Doc comments" on every mapper and every ad-hoc key handler.
+  - Tests: the coverage test and structural checks of 5.23 "The coverage test"; `map_key_help_key`'s
+    table (plain keys only; Tab, Enter, F1 and every modified key give `None`).
+  - Also prove the guard works once, by hand, and say so in the task report: temporarily add an
+    unlisted mapping (for example plain F9 in `map_key`) and confirm the coverage test fails, then
+    revert it.
+  - Needs ux-reviewer APPROVE (row texts and grouping).
+  Deps: T217 (the F1 rows rely on `map_key` mapping F1).
+- [ ] T219 (F44): The Keyboard shortcuts window in `ui/key_help_view.rs`.
+  - `show_window` per 5.23 "The window"; wired into `ui/mod.rs`'s frame like the Queue window;
+    the approved-exit path closes it.
+  - Headless tests (the immediate-viewport pattern the Queue/viewer tests use; no real window):
+    - the builder's title and sizes;
+    - every F44.4 section title is painted, in order, and a sample row from each section;
+    - Esc and a simulated close request call `close_key_help`; F1, Tab and Enter change nothing;
+    - Down, PageDown, End, Home, Up change the scroll offset as F44.6 says, clamped at both ends;
+    - `key_help_focus_request` is consumed (cleared) and sends `ViewportCommand::Focus`;
+    - keys sent to the help window do not reach `handle_keyboard` (no main-window command runs);
+    - the theme: the window's text and hint colours follow `palette.text`/`muted_text` on Light
+      and Dark;
+    - at the minimum size (480 x 360) no row overflows horizontally: the key column keeps its
+      width and actions wrap.
+  - Needs ux-reviewer APPROVE (layout, contrast, hint format, the F44.5 spacing).
+  Deps: T217, T218.
+- [ ] T220 (F44): F1 from the viewer, compare, Settings and Queue windows (F44.2).
+  - In each window's own key reading: `is_key_help_key` first, consume, `state.open_key_help()`.
+  - Embedded viewer (F42.6): if T213 has landed, add the same check in its embedded key path
+    (next to Esc); if not, T213 must keep it. The reviewer of whichever lands second checks that
+    F1 works in an embedded viewer.
+  - Headless tests: F1 in each of the four windows opens the help window (or sets the focus
+    request) and changes nothing else in that window (viewer mode and top row, compare mode and
+    top row, Settings draft, Queue contents); it works while the main window has a modal dialog
+    open; the map functions' existing tables are unchanged.
+  - Needs ux-reviewer APPROVE.
+  Deps: T219.
+- [ ] T221 (F44): **Deferred follow-up - do not pick up without the user's go-ahead (Q248).**
+  Move the keys that are handled ad hoc today (the command line's Enter/Esc, the path field's
+  Enter/Esc/Tab, the dialog Enter/Esc step, the Settings window's Enter/Esc, the Queue window's
+  Esc, quick-search arming) into `map_*`-style functions in `ui/keys.rs`, and turn their
+  `KEY_HELP` rows from `Unchecked` into checked chords, so the coverage test covers them too. A
+  further option is to make every `map_*` function read its bindings from `KEY_HELP` itself.
+  Behaviour must not change.
+  - Needs ux-reviewer APPROVE.
+  Deps: T218, T220.
+
 ## 7. Open questions (resolved)
 
 Every question below (Q1-Q13, Q15-Q17) was reviewed with the user and confirmed to match the
@@ -19323,3 +20050,19 @@ while analysing `reference/` and the code, not a choice.
   stand). Windows only in this pass, like F25 and F26: on macOS and Linux nothing is installed,
   so nothing is saved or restored (Wayland does not report window positions at all).
   *Alternatives:* remember the Settings and Queue windows too; do the size part on every OS now.
+
+## 23. Open questions - F43 and F44
+These are recorded in full, with their assumptions and alternatives, under F43 and F44 in
+section 4, as F37-F42 do. Each is an assumption awaiting the user's confirmation, not a
+confirmed answer:
+- **Q243** - which marks count for Shift+F2: the active panel's marked files only; marked
+  directories are skipped.
+- **Q244** - which two, in what order: the first two in the panel's shown order (the walk
+  `PanelState::targets()` uses), the first in the left pane.
+- **Q245** - exactly one marked file: falls back to the cursor files, as with none.
+- **Q246** - the shortcuts list is a non-modal window like Queue, not a modal dialog.
+- **Q247** - F1 works in the panels, the command line and the viewer, compare, Settings and
+  Queue windows; not in the three popups, the path field or a modal dialog.
+- **Q248** - a static table plus a coverage test against the `ui/keys.rs` mappers, instead of
+  making the mappers read the table. That refactor is the deferred T221.
+- **Q249** - keyboard only, no mouse section, no F1 hint in the main window.

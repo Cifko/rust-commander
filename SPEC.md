@@ -97,6 +97,21 @@ Rust re-implementation of Total Commander, but only with basic functionality.
     off (the default), or for a file type the setting doesn't apply to, F3 behaves exactly as it
     does today.
 
+41. The file compare from item 37 uses the current selection when there is one, instead of
+    always using the two panels' cursor files. If exactly two files are marked (selected),
+    compare those two. If more than two are marked, compare just the first two (the exact
+    selection order, and which panel's marks count, are defined in docs/DESIGN.md, F43). If none
+    are marked, behave exactly as item 37 does today (the file under the left panel's cursor
+    against the file under the right panel's cursor); exactly one marked file behaves the same
+    as none.
+
+42. Pressing F1 (no modifiers) opens a read-only view listing the app's current keyboard
+    shortcuts and what each one does, grouped by where it applies (the panels, the command line,
+    the popups, dialogs, the viewer, the compare window, ...), so the user can look up what any
+    key does. It is closed with Esc, like the app's other windows and dialogs. The list must
+    reflect the real key bindings and must not silently drift out of date when keys are added or
+    changed later.
+
 ## Differences from the reference
 The columns in the UI should show name/extension/size/date (in full, which in the original is not), no attributes. The column should fill the whole length of the panel and if there is a scrollbar the column size should shift. The columns should be fixed in size only name should be flexible.
 The copy should use always show progress in the app itself but in a non blocking way.
