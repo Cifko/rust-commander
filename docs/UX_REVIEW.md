@@ -2583,3 +2583,47 @@ Best merged before T219, so T219's layout review measures the final widest label
   - Update F44.4's section title list and the `section_order_and_titles_match_f44_4` test to
     match.
   - Deps: T218. Merge before T219.
+
+**T224 review note (Finding 73 follow-through):** every rewording and row split from Finding 73 is
+in place. One leftover from T224's own diff: the command-line `Enter` action ended with
+`..., F21.2)`. That is a design-doc cross-reference and should not be shown to users. In a
+keyboard-shortcuts list it also reads like a function key ("F21"). It was sent back during T224's
+review to be removed from both 5.23 and `KEY_HELP`. The wording Finding 73 proposed has no
+`F21.2`.
+
+### 74. The command-history section title still uses `/` for two keys that do the same thing, and the command line's `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row is now the widest key label (Low; found during T224's UX review)
+
+**What's wrong:**
+1. T224 changed the Panels and Command line rows to `Ctrl+Up, Ctrl+Down` -> `Open the command
+   history`, following Finding 73's comma rule. The section title a few rows below still reads
+   `Command history popup (Ctrl+Up / Ctrl+Down)`. The two keys do the same thing (both open the
+   popup), so by the rule the table now follows, the title should use a comma. It is the only
+   same-action `/` left in the table. Every other `/` row is a "respectively" pair: `Up / Down` ->
+   one row (up / down), `Home / End` -> first / last, `Alt+F1 / Alt+F2` -> left / right, and the
+   bookmark `Ctrl+Up / Ctrl+Down` -> up / down. Those are right as they are.
+2. Before T224, the widest key label was the 48-character catch-all row. That row has been split.
+   The widest label is now the Command line's `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` at 36
+   characters, about 250 px in the 14 px body font. The next widest is
+   `Shift+PageUp, Shift+PageDown` at 28 characters, about 195 px. At the 480 px minimum width
+   (F44.5), the 36-character label leaves only about 190 px for actions. This is an estimate,
+   because the T219 window does not exist yet.
+
+**Why it matters:** (1) The same chord pair is spelled two ways within a few rows of each other,
+so a reader cannot tell whether the difference means anything. (2) One row sets the width of the
+key column for the whole window, and splitting that row (as T224 did for the sort keys) would
+free about 55 px for every action at the minimum width.
+
+**Proposed fix:**
+- Rename the title to `Command history popup (Ctrl+Up, Ctrl+Down)` in F44.4, 5.23, `KEY_HELP` and
+  `section_order_and_titles_match_f44_4`.
+- Only if T219's measurement shows that actions wrap badly at 480 px: split the command line's
+  `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row into three rows. The labels are `Ctrl+PageUp`,
+  `Ctrl+PageDown` and `Ctrl+\`, with the actions `Go to the parent folder, as in the panels`,
+  `Open the folder, archive or file under the cursor, as in the panels` and
+  `Go to the root of the drive or share, as in the panels`.
+
+- [ ] T225 (F44): Spell the command-history section title `Command history popup (Ctrl+Up,
+  Ctrl+Down)` in F44.4, 5.23, `KEY_HELP` and `section_order_and_titles_match_f44_4`. This matches
+  the comma rule the table's rows now follow. If T219's layout review finds that actions wrap
+  badly at 480 px, also split the command line's `Ctrl+PageUp / Ctrl+PageDown / Ctrl+\` row into
+  one row per key. Needs ux-reviewer APPROVE. Deps: T224.

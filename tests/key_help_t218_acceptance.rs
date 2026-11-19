@@ -19,7 +19,7 @@
 //! They are not encoded as permanent tests here because the production
 //! source they mutate is out of this file's scope (tests only).
 
-use commander::ui::key_help::{HelpContext, KEY_HELP};
+use commander::ui::key_help::{Chords, HelpContext, KEY_HELP};
 use commander::ui::keys::{map_key_help_key, KeyHelpAction};
 use eframe::egui::{Key, Modifiers};
 
@@ -36,7 +36,296 @@ fn row_texts(context: HelpContext) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// Spot-check 1 of 3 (DESIGN.md 5.23, section 5 "Command history popup"):
+/// A row's `(keys, action, chords)`, as returned by [`row_full`].
+type RowFull = (&'static str, &'static str, Vec<(Key, Modifiers)>);
+
+/// Like `row_texts`, but also captures each row's `Chords::Keys` pairs (as
+/// real `egui::Modifiers`), so a swapped action *and* a swapped or missing
+/// chord are both caught. `Chords::Unchecked` (and `Chords::Letters`, unused
+/// by the two sections this is used for) rows contribute an empty chord
+/// list.
+fn row_full(context: HelpContext) -> Vec<RowFull> {
+    KEY_HELP
+        .iter()
+        .find(|s| s.context == context)
+        .unwrap_or_else(|| panic!("KEY_HELP has a {context:?} section"))
+        .rows
+        .iter()
+        .map(|r| {
+            let chords = match &r.chords {
+                Chords::Keys(pairs) => pairs.iter().map(|&(k, m)| (k, m.to_modifiers())).collect(),
+                Chords::Letters(_) | Chords::Unchecked => Vec::new(),
+            };
+            (r.keys, r.action, chords)
+        })
+        .collect()
+}
+
+/// Spot-check 1 of 5 (DESIGN.md 5.23, section 2 "Panels"): every row's
+/// exact `(keys, action, chords)`, transcribed by hand from the design
+/// doc's table (post-T224, including its fixed `Shift+Up / Shift+Down` and
+/// `Shift+PageUp / Shift+PageDown` separators).
+#[test]
+fn panels_rows_match_design_doc_5_23_section_2() {
+    assert_eq!(
+        row_full(HelpContext::Panels),
+        vec![
+            (
+                "Up / Down",
+                "Move the cursor one row",
+                vec![
+                    (Key::ArrowUp, Modifiers::NONE),
+                    (Key::ArrowDown, Modifiers::NONE)
+                ]
+            ),
+            (
+                "PageUp / PageDown",
+                "Move the cursor one page",
+                vec![
+                    (Key::PageUp, Modifiers::NONE),
+                    (Key::PageDown, Modifiers::NONE)
+                ]
+            ),
+            (
+                "Home / End",
+                "Go to the first / last row",
+                vec![(Key::Home, Modifiers::NONE), (Key::End, Modifiers::NONE)]
+            ),
+            (
+                "Tab",
+                "Switch to the other panel",
+                vec![(Key::Tab, Modifiers::NONE)]
+            ),
+            (
+                "Enter, Ctrl+PageDown",
+                "Open the folder, archive or file under the cursor",
+                vec![
+                    (Key::Enter, Modifiers::NONE),
+                    (Key::PageDown, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Backspace, Ctrl+PageUp",
+                "Go to the parent folder",
+                vec![
+                    (Key::Backspace, Modifiers::NONE),
+                    (Key::PageUp, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Ctrl+\\",
+                "Go to the root of the drive or share",
+                vec![(Key::Backslash, Modifiers::CTRL)]
+            ),
+            (
+                "Insert",
+                "Mark or unmark, then move down",
+                vec![(Key::Insert, Modifiers::NONE)]
+            ),
+            (
+                "Space",
+                "Mark or unmark",
+                vec![(Key::Space, Modifiers::NONE)]
+            ),
+            (
+                "Shift+Up / Shift+Down",
+                "Mark or unmark while moving one row",
+                vec![
+                    (Key::ArrowUp, Modifiers::SHIFT),
+                    (Key::ArrowDown, Modifiers::SHIFT)
+                ]
+            ),
+            (
+                "Shift+PageUp / Shift+PageDown",
+                "Mark or unmark while moving one page",
+                vec![
+                    (Key::PageUp, Modifiers::SHIFT),
+                    (Key::PageDown, Modifiers::SHIFT)
+                ]
+            ),
+            ("F3", "View the file", vec![(Key::F3, Modifiers::NONE)]),
+            ("F4", "Edit the file", vec![(Key::F4, Modifiers::NONE)]),
+            (
+                "F5",
+                "Copy to the other panel",
+                vec![(Key::F5, Modifiers::NONE)]
+            ),
+            (
+                "F6",
+                "Move to the other panel",
+                vec![(Key::F6, Modifiers::NONE)]
+            ),
+            (
+                "F7",
+                "Create a folder",
+                vec![(Key::F7, Modifiers::NONE)]
+            ),
+            (
+                "F8, Delete",
+                "Delete",
+                vec![(Key::F8, Modifiers::NONE), (Key::Delete, Modifiers::NONE)]
+            ),
+            (
+                "Shift+F2",
+                "Compare two files: the first two marked files, or else the files under both cursors",
+                vec![(Key::F2, Modifiers::SHIFT)]
+            ),
+            (
+                "Ctrl+F3",
+                "Sort by name (press again to reverse)",
+                vec![(Key::F3, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F4",
+                "Sort by extension (press again to reverse)",
+                vec![(Key::F4, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F5",
+                "Sort by date (press again to reverse)",
+                vec![(Key::F5, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F6",
+                "Sort by size (press again to reverse)",
+                vec![(Key::F6, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+Left / Ctrl+Right",
+                "Open the other panel's folder in the left / right panel",
+                vec![
+                    (Key::ArrowLeft, Modifiers::CTRL),
+                    (Key::ArrowRight, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Ctrl+Shift+Enter",
+                "Copy the full path of the item under the cursor",
+                vec![(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT)]
+            ),
+            (
+                "Alt+F1 / Alt+F2",
+                "Open the left / right drive menu",
+                vec![(Key::F1, Modifiers::ALT), (Key::F2, Modifiers::ALT)]
+            ),
+            (
+                "Ctrl+D",
+                "Open the bookmark popup",
+                vec![(Key::D, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+Up, Ctrl+Down",
+                "Open the command history",
+                vec![
+                    (Key::ArrowUp, Modifiers::CTRL),
+                    (Key::ArrowDown, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Ctrl+,",
+                "Open Settings",
+                vec![(Key::Comma, Modifiers::CTRL)]
+            ),
+            (
+                "Alt+letter, Alt+digit",
+                "Start a quick search",
+                vec![]
+            ),
+            (
+                "Any other character",
+                "Start typing a command",
+                vec![]
+            ),
+        ]
+    );
+}
+
+/// Spot-check 2 of 5 (DESIGN.md 5.23, section 4 "Command line"): every
+/// row's exact `(keys, action, chords)`, transcribed by hand from the
+/// design doc's table.
+#[test]
+fn command_line_rows_match_design_doc_5_23_section_4() {
+    assert_eq!(
+        row_full(HelpContext::CommandLine),
+        vec![
+            (
+                "Enter",
+                "Run the command (cd <path> changes this panel's folder; anything else runs in a new terminal window)",
+                vec![]
+            ),
+            ("Esc", "Clear the command line", vec![]),
+            (
+                "Tab",
+                "Switch to the other panel",
+                vec![(Key::Tab, Modifiers::NONE)]
+            ),
+            (
+                "Ctrl+PageUp / Ctrl+PageDown / Ctrl+\\",
+                "Parent folder / open / drive root, as in the panels",
+                vec![
+                    (Key::PageUp, Modifiers::CTRL),
+                    (Key::PageDown, Modifiers::CTRL),
+                    (Key::Backslash, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Ctrl+F3",
+                "Sort by name, as in the panels (press again to reverse)",
+                vec![(Key::F3, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F4",
+                "Sort by extension, as in the panels (press again to reverse)",
+                vec![(Key::F4, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F5",
+                "Sort by date, as in the panels (press again to reverse)",
+                vec![(Key::F5, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+F6",
+                "Sort by size, as in the panels (press again to reverse)",
+                vec![(Key::F6, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+Up, Ctrl+Down",
+                "Open the command history",
+                vec![
+                    (Key::ArrowUp, Modifiers::CTRL),
+                    (Key::ArrowDown, Modifiers::CTRL)
+                ]
+            ),
+            (
+                "Ctrl+D",
+                "Open the bookmark popup; the command line keeps its text",
+                vec![(Key::D, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+,",
+                "Open Settings; the command line keeps its text",
+                vec![(Key::Comma, Modifiers::CTRL)]
+            ),
+            (
+                "Ctrl+Shift+Enter",
+                "Copy the full path of the item under the cursor; the command line keeps its text",
+                vec![(Key::Enter, Modifiers::CTRL | Modifiers::SHIFT)]
+            ),
+            (
+                "Alt+F1",
+                "Open the left drive menu; the command line keeps its text",
+                vec![(Key::F1, Modifiers::ALT)]
+            ),
+            (
+                "Alt+F2",
+                "Open the right drive menu; the command line keeps its text",
+                vec![(Key::F2, Modifiers::ALT)]
+            ),
+        ]
+    );
+}
+
+/// Spot-check 3 of 5 (DESIGN.md 5.23, section 5 "Command history popup"):
 /// the exact row text, cross-checked by hand against the design doc's
 /// table rather than trusting any prior report.
 #[test]
@@ -56,15 +345,15 @@ fn history_popup_rows_match_design_doc_5_23_section_5() {
     );
 }
 
-/// Spot-check 2 of 3 (DESIGN.md 5.23, section 7 "Bookmark popup (Ctrl+D)").
+/// Spot-check 4 of 5 (DESIGN.md 5.23, section 7 "Bookmark popup (Ctrl+D)").
 #[test]
 fn bookmark_popup_rows_match_design_doc_5_23_section_7() {
     assert_eq!(
         row_texts(HelpContext::BookmarkPopup),
         vec![
-            ("Up / Down / Home / End", "Move the highlight"),
+            ("Up, Down, Home, End", "Move the highlight"),
             ("Enter", "Go to the highlighted bookmark"),
-            ("Insert", "Add the panel's folder"),
+            ("Insert", "Bookmark the panel's folder"),
             ("Delete", "Remove the highlighted bookmark"),
             (
                 "Ctrl+Up / Ctrl+Down",
@@ -75,7 +364,7 @@ fn bookmark_popup_rows_match_design_doc_5_23_section_7() {
     );
 }
 
-/// Spot-check 3 of 3 (DESIGN.md 5.23, section 12 "Viewer (F3)").
+/// Spot-check 5 of 5 (DESIGN.md 5.23, section 12 "Viewer (F3)").
 #[test]
 fn viewer_rows_match_design_doc_5_23_section_12() {
     assert_eq!(
@@ -89,9 +378,9 @@ fn viewer_rows_match_design_doc_5_23_section_12() {
             ("Left / Right", "Scroll sideways (Hex)"),
             ("Esc", "Close the viewer"),
             (
-                "(embedded application)",
-                "Only Esc and F1 act, once a click on the status bar gives \
-                 the viewer the keyboard back"
+                "Embedded program",
+                "After you click into it, keys go to the program; click the \
+                 viewer's status bar to get Esc and F1 back"
             ),
         ]
     );

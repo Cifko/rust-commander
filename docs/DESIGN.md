@@ -7425,7 +7425,7 @@ Acceptance criteria:
   order 5.23 lists them:
   1. `Everywhere`
   2. `Panels`
-  3. `Quick search (Alt + letters)`
+  3. `Quick search (Alt+letter)`
   4. `Command line`
   5. `Command history popup (Ctrl+Up / Ctrl+Down)`
   6. `Drive menu (Alt+F1 / Alt+F2)`
@@ -13138,7 +13138,8 @@ Rules:
   | `Ctrl+\` | Go to the root of the drive or share | `(Backslash, Ctrl)` |
   | `Insert` | Mark or unmark, then move down | `(Insert, None)` |
   | `Space` | Mark or unmark | `(Space, None)` |
-  | `Shift+Up` / `Down` / `PageUp` / `PageDown` | Mark or unmark while moving | `(ArrowUp, Shift)`, `(ArrowDown, Shift)`, `(PageUp, Shift)`, `(PageDown, Shift)` |
+  | `Shift+Up / Shift+Down` | Mark or unmark while moving one row | `(ArrowUp, Shift)`, `(ArrowDown, Shift)` |
+  | `Shift+PageUp / Shift+PageDown` | Mark or unmark while moving one page | `(PageUp, Shift)`, `(PageDown, Shift)` |
   | `F3` | View the file | `(F3, None)` |
   | `F4` | Edit the file | `(F4, None)` |
   | `F5` | Copy to the other panel | `(F5, None)` |
@@ -13146,17 +13147,20 @@ Rules:
   | `F7` | Create a folder | `(F7, None)` |
   | `F8`, `Delete` | Delete | `(F8, None)`, `(Delete, None)` |
   | `Shift+F2` | Compare two files: the first two marked files, or else the files under both cursors | `(F2, Shift)` |
-  | `Ctrl+F3` / `F4` / `F5` / `F6` | Sort by name / extension / date / size (again: reverse the order) | `(F3, Ctrl)`, `(F4, Ctrl)`, `(F5, Ctrl)`, `(F6, Ctrl)` |
+  | `Ctrl+F3` | Sort by name (press again to reverse) | `(F3, Ctrl)` |
+  | `Ctrl+F4` | Sort by extension (press again to reverse) | `(F4, Ctrl)` |
+  | `Ctrl+F5` | Sort by date (press again to reverse) | `(F5, Ctrl)` |
+  | `Ctrl+F6` | Sort by size (press again to reverse) | `(F6, Ctrl)` |
   | `Ctrl+Left` / `Ctrl+Right` | Open the other panel's folder in the left / right panel | `(ArrowLeft, Ctrl)`, `(ArrowRight, Ctrl)` |
   | `Ctrl+Shift+Enter` | Copy the full path of the item under the cursor | `(Enter, CtrlShift)` |
   | `Alt+F1` / `Alt+F2` | Open the left / right drive menu | `(F1, Alt)`, `(F2, Alt)` |
   | `Ctrl+D` | Open the bookmark popup | `(D, Ctrl)` |
-  | `Ctrl+Up` / `Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Ctrl+Up, Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
   | `Ctrl+,` | Open Settings | `(Comma, Ctrl)` |
-  | `Alt+` a letter or digit | Start a quick search | Unchecked (`handle_panel_keyboard`, F8.1) |
+  | `Alt+letter, Alt+digit` | Start a quick search | Unchecked (`handle_panel_keyboard`, F8.1) |
   | Any other character | Start typing a command | Unchecked (`handle_panel_keyboard`, F12.2) |
 
-  **3. `Quick search (Alt + letters)`** (`map_search_key`, modifiers `NONE` only):
+  **3. `Quick search (Alt+letter)`** (`map_search_key`, modifiers `NONE` only):
   | Keys | Action | Chords |
   |---|---|---|
   | Letters and digits | Add to the search text (Alt may stay held) | Unchecked (`handle_panel_keyboard`, F8.2) |
@@ -13168,13 +13172,20 @@ Rules:
   **4. `Command line`** (`map_command_line_key`):
   | Keys | Action | Chords |
   |---|---|---|
-  | `Enter` | Run the command: `cd <path>` here, anything else in the terminal | Unchecked (`handle_command_line_keyboard`, F12.5, F21) |
+  | `Enter` | Run the command (`cd <path>` changes this panel's folder; anything else runs in a new terminal window) | Unchecked (`handle_command_line_keyboard`, F12.5, F21) |
   | `Esc` | Clear the command line | Unchecked (`handle_command_line_keyboard`) |
   | `Tab` | Switch to the other panel | `(Tab, None)` |
   | `Ctrl+PageUp` / `Ctrl+PageDown` / `Ctrl+\` | Parent folder / open / drive root, as in the panels | `(PageUp, Ctrl)`, `(PageDown, Ctrl)`, `(Backslash, Ctrl)` |
-  | `Ctrl+F3` / `F4` / `F5` / `F6` | Sort, as in the panels | `(F3, Ctrl)`, `(F4, Ctrl)`, `(F5, Ctrl)`, `(F6, Ctrl)` |
-  | `Ctrl+Up` / `Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
-  | `Ctrl+D`, `Ctrl+,`, `Ctrl+Shift+Enter`, `Alt+F1`, `Alt+F2` | As in the panels; the command line keeps its text | `(D, Ctrl)`, `(Comma, Ctrl)`, `(Enter, CtrlShift)`, `(F1, Alt)`, `(F2, Alt)` |
+  | `Ctrl+F3` | Sort by name, as in the panels (press again to reverse) | `(F3, Ctrl)` |
+  | `Ctrl+F4` | Sort by extension, as in the panels (press again to reverse) | `(F4, Ctrl)` |
+  | `Ctrl+F5` | Sort by date, as in the panels (press again to reverse) | `(F5, Ctrl)` |
+  | `Ctrl+F6` | Sort by size, as in the panels (press again to reverse) | `(F6, Ctrl)` |
+  | `Ctrl+Up, Ctrl+Down` | Open the command history | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
+  | `Ctrl+D` | Open the bookmark popup; the command line keeps its text | `(D, Ctrl)` |
+  | `Ctrl+,` | Open Settings; the command line keeps its text | `(Comma, Ctrl)` |
+  | `Ctrl+Shift+Enter` | Copy the full path of the item under the cursor; the command line keeps its text | `(Enter, CtrlShift)` |
+  | `Alt+F1` | Open the left drive menu; the command line keeps its text | `(F1, Alt)` |
+  | `Alt+F2` | Open the right drive menu; the command line keeps its text | `(F2, Alt)` |
 
   **5. `Command history popup (Ctrl+Up / Ctrl+Down)`** (`map_history_menu_key`):
   | Keys | Action | Chords |
@@ -13188,18 +13199,18 @@ Rules:
   **6. `Drive menu (Alt+F1 / Alt+F2)`** (`map_drive_menu_key`):
   | Keys | Action | Chords |
   |---|---|---|
-  | `Up` / `Down` / `Home` / `End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
+  | `Up, Down, Home, End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
   | `Enter` | Go to the highlighted drive | `(Enter, None)` |
   | `A`-`Z` | Go to that drive | `Letters(None)` |
-  | `Alt+F1` / `Alt+F2` | Close, or move the menu to the other panel | `(F1, Alt)`, `(F2, Alt)` |
+  | `Alt+F1` / `Alt+F2` | On the menu's own side: close it; on the other side: move it there | `(F1, Alt)`, `(F2, Alt)` |
   | `Esc` | Close | `(Escape, None)` |
 
   **7. `Bookmark popup (Ctrl+D)`** (`map_bookmark_menu_key`):
   | Keys | Action | Chords |
   |---|---|---|
-  | `Up` / `Down` / `Home` / `End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
+  | `Up, Down, Home, End` | Move the highlight | `(ArrowUp, None)`, `(ArrowDown, None)`, `(Home, None)`, `(End, None)` |
   | `Enter` | Go to the highlighted bookmark | `(Enter, None)` |
-  | `Insert` | Add the panel's folder | `(Insert, None)` |
+  | `Insert` | Bookmark the panel's folder | `(Insert, None)` |
   | `Delete` | Remove the highlighted bookmark | `(Delete, None)` |
   | `Ctrl+Up` / `Ctrl+Down` | Move the highlighted bookmark up / down | `(ArrowUp, Ctrl)`, `(ArrowDown, Ctrl)` |
   | `Esc`, `Ctrl+D` | Close | `(Escape, None)`, `(D, Ctrl)` |
@@ -13221,8 +13232,8 @@ Rules:
   **10. `Settings window`** (no mapper):
   | Keys | Action | Chords |
   |---|---|---|
-  | `Enter` | OK | Unchecked (`settings_view.rs`, F10.4) |
-  | `Esc` | Cancel | Unchecked (same) |
+  | `Enter` | Save and close (OK) | Unchecked (`settings_view.rs`, F10.4) |
+  | `Esc` | Close without saving (Cancel) | Unchecked (same) |
   | `Tab` / `Shift+Tab` | Next / previous control | Unchecked (same, F14) |
 
   **11. `Queue window`** (no mapper):
@@ -13240,7 +13251,7 @@ Rules:
   | `End`, `Ctrl+End` | Go to the end | `(End, None)`, `(End, Ctrl)` |
   | `Left` / `Right` | Scroll sideways (Hex) | `(ArrowLeft, None)`, `(ArrowRight, None)` |
   | `Esc` | Close the viewer | `(Escape, None)` |
-  | (embedded application) | Only `Esc` and `F1` act, once a click on the status bar gives the viewer the keyboard back | Unchecked (`viewer_view.rs`, F42.6) |
+  | `Embedded program` | After you click into it, keys go to the program; click the viewer's status bar to get `Esc` and `F1` back | Unchecked (`viewer_view.rs`, F42.6) |
 
   **13. `Compare (Shift+F2)`** (`map_compare_key`):
   | Keys | Action | Chords |
@@ -18438,7 +18449,7 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
     revert it.
   - Needs ux-reviewer APPROVE (row texts and grouping).
   Deps: T217 (the F1 rows rely on `map_key` mapping F1).
-- [ ] T224 (F44): Make `KEY_HELP`'s texts consistent (merged from ux-reviewer Finding 73, filed
+- [x] T224 (F44): Make `KEY_HELP`'s texts consistent (merged from ux-reviewer Finding 73, filed
   during T218's UX review; see docs/UX_REVIEW.md for the full reasoning). Update 5.23's
   "KEY_HELP's rows" and `src/ui/key_help.rs` together, so they stay the same text:
   - Chord spelling: write `Alt+letter` consistently (the quick-search title and its Panels/
@@ -18469,6 +18480,16 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
   Needs ux-reviewer APPROVE (it is itself a UX-text fix - the reviewer who filed Finding 73
   should confirm their own proposed wording landed as intended).
   Deps: T218.
+  Done: chord spelling unified (`Alt+letter`, the `,,` typo fixed), the sort/Shift-marking/
+  command-line-catch-all rows split one-per-key, and the 5 named rewords applied. One review
+  round: code review found a "F21.2" doc-reference had leaked into the user-visible Enter-row
+  text (fixed), plus a Shift-row separator inconsistency and a missing test-coverage gap for the
+  Panels/Command-line sections (both fixed, with mutation-proof). ux-reviewer confirmed its own
+  Finding 73 wording landed correctly both times, including that `/` (not `,`) was in fact the
+  better call for the Shift rows per its own stated rule. Both re-confirmed APPROVE. Tester found
+  one more honest, non-blocking gap (no spot-check test for the 4 remaining all-`Unchecked`
+  sections) - filed as deferred, low-priority T226. RESULT: PASS. `cargo build`/`cargo test`/
+  `cargo clippy -D warnings`/`cargo fmt --check` all clean.
 - [ ] T219 (F44): The Keyboard shortcuts window in `ui/key_help_view.rs`.
   - `show_window` per 5.23 "The window"; wired into `ui/mod.rs`'s frame like the Queue window;
     the approved-exit path closes it.
@@ -18505,6 +18526,16 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
   Behaviour must not change.
   - Needs ux-reviewer APPROVE.
   Deps: T218, T220.
+- [ ] T226 (F44): **Deferred follow-up - optional, low priority.** Add row-by-row spot-check
+  tests (the `row_texts`-style exact text/chord comparison T218's tester already wrote for
+  History popup, Bookmark popup and Viewer, and T224's fix round added for Panels and Command
+  line) for the remaining no-mapper, all-`Unchecked` sections: Settings window, Dialogs, Path
+  field and Queue window. Found during T224's tester pass: these 4 sections are untouched by the
+  coverage test (`has_mapper` excludes them) and have no dedicated text-content test, so a
+  swapped or wrong action string in any of them currently passes `cargo test` silently -
+  confirmed by hand (Settings `Enter`/`Esc` swapped, full suite still green). Pre-existing gap
+  from T218, not introduced by T224.
+  Deps: T218.
 
 ## 7. Open questions (resolved)
 

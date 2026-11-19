@@ -6004,8 +6004,8 @@ fn handle_panel_keyboard(ctx: &egui::Context, state: &mut AppState) {
                         // Text(" "), via the guard below) unconsumed lets
                         // Windows/winit handle Alt+Space purely natively.
                         //
-                        // Listed as an unchecked row ("Alt+ a letter or
-                        // digit") in `ui/key_help.rs::KEY_HELP` (F44) -
+                        // Listed as an unchecked row ("Alt+letter,
+                        // Alt+digit") in `ui/key_help.rs::KEY_HELP` (F44) -
                         // update it by hand.
                         armed = Some(key);
                         false

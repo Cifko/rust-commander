@@ -222,14 +222,14 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::Space, NoMods)]),
             },
             HelpRow {
-                keys: "Shift+Up / Down / PageUp / PageDown",
-                action: "Mark or unmark while moving",
-                chords: Keys(&[
-                    (Key::ArrowUp, Shift),
-                    (Key::ArrowDown, Shift),
-                    (Key::PageUp, Shift),
-                    (Key::PageDown, Shift),
-                ]),
+                keys: "Shift+Up / Shift+Down",
+                action: "Mark or unmark while moving one row",
+                chords: Keys(&[(Key::ArrowUp, Shift), (Key::ArrowDown, Shift)]),
+            },
+            HelpRow {
+                keys: "Shift+PageUp / Shift+PageDown",
+                action: "Mark or unmark while moving one page",
+                chords: Keys(&[(Key::PageUp, Shift), (Key::PageDown, Shift)]),
             },
             HelpRow {
                 keys: "F3",
@@ -267,14 +267,24 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::F2, Shift)]),
             },
             HelpRow {
-                keys: "Ctrl+F3 / F4 / F5 / F6",
-                action: "Sort by name / extension / date / size (again: reverse the order)",
-                chords: Keys(&[
-                    (Key::F3, Ctrl),
-                    (Key::F4, Ctrl),
-                    (Key::F5, Ctrl),
-                    (Key::F6, Ctrl),
-                ]),
+                keys: "Ctrl+F3",
+                action: "Sort by name (press again to reverse)",
+                chords: Keys(&[(Key::F3, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+F4",
+                action: "Sort by extension (press again to reverse)",
+                chords: Keys(&[(Key::F4, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+F5",
+                action: "Sort by date (press again to reverse)",
+                chords: Keys(&[(Key::F5, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+F6",
+                action: "Sort by size (press again to reverse)",
+                chords: Keys(&[(Key::F6, Ctrl)]),
             },
             HelpRow {
                 keys: "Ctrl+Left / Ctrl+Right",
@@ -297,7 +307,7 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::D, Ctrl)]),
             },
             HelpRow {
-                keys: "Ctrl+Up / Ctrl+Down",
+                keys: "Ctrl+Up, Ctrl+Down",
                 action: "Open the command history",
                 chords: Keys(&[(Key::ArrowUp, Ctrl), (Key::ArrowDown, Ctrl)]),
             },
@@ -307,7 +317,7 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::Comma, Ctrl)]),
             },
             HelpRow {
-                keys: "Alt+ a letter or digit",
+                keys: "Alt+letter, Alt+digit",
                 action: "Start a quick search",
                 // handle_panel_keyboard, F8.1.
                 chords: Unchecked,
@@ -321,7 +331,7 @@ pub const KEY_HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
-        title: "Quick search (Alt + letters)",
+        title: "Quick search (Alt+letter)",
         context: HelpContext::QuickSearch,
         rows: &[
             HelpRow {
@@ -359,7 +369,7 @@ pub const KEY_HELP: &[HelpSection] = &[
         rows: &[
             HelpRow {
                 keys: "Enter",
-                action: "Run the command: cd <path> here, anything else in the terminal",
+                action: "Run the command (cd <path> changes this panel's folder; anything else runs in a new terminal window)",
                 // handle_command_line_keyboard, F12.5, F21.
                 chords: Unchecked,
             },
@@ -384,30 +394,54 @@ pub const KEY_HELP: &[HelpSection] = &[
                 ]),
             },
             HelpRow {
-                keys: "Ctrl+F3 / F4 / F5 / F6",
-                action: "Sort, as in the panels",
-                chords: Keys(&[
-                    (Key::F3, Ctrl),
-                    (Key::F4, Ctrl),
-                    (Key::F5, Ctrl),
-                    (Key::F6, Ctrl),
-                ]),
+                keys: "Ctrl+F3",
+                action: "Sort by name, as in the panels (press again to reverse)",
+                chords: Keys(&[(Key::F3, Ctrl)]),
             },
             HelpRow {
-                keys: "Ctrl+Up / Ctrl+Down",
+                keys: "Ctrl+F4",
+                action: "Sort by extension, as in the panels (press again to reverse)",
+                chords: Keys(&[(Key::F4, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+F5",
+                action: "Sort by date, as in the panels (press again to reverse)",
+                chords: Keys(&[(Key::F5, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+F6",
+                action: "Sort by size, as in the panels (press again to reverse)",
+                chords: Keys(&[(Key::F6, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+Up, Ctrl+Down",
                 action: "Open the command history",
                 chords: Keys(&[(Key::ArrowUp, Ctrl), (Key::ArrowDown, Ctrl)]),
             },
             HelpRow {
-                keys: "Ctrl+D, Ctrl+,, Ctrl+Shift+Enter, Alt+F1, Alt+F2",
-                action: "As in the panels; the command line keeps its text",
-                chords: Keys(&[
-                    (Key::D, Ctrl),
-                    (Key::Comma, Ctrl),
-                    (Key::Enter, CtrlShift),
-                    (Key::F1, Alt),
-                    (Key::F2, Alt),
-                ]),
+                keys: "Ctrl+D",
+                action: "Open the bookmark popup; the command line keeps its text",
+                chords: Keys(&[(Key::D, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+,",
+                action: "Open Settings; the command line keeps its text",
+                chords: Keys(&[(Key::Comma, Ctrl)]),
+            },
+            HelpRow {
+                keys: "Ctrl+Shift+Enter",
+                action: "Copy the full path of the item under the cursor; the command line keeps its text",
+                chords: Keys(&[(Key::Enter, CtrlShift)]),
+            },
+            HelpRow {
+                keys: "Alt+F1",
+                action: "Open the left drive menu; the command line keeps its text",
+                chords: Keys(&[(Key::F1, Alt)]),
+            },
+            HelpRow {
+                keys: "Alt+F2",
+                action: "Open the right drive menu; the command line keeps its text",
+                chords: Keys(&[(Key::F2, Alt)]),
             },
         ],
     },
@@ -448,7 +482,7 @@ pub const KEY_HELP: &[HelpSection] = &[
         context: HelpContext::DriveMenu,
         rows: &[
             HelpRow {
-                keys: "Up / Down / Home / End",
+                keys: "Up, Down, Home, End",
                 action: "Move the highlight",
                 chords: Keys(&[
                     (Key::ArrowUp, NoMods),
@@ -469,7 +503,7 @@ pub const KEY_HELP: &[HelpSection] = &[
             },
             HelpRow {
                 keys: "Alt+F1 / Alt+F2",
-                action: "Close, or move the menu to the other panel",
+                action: "On the menu's own side: close it; on the other side: move it there",
                 chords: Keys(&[(Key::F1, Alt), (Key::F2, Alt)]),
             },
             HelpRow {
@@ -484,7 +518,7 @@ pub const KEY_HELP: &[HelpSection] = &[
         context: HelpContext::BookmarkPopup,
         rows: &[
             HelpRow {
-                keys: "Up / Down / Home / End",
+                keys: "Up, Down, Home, End",
                 action: "Move the highlight",
                 chords: Keys(&[
                     (Key::ArrowUp, NoMods),
@@ -500,7 +534,7 @@ pub const KEY_HELP: &[HelpSection] = &[
             },
             HelpRow {
                 keys: "Insert",
-                action: "Add the panel's folder",
+                action: "Bookmark the panel's folder",
                 chords: Keys(&[(Key::Insert, NoMods)]),
             },
             HelpRow {
@@ -574,13 +608,13 @@ pub const KEY_HELP: &[HelpSection] = &[
         rows: &[
             HelpRow {
                 keys: "Enter",
-                action: "OK",
+                action: "Save and close (OK)",
                 // settings_view.rs, F10.4.
                 chords: Unchecked,
             },
             HelpRow {
                 keys: "Esc",
-                action: "Cancel",
+                action: "Close without saving (Cancel)",
                 // settings_view.rs, F10.4.
                 chords: Unchecked,
             },
@@ -642,8 +676,8 @@ pub const KEY_HELP: &[HelpSection] = &[
                 chords: Keys(&[(Key::Escape, NoMods)]),
             },
             HelpRow {
-                keys: "(embedded application)",
-                action: "Only Esc and F1 act, once a click on the status bar gives the viewer the keyboard back",
+                keys: "Embedded program",
+                action: "After you click into it, keys go to the program; click the viewer's status bar to get Esc and F1 back",
                 // viewer_view.rs, F42.6.
                 chords: Unchecked,
             },
@@ -894,7 +928,7 @@ mod tests {
             vec![
                 "Everywhere",
                 "Panels",
-                "Quick search (Alt + letters)",
+                "Quick search (Alt+letter)",
                 "Command line",
                 "Command history popup (Ctrl+Up / Ctrl+Down)",
                 "Drive menu (Alt+F1 / Alt+F2)",
