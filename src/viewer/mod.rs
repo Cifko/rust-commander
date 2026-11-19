@@ -375,7 +375,7 @@ pub struct Viewer {
     /// its own `top_changed` branch, so a later same-frame move that leaves
     /// `top` unchanged (most concretely: a speculative-only `LineDown`/
     /// `LineUp` that only touches [`Viewer::pending_rows`]/[`Viewer::
-    /// pending_pages`]) no longer throws away an earlier same-frame
+    /// pending_page_rows`]) no longer throws away an earlier same-frame
     /// `PageUp`/`Bottom`'s own correction opportunity, while a move that
     /// *does* change `top` still clears it. That means round 3's own MINOR
     /// D leak case (a stale anchor from a *previous* frame's unrelated
@@ -426,7 +426,7 @@ pub struct Viewer {
     /// and the wheel's own notches) - page-sized speculation (`PageDown`/
     /// `PageUp`, `step == row_capacity`, via [`Viewer::step_tall_line_down`]/
     /// [`Viewer::step_tall_line_up`]) now accumulates separately in
-    /// [`Viewer::pending_pages`], that field's own doc comment has why the
+    /// [`Viewer::pending_page_rows`], that field's own doc comment has why the
     /// two must never be conflated. Before this round, both shared this one
     /// field, keyed only by the raw `step` value passed to the `_by`
     /// functions - harmless for the resolve-time "genuinely tall" branch
@@ -443,47 +443,59 @@ pub struct Viewer {
     /// landed.
     pub pending_rows: i64,
     /// Text only (T190 fix round 4, MAJOR regression fix): [`Viewer::
-    /// pending_rows`]'s own page-sized counterpart - how many more
-    /// page-sized `PageDown` (positive) or `PageUp` (negative) moves were
-    /// *speculated*, by [`Viewer::step_tall_line_down`]/[`Viewer::
+    /// pending_rows`]'s own page-sized counterpart - how many more *rows*
+    /// of page-sized `PageDown` (positive) or `PageUp` (negative) stepping
+    /// were *speculated*, by [`Viewer::step_tall_line_down`]/[`Viewer::
     /// step_tall_line_up`]'s own same-frame-burst branches (both thin,
     /// `step == row_capacity` wrappers over [`Viewer::step_tall_line_down_
     /// by`]/[`Viewer::step_tall_line_up_by`]), against the display line
     /// currently at `top` while it was still freshly-landed-on and
-    /// unmeasured. Kept structurally separate from `pending_rows` - a
-    /// discriminator passed in at the point each step is recorded
-    /// ([`StepGranularity`]), not inferred later by comparing `step` to
-    /// `row_capacity` (which is only `1` until any real layout has
-    /// happened, making every step look page-sized right when it matters
-    /// least to get this distinction right) - precisely so [`Viewer::
-    /// resolve_pending_pages`] can never misinterpret a page-sized step as
-    /// several line-sized ones, or vice versa, regardless of what `row_
-    /// capacity` happens to be at resolve time.
+    /// unmeasured.
     ///
-    /// Resolved - and reset back to 0 - by [`Viewer::resolve_pending_
-    /// pages`], called by [`Viewer::set_tall_line_geometry`] alongside
-    /// [`Viewer::resolve_pending_rows`] on every render once the real
-    /// geometry for the line at `top` is finally known:
-    /// - If that line genuinely is taller than the content area: applied as
-    ///   real `text_row_offset` steps, `pages * capacity` rows at a time -
-    ///   exactly [`Viewer::resolve_pending_rows`]'s own "genuinely tall"
-    ///   arithmetic, which page-sized and line-sized speculation both
-    ///   resolve through identically (this half was never the bug - the
-    ///   round 3 reviewer's own finding was specific to the *not*-tall
-    ///   branch below).
+    /// *Renamed by T193 (F36, Finding 69, item 1):* was `pending_pages` -
+    /// despite the name, this never held a plain *count* of speculated
+    /// `PageDown`/`PageUp` moves (1, 2, 3, ...); [`Viewer::accumulate_
+    /// pending`] is handed `step` itself (already `row_capacity` rows, at
+    /// the point each step was recorded), so two speculated `PageDown`s on
+    /// a 40-row-capacity page leave this at 80, not 2. The old name and a
+    /// couple of doc/test comments phrased that as "pages", which reads as
+    /// the smaller, unscaled count this field never actually stores.
+    ///
+    /// Kept structurally separate from `pending_rows` - a discriminator
+    /// passed in at the point each step is recorded ([`StepGranularity`]),
+    /// not inferred later by comparing `step` to `row_capacity` (which is
+    /// only `1` until any real layout has happened, making every step look
+    /// page-sized right when it matters least to get this distinction
+    /// right) - precisely so [`Viewer::resolve_pending_page_rows`] can
+    /// never misinterpret a page-sized step as several line-sized ones, or
+    /// vice versa, regardless of what `row_capacity` happens to be at
+    /// resolve time.
+    ///
+    /// Resolved - and reset back to 0 - by [`Viewer::
+    /// resolve_pending_page_rows`], called by [`Viewer::
+    /// set_tall_line_geometry`] alongside [`Viewer::resolve_pending_rows`]
+    /// on every render once the real geometry for the line at `top` is
+    /// finally known:
+    /// - If that line genuinely is taller than the content area: applied
+    ///   directly as `text_row_offset` steps - exactly [`Viewer::
+    ///   resolve_pending_rows`]'s own "genuinely tall" arithmetic, which
+    ///   page-sized and line-sized speculation both resolve through
+    ///   identically (this half was never the bug - the round 3 reviewer's
+    ///   own finding was specific to the *not*-tall branch below).
     /// - Otherwise: unlike `pending_rows`'s own replay into that many
     ///   ordinary line-level moves, a page-sized step must never be
     ///   translated into an equivalent *count* of line-level moves (that is
     ///   exactly the bug this round fixes). Instead, at most one real,
-    ///   ordinary page-sized move is applied - [`Viewer::real_page_down`]
-    ///   or [`Viewer::real_page_up`], matching whichever direction `pending_
-    ///   pages` holds - using the geometry this render just measured, and
-    ///   any further leftover beyond that one move is simply discarded
-    ///   rather than carried forward or ever reinterpreted as line-sized.
+    ///   ordinary page-sized move is applied - [`Viewer::real_page_down_
+    ///   target`] or [`Viewer::real_page_up_step`], matching whichever
+    ///   direction `pending_page_rows` holds - using the geometry this
+    ///   render just measured, and any further leftover beyond that one
+    ///   move is simply discarded rather than carried forward or ever
+    ///   reinterpreted as line-sized.
     ///
     /// Reset to 0 wherever `pending_rows` is (`Viewer::finish_move`/
     /// `Viewer::toggle_mode`), for the same reason.
-    pub pending_pages: i64,
+    pub pending_page_rows: i64,
 }
 
 /// Distinguishes a page-sized speculative step ([`Viewer::step_tall_line_
@@ -495,7 +507,7 @@ pub struct Viewer {
 /// why this can never be inferred later by comparing `step` to `row_
 /// capacity` instead. Threaded through [`Viewer::step_tall_line_down_by`]/
 /// [`Viewer::step_tall_line_up_by`] to pick which of [`Viewer::pending_
-/// rows`]/[`Viewer::pending_pages`] a given speculative step accumulates
+/// rows`]/[`Viewer::pending_page_rows`] a given speculative step accumulates
 /// into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StepGranularity {
@@ -623,7 +635,7 @@ impl Viewer {
             top_line_rows_fresh: false,
             page_up_anchor: None,
             pending_rows: 0,
-            pending_pages: 0,
+            pending_page_rows: 0,
         }
     }
 
@@ -714,7 +726,7 @@ impl Viewer {
                 self.top_line_rows_fresh = true;
                 self.page_up_anchor = None;
                 self.pending_rows = 0;
-                self.pending_pages = 0;
+                self.pending_page_rows = 0;
                 self.error = None;
                 self.action_error_pending = false;
             }
@@ -727,7 +739,7 @@ impl Viewer {
                     self.top_line_rows_fresh = true;
                     self.page_up_anchor = None;
                     self.pending_rows = 0;
-                    self.pending_pages = 0;
+                    self.pending_page_rows = 0;
                     self.error = None;
                     self.action_error_pending = false;
                 }
@@ -859,6 +871,28 @@ impl Viewer {
     /// into [`Viewer::finish_move`]'s own `top_changed` branch instead -
     /// [`Viewer::page_up_anchor`]'s own doc comment has the full rule, and
     /// why round 3's original leak case still cannot regress.
+    ///
+    /// *Changed by T192 (F36, Finding 68):* `LineUp`'s own entering arm used
+    /// to set `request_last_chunk` from a single [`Viewer::is_likely_tall`]
+    /// call on the line it is about to enter - that heuristic is
+    /// byte-length (and hard-split) only, so a short, TAB-dense line that
+    /// still wraps past the content area never tripped it: no sentinel ever
+    /// got set, `text_row_offset` stayed the ordinary `0` a fresh entry
+    /// always starts at, and a same-frame repeat `LineUp` (the wheel's own
+    /// notch, 3 of them) read that plain `0` as "already measured, and
+    /// really is 1 row" - [`Viewer::top_line_rows_fresh`]'s own doc comment
+    /// has why that distinction matters - and fell through to the ordinary,
+    /// *line-level* `LineUp` right here, which then moved straight past the
+    /// line it had only just landed on to the one before it. Now `LineUp`
+    /// always requests the last row, whether or not `is_likely_tall` agrees:
+    /// [`Viewer::step_tall_line_up_by`]'s own existing, unmodified
+    /// still-unresolved-sentinel branch is what then buffers any same-frame
+    /// repeat against it, exactly as it already does for a line `is_likely_
+    /// tall` *does* catch; harmless for a genuinely 1-row line, since
+    /// [`Viewer::resolve_row_offset_sentinel`] resolves `LAST_ROW_SENTINEL`
+    /// to `total_rows - 1`, which is just `0` again once a render actually
+    /// measures it. `is_likely_tall` is no longer called here at all - there
+    /// is no longer a result of its own left for this decision to use.
     fn apply_text_movement(&mut self, action: TextMovement) {
         match action {
             TextMovement::PageDown if !self.layout.eof_visible && self.step_tall_line_down() => {
@@ -926,16 +960,15 @@ impl Viewer {
                     })
                 }
             }
-            TextMovement::LineUp => match text::prev_line_start(&mut self.source, self.top) {
-                Ok(pos) => match self.is_likely_tall(pos) {
-                    Ok(tall) => {
-                        request_last_chunk = tall;
-                        Ok(pos)
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            },
+            // T192 (F36, Finding 68): no longer asks `Viewer::is_likely_tall`
+            // about the line it is entering - see this function's own doc
+            // comment for why always requesting the last row here, rather
+            // than only when that byte-length heuristic agrees, is both
+            // necessary (it can miss a short, TAB-dense tall line) and
+            // harmless (it resolves right back to row 0 for a genuinely
+            // 1-row line once a render measures it for real).
+            TextMovement::LineUp => text::prev_line_start(&mut self.source, self.top)
+                .inspect(|_| request_last_chunk = true),
             TextMovement::PageDown => Ok(self.real_page_down_target()),
             TextMovement::PageUp => {
                 // T190 review round 2: the pre-move `top` - `Viewer::
@@ -945,7 +978,7 @@ impl Viewer {
                 //
                 // *Changed by T190 fix round 4:* the walk itself is now
                 // [`Viewer::real_page_up_step`] (extracted so [`Viewer::
-                // resolve_pending_pages`] can also apply "one ordinary
+                // resolve_pending_page_rows`] can also apply "one ordinary
                 // PageUp" when resolving a page-sized speculative step
                 // against a line that turns out not to be tall after all);
                 // recording the anchor is deferred to `anchor_to_set`,
@@ -1076,11 +1109,11 @@ impl Viewer {
 
     /// [`Viewer::apply_text_movement`]'s `PageUp` own backward walk (T190
     /// fix round 4, MAJOR regression fix): extracted, unchanged, from that
-    /// function's own `PageUp` arm so [`Viewer::resolve_pending_pages`] can
+    /// function's own `PageUp` arm so [`Viewer::resolve_pending_page_rows`] can
     /// also apply "one ordinary `PageUp`" when resolving a page-sized
     /// speculative step against a line that turns out, once a render
     /// actually measures it, not to be taller than the content area after
-    /// all (`Viewer::pending_pages`'s own doc comment has why that must
+    /// all (`Viewer::pending_page_rows`'s own doc comment has why that must
     /// never instead be translated into an equivalent *count* of line-level
     /// moves, mirroring [`Viewer::pending_rows`]'s own replay). Walks back
     /// through `text::prev_line_start` up to `layout.page_lines` times,
@@ -1127,7 +1160,7 @@ impl Viewer {
     /// [`Viewer::apply_text_movement`]'s `PageDown` own ordinary, line-level
     /// target (T190 fix round 4, MAJOR regression fix): extracted,
     /// unchanged, from that function's own `PageDown` arm so [`Viewer::
-    /// resolve_pending_pages`] can also apply "one ordinary `PageDown`" -
+    /// resolve_pending_page_rows`] can also apply "one ordinary `PageDown`" -
     /// pure arithmetic over values already known from the last render (like
     /// [`Viewer::step_tall_line_down`]'s own reasoning), so this can never
     /// fail: `self.top` once `layout.eof_visible` (a no-op - already at the
@@ -1242,20 +1275,37 @@ impl Viewer {
     /// them) were still left to reveal one at a time - the `PageDown`-style
     /// "whole chunk at once" jump makes sense for a full-page step, but
     /// reads as a lurch for a single-row one.
+    ///
+    /// *Changed by T192 (F36, Finding 68):* the `top_line_rows_fresh` branch
+    /// below used to call [`Viewer::is_likely_tall`] and only speculate when
+    /// it agreed the line might be tall - but that heuristic is byte-length
+    /// (and hard-split) only, so a short, TAB-dense line (a TSV row with
+    /// hundreds of short/empty fields, say) that still wraps past the
+    /// content area at the current window width never tripped it, and a
+    /// same-frame repeat move landing here fell through to the ordinary
+    /// line-level `LineDown` instead - skipping straight over it, the exact
+    /// "jumped over" symptom T190 closed for every *other* class of tall
+    /// line. Dropped entirely: `top_line_rows_fresh` alone already means
+    /// nothing real is known about this line's height yet this frame, so
+    /// speculating unconditionally is the only way to never skip it - and it
+    /// is safe now that [`Viewer::resolve_pending_rows`]/[`Viewer::
+    /// resolve_pending_page_rows`]'s own "not actually tall" replay path is
+    /// lossless, so a speculative step buffered against a line that turns
+    /// out ordinary costs nothing beyond that one extra, harmless check.
     fn step_tall_line_down_by(&mut self, step: u64, granularity: StepGranularity) -> bool {
         self.resolve_row_offset_sentinel();
         if self.text_row_offset >= LAST_CHUNK_SENTINEL / 2 {
             // Still unresolved (`top_line_rows_fresh`: no render has
             // measured this line yet this frame) - accumulate the
-            // speculated step in `pending_rows`/`pending_pages`, picked by
+            // speculated step in `pending_rows`/`pending_page_rows`, picked by
             // `granularity` (T190 fix round 3, MAJOR A; split into the two
             // separate fields by T190 fix round 4's own MAJOR regression
             // fix - that round's doc comment on [`StepGranularity`] has
             // why) - and report "handled" so the line-level `LineDown`
             // below does not skip past it; this self-corrects, via
-            // [`Viewer::resolve_pending_rows`]/[`Viewer::resolve_pending_
-            // pages`], once a render actually measures the line and
-            // resolves the sentinel for real.
+            // [`Viewer::resolve_pending_rows`]/[`Viewer::
+            // resolve_pending_page_rows`], once a render actually measures
+            // the line and resolves the sentinel for real.
             self.accumulate_pending(step as i64, granularity);
             return true;
         }
@@ -1265,17 +1315,16 @@ impl Viewer {
             // Confirmed, by an actual render, not to be (or no longer be) a
             // tall line at all - nothing for this function to do, unless
             // this is still the freshly-landed-on, not-yet-measured line a
-            // same-frame burst's own earlier event just moved `top` onto.
+            // same-frame burst's own earlier event just moved `top` onto
+            // (`top_line_rows_fresh`). T192 (F36, Finding 68): speculate
+            // unconditionally in that case - no call to `Viewer::
+            // is_likely_tall` here any more (this function's own doc
+            // comment has why its byte-length heuristic is not trustworthy
+            // enough to gate this).
             if self.top_line_rows_fresh {
-                let top = self.top;
-                return match self.is_likely_tall(top) {
-                    Ok(true) => {
-                        self.accumulate_pending(step as i64, granularity);
-                        self.action_error_pending = false;
-                        true
-                    }
-                    _ => false,
-                };
+                self.accumulate_pending(step as i64, granularity);
+                self.action_error_pending = false;
+                return true;
             }
             return false;
         }
@@ -1347,7 +1396,10 @@ impl Viewer {
     /// Unlike that function's own speculative branch, this never needs to
     /// call `Viewer::is_likely_tall` again itself: the entering move that
     /// set the still-unresolved sentinel already called it once, which is
-    /// exactly why a sentinel is there to resolve in the first place.
+    /// exactly why a sentinel is there to resolve in the first place - see
+    /// that entering arm's own T192 change note (`Viewer::apply_text_
+    /// movement`'s `LineUp` arm) for why it no longer takes that single
+    /// call's own verdict as the last word.
     ///
     /// *Changed by T190 fix round 3 (code review MAJOR A):* a same-frame
     /// repeat move landing on this still-unresolved branch now also
@@ -1367,8 +1419,8 @@ impl Viewer {
     /// through to [`Viewer::accumulate_pending`] exactly like [`Viewer::
     /// step_tall_line_down_by`]'s own matching change - splits what used to
     /// be one shared accumulator into [`Viewer::pending_rows`] (line-sized)
-    /// and [`Viewer::pending_pages`] (page-sized), so [`Viewer::resolve_
-    /// pending_pages`] can never misinterpret a page-sized backward step as
+    /// and [`Viewer::pending_page_rows`] (page-sized), so [`Viewer::resolve_
+    /// pending_page_rows`] can never misinterpret a page-sized backward step as
     /// several line-sized ones.
     fn step_tall_line_up_by(&mut self, step: u64, granularity: StepGranularity) -> bool {
         self.resolve_row_offset_sentinel();
@@ -1386,9 +1438,12 @@ impl Viewer {
     }
 
     /// T190 fix round 4 (MAJOR regression fix): accumulates a speculated
-    /// `delta` row/page count into whichever of [`Viewer::pending_rows`]
-    /// (line-sized) or [`Viewer::pending_pages`] (page-sized) `granularity`
-    /// selects - [`StepGranularity`]'s own doc comment has why the two must
+    /// `delta` row count into whichever of [`Viewer::pending_rows`]
+    /// (line-sized) or [`Viewer::pending_page_rows`] (page-sized) `granularity`
+    /// selects - both are row counts (T193, F36 Finding 69's own rename of
+    /// the latter field has why; `delta` is already `step` rows at the
+    /// point it is recorded, never a plain count of speculated moves) -
+    /// [`StepGranularity`]'s own doc comment has why the two must
     /// be kept structurally separate rather than merged into one field keyed
     /// by comparing `step` to `row_capacity` later. Shared by [`Viewer::
     /// step_tall_line_down_by`]'s and [`Viewer::step_tall_line_up_by`]'s own
@@ -1400,7 +1455,7 @@ impl Viewer {
                 self.pending_rows = self.pending_rows.saturating_add(delta);
             }
             StepGranularity::Page => {
-                self.pending_pages = self.pending_pages.saturating_add(delta);
+                self.pending_page_rows = self.pending_page_rows.saturating_add(delta);
             }
         }
     }
@@ -1548,11 +1603,19 @@ impl Viewer {
                     // has why. This also fires right after `Viewer::
                     // replay_pending_line_moves`' own calls into this same
                     // function, which is exactly right: each replayed step
-                    // is itself a genuinely new `top`, so any *further*
-                    // leftover is already accounted for by the caller's own
-                    // loop counter, not this field.
+                    // is itself a genuinely new `top`. *Note (round 2's own
+                    // fix):* `replay_pending_line_moves` writes any further
+                    // leftover of the burst it is replaying straight back
+                    // into `pending_rows` itself, immediately after this call
+                    // returns - overwriting whatever reset this branch just
+                    // did to that field, not some separate loop-counter
+                    // mechanism. `pending_page_rows` leftovers are not carried
+                    // forward the same way: `resolve_pending_page_rows`
+                    // discards them by design (its own doc comment has why),
+                    // so the reset here is the one that sticks for that
+                    // field.
                     self.pending_rows = 0;
-                    self.pending_pages = 0;
+                    self.pending_page_rows = 0;
                     // T190 fix round 4 (code review MINOR 2): moved here,
                     // from an unconditional reset at the very top of
                     // `apply_text_movement`, so only a move that actually
@@ -1562,7 +1625,7 @@ impl Viewer {
                     // movement`'s own doc comment, have why a later
                     // same-frame move that leaves `top` unchanged (most
                     // concretely: a speculative-only `LineDown`/`LineUp` that
-                    // only touches `pending_rows`/`pending_pages`) must not
+                    // only touches `pending_rows`/`pending_page_rows`) must not
                     // throw away that anchor's own correction opportunity -
                     // while a move that *does* change `top` still must: the
                     // anchor was computed against the *previous* `top`, so
@@ -1814,7 +1877,7 @@ impl Viewer {
     /// arrives.
     ///
     /// *Changed by T190 fix round 4 (MAJOR regression fix):* also resolves
-    /// [`Viewer::pending_pages`] ([`Viewer::resolve_pending_pages`]),
+    /// [`Viewer::pending_page_rows`] ([`Viewer::resolve_pending_page_rows`]),
     /// `pending_rows`'s own page-sized counterpart - that field's own doc
     /// comment has why it needs a distinct resolution rule rather than
     /// sharing `resolve_pending_rows`'s own.
@@ -1825,7 +1888,7 @@ impl Viewer {
         self.layout.row_capacity = capacity as usize;
         self.top_line_rows_fresh = false;
         self.resolve_pending_rows(total_rows, capacity);
-        self.resolve_pending_pages(total_rows, capacity);
+        self.resolve_pending_page_rows(total_rows, capacity);
     }
 
     /// Text only (T190, F36 Finding 66, gap 4): records the byte offset of
@@ -1853,10 +1916,17 @@ impl Viewer {
     ///   each of those speculated moves would have produced had this
     ///   line's real height been known at the time.
     /// - Otherwise, this line turns out not to need any special handling
-    ///   after all: replays `pending_rows` as that many ordinary,
-    ///   line-level `LineDown`/`LineUp` moves instead ([`Viewer::
-    ///   replay_pending_line_moves`]), exactly what each of those swallowed
-    ///   moves would have done pre-T190.
+    ///   after all: hands `pending_rows` to [`Viewer::
+    ///   replay_pending_line_moves`], which - *changed by T192 fix round 2,
+    ///   code + ux review MAJOR regression fix* - replays at most one of
+    ///   those swallowed moves as an ordinary, line-level `LineDown`/
+    ///   `LineUp` step, writing back whatever is left of `pending_rows` for
+    ///   this function to be called again, against the fresh line that step
+    ///   landed on, once a render has actually measured it (`ui/
+    ///   viewer_view.rs::show_text_content`'s own early-resolve loop is what
+    ///   drives those repeat calls within one frame) - that function's own
+    ///   doc comment has why a burst can no longer simply be replayed in one
+    ///   flat pass here.
     fn resolve_pending_rows(&mut self, total_rows: u64, capacity: u64) {
         if self.pending_rows == 0 {
             return;
@@ -1879,22 +1949,53 @@ impl Viewer {
     /// plain, line-level steps [`Viewer::apply_text_movement`]'s own
     /// `LineDown`/`LineUp` arms would have made had this line's real height
     /// been known at the time - mirroring their own "move to the next/
-    /// previous display line" rule exactly, with none of `LineUp`'s own
-    /// `is_likely_tall`/sentinel bookkeeping: a nested tall line met partway
-    /// through this replay lands on its own first chunk, same as any other
-    /// move that enters one fresh ([`Viewer::finish_move`]'s own doc
-    /// comment), which the *next* real `LineDown`/`LineUp` or render can
-    /// page through normally from there. Each step goes through [`Viewer::
+    /// previous display line" rule. Each step goes through [`Viewer::
     /// finish_move`] itself, so `top`/`text_row_offset`/`top_line_rows_
     /// fresh` all stay exactly as consistent as a real move would leave
-    /// them. Stops early, discarding whatever is left of `pending`, the
-    /// moment a step makes no further progress (BOF/EOF - `text::
-    /// prev_line_start`'s/`line_at`'s own "0 always stays 0"/"already at
-    /// EOF" rules) or a read fails (recorded through `error`/`action_error_
-    /// pending`, the same way `finish_move`'s own `Err` branch does).
+    /// them.
+    ///
+    /// *Changed by T192 fix round 2 (code + ux review MAJOR regression fix):*
+    /// this used to replay the *entire* `pending` count in one flat loop,
+    /// with none of `LineUp`'s own `is_likely_tall`/`LAST_ROW_SENTINEL`
+    /// entry logic - correct back when only a byte-length-"likely tall" line
+    /// could ever land here with `pending` more than 1 behind it (a case
+    /// this function's replay already made ordinary by definition, so
+    /// nothing further down the burst could be tall either). T192 broke that
+    /// assumption: it buffers a same-frame burst against *any* freshly-
+    /// entered, unmeasured line regardless of byte length, so `pending` can
+    /// now be several swallowed steps deep into a burst that crosses more
+    /// than one line before this is ever called - and the *next* line a
+    /// flat replay stepped onto here could itself be genuinely tall, with no
+    /// chance to enter it properly (no `LAST_ROW_SENTINEL` request for an
+    /// upward step, landing it at row 0 instead of its own last row) before
+    /// blindly consuming more of `pending` against it. Now takes exactly
+    /// *one* step - landing `top` on the next/previous display line, same as
+    /// before - then stops immediately: for an upward step, sets
+    /// `text_row_offset` to [`LAST_ROW_SENTINEL`] right after `finish_move`
+    /// resets it to 0, mirroring [`Viewer::apply_text_movement`]'s own
+    /// `LineUp` arm exactly, so a genuinely tall line landed on here is
+    /// entered the same way a real `LineUp` would enter it rather than
+    /// defaulting to its first row. Any leftover beyond that one step is
+    /// written back to [`Viewer::pending_rows`] (not discarded) rather than
+    /// being replayed against the line this just left - `ui/
+    /// viewer_view.rs::show_text_content`'s own early-resolve loop is what
+    /// then measures *this* newly-entered line for real and calls [`Viewer::
+    /// set_tall_line_geometry`] again, which resolves that leftover against
+    /// it (as a real `text_row_offset` step if it turns out genuinely tall,
+    /// or one more single-step replay through here if it does not) -
+    /// repeating until the burst is exhausted or a step makes no further
+    /// progress, exactly the way crossing several ordinary ``short'' lines
+    /// before finally reaching a tall one needs to work.
+    ///
+    /// Still stops immediately, discarding whatever is left of `pending`
+    /// rather than writing it back, the moment a step makes no further
+    /// progress at all (BOF/EOF - `text::prev_line_start`'s/`line_at`'s own
+    /// "0 always stays 0"/"already at EOF" rules) or a read fails (recorded
+    /// through `error`/`action_error_pending`, the same way `finish_move`'s
+    /// own `Err` branch does) - there is no line left to resolve the
+    /// leftover against either way.
     fn replay_pending_line_moves(&mut self, pending: i64) {
-        let mut remaining = pending;
-        while remaining > 0 {
+        if pending > 0 {
             let moved = if self.layout.eof_visible {
                 Ok(self.top)
             } else {
@@ -1907,41 +2008,53 @@ impl Viewer {
                 })
             };
             match moved {
-                Ok(top) if top == self.top => break,
-                Ok(top) => self.finish_move(Ok(top), false),
+                Ok(top) if top == self.top => {}
+                Ok(top) => {
+                    self.finish_move(Ok(top), false);
+                    let leftover = pending - 1;
+                    if leftover != 0 {
+                        self.pending_rows = leftover;
+                    }
+                }
                 Err(e) => {
                     self.error = Some(self.read_error_message(&e));
                     self.action_error_pending = true;
-                    break;
                 }
             }
-            remaining -= 1;
-        }
-        while remaining < 0 {
+        } else if pending < 0 {
             match text::prev_line_start(&mut self.source, self.top) {
-                Ok(top) if top == self.top => break,
-                Ok(top) => self.finish_move(Ok(top), false),
+                Ok(top) if top == self.top => {}
+                Ok(top) => {
+                    self.finish_move(Ok(top), false);
+                    // Mirrors `Viewer::apply_text_movement`'s own `LineUp`
+                    // arm: request this newly-entered line's own last row,
+                    // not the row 0 `finish_move` just reset it to, in case
+                    // it also turns out genuinely tall once measured.
+                    self.text_row_offset = LAST_ROW_SENTINEL;
+                    let leftover = pending + 1;
+                    if leftover != 0 {
+                        self.pending_rows = leftover;
+                    }
+                }
                 Err(e) => {
                     self.error = Some(self.read_error_message(&e));
                     self.action_error_pending = true;
-                    break;
                 }
             }
-            remaining += 1;
         }
     }
 
-    /// [`Viewer::pending_pages`]'s own resolution (T190 fix round 4, MAJOR
+    /// [`Viewer::pending_page_rows`]'s own resolution (T190 fix round 4, MAJOR
     /// regression fix) - [`Viewer::resolve_pending_rows`]'s page-sized
     /// counterpart, called alongside it by [`Viewer::set_tall_line_
     /// geometry`] (this function's only caller) with the same, already-
-    /// clamped `total_rows`/`capacity`. A no-op whenever `pending_pages` is
+    /// clamped `total_rows`/`capacity`. A no-op whenever `pending_page_rows` is
     /// 0, the overwhelming common case.
     ///
     /// - If the line genuinely is taller than the content area
     ///   (`total_rows` exceeds `capacity`): resolved exactly like [`Viewer::
     ///   resolve_pending_rows`]'s own matching branch - every accumulated
-    ///   page of `pending_pages` (each already `row_capacity`-sized at the
+    ///   page of `pending_page_rows` (each already `row_capacity`-sized at the
     ///   point it was recorded, [`Viewer::step_tall_line_down`]/[`Viewer::
     ///   step_tall_line_up`]'s own doc comments) applies on top of
     ///   `text_row_offset`, clamped into the line's own valid row range.
@@ -1950,8 +2063,9 @@ impl Viewer {
     ///   through identical arithmetic here.
     /// - Otherwise - the MAJOR regression this round fixes - a page-sized
     ///   step must never be translated into that many individual,
-    ///   line-level moves the way `pending_rows` is (`Viewer::pending_
-    ///   pages`'s own doc comment has why: `replay_pending_line_moves`
+    ///   line-level moves the way `pending_rows` is
+    ///   (`Viewer::pending_page_rows`'s own doc comment has why:
+    ///   `replay_pending_line_moves`
     ///   cannot tell a page-sized step apart from several line-sized ones
     ///   once merged into one count, which used to make two same-frame
     ///   `PageDown`s/`PageUp`s on a line merely "likely tall" by byte
@@ -1961,7 +2075,7 @@ impl Viewer {
     ///   exactly what a single real `PageDown`/`PageUp` would have done -
     ///   and any further leftover is simply discarded, never carried
     ///   forward and never reinterpreted as line-sized: a positive
-    ///   `pending_pages` (speculated `PageDown`s) applies [`Viewer::real_
+    ///   `pending_page_rows` (speculated `PageDown`s) applies [`Viewer::real_
     ///   page_down_target`]; a negative one (speculated `PageUp`s) applies
     ///   [`Viewer::real_page_up_step`], also recording a fresh [`Viewer::
     ///   page_up_anchor`] (the pre-move `top`) so the renderer's own
@@ -1970,12 +2084,12 @@ impl Viewer {
     ///   such move per render, that loop is never asked to run twice in the
     ///   same frame, sidestepping the second-`PageUp`-clobbers-the-first's-
     ///   anchor half of this round's own MAJOR regression entirely.
-    fn resolve_pending_pages(&mut self, total_rows: u64, capacity: u64) {
-        if self.pending_pages == 0 {
+    fn resolve_pending_page_rows(&mut self, total_rows: u64, capacity: u64) {
+        if self.pending_page_rows == 0 {
             return;
         }
-        let pending = self.pending_pages;
-        self.pending_pages = 0;
+        let pending = self.pending_page_rows;
+        self.pending_page_rows = 0;
         if total_rows > capacity {
             self.resolve_row_offset_sentinel();
             let base = self.text_row_offset.min(total_rows - 1) as i64;
@@ -3065,6 +3179,18 @@ mod tests {
     /// by byte length but wraps to only a handful of rows at a normal/wide
     /// window) - replays `pending_rows` as that many ordinary line-level
     /// moves instead of losing them.
+    ///
+    /// *Changed by T192 fix round 2 (code + ux review MAJOR regression fix):*
+    /// `Viewer::set_tall_line_geometry` (via `Viewer::replay_pending_line_
+    /// moves`) now only ever replays *one* swallowed step per call, leaving
+    /// the rest in `pending_rows` for a further call once the line it just
+    /// landed on has actually been measured - `replay_pending_line_moves`'s
+    /// own doc comment has why a flat, single-call replay of the whole
+    /// burst is no longer safe. This test now drives that second call
+    /// itself, mirroring `ui/viewer_view.rs::show_text_content`'s own
+    /// early-resolve loop, to pin that the two pending rows still add up to
+    /// the same end result across the two calls that a real render would
+    /// make.
     #[test]
     fn set_tall_line_geometry_replays_pending_rows_as_line_moves_once_confirmed_not_tall() {
         // Every line exactly 7 bytes ("line N\n"), so each line's own start
@@ -3086,9 +3212,28 @@ mod tests {
 
         assert_eq!(
             viewer.top,
+            3 * 7,
+            "the first pending row replays as one ordinary line-level move, \
+             landing on \"line 3\\n\""
+        );
+        assert_eq!(
+            viewer.pending_rows, 1,
+            "the second pending row is left for a further resolve pass \
+             against this newly-entered line, not replayed within the same \
+             call (T192 fix round 2)"
+        );
+
+        // Mirrors `show_text_content`'s own early-resolve loop: a render
+        // that measures "line 3\n" for real and calls this again drains the
+        // rest of the burst.
+        viewer.set_tall_line_geometry(1, 37);
+
+        assert_eq!(
+            viewer.top,
             4 * 7,
-            "the 2 pending rows must replay as 2 ordinary line-level moves, \
-             landing 2 display lines further than where this line started \
+            "the 2 pending rows must still add up to 2 ordinary line-level \
+             moves across the two calls, landing 2 display lines further \
+             than where this line started \
              (\"line 2\\n\" -> \"line 3\\n\" -> \"line 4\\n\")"
         );
         assert_eq!(viewer.text_row_offset, 0);
@@ -3122,28 +3267,28 @@ mod tests {
     }
 
     /// T190 fix round 4 (MAJOR regression fix): the confirmed-tall half of
-    /// `Viewer::resolve_pending_pages`, mirroring `set_tall_line_geometry_
+    /// `Viewer::resolve_pending_page_rows`, mirroring `set_tall_line_geometry_
     /// applies_pending_rows_once_confirmed_tall`'s own `pending_rows`
     /// coverage - once a render actually measures the line at `top` as
     /// genuinely taller than the content area, every page accumulated in
-    /// `pending_pages` while it was still unmeasured must land as real
+    /// `pending_page_rows` while it was still unmeasured must land as real
     /// `text_row_offset` steps, exactly like `pending_rows`'s own matching
     /// branch (this half was never the bug this round fixes - only the
     /// *not*-tall branch the two tests below cover was).
     #[test]
-    fn set_tall_line_geometry_applies_pending_pages_once_confirmed_tall() {
+    fn set_tall_line_geometry_applies_pending_page_rows_once_confirmed_tall() {
         let mut viewer = viewer_over(b"x");
-        viewer.pending_pages = 2;
+        viewer.pending_page_rows = 2;
         viewer.text_row_offset = 0;
 
         viewer.set_tall_line_geometry(140, 37);
 
         assert_eq!(
             viewer.text_row_offset, 2,
-            "the 2 pending pages must land as real text_row_offset steps \
-             now that this line is confirmed tall"
+            "the 2 pending page rows must land as real text_row_offset \
+             steps now that this line is confirmed tall"
         );
-        assert_eq!(viewer.pending_pages, 0, "consumed, not left to leak");
+        assert_eq!(viewer.pending_page_rows, 0, "consumed, not left to leak");
     }
 
     /// T190 fix round 4 (MAJOR regression fix): the double-`PageDown`
@@ -3157,7 +3302,7 @@ mod tests {
     /// as `row_capacity` individual line-level moves once the render that
     /// follows confirms the line is not tall after all - the regression
     /// [`Viewer::pending_rows`]'s own doc comment describes: before this
-    /// round split page-sized speculation into [`Viewer::pending_pages`],
+    /// round split page-sized speculation into [`Viewer::pending_page_rows`],
     /// both `PageDown`s' own page-sized steps shared `pending_rows` with
     /// `LineDown`'s line-sized ones, and [`Viewer::replay_pending_line_
     /// moves`] cannot tell them apart once merged - skipping roughly a
@@ -3210,8 +3355,8 @@ mod tests {
              speculate instead of skipping ahead on a mere guess"
         );
         assert_eq!(
-            viewer.pending_pages, 37,
-            "a page-sized step, accumulated in pending_pages - not \
+            viewer.pending_page_rows, 37,
+            "a page-sized step, accumulated in pending_page_rows - not \
              pending_rows, the MAJOR regression this round fixes"
         );
         assert_eq!(viewer.pending_rows, 0);
@@ -3238,7 +3383,7 @@ mod tests {
              line 1's own start either",
             after_start + 36 * 10,
         );
-        assert_eq!(viewer.pending_pages, 0, "consumed, not left to leak");
+        assert_eq!(viewer.pending_page_rows, 0, "consumed, not left to leak");
     }
 
     /// T190 fix round 4 (MAJOR regression fix): the double-`PageUp` repro
@@ -3302,8 +3447,8 @@ mod tests {
              first PageUp just moved onto, and must speculate instead"
         );
         assert_eq!(
-            viewer.pending_pages, -37,
-            "a page-sized step, accumulated in pending_pages - not \
+            viewer.pending_page_rows, -37,
+            "a page-sized step, accumulated in pending_page_rows - not \
              pending_rows"
         );
         assert_eq!(viewer.pending_rows, 0);
@@ -3329,7 +3474,7 @@ mod tests {
              \"before NNN\" lines instead), and not stuck at line 1's own \
              start either"
         );
-        assert_eq!(viewer.pending_pages, 0, "consumed, not left to leak");
+        assert_eq!(viewer.pending_page_rows, 0, "consumed, not left to leak");
         assert_eq!(
             viewer.page_up_anchor,
             Some(line1_start),
@@ -3475,7 +3620,7 @@ mod tests {
              1"
         );
         assert_eq!(
-            viewer.pending_pages, 50,
+            viewer.pending_page_rows, 50,
             "two page-sized speculative steps (2 * 25), not three - the \
              first PageDown was a real move, only the second and third \
              speculated"
@@ -3499,7 +3644,7 @@ mod tests {
              {page_end_2}), and not stuck at line 1's own start either",
             after_start + 49 * 8,
         );
-        assert_eq!(viewer.pending_pages, 0, "consumed, not left to leak");
+        assert_eq!(viewer.pending_page_rows, 0, "consumed, not left to leak");
     }
 
     /// Criterion 5(a), the `PageUp` mirror of the test just above, also with
@@ -3536,7 +3681,7 @@ mod tests {
              their own"
         );
         assert_eq!(
-            viewer.pending_pages, -50,
+            viewer.pending_page_rows, -50,
             "two page-sized speculative steps back, not three"
         );
         assert_eq!(viewer.pending_rows, 0);
@@ -3549,6 +3694,6 @@ mod tests {
             "must land exactly one further real page back, on line 0 - \
              not replayed as 2 * 25 individual line-level moves"
         );
-        assert_eq!(viewer.pending_pages, 0, "consumed, not left to leak");
+        assert_eq!(viewer.pending_page_rows, 0, "consumed, not left to leak");
     }
 }

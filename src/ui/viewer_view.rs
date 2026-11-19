@@ -960,6 +960,20 @@ struct TextPage {
     effective_row_offset: u64,
 }
 
+/// T193 (F36, Finding 69, item 2): a tall line's own last chunk's start row -
+/// `((total_rows - 1) / row_capacity) * row_capacity`, the same offset
+/// [`Viewer::step_tall_line_down`] itself would land on walking forward one
+/// page at a time from the first chunk. Factored out of [`layout_text_page`]'s
+/// own `LAST_CHUNK_SENTINEL` resolution and `show_text_content`'s own
+/// round-5 forward-correction loop (its own doc comment on that loop's
+/// `last_chunk_start` has why it needs the identical formula) - the two used
+/// to carry this arithmetic separately, risking one changing without the
+/// other ever being noticed. No behaviour change: both call sites pass the
+/// same already-measured `total_rows`/`row_capacity` they always did.
+fn last_chunk_start(total_rows: u64, row_capacity: u64) -> u64 {
+    ((total_rows - 1) / row_capacity) * row_capacity
+}
+
 /// *Changed by T172 (F36, Finding 60):* now takes `row_offset`, how many of
 /// the display line at `top`'s own wrapped rows to skip before painting it
 /// (`viewer.text_row_offset`'s own value for the real render; always 0 for
@@ -1184,9 +1198,7 @@ fn layout_text_page(
             let offset = if row_offset == LAST_ROW_SENTINEL {
                 (total_rows as u64 - 1) as usize
             } else if row_offset >= total_rows as u64 {
-                let last_chunk_start =
-                    ((total_rows as u64 - 1) / row_capacity as u64) * row_capacity as u64;
-                last_chunk_start as usize
+                last_chunk_start(total_rows as u64, row_capacity as u64) as usize
             } else {
                 row_offset as usize
             };
@@ -1572,6 +1584,16 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     let text_color = ui.visuals().text_color();
     let painter = ui.painter().clone();
 
+    // T192 (F36, Finding 68): captured here, before anything this render
+    // does can touch `viewer.layout` - including the early `Viewer::
+    // note_layout`/`Viewer::set_tall_line_geometry` calls just below, needed
+    // to resolve a same-frame `pending_rows`/`pending_page_rows` buffer
+    // before painting - so the "did this frame's own layout actually
+    // change" comparison this function's own doc comment describes still
+    // compares against the *previous* frame's layout, not an intermediate
+    // value this same frame already produced.
+    let previous_layout = viewer.layout;
+
     let mut top = viewer.top;
     // T172 (F36, Finding 60): `row_offset` only ever applies to `top`'s own,
     // real, as-yet-unchanged line - every place below that recomputes `top`
@@ -1617,6 +1639,28 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
             Ok(t) if t != top => {
                 top = t;
                 row_offset = 0;
+                // T193 round 3 (code review MAJOR): write the correction
+                // THROUGH to `viewer.top` itself, not just this function's
+                // own local `top` - mirroring exactly what `Viewer::
+                // finish_move`'s own `top_changed` branch already does
+                // whenever `top` genuinely changes for any other reason.
+                // Without this, the pending-resolve loop just below (which
+                // reads `viewer.top`, not the local `top`) would see
+                // `viewer.top` still at its stale, pre-correction value,
+                // treat that mismatch as "something changed, re-resolve
+                // against `viewer.top`", and put the stale `top` right back
+                // - falling through into the EOF backward-correction loop
+                // further down, which can then crawl back from the stale
+                // position one display line at a time, an astronomical
+                // number of iterations for a sufficiently large stale
+                // length. Also reset the pending-move state, exactly like
+                // `finish_move`'s own reset: any pending burst buffered
+                // against a line that is about to stop existing is
+                // meaningless once `top` is forcibly corrected like this.
+                viewer.top = t;
+                viewer.text_row_offset = 0;
+                viewer.pending_rows = 0;
+                viewer.pending_page_rows = 0;
                 let (new_page, err) = layout_text_page(
                     viewer,
                     top,
@@ -1631,6 +1675,103 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
             }
             Ok(_) => {}
             Err(e) => read_error = Some(e),
+        }
+    }
+
+    // T192 (F36, Finding 68): resolve a same-frame speculative `Viewer::
+    // pending_rows`/`Viewer::pending_page_rows` buffer against *this* real
+    // measurement of the line at `top` right away, rather than only at this
+    // function's own very end (`Viewer::set_tall_line_geometry`'s call
+    // there, unchanged, still runs too - a no-op by the time it does, since
+    // resolving always drains both fields to 0) - without this, the frame
+    // that finally measures a freshly-entered line still painted `page`
+    // exactly as laid out above, from the *un*resolved `row_offset`/`top`,
+    // and only applied the correction the renderer's own save-back logic
+    // picked up afterward to the *next* frame - a one-frame "catch-up" lag
+    // on every speculated step, worst on a short line a same-frame burst
+    // buffered against on the mistaken guess it might be tall (T192's own
+    // fix just above closes that gap) and then this measurement shows is
+    // not. `Viewer::note_layout` must run first - before `Viewer::
+    // set_tall_line_geometry` resolves anything - so `Viewer::
+    // replay_pending_line_moves`/`Viewer::real_page_down_target`/`Viewer::
+    // real_page_up_step` (reached from the "not actually tall" branch of
+    // either resolution) see *this* render's own fresh `page_end`/
+    // `eof_visible`, not whatever the previous frame left there; resolving
+    // can itself move `viewer.top`/`viewer.text_row_offset` (that same
+    // branch, or the "genuinely tall" branch's own offset adjustment), so
+    // `top`/`row_offset`/`page` are re-synced and this line is laid out
+    // again from scratch whenever either did, before any of the
+    // correction loops below - which only ever read the local `page`/`top`
+    // this function already has, never `viewer.layout` directly - or the
+    // final paint ever see it.
+    //
+    // Only attempted when there is actually something to resolve (the
+    // overwhelming common case: both fields are 0, nothing was ever
+    // speculated against the line at `top` this frame) - skipped, exactly
+    // like every other correction below, whenever this render's own first
+    // read already failed.
+    //
+    // *Changed by T192 fix round 2 (code + ux review MAJOR):* moved to run
+    // after the `clamp_top_into` block just above, not before it - a `top`
+    // left stale by a concurrent shrink (F36.9) must be pulled back inside
+    // the file before anything here asks `Viewer` to resolve a pending
+    // burst against it (code review finding 3): `Viewer::
+    // replay_pending_line_moves`'s own loop (that function's own doc
+    // comment) is only provably bounded once `top` itself is sane, and this
+    // block is the one place in this function, other than the backward/
+    // forward correction loops further down, that can drive `top` forward
+    // or backward on `Viewer`'s behalf before this frame's final paint.
+    //
+    // *Changed by T192 fix round 2 (code + ux review MAJOR):* this is now a
+    // bounded loop, not a single pass. [`Viewer::replay_pending_line_
+    // moves`] no longer blindly replays an entire swallowed burst as flat
+    // line moves in one call - it takes exactly one swallowed step, stops
+    // the instant that step lands on a new, still-unmeasured line (so that
+    // line's own tall-line-entry logic - `LAST_ROW_SENTINEL` on an upward
+    // entry - gets to run, rather than defaulting to row 0 the way a flat
+    // replay used to), and leaves whatever is left of the burst in
+    // `Viewer::pending_rows` for this loop to resolve against that line's
+    // own real measurement on the next iteration. One iteration therefore
+    // crosses at most one display line; `pending_budget` - the burst's own
+    // original size, captured once before the loop starts rather than
+    // recomputed each iteration (it can only shrink after that) - plus one
+    // is a safe, provably-terminating bound: a burst of N buffered steps
+    // can cross at most N lines in a single resolve pass, so N+1 iterations
+    // is always enough to either exhaust it or hit a read error. This is
+    // what lets a burst correctly walk across several ordinary short lines
+    // in one frame before finally landing on, and correctly entering, a
+    // genuinely tall line - not just the one line immediately below/above
+    // where the burst started.
+    if read_error.is_none() && (viewer.pending_rows != 0 || viewer.pending_page_rows != 0) {
+        let pending_budget = viewer
+            .pending_rows
+            .unsigned_abs()
+            .max(viewer.pending_page_rows.unsigned_abs());
+        for _ in 0..=pending_budget {
+            let early_page_lines = page.lines.len().max(1);
+            viewer.note_layout(early_page_lines, page.page_end, page.eof_visible);
+            viewer.set_tall_line_geometry(page.first_line_rows, page.row_capacity);
+            if viewer.top != top || viewer.text_row_offset != row_offset {
+                top = viewer.top;
+                row_offset = viewer.text_row_offset;
+                let (new_page, err) = layout_text_page(
+                    viewer,
+                    top,
+                    row_offset,
+                    content_rect,
+                    &font_id,
+                    text_color,
+                    &painter,
+                );
+                page = new_page;
+                read_error = err;
+                if read_error.is_some() {
+                    break;
+                }
+            }
+            if viewer.pending_rows == 0 && viewer.pending_page_rows == 0 {
+                break;
+            }
         }
     }
 
@@ -1754,9 +1895,8 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
             // already on this line's last chunk is in, without needing to
             // re-lay it out again to find out.
             if page.first_line_rows > page.row_capacity {
-                let last_chunk_start = ((page.first_line_rows as u64 - 1)
-                    / page.row_capacity as u64)
-                    * page.row_capacity as u64;
+                let last_chunk_start =
+                    last_chunk_start(page.first_line_rows as u64, page.row_capacity as u64);
                 if page.effective_row_offset < last_chunk_start {
                     let (last_chunk_page, err) = layout_text_page(
                         viewer,
@@ -1950,7 +2090,6 @@ fn show_text_content(ui: &mut egui::Ui, viewer: &mut Viewer, palette: &Palette) 
     // so it remains an escape even while every other movement keeps
     // failing.
 
-    let previous_layout = viewer.layout;
     let page_lines = page.lines.len().max(1);
     viewer.note_layout(page_lines, page.page_end, page.eof_visible);
     // T172 (F36, Finding 60): fed back regardless of whether the line at
@@ -6159,6 +6298,253 @@ mod tests {
         );
     }
 
+    /// Shared body for the four `clamp_top_into_write_through_*` regression
+    /// tests just below (T191+T192+T193 round 3, code review MAJOR): the
+    /// exact same shape as `a_file_shrunk_far_past_tops_old_position_
+    /// corrects_in_a_bounded_number_of_calls` just above (same claimed
+    /// length, same tiny real backing bytes, same spawned-thread-plus-
+    /// `recv_timeout` hang detection so a regression fails cleanly instead of
+    /// hanging the suite), but with a nonzero `pending_rows`/
+    /// `pending_page_rows` (whichever the caller asks for) set on the viewer
+    /// *before* the render, reproducing the round-3 finding: the pending-
+    /// resolve loop that now runs after `clamp_top_into` must see the
+    /// corrected `top` through `viewer.top` itself, not a stale, pre-
+    /// correction value only the local `top` was fixed to - or it re-
+    /// resolves against the stale value, puts it back, and falls into the
+    /// backward-correction loop's own multi-million-iteration crawl.
+    fn run_clamp_top_into_write_through_probe(
+        pending_rows: i64,
+        pending_page_rows: i64,
+    ) -> (u32, bool, u64) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel::<(u32, bool, u64)>();
+        std::thread::spawn(move || {
+            let real_bytes = b"line a\nline b\nline c\n".to_vec();
+            let claimed_len = 1u64 << 60;
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let reader = CountingTinyReader {
+                inner: Cursor::new(real_bytes),
+                calls: calls.clone(),
+            };
+            let source = crate::viewer::FileSource::new(Box::new(reader), claimed_len);
+            let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\shrunk.txt"), source);
+            viewer.top = claimed_len - 1024; // Deep into the old, now-gone end.
+            viewer.pending_rows = pending_rows;
+            viewer.pending_page_rows = pending_page_rows;
+
+            let mut state = state_with_no_viewers();
+            state.viewers.push(viewer);
+            let ctx = egui::Context::default();
+            let mut theme_sync = ThemeSync::new();
+
+            let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let _ = tx.send((
+                calls.get(),
+                state.viewers[0].error.is_none(),
+                state.viewers[0].top,
+            ));
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "render() did not complete within 10s with pending_rows={pending_rows}, \
+                     pending_page_rows={pending_page_rows} set - the pending-resolve loop likely \
+                     put the stale, pre-clamp top back and fell into the backward-correction \
+                     loop's own unbounded walk (clamp_top_into's correction is probably not \
+                     being written through to viewer.top itself)"
+                )
+            })
+    }
+
+    /// T191+T192+T193 round 3 (code review MAJOR): `pending_rows = 1` (a
+    /// downward-buffered single-row burst) must not reintroduce the hang
+    /// `clamp_top_into`'s own write-through fixes.
+    #[test]
+    fn clamp_top_into_write_through_with_pending_rows_plus_one() {
+        let (call_count, error_is_none, top) = run_clamp_top_into_write_through_probe(1, 0);
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(top, 0, "must land on the tiny real file's own start");
+    }
+
+    /// Same as above, but with `pending_rows = -1` (an upward-buffered
+    /// single-row burst).
+    #[test]
+    fn clamp_top_into_write_through_with_pending_rows_minus_one() {
+        let (call_count, error_is_none, top) = run_clamp_top_into_write_through_probe(-1, 0);
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(top, 0, "must land on the tiny real file's own start");
+    }
+
+    /// Same shape, but with `pending_page_rows = 1` (a downward-buffered
+    /// page-sized burst) instead of `pending_rows`.
+    #[test]
+    fn clamp_top_into_write_through_with_pending_page_rows_plus_one() {
+        let (call_count, error_is_none, top) = run_clamp_top_into_write_through_probe(0, 1);
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(top, 0, "must land on the tiny real file's own start");
+    }
+
+    /// Same shape, but with `pending_page_rows = -1` (an upward-buffered
+    /// page-sized burst).
+    #[test]
+    fn clamp_top_into_write_through_with_pending_page_rows_minus_one() {
+        let (call_count, error_is_none, top) = run_clamp_top_into_write_through_probe(0, -1);
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(top, 0, "must land on the tiny real file's own start");
+    }
+
+    /// Tester-added, final acceptance pass for T191+T192+T193: an
+    /// independently-chosen variant of `run_clamp_top_into_write_through_
+    /// probe`'s own stale-top-after-shrink scenario (T191/T192/T193 round 3,
+    /// code review MAJOR) - deliberately different on every axis the task
+    /// asked for: a different claimed length (`1 << 45`, not `1 << 60`), a
+    /// different real backing file (`"alpha\nbeta\ngamma\ndelta\n"`, 4 lines,
+    /// not the existing probe's 3), and a different pending-burst magnitude
+    /// (`pending_rows = 9`, not `+-1`). If `clamp_top_into`'s own write-
+    /// through (`viewer.top = t` alongside the local `top` correction,
+    /// `show_text_content`'s own doc comment on that block) ever regresses
+    /// away, the pending-resolve loop just below it would re-resolve this
+    /// burst against the stale, pre-correction `viewer.top` and fall into
+    /// the backward-correction loop's own unbounded crawl - exactly like the
+    /// sibling probes, just with different numbers so a fix that happens to
+    /// special-case the existing literals cannot slip past unnoticed.
+    #[test]
+    fn clamp_top_into_write_through_fresh_variant_with_pending_rows_plus_nine() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel::<(u32, bool, u64)>();
+        std::thread::spawn(move || {
+            let real_bytes = b"alpha\nbeta\ngamma\ndelta\n".to_vec();
+            let claimed_len = 1u64 << 45;
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let reader = CountingTinyReader {
+                inner: Cursor::new(real_bytes),
+                calls: calls.clone(),
+            };
+            let source = crate::viewer::FileSource::new(Box::new(reader), claimed_len);
+            let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\shrunk2.txt"), source);
+            viewer.top = claimed_len - 777; // Deep into the old, now-gone end.
+            viewer.pending_rows = 9;
+            viewer.pending_page_rows = 0;
+
+            let mut state = state_with_no_viewers();
+            state.viewers.push(viewer);
+            let ctx = egui::Context::default();
+            let mut theme_sync = ThemeSync::new();
+
+            let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let _ = tx.send((
+                calls.get(),
+                state.viewers[0].error.is_none(),
+                state.viewers[0].top,
+            ));
+        });
+
+        let (call_count, error_is_none, top) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                "render() did not complete within 10s with a fresh claimed_len/content/pending \
+                 combination - the pending-resolve loop likely put the stale, pre-clamp top back \
+                 and fell into the backward-correction loop's own unbounded walk"
+            )
+            });
+
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(top, 0, "must land on the tiny real file's own start");
+    }
+
+    /// Tester-added sibling of the test just above: both `pending_rows` and
+    /// `pending_page_rows` set nonzero *simultaneously* (`3` and `-6`) -  a
+    /// combination none of the existing single-field probes exercise - over
+    /// a real backing file with no trailing LF at all (`"zzzzzzzzzzzzzzzzzzzz"`,
+    /// one single display line, the opposite shape from every sibling
+    /// probe's multi-line fixture) and yet another distinct claimed length
+    /// (`1 << 50`). Confirms the write-through fix holds regardless of which
+    /// of the two pending fields (or both at once) are buffered, and
+    /// regardless of whether the real file has any line structure at all.
+    #[test]
+    fn clamp_top_into_write_through_fresh_variant_with_both_pending_fields_set() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel::<(u32, bool, u64)>();
+        std::thread::spawn(move || {
+            let real_bytes = b"zzzzzzzzzzzzzzzzzzzz".to_vec();
+            let claimed_len = 1u64 << 50;
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let reader = CountingTinyReader {
+                inner: Cursor::new(real_bytes),
+                calls: calls.clone(),
+            };
+            let source = crate::viewer::FileSource::new(Box::new(reader), claimed_len);
+            let mut viewer = Viewer::from_source(1, PathBuf::from(r"D:\x\shrunk3.txt"), source);
+            viewer.top = claimed_len / 2; // Deep into the old, now-gone end.
+            viewer.pending_rows = 3;
+            viewer.pending_page_rows = -6;
+
+            let mut state = state_with_no_viewers();
+            state.viewers.push(viewer);
+            let ctx = egui::Context::default();
+            let mut theme_sync = ThemeSync::new();
+
+            let _ = render(&ctx, &mut state, &mut theme_sync, windowed_input());
+
+            let _ = tx.send((
+                calls.get(),
+                state.viewers[0].error.is_none(),
+                state.viewers[0].top,
+            ));
+        });
+
+        let (call_count, error_is_none, top) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "render() did not complete within 10s with both pending fields set over a \
+                 single-line, no-LF real file - the pending-resolve loop likely put the stale, \
+                 pre-clamp top back and fell into the backward-correction loop's own unbounded \
+                 walk"
+                )
+            });
+
+        assert!(
+            call_count < 200,
+            "must still cost a small, bounded number of reader calls - got {call_count}"
+        );
+        assert!(error_is_none);
+        assert_eq!(
+            top, 0,
+            "must land on the tiny real file's own (single-line) start"
+        );
+    }
+
     /// T132 fix round 3 (code review + UX review MINOR): a page layout that
     /// changes between two frames - here, a window resize changing how many
     /// display lines fit - must request a repaint on its own, rather than
@@ -7984,6 +8370,16 @@ mod tests {
     /// entirely - every line's start, including its own, is reachable by
     /// real LF search, so this fixture exercises gap 1 on its own without
     /// also tripping over that separate gap.
+    ///
+    /// *(T191, F36 Finding 67: that separate gap is now fixed in
+    /// `text::prev_line_start` itself - the sibling test just below,
+    /// `page_up_exactly_reverses_the_page_down_sequence_across_a_hard_split_
+    /// tall_line`, is this same fixture shape with a genuine hard split in
+    /// place of the real trailing LF, confirming `PageUp` reverses
+    /// `PageDown` there too now. This test's own fixture is left as a real
+    /// trailing LF regardless, since it is still a perfectly good fixture
+    /// for gap 1 on its own and there is no need to make it also depend on
+    /// T191's fix.)*
     #[test]
     fn page_up_exactly_reverses_the_page_down_sequence_across_a_tall_line() {
         fn narrow_input() -> egui::RawInput {
@@ -8066,6 +8462,239 @@ mod tests {
                 actual, expected,
                 "PageUp must retrace PageDown's own sequence in reverse: \
                  {positions:?}"
+            );
+        }
+    }
+
+    /// T191 (F36, Finding 67): the same shape as the sibling test just
+    /// above (`page_up_exactly_reverses_the_page_down_sequence_across_a_
+    /// tall_line`), but the tall line is a genuine hard split - 1,030 TAB
+    /// bytes (6 past `text::MAX_LINE_BYTES`) plus a real trailing LF, so
+    /// forward decoding (`text::line_at`, chained from the line's own
+    /// start) splits it into two display lines: a 1,024-byte hard split,
+    /// then a 6-byte, real-LF-ended remainder. Investigating this exact
+    /// fixture shape during T190's own review is what originally surfaced
+    /// `text::prev_line_start`'s gap (filed as Finding 67, fixed by T191):
+    /// `PageUp` walking back past the first ordinary line after the tall
+    /// line needed `prev_line_start` to resolve back across the hard
+    /// split's own start, which it could not do correctly before. With that
+    /// fixed, `PageUp` must retrace `PageDown`'s own sequence exactly here
+    /// too, the same property the sibling test already pins for a
+    /// non-hard-split tall line.
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_across_a_hard_split_tall_line() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 1000.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("short {n}\n").as_bytes());
+        }
+        bytes.extend(std::iter::repeat_n(b'\t', 1_030));
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Warm-up passes, same reasoning as the sibling test above.
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        let mut within_line_steps = 0;
+        for _ in 0..7 {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let position = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            if position.0 == positions.last().expect("non-empty").0 {
+                within_line_steps += 1;
+            }
+            positions.push(position);
+        }
+        assert!(
+            within_line_steps >= 2,
+            "this fixture must exercise at least two PageDowns that page \
+             within the tall line (top unchanged, text_row_offset \
+             advancing) - a genuinely multi-chunk tall line - or this test \
+             proves nothing: {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must still be comfortably short of this fixture's own \
+             real EOF: {positions:?}"
+        );
+
+        // Page all the way back up - must retrace `positions` exactly in
+        // reverse, including stepping back across the hard split itself
+        // (T191, F36 Finding 67 - this is the exact walk that used to land
+        // on a nonsense mid-chunk byte instead).
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = narrow_input();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse \
+                 across a hard-split tall line too: {positions:?}"
+            );
+        }
+    }
+
+    /// Tester-added, final acceptance pass for T191 (F36, Finding 67): an
+    /// independently-chosen fixture from the sibling test just above -
+    /// different byte count (2,100 TAB bytes, not 1,030 - spanning *two*
+    /// chained hard splits, 1,024 + 1,024, plus a 52-byte real-LF-ended
+    /// remainder, not just one) and a different window size (640x480, not
+    /// 500x1000) - confirming `prev_line_start`'s extended backward search
+    /// (T191) also lands PageUp exactly back where PageDown came from when
+    /// walking back across *more than one* chained hard-split chunk, not
+    /// only a single one.
+    #[test]
+    fn page_up_exactly_reverses_the_page_down_sequence_across_a_two_chunk_hard_split_tall_line() {
+        fn window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("line {n}\n").as_bytes());
+        }
+        let tab_run = 2_100;
+        bytes.extend(std::iter::repeat_n(b'\t', tab_run));
+        bytes.push(b'\n');
+        // Deliberately generous (2,000, not T191's own sibling test's 200) -
+        // this fixture's tall line itself consumes many more pages than the
+        // single-hard-split sibling's does (two full hard splits, not one),
+        // so this needs a lot more runway after it to stay comfortably short
+        // of EOF for the whole forward walk below.
+        for n in 0..2_000u32 {
+            bytes.extend_from_slice(format!("tail {n:04}\n").as_bytes());
+        }
+        assert!(
+            tab_run > 2 * text::MAX_LINE_BYTES,
+            "sanity: must span two full hard splits, not just one: {tab_run} bytes"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        // Warm-up passes, same reasoning as the sibling tests above.
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+
+        assert_eq!(state.viewers[0].top, 0);
+        assert_eq!(state.viewers[0].text_row_offset, 0);
+
+        let mut positions = vec![(state.viewers[0].top, state.viewers[0].text_row_offset)];
+        let mut within_line_steps = 0;
+        let mut reached_second_chunk = false;
+        let mut reached_third_chunk_or_beyond = false;
+        // Generous upper bound: unlike the sibling test's single-hard-split
+        // fixture, this one must page through *two* full 1,024-byte hard
+        // splits (each several dozen wrapped rows at this narrower/shorter
+        // window than the sibling test's) before ever reaching the small
+        // real-LF-ended remainder - exactly how many `PageDown`s that takes
+        // depends on exact row metrics this test deliberately does not
+        // hard-code. Stops a fixed 3 presses after both chunk boundaries are
+        // confirmed crossed, rather than running the full budget every time,
+        // so this stays comfortably clear of this fixture's own real EOF
+        // regardless of exactly how many rows each hard-split chunk wraps to
+        // at this window size.
+        let mut steps_since_both_chunks_reached: Option<u32> = None;
+        for _ in 0..60 {
+            let mut input = window();
+            input
+                .events
+                .push(key_event(egui::Key::PageDown, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let position = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            if position.0 == positions.last().expect("non-empty").0 {
+                within_line_steps += 1;
+            }
+            if position.0 >= text::MAX_LINE_BYTES as u64 {
+                reached_second_chunk = true;
+            }
+            if position.0 >= 2 * text::MAX_LINE_BYTES as u64 {
+                reached_third_chunk_or_beyond = true;
+            }
+            positions.push(position);
+            if state.viewers[0].layout.eof_visible {
+                break;
+            }
+            if reached_second_chunk && reached_third_chunk_or_beyond {
+                let steps = steps_since_both_chunks_reached.get_or_insert(0);
+                *steps += 1;
+                if *steps >= 3 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            within_line_steps >= 2,
+            "this fixture must exercise at least two PageDowns that page \
+             within the tall line (top unchanged, text_row_offset \
+             advancing) - a genuinely multi-chunk tall line - or this test \
+             proves nothing: {positions:?}"
+        );
+        assert!(
+            reached_second_chunk,
+            "this fixture must actually walk `top` across the first \
+             hard-split chunk boundary (byte 1024) onto the second chunk: \
+             {positions:?}"
+        );
+        assert!(
+            reached_third_chunk_or_beyond,
+            "this fixture must actually walk `top` across the *second* \
+             hard-split chunk boundary (byte 2048) too, exercising more \
+             than one chained hard split, not just one: {positions:?}"
+        );
+        assert!(
+            !state.viewers[0].layout.eof_visible,
+            "sanity: must still be comfortably short of this fixture's own \
+             real EOF (otherwise the PageUp walk below would be exercising \
+             the unrelated EOF backward-correction loop too): {positions:?}"
+        );
+
+        for &expected in positions.iter().rev().skip(1) {
+            let mut input = window();
+            input
+                .events
+                .push(key_event(egui::Key::PageUp, egui::Modifiers::NONE));
+            let _ = render(&ctx, &mut state, &mut theme_sync, input);
+            let actual = (state.viewers[0].top, state.viewers[0].text_row_offset);
+            assert_eq!(
+                actual, expected,
+                "PageUp must retrace PageDown's own sequence in reverse \
+                 across a two-chunk chained hard split too: {positions:?}"
             );
         }
     }
@@ -9531,6 +10160,808 @@ mod tests {
              must land 6 rows up from its own last row - the entering \
              step itself, plus 5 further single-row steps in the same \
              burst"
+        );
+    }
+
+    /// T192 (F36, Finding 68): the sibling test just above uses 1,020 tabs,
+    /// close enough to `text::MAX_LINE_BYTES` that `Viewer::is_likely_tall`'s
+    /// own byte-length heuristic already caught it before this task - this
+    /// one uses far fewer, well clear of that heuristic (a TSV row with
+    /// hundreds of short/empty fields is the real-world shape, not a run
+    /// anywhere near the 1024-byte cap), so it still wraps to many more rows
+    /// than the content area at this narrow window purely from TAB
+    /// expansion. Before T192, a wheel notch's own burst of `LineUp`s
+    /// entering this line from below - while it is still freshly-landed-on
+    /// and unmeasured this same frame - read `is_likely_tall`'s correct "not
+    /// tall by byte length" verdict as the end of the story and skipped
+    /// straight over it to the line before. This also doubles as the
+    /// "resolve before paint" half of the same finding: everything below is
+    /// checked after the one render that processes the whole notch, with no
+    /// second render in between, so a lingering one-frame "catch-up" lag
+    /// would show up as this same assertion failing.
+    #[test]
+    fn a_wheel_notch_steps_into_a_short_tab_dense_tall_line_from_below_without_skipping_it() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 200.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"lead\n".to_vec();
+        let tall_start = bytes.len() as u64;
+        let tab_run = 300;
+        bytes.extend(std::iter::repeat_n(b'\t', tab_run));
+        bytes.push(b'\n');
+        let after_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"tail\n");
+        assert!(
+            tab_run as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "must stay well clear of is_likely_tall's own byte-length \
+             heuristic, or this does not exercise the gap T192 closes: \
+             {tab_run} bytes"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        // Measured and confirmed short *before* the burst below, exactly
+        // like the sibling test above - the tall line only becomes
+        // freshly-landed-on and unmeasured once the burst's own first
+        // `LineUp` actually enters it, within the one render just below.
+        state.viewers[0].top = after_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, after_start, "sanity");
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0), // 1 notch up (3 LineUps).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the burst's own first LineUp must land on the short, \
+             TAB-dense tall line - not skip straight past it to \"lead\""
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 3,
+            "need enough rows left after the burst's own 3 single-row \
+             steps for this test to mean anything: {total_rows} rows at a \
+             capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset,
+            total_rows - 3,
+            "a single wheel notch (3 LineUps) entering this line from \
+             below must land 3 rows up from its own last row - the \
+             entering step itself, plus 2 further single-row steps in the \
+             same burst, all resolved by the one render that processed the \
+             whole notch - not just 1 row, and not left for a second \
+             render to catch up"
+        );
+
+        // The "catch-up lag" half of Finding 68: `top`/`text_row_offset`
+        // settling correctly (just checked above) is not, by itself, proof
+        // that the *pixels this same frame painted* show that settled
+        // result rather than the entering step's own last-row chunk, left
+        // uncorrected until a second render. Compare against an
+        // independently constructed "ground truth" - a fresh viewer over
+        // the same bytes, with `top`/`text_row_offset` set directly to the
+        // already-known-correct final values and rendered once - which can
+        // only ever paint from a fully resolved offset, never a sentinel.
+        // If this frame's own `visible_top` (the real byte offset of the
+        // first visible row, `ui/viewer_view.rs::show_text_content`'s own
+        // "fed back unconditionally" rule) matches that ground truth
+        // exactly, this frame already painted the fully resolved chunk.
+        let burst_visible_top = state.viewers[0].layout.visible_top;
+
+        let mut ground_truth = state_with_no_viewers();
+        ground_truth.viewers.push(viewer_over(1, &bytes));
+        let ground_ctx = egui::Context::default();
+        let mut ground_theme_sync = ThemeSync::new();
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            narrow_input(),
+        );
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            narrow_input(),
+        );
+        ground_truth.viewers[0].top = tall_start;
+        ground_truth.viewers[0].text_row_offset = total_rows - 3;
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            narrow_input(),
+        );
+        assert_eq!(
+            burst_visible_top, ground_truth.viewers[0].layout.visible_top,
+            "the one render that processed the whole wheel notch must \
+             already have painted the fully resolved chunk (3 rows up from \
+             the last) - matching a direct, already-settled render over \
+             the same line - not the entering step's own last-row chunk, \
+             left for a second render to correct"
+        );
+    }
+
+    /// T192 (F36, Finding 68)'s own `LineDown`/downward mirror of the test
+    /// just above: the same short, TAB-dense line - well clear of
+    /// `Viewer::is_likely_tall`'s own byte-length heuristic - entered from
+    /// *above* this time, by a single wheel notch's own burst of 3
+    /// `LineDown`s. Before T192, `Viewer::step_tall_line_down_by`'s own
+    /// still-"likely tall"-only gate on its `top_line_rows_fresh` branch
+    /// meant the burst's 2nd/3rd `LineDown` - landing on this same,
+    /// freshly-entered, not-yet-measured line the 1st `LineDown` had just
+    /// stepped onto - re-asked `is_likely_tall`, got the same "not tall by
+    /// byte length" verdict the entering move itself would have, and fell
+    /// through to the ordinary line-level `LineDown`, skipping the rest of
+    /// this line entirely to land on "tail" instead.
+    #[test]
+    fn a_wheel_notch_steps_into_a_short_tab_dense_tall_line_from_above_without_skipping_it() {
+        fn narrow_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 200.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"lead\n".to_vec();
+        let tall_start = bytes.len() as u64;
+        let tab_run = 300;
+        bytes.extend(std::iter::repeat_n(b'\t', tab_run));
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"tail\n");
+        assert!(
+            tab_run as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "must stay well clear of is_likely_tall's own byte-length \
+             heuristic, or this does not exercise the gap T192 closes: \
+             {tab_run} bytes"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+
+        // Measured and confirmed short *before* the burst below, exactly
+        // like the upward sibling test - the tall line only becomes
+        // freshly-landed-on and unmeasured once the burst's own first
+        // `LineDown` actually enters it, within the one render just below.
+        state.viewers[0].top = 0;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, narrow_input());
+        assert_eq!(state.viewers[0].top, 0, "sanity");
+
+        let mut input = narrow_input();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0), // 1 notch down (3 LineDowns).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the burst's own first LineDown must land on the short, \
+             TAB-dense tall line - not skip straight past it to \"tail\""
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 3,
+            "need enough rows left after the burst's own 3 single-row \
+             steps for this test to mean anything: {total_rows} rows at a \
+             capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 2,
+            "a single wheel notch (3 LineDowns) entering this line from \
+             above must land 2 rows past its own first row - the entering \
+             step itself lands on row 0, then 2 further single-row steps \
+             in the same burst, all resolved by the one render that \
+             processed the whole notch"
+        );
+    }
+
+    /// T192 fix round 2 (code + ux review MAJOR regression fix): a
+    /// same-frame wheel notch (or any same-frame multi-key burst) must not
+    /// skip a tall line entirely just because reaching it takes more than
+    /// the burst's own *first* step - `Viewer::replay_pending_line_moves`'s
+    /// own doc comment has the exact mechanism this closes. Deliberately a
+    /// different literal fixture from every sibling T190/T192 test in this
+    /// file (none of them use a single `"lead\n"` line immediately next to
+    /// the tall line): 5 short `before NNN` lines, a 1,020-TAB tall line
+    /// (139-ish rows at this window - well inside `Viewer::is_likely_tall`'s
+    /// own byte-length heuristic too, unlike the sibling tests just above -
+    /// this bug does not depend on dodging that heuristic, since T192
+    /// dropped it from this path entirely), then `x1`, `x2`, `x3`, then 200
+    /// more short `after NNN` lines. Wheel-up (one notch, 3 same-frame
+    /// `LineUp`s) from `x2`'s own start must cross `x1` - a genuinely
+    /// ordinary, already-measured 1-row line - *within the same burst* and
+    /// still correctly enter the tall line beyond it, landing deep inside
+    /// it (its own last row, stepped back once more by the burst's one
+    /// remaining event) - not skip straight over the tall line to land on
+    /// `before 004`, the exact regression both reviewers found in T192's
+    /// own `replay_pending_line_moves` (it used to replay a whole swallowed
+    /// burst as flat line moves in one pass, with no chance for a line it
+    /// crossed partway through to be entered properly if it turned out
+    /// tall).
+    #[test]
+    fn a_wheel_notch_crosses_an_ordinary_line_before_correctly_entering_a_tall_line_above_it() {
+        fn window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 640.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("before {n:03}\n").as_bytes());
+        }
+        let tall_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"x1\n");
+        let x2_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"x2\nx3\n");
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+
+        // Measured and confirmed short *before* the burst below, exactly
+        // like the sibling T192 tests above - `x1` must likewise be
+        // measured short by an intervening render, below, before the burst
+        // itself runs, or this would not exercise crossing an *already-
+        // measured* ordinary line within the burst.
+        state.viewers[0].top = x2_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        assert_eq!(state.viewers[0].top, x2_start, "sanity");
+
+        let mut input = window();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0), // 1 notch up (3 LineUps).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the burst must cross x1 (an ordinary, already-measured 1-row \
+             line) and still land on the tall line - not skip past it to \
+             \"before 004\""
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 3,
+            "need enough rows left for this test to mean anything: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset,
+            total_rows - 2,
+            "crossing x1 consumes one of the burst's 3 LineUps; the \
+             entering step itself must land on this line's own last row, \
+             and the burst's one remaining LineUp must step back one \
+             further row from there - not land on row 0 (skipping the \
+             rest of the burst), and not get lost crossing x1 entirely"
+        );
+
+        // T192's own "catch-up lag" half (its own doc comment, and the
+        // sibling `a_wheel_notch_steps_into_a_short_tab_dense_tall_line_
+        // from_below_without_skipping_it` test's own matching check): `top`/
+        // `text_row_offset` settling correctly, just confirmed above, is
+        // not by itself proof that the *pixels this same frame painted*
+        // already show that settled result, rather than an intermediate
+        // step left for a second render to catch up on - which is exactly
+        // what crossing x1 and *then* landing on the tall line, across more
+        // than one pass of `show_text_content`'s own early-resolve loop,
+        // risks if that loop resolves `Viewer::pending_rows` far enough to
+        // reach the right final `top`/`text_row_offset` without actually
+        // looping its own `layout_text_page` call enough times to match.
+        // Compared, as in that sibling test, against an independently
+        // constructed "ground truth" - a fresh viewer with `top`/
+        // `text_row_offset` set directly to the already-known-correct
+        // final values and rendered once, which can only ever paint from a
+        // fully resolved offset, never a sentinel.
+        let burst_visible_top = state.viewers[0].layout.visible_top;
+
+        let mut ground_truth = state_with_no_viewers();
+        ground_truth.viewers.push(viewer_over(1, &bytes));
+        let ground_ctx = egui::Context::default();
+        let mut ground_theme_sync = ThemeSync::new();
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        ground_truth.viewers[0].top = tall_start;
+        ground_truth.viewers[0].text_row_offset = total_rows - 2;
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+
+        assert_eq!(
+            burst_visible_top, ground_truth.viewers[0].layout.visible_top,
+            "the one render that processed the whole wheel notch - crossing \
+             x1 and landing deep inside the tall line - must already have \
+             painted the fully resolved row, matching a direct, \
+             already-settled render over the same line - not an \
+             intermediate step (e.g. the tall line's own entering row) left \
+             for a second render to correct"
+        );
+    }
+
+    /// T192 fix round 2 (code + ux review MAJOR regression fix): the
+    /// downward mirror of the test just above - approaching the tall line
+    /// from *above* this time, crossing an ordinary line within the same
+    /// wheel-down burst before correctly entering it. Independent fixture
+    /// from the sibling test above (different line names/positions, tall
+    /// line now below the crossed ordinary line rather than above it).
+    #[test]
+    fn a_wheel_notch_crosses_an_ordinary_line_before_correctly_entering_a_tall_line_below_it() {
+        fn window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 640.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for n in 0..5u32 {
+            bytes.extend_from_slice(format!("before {n:03}\n").as_bytes());
+        }
+        let y1_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"y1\n");
+        bytes.extend_from_slice(b"y2\n");
+        let tall_start = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(b'\t', 1_020));
+        bytes.push(b'\n');
+        for n in 0..200u32 {
+            bytes.extend_from_slice(format!("after {n:03}\n").as_bytes());
+        }
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+
+        // Measured and confirmed short *before* the burst below, same
+        // reasoning as the sibling test above - `y2` is only freshly-
+        // landed-on and unmeasured once the burst's own first LineDown
+        // actually enters it, within the one render just below.
+        state.viewers[0].top = y1_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        assert_eq!(state.viewers[0].top, y1_start, "sanity");
+
+        let mut input = window();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0), // 1 notch down (3 LineDowns).
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the burst's own first LineDown (y1 -> y2) must not be the end \
+             of the story - the burst must also cross y2 once it is \
+             confirmed short, and still land on the tall line beyond it, \
+             not skip past it"
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 3,
+            "need enough rows left for this test to mean anything: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 1,
+            "the burst's first LineDown is the real y1 -> y2 move; the \
+             second is swallowed against y2 and, once y2 is confirmed \
+             short, replays as the real move onto the tall line (row 0); \
+             the third - the burst's one remaining event - must still \
+             land one further row in (row 1), not get lost crossing y2 and \
+             not stop at row 0"
+        );
+
+        // T192's own "catch-up lag" half, mirroring the sibling test's own
+        // matching check just above (that check's own doc comment has the
+        // full reasoning): compared against an independently constructed
+        // "ground truth" render, settled directly at the already-known-
+        // correct final `top`/`text_row_offset`.
+        let burst_visible_top = state.viewers[0].layout.visible_top;
+
+        let mut ground_truth = state_with_no_viewers();
+        ground_truth.viewers.push(viewer_over(1, &bytes));
+        let ground_ctx = egui::Context::default();
+        let mut ground_theme_sync = ThemeSync::new();
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        ground_truth.viewers[0].top = tall_start;
+        ground_truth.viewers[0].text_row_offset = 1;
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+
+        assert_eq!(
+            burst_visible_top, ground_truth.viewers[0].layout.visible_top,
+            "the one render that processed the whole wheel notch - crossing \
+             y2 and landing one row inside the tall line - must already \
+             have painted the fully resolved row, matching a direct, \
+             already-settled render over the same line - not an \
+             intermediate step (e.g. the tall line's own entering row, row \
+             0) left for a second render to correct"
+        );
+    }
+
+    /// Tester-added, final acceptance pass for T192 (F36, Finding 68): a
+    /// stress variant of the sibling `a_wheel_notch_crosses_an_ordinary_
+    /// line_before_correctly_entering_a_tall_line_above_it` test, stronger on
+    /// exactly the axis the final acceptance pass asked for - crossing
+    /// *multiple* ordinary lines (two, not one) within a single same-frame
+    /// burst before correctly entering a short, TAB-dense tall line below
+    /// them, using a same-frame burst of plain `ArrowDown` key events (5 of
+    /// them) rather than a fixed-size wheel notch (always exactly 3), so the
+    /// burst itself is also a size no sibling test exercises. Independent
+    /// literal fixture throughout (`k1`/`k2`/`k3`, a 400-TAB tall line, then
+    /// `tail`), well clear of `Viewer::is_likely_tall`'s own byte-length
+    /// heuristic, and a window size (700x300) no sibling test uses either.
+    ///
+    /// Byte-for-byte reasoning for the expected final position: `k1` is
+    /// already measured before the burst (an ordinary 1-row line); the
+    /// burst's first `ArrowDown` is a real move onto `k2` (freshly entered,
+    /// unmeasured), after which the four remaining `ArrowDown`s this same
+    /// frame all speculatively buffer against that still-unmeasured line
+    /// (`Viewer::pending_rows` accumulates to 4, `Viewer::top_line_rows_
+    /// fresh` staying `true` all frame since no render runs in between).
+    /// `show_text_content`'s own bounded resolve loop then measures `k2` for
+    /// real (ordinary, 1 row) and replays exactly one buffered step onto
+    /// `k3` (also ordinary, unmeasured) - leaving 3 buffered - then measures
+    /// `k3` for real and replays one more step onto the tall line itself
+    /// (entering at row 0) - leaving exactly 2 buffered - then measures the
+    /// tall line for real (genuinely taller than the content area) and
+    /// applies those last 2 buffered steps directly as `text_row_offset`
+    /// steps, landing on row 2: two ordinary lines crossed, landing two rows
+    /// into the tall line beyond them, all resolved within the one frame
+    /// the burst was applied in.
+    #[test]
+    fn a_five_key_burst_crosses_two_ordinary_lines_before_entering_a_tall_line_downward() {
+        fn window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 300.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let mut bytes = b"k1\n".to_vec();
+        let k1_start = 0u64;
+        bytes.extend_from_slice(b"k2\n");
+        bytes.extend_from_slice(b"k3\n");
+        let tall_start = bytes.len() as u64;
+        let tab_run = 400;
+        bytes.extend(std::iter::repeat_n(b'\t', tab_run));
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"tail\n");
+        assert!(
+            tab_run as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "must stay well clear of is_likely_tall's own byte-length \
+             heuristic: {tab_run} bytes"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+
+        // Measure `k1` before the burst, exactly like the sibling tests.
+        state.viewers[0].top = k1_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        assert_eq!(state.viewers[0].top, k1_start, "sanity");
+
+        let mut input = window();
+        for _ in 0..5 {
+            input
+                .events
+                .push(key_event(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        }
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the 5-key burst must cross both k2 and k3 (two ordinary, \
+             already-or-freshly-measured 1-row lines) and still land on the \
+             tall line beyond them - not skip past it to \"tail\", and not \
+             stop short on k2 or k3"
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 2,
+            "need enough rows left for this test to mean anything: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset, 2,
+            "the burst's first ArrowDown is the real k1 -> k2 move; two of \
+             the remaining 4 are consumed crossing k2 -> k3 -> the tall \
+             line's own row 0; the 2 still left over must land 2 further \
+             rows in (row 2) - not land on row 0 (losing the last 2 steps), \
+             and not get lost crossing k2/k3 entirely"
+        );
+
+        // T192's own "catch-up lag" half: compared against an independently
+        // constructed "ground truth" render settled directly at the
+        // already-known-correct final values, mirroring the sibling tests'
+        // own matching check.
+        let burst_visible_top = state.viewers[0].layout.visible_top;
+
+        let mut ground_truth = state_with_no_viewers();
+        ground_truth.viewers.push(viewer_over(1, &bytes));
+        let ground_ctx = egui::Context::default();
+        let mut ground_theme_sync = ThemeSync::new();
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        ground_truth.viewers[0].top = tall_start;
+        ground_truth.viewers[0].text_row_offset = 2;
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+
+        assert_eq!(
+            burst_visible_top, ground_truth.viewers[0].layout.visible_top,
+            "the one render that processed the whole 5-key burst - crossing \
+             k2 and k3 and landing two rows inside the tall line - must \
+             already have painted the fully resolved row, matching a \
+             direct, already-settled render over the same line - not an \
+             intermediate step left for a second render to correct"
+        );
+    }
+
+    /// Tester-added downward-entry sibling's own upward mirror: the same
+    /// "cross *multiple* ordinary lines in one same-frame burst before
+    /// correctly entering a tall line" stress, approached from *below* this
+    /// time with a 5-key `ArrowUp` burst, exercising `LineUp`'s own
+    /// `LAST_ROW_SENTINEL` entry path (distinct from the downward test's
+    /// plain row-0 entry) repeatedly across the two crossed ordinary lines.
+    /// Independent fixture (`n1`/`n2`/`n3` after the tall line, rather than
+    /// before it) and window size (720x280) from every sibling test.
+    ///
+    /// Reasoning mirrors the downward sibling, reversed: starting measured
+    /// on `n3`, the burst's first `ArrowUp` is a real move onto `n2` (prev
+    /// line), requesting `LAST_ROW_SENTINEL` (T192's own "always request the
+    /// last row" rule) - left unresolved all frame since no render runs in
+    /// between. The three remaining `ArrowUp`s buffer against that
+    /// still-unresolved sentinel (`Viewer::pending_rows` accumulates to
+    /// `-3`). The resolve loop then measures `n2` for real (ordinary),
+    /// replays one buffered step onto `n1` (also ordinary, requesting
+    /// `LAST_ROW_SENTINEL` again) - leaving `-2` - measures `n1` for real,
+    /// replays one more step onto the tall line itself (entering at its own
+    /// last row, `total_rows - 1`) - leaving `-1` - then measures the tall
+    /// line for real and applies that last buffered step directly, landing
+    /// on `total_rows - 2`.
+    #[test]
+    fn a_five_key_burst_crosses_two_ordinary_lines_before_entering_a_tall_line_upward() {
+        fn window() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 280.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let tall_start = 0u64;
+        let tab_run = 400;
+        let mut bytes = Vec::new();
+        bytes.extend(std::iter::repeat_n(b'\t', tab_run));
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"n1\n");
+        bytes.extend_from_slice(b"n2\n");
+        let n3_start = bytes.len() as u64;
+        bytes.extend_from_slice(b"n3\n");
+        // Deliberately not the file's last line - several more lines follow
+        // it, so manually setting `top` to `n3_start` below and rendering
+        // once does not reach EOF and so cannot trigger the unrelated,
+        // pre-existing "keep the last window-full fully on screen" backward
+        // fill (`show_text_content`'s own unconditional `page.eof_visible`
+        // loop, predating T190/T191/T192 entirely) - which would otherwise
+        // walk `top` back past `n2`/`n1` on its own before the burst below
+        // even runs, defeating this test's own "measured short before the
+        // burst" setup step.
+        for n in 0..50u32 {
+            bytes.extend_from_slice(format!("after {n}\n").as_bytes());
+        }
+        assert!(
+            tab_run as u64 + 8 < text::MAX_LINE_BYTES as u64,
+            "must stay well clear of is_likely_tall's own byte-length \
+             heuristic: {tab_run} bytes"
+        );
+
+        let mut state = state_with_no_viewers();
+        state.viewers.push(viewer_over(1, &bytes));
+        let ctx = egui::Context::default();
+        let mut theme_sync = ThemeSync::new();
+
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+
+        // Measure `n3` before the burst, exactly like the downward sibling
+        // measures its own starting line.
+        state.viewers[0].top = n3_start;
+        state.viewers[0].text_row_offset = 0;
+        let _ = render(&ctx, &mut state, &mut theme_sync, window());
+        assert_eq!(state.viewers[0].top, n3_start, "sanity");
+
+        let mut input = window();
+        for _ in 0..5 {
+            input
+                .events
+                .push(key_event(egui::Key::ArrowUp, egui::Modifiers::NONE));
+        }
+        let _ = render(&ctx, &mut state, &mut theme_sync, input);
+
+        assert_eq!(
+            state.viewers[0].top, tall_start,
+            "the 5-key burst must cross both n2 and n1 (two ordinary lines) \
+             walking backward and still land on the tall line beyond them - \
+             not stop short on n2 or n1"
+        );
+
+        let total_rows = state.viewers[0].layout.top_line_rows as u64;
+        let row_capacity = state.viewers[0].layout.row_capacity as u64;
+        assert!(
+            total_rows > row_capacity + 2,
+            "need enough rows left for this test to mean anything: \
+             {total_rows} rows at a capacity of {row_capacity}"
+        );
+        assert_eq!(
+            state.viewers[0].text_row_offset,
+            total_rows - 3,
+            "crossing n2 and n1 consumes two of the burst's 5 ArrowUps; the \
+             entering step itself lands on this line's own last row \
+             (total_rows - 1), and the burst's two remaining ArrowUps must \
+             step two further rows back (total_rows - 3) - not land on the \
+             last row (losing the remaining steps), and not get lost \
+             crossing n2/n1 entirely"
+        );
+
+        // T192's own "catch-up lag" half, mirroring the downward sibling's
+        // own matching check.
+        let burst_visible_top = state.viewers[0].layout.visible_top;
+
+        let mut ground_truth = state_with_no_viewers();
+        ground_truth.viewers.push(viewer_over(1, &bytes));
+        let ground_ctx = egui::Context::default();
+        let mut ground_theme_sync = ThemeSync::new();
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+        ground_truth.viewers[0].top = tall_start;
+        ground_truth.viewers[0].text_row_offset = total_rows - 3;
+        let _ = render(
+            &ground_ctx,
+            &mut ground_truth,
+            &mut ground_theme_sync,
+            window(),
+        );
+
+        assert_eq!(
+            burst_visible_top, ground_truth.viewers[0].layout.visible_top,
+            "the one render that processed the whole 5-key burst - crossing \
+             n2 and n1 and landing two rows up from the tall line's own \
+             last row - must already have painted the fully resolved row, \
+             matching a direct, already-settled render over the same line - \
+             not an intermediate step left for a second render to correct"
         );
     }
 

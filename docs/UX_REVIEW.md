@@ -2416,3 +2416,33 @@ line-sized speculative moves on a merely-"likely tall" line can silently drop th
 resets `pending_pages` to 0 before it's resolved) - this loses an occasional keystroke but never
 skips or blanks content, and was explicitly accepted rather than fixed. No task needed unless a
 future finding shows it's actually noticeable.
+
+### 70. End, Ctrl+End, or dragging the scrollbar thumb to the bottom shows mostly blank space when the file's last line is over 1KB with no trailing line break (Low; found during T191/T192/T193's round-2 UX review, confirmed pre-existing)
+
+**Context:** measured headlessly on a file of 100 short lines followed by a single ~1,100-byte
+TAB-dense line with NO trailing newline, at 500x640. End, Ctrl+End, and dragging the scrollbar
+thumb anywhere in its lower range all land on a page showing only the final few rows of the
+line (6 of 38 rows in the measured case), with the rest of the content area blank, instead of a
+full page ending with the line's actual last row. The same thing happens after a simulated file
+shrink where the new last line is a 1,024-byte TAB line. This is not caused by T191/T192/T193's
+own changes - the reviewer confirmed the pre-T191 code (`HEAD`) already showed a partly-blank
+End page for this exact line shape, and in fact T191's hard-split fix already changed WHICH
+specific cases happen to work by coincidence (some got better, e.g. a 500x640 minified-JSON file
+went from 21/39 rows shown to 23/39; some got worse, e.g. the 1,100-byte TAB line went from 33/38
+to 6/38) without anyone having engineered either result - it's a side effect of exactly where
+`text::prev_line_start`'s 1KB-aligned hard-split boundaries happen to fall for a given fixture,
+not a regression from this specific round.
+
+**Why it matters:** End and dragging to the bottom are two of the most common ways to reach the
+end of a file. For a long single line with no line break (a common shape for minified
+JSON/JS, base64 blobs, or TSV rows with very long fields), the user can land on a page that's
+mostly empty space with only a sliver of real content, with no indication anything is wrong.
+
+**Proposed fix:** when End, a drag to the bottom, or a stale-position correction lands on the
+final chunk of an over-`MAX_LINE_BYTES` line that doesn't fill the page, step backward across
+that line's own internal hard-split boundaries (the same way the existing EOF back-fill loop
+already steps backward across ordinary line boundaries) and enter the previous chunk at the
+matching row - using `LAST_CHUNK_SENTINEL`/`LAST_ROW_SENTINEL` when that chunk is itself tall -
+repeating until the page is actually full or there's nothing earlier left to show. No task filed
+yet; this needs someone to confirm the fix is worth the complexity against how common
+very-long-single-line files actually are in practice, versus leaving it as a documented gap.

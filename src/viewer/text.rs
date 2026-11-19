@@ -160,6 +160,19 @@ pub fn is_hard_split(line: &DisplayLine, len: u64) -> bool {
     line.content_end == line.next && line.next < len
 }
 
+/// How much further back [`prev_line_start`] will keep searching for a real
+/// LF - beyond its own ordinary `3 + MAX_LINE_BYTES`-byte window - before
+/// giving up on finding the current hard-split run's true start and falling
+/// back to its old, approximate `start - MAX_LINE_BYTES` guess (T191, F36
+/// Finding 67). 64 chunks (64 KiB): comfortably more than any hard-split
+/// tall line this viewer's own tests or reference material use, while
+/// staying one single bounded read spanning at most two [`FileSource`]
+/// pages (`PAGE_SIZE` is 64 KiB) rather than an unbounded crawl back toward
+/// byte 0 - a file that is one single, genuinely multi-megabyte LF-less run
+/// (a minified bundle or binary-as-text blob) still falls through to the old
+/// approximate guess beyond this bound, same as before T191.
+const PREV_LINE_START_EXTENDED_SEARCH: u64 = 64 * MAX_LINE_BYTES as u64;
+
 /// The start of the display line right before the one that starts at
 /// `start` (F36.5's Up/PageUp, Q171). `start` is always itself a display
 /// line's own start (an invariant `Viewer` keeps, not checked here).
@@ -177,22 +190,40 @@ pub fn is_hard_split(line: &DisplayLine, len: u64) -> bool {
 /// reached). Found, the result is the byte right after that LF.
 ///
 /// Not found - every byte searched, right back to this call's own `start`,
-/// was free of any LF - two different cases:
-/// - If the search reached all the way back to byte 0 with nothing found
-///   (T132 fix round 4, code review MINOR), the line right before `start`
-///   can only be the file's very first line, starting at 0 - but *only* if
-///   it actually reaches `start`: [`line_at`] is asked the same question
-///   going forward, from 0, and its own `next` is compared against `start`
-///   rather than assumed, so this never has to guess (unlike the hard-split
-///   fallback just below, which does, and is read when this isn't the case,
-///   e.g. `start` sitting at the file's *third* hard-split boundary, two
-///   boundaries past the actual, closer-than-`3 + MAX_LINE_BYTES` byte 0).
-/// - Otherwise, the result is `start - MAX_LINE_BYTES` moved forward to a
-///   UTF-8 boundary (the same split [`line_at`] would have produced, read
-///   from the other side - Q170/Q171 accept that a line over
-///   [`MAX_LINE_BYTES`] can therefore split at a slightly different point
-///   depending on which direction it's reached from), or 0 if that
-///   underflows.
+/// was free of any LF - `start` sits more than `3 + MAX_LINE_BYTES` bytes
+/// past the nearest earlier real line start, or there is no earlier real
+/// line at all: exactly what happens asking this about a display line that
+/// comes after a hard-split run more than one ordinary line long (T191, F36
+/// Finding 67 - T190's review was the first caller to need this right,
+/// walking `PageUp` back across such a run). This still needs that run's
+/// *true* start - the byte right after the nearest real LF before the
+/// window just searched, or byte 0 if there is none - to answer correctly,
+/// since a hard-split chunk boundary is almost never exactly
+/// `MAX_LINE_BYTES` bytes before `start` (each chunk's own width is
+/// [`line_at`]'s UTF-8-boundary-adjusted split, not a fixed stride, and
+/// `start` itself can be any number of ordinary short lines - or another
+/// hard-split chunk - past the run's last chunk).
+///
+/// - If the window just searched already reached byte 0, that run's true
+///   start can only be 0.
+/// - Otherwise, keep searching backward for a real LF, bounded by
+///   [`PREV_LINE_START_EXTENDED_SEARCH`] (one further single read, not a
+///   crawl - see its own doc comment for why that bound). Found, the run's
+///   true start is the byte right after it; reaching byte 0 with nothing
+///   found, it is 0.
+/// - Either way, once that true start is known, replay [`line_at`] forward
+///   from it - the exact same chunking a forward read of this run would
+///   have produced - until a chunk's own `next` reaches `start`: that
+///   chunk's `start` is the answer. There is no LF anywhere between the
+///   run's true start and `start` by construction (both searches above
+///   already ruled that out), so every replayed step here is a hard split,
+///   advancing by [`line_at`]'s own split width rather than a real line.
+/// - If the extended search above still finds no LF and does not reach byte
+///   0 either, this falls back to the old guess: `start - MAX_LINE_BYTES`
+///   moved forward to a UTF-8 boundary (the same split [`line_at`] would
+///   have produced, read from the other side), or 0 if that underflows.
+///   This remains the one case Q170/Q171 still accept as approximate - a
+///   single LF-less run longer than [`PREV_LINE_START_EXTENDED_SEARCH`].
 pub fn prev_line_start(src: &mut FileSource, start: u64) -> io::Result<u64> {
     if start == 0 {
         return Ok(0);
@@ -205,19 +236,40 @@ pub fn prev_line_start(src: &mut FileSource, start: u64) -> io::Result<u64> {
             return Ok(window_start + j as u64 + 1);
         }
     }
-    if window_start == 0 {
+    let run_start = if window_start == 0 {
         // The whole file from byte 0 up to `start` was just searched above
-        // with no LF found anywhere in it - the line right before `start`,
-        // if there even is a real line boundary there at all rather than an
-        // arbitrary hard split, can only be the file's own first line. Ask
-        // `line_at` the same question from the other direction instead of
-        // guessing a hard-split point below that may not exist for a file
-        // this short (T132 fix round 4, code review MINOR: this exact gap -
-        // a file whose first line is exactly `MAX_LINE_BYTES` content bytes
-        // plus a trailing LF or CRLF - used to fall through to that guess
-        // and land 1-2 bytes short of 0).
-        if line_at(src, 0)?.next == start {
-            return Ok(0);
+        // with no LF found anywhere in it, so this run's true start can
+        // only be byte 0 itself.
+        Some(0)
+    } else {
+        let floor = window_start.saturating_sub(PREV_LINE_START_EXTENDED_SEARCH);
+        let bytes = src.read(floor, (window_start - floor) as usize)?;
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(j) => Some(floor + j as u64 + 1),
+            None if floor == 0 => Some(0),
+            None => None,
+        }
+    };
+    if let Some(run_start) = run_start {
+        let mut pos = run_start;
+        loop {
+            let line = line_at(src, pos)?;
+            if line.next >= start || line.next <= pos {
+                // T191 fix round 2 (code review BLOCKER): `line.next <= pos`
+                // is this loop's own progress check, not just its
+                // termination condition's complement - `start` can sit past
+                // `src.len()` (a stale `top`/`start` outliving a concurrent
+                // shrink, F36.9), in which case `line_at` at or past the
+                // file's current end keeps returning `next == pos` forever
+                // and `line.next >= start` can never become true. Returning
+                // `pos` here - the best (closest to `start`) real chunk
+                // start found before hitting that wall - is exactly what
+                // forward decoding itself would settle on if it ran into
+                // the same shrink, and keeps this provably terminating for
+                // every `start`, not just ones still within the file.
+                return Ok(pos);
+            }
+            pos = line.next;
         }
     }
     let fallback = start.saturating_sub(MAX_LINE_BYTES as u64);
@@ -236,16 +288,15 @@ pub fn prev_line_start(src: &mut FileSource, start: u64) -> io::Result<u64> {
 /// the line that LF ends), and otherwise the most recent LF at or before
 /// `offset` (giving the start of the line `offset` falls inside).
 ///
-/// This inherits [`prev_line_start`]'s own fallback for an `offset` landing
-/// deep inside a long LF-less run - more than 3 + [`MAX_LINE_BYTES`] bytes
-/// back from the nearest real line start - with no LF to find at all: the
-/// line start it returns there is a *backward* hard-split boundary (`offset`
-/// rounded down to a UTF-8 boundary near `offset - MAX_LINE_BYTES`), which
-/// does not generally equal the boundary a forward hard split from that
-/// line's true start would have produced at the same byte distance. Q170/
-/// Q171 accept this (a line over [`MAX_LINE_BYTES`] can split at a slightly
-/// different point depending on which direction it's reached from) - it is
-/// not a bug this function needs to, or can, hide.
+/// This inherits [`prev_line_start`]'s own extended backward search (T191, F36
+/// Finding 67) for an `offset` landing inside a hard-split run more than
+/// 3 + [`MAX_LINE_BYTES`] bytes past the run's own true start: as long as
+/// that true start is within [`PREV_LINE_START_EXTENDED_SEARCH`] bytes
+/// further back, the line start this returns is the exact chunk boundary a
+/// forward read of the same run would have produced, not a guess. Only a
+/// single LF-less run longer than that bound still falls back to the older,
+/// approximate guess (`offset` rounded down to a UTF-8 boundary near
+/// `offset - MAX_LINE_BYTES`) - Q170/Q171 accept that one remaining case.
 pub fn line_start_containing(src: &mut FileSource, offset: u64) -> io::Result<u64> {
     prev_line_start(src, offset + 1)
 }
@@ -907,6 +958,170 @@ mod tests {
         bytes.extend_from_slice(b"bbb");
         let mut source = source_of(&bytes);
         assert_eq!(prev_line_start(&mut source, 1028).expect("prev"), 2);
+    }
+
+    /// T191 (F36, Finding 67): a 1,034-byte physical line (10 bytes past one
+    /// hard split) followed by ordinary short lines. Forward decoding
+    /// (`line_at`, chained) splits the physical line into two display
+    /// lines: `[0, 1024)` (the hard split itself) and `[1024, 1034)` (the
+    /// real LF that ends the whole physical line). `prev_line_start` of the
+    /// first ordinary line's own start - the display line right after the
+    /// physical line's real trailing LF - must land on that second chunk's
+    /// own start (1024), matching forward decoding exactly, not the old
+    /// fallback's `start - MAX_LINE_BYTES` guess (byte 11 here, deep inside
+    /// the first chunk instead of at the second chunk's own start).
+    #[test]
+    fn prev_line_start_after_a_hard_split_matches_forward_decoding() {
+        let mut bytes = vec![b'a'; 1034];
+        bytes.push(b'\n');
+        for n in 0..3u32 {
+            bytes.extend_from_slice(format!("after {n}\n").as_bytes());
+        }
+        let mut source = source_of(&bytes);
+        let len = source.len();
+
+        // Forward decoding's own chunk boundaries, computed independently
+        // of `prev_line_start` so this test does not just check the fix
+        // against itself.
+        let first_chunk = line_at(&mut source, 0).expect("line_at");
+        assert_eq!(
+            first_chunk,
+            DisplayLine {
+                start: 0,
+                content_end: 1024,
+                next: 1024,
+            }
+        );
+        assert!(is_hard_split(&first_chunk, len), "{first_chunk:?}");
+        let second_chunk = line_at(&mut source, first_chunk.next).expect("line_at");
+        assert_eq!(
+            second_chunk,
+            DisplayLine {
+                start: 1024,
+                content_end: 1034,
+                next: 1035,
+            }
+        );
+
+        assert_eq!(
+            prev_line_start(&mut source, second_chunk.next).expect("prev"),
+            second_chunk.start,
+            "must land on the hard-split line's own last chunk, matching \
+             forward decoding, not a mid-chunk guess"
+        );
+    }
+
+    /// Tester-added, final acceptance pass for T191 (F36, Finding 67): an
+    /// independently-chosen variant of the sibling test just above, with a
+    /// different byte count (2,560 bytes, not 1,034) chosen to span *two*
+    /// chained hard splits (1,024 + 1,024 + a 512-byte real-LF-ended
+    /// remainder), not just one - so this also exercises walking
+    /// `prev_line_start`'s replay loop across more than one hard-split
+    /// chunk in a single call, not only one. Content is `'q'` repeated, not
+    /// `'a'`, so this cannot be passing merely by accident of sharing a byte
+    /// value with the sibling fixture.
+    #[test]
+    fn prev_line_start_after_a_two_chunk_hard_split_matches_forward_decoding() {
+        let mut bytes = vec![b'q'; 2560];
+        bytes.push(b'\n');
+        for n in 0..3u32 {
+            bytes.extend_from_slice(format!("later {n}\n").as_bytes());
+        }
+        let mut source = source_of(&bytes);
+        let len = source.len();
+
+        // Forward decoding's own chunk boundaries, computed independently of
+        // `prev_line_start`.
+        let first_chunk = line_at(&mut source, 0).expect("line_at");
+        assert_eq!(
+            first_chunk,
+            DisplayLine {
+                start: 0,
+                content_end: 1024,
+                next: 1024,
+            }
+        );
+        assert!(is_hard_split(&first_chunk, len), "{first_chunk:?}");
+        let second_chunk = line_at(&mut source, first_chunk.next).expect("line_at");
+        assert_eq!(
+            second_chunk,
+            DisplayLine {
+                start: 1024,
+                content_end: 2048,
+                next: 2048,
+            }
+        );
+        assert!(is_hard_split(&second_chunk, len), "{second_chunk:?}");
+        let third_chunk = line_at(&mut source, second_chunk.next).expect("line_at");
+        assert_eq!(
+            third_chunk,
+            DisplayLine {
+                start: 2048,
+                content_end: 2560,
+                next: 2561,
+            }
+        );
+        assert!(
+            !is_hard_split(&third_chunk, len),
+            "ends in a real LF, not another hard split: {third_chunk:?}"
+        );
+
+        // Walking back from right after the whole run's own real trailing
+        // LF must land on the *last* chunk's own start (2048), not the
+        // first or second, and not the old fallback's `start -
+        // MAX_LINE_BYTES` mid-chunk guess.
+        assert_eq!(
+            prev_line_start(&mut source, third_chunk.next).expect("prev"),
+            third_chunk.start,
+            "must land on the third chunk's own start, matching forward \
+             decoding"
+        );
+        // Walking back from the *second* chunk's own `next` (right after
+        // the first hard split) must land on the second chunk's own start
+        // (1024) - confirming the fix also resolves correctly one chunk
+        // earlier in a longer chained run, not only right at its very end.
+        assert_eq!(
+            prev_line_start(&mut source, second_chunk.next).expect("prev"),
+            second_chunk.start,
+            "must land on the second chunk's own start, matching forward \
+             decoding, one chunk earlier in a longer chained run"
+        );
+    }
+
+    /// T191 fix round 2 (code review BLOCKER): the replay loop this task
+    /// added to [`prev_line_start`] only checked `line.next >= start` to
+    /// stop, never that it was actually making progress - so a `start` past
+    /// [`FileSource`]'s own *real* length (a stale `top` outliving a
+    /// concurrent shrink, F36.9, or just a caller asking about a byte that
+    /// never existed) hangs forever: `line_at` at or past the file's real
+    /// end keeps returning `next == pos`, which never reaches `start`. Each
+    /// of these three claims a `len` well past the bytes actually backing
+    /// it - [`FileSource::read`] clips every read to its own recorded `len`
+    /// regardless, so the replay loop runs into exactly that wall - and all
+    /// three must return promptly (not hang) with *some* plausible, in-
+    /// bounds answer, mirroring what forward decoding reaching the same
+    /// real EOF would settle on.
+    #[test]
+    fn prev_line_start_terminates_when_start_is_past_the_real_end_of_a_shrunk_file() {
+        // An LF-less 100-byte file claimed to be 5,000 bytes long.
+        let bytes = vec![b'a'; 100];
+        let mut source = FileSource::new(Box::new(Cursor::new(bytes)), 5_000);
+        let result = prev_line_start(&mut source, 4_000).expect("must not hang");
+        assert!(result <= 100, "expected an in-bounds answer: {result}");
+
+        // `"x\n"` followed by 2,000 'a's (no further LF), claimed to be
+        // 20,000 bytes long.
+        let mut bytes = b"x\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', 2_000));
+        let real_len = bytes.len() as u64;
+        let mut source = FileSource::new(Box::new(Cursor::new(bytes)), 20_000);
+        let result = prev_line_start(&mut source, 15_000).expect("must not hang");
+        assert!(result <= real_len, "expected an in-bounds answer: {result}");
+
+        // An empty file claimed to be 5,000 bytes long.
+        let mut source = FileSource::new(Box::new(Cursor::new(Vec::new())), 5_000);
+        let result = prev_line_start(&mut source, 3_000).expect("must not hang");
+        assert_eq!(result, 0, "the only possible answer for an empty file");
     }
 
     /// A `ReadSeek` wrapper that counts every `read`/`seek` call made on it -
