@@ -18388,7 +18388,17 @@ also needs the ux-reviewer's APPROVE, alongside the code review. No crate is add
       path; an unreadable first file is reported before the second.
   - Needs ux-reviewer APPROVE (touches `src/ui/keys.rs`).
   Deps: none.
-- [ ] T217 (F44): `Command::ShowKeyHelp`, its state, and plain F1 in the main window.
+- [x] T217 (F44): `Command::ShowKeyHelp`, its state, and plain F1 in the main window.
+  Done: `Command::ShowKeyHelp`, `AppState::key_help_window`/`key_help_focus_request`/
+  `open_key_help`/`close_key_help` mirroring the Queue window's pattern exactly, and plain F1 in
+  `map_key`/`map_command_line_key` (Q247: unmapped everywhere else - drive menu, bookmark popup,
+  history popup, path field). No visible window yet (that's T219); this task only wires the
+  command, state and keyboard routing. Code review: APPROVE (traced the full dispatch/call chains
+  by hand, mutation-tested 2 scenarios; one trivial stale-doc-comment MINOR, fixed directly). UX
+  review: APPROVE (one optional low-priority follow-up filed as Finding 72/T223 in
+  docs/UX_REVIEW.md, about F1 in the three popups). Final independent tester pass (14 fresh
+  end-to-end scenarios through the real `CommanderApp::frame` keyboard path): RESULT: PASS.
+  `cargo build`/`cargo test`/`cargo clippy -D warnings`/`cargo fmt --check` all clean.
   - `Command::ShowKeyHelp`; `AppState::key_help_window`, `key_help_focus_request`,
     `open_key_help()`, `close_key_help()`; the dispatch arm (5.23 "Dispatch (F44)").
   - `ui/keys.rs`: `Key::F1` with exact `NONE` in `map_key`'s plain branch and in

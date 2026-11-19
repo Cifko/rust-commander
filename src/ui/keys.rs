@@ -30,7 +30,8 @@ use crate::viewer::ViewerAction;
 /// PageDown marks and moves (F7, T24), and with F2 opens a compare window
 /// on the active panel's first two marked files, or else the two panels'
 /// cursor files (F37.1, T155; changed by F43, T216); plain F3/F4 view and
-/// edit the cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the
+/// edit the cursor's file (F22.1); plain F1 opens the Keyboard shortcuts
+/// window (F44.1, T217, Q247); **Ctrl+Shift (only) + Enter** copies the
 /// active panel's cursor entry's full path to the clipboard (F34, T126);
 /// every other modifier combination (Shift+Alt, Ctrl+Alt,
 /// Ctrl+Shift-with-anything-else, Ctrl+anything-else,
@@ -147,6 +148,10 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
         // F22.1: F3 views and F4 edits the cursor's file.
         Key::F3 => Some(Command::View),
         Key::F4 => Some(Command::Edit),
+        // F44.1 (T217, Q247): plain F1 opens the Keyboard shortcuts window.
+        // Listed in `ui/key_help.rs::KEY_HELP` (F44) - change both together;
+        // its coverage test fails otherwise.
+        Key::F1 => Some(Command::ShowKeyHelp),
         _ => None,
     }
 }
@@ -156,11 +161,11 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// field keeps every other key for itself (typing, Backspace, Delete, the
 /// arrows, Home/End, Space, Insert, the F-keys, and every other Ctrl
 /// combination such as Ctrl+A/Ctrl+C/Ctrl+V), so only Tab (F1.9, no
-/// modifiers), the F11 Ctrl-only navigation keys/Ctrl+, (F6.1), Ctrl+D
-/// (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98), Ctrl+Up/Ctrl+Down (F30.3,
-/// T101), Ctrl+Shift+Enter (F34, T128) and Alt+F1/Alt+F2 (F20.1) are mapped
-/// here - the same commands `map_key` already maps those same keys
-/// to, kept as a separate
+/// modifiers), plain F1 (F44.1, T217, Q247), the F11 Ctrl-only navigation
+/// keys/Ctrl+, (F6.1), Ctrl+D (F24.1, T77), Ctrl+F3/F4/F5/F6 (F28.2, T98),
+/// Ctrl+Up/Ctrl+Down (F30.3, T101), Ctrl+Shift+Enter (F34, T128) and
+/// Alt+F1/Alt+F2 (F20.1) are mapped here - the same commands `map_key`
+/// already maps those same keys to, kept as a separate
 /// function (rather than reusing `map_key` wholesale) because `map_key`'s
 /// own no-modifier scheme maps far more keys than these, none of which the
 /// command line is supposed to dispatch
@@ -173,8 +178,17 @@ pub fn map_key(key: Key, mods: Modifiers) -> Option<Command> {
 /// this function leaves it for the field, so Shift+F2 types nothing (Shift
 /// alone does not produce a character) and keeps the field's focus.
 pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
-    if mods.matches_exact(Modifiers::NONE) && key == Key::Tab {
-        return Some(Command::SwitchPanel);
+    if mods.matches_exact(Modifiers::NONE) {
+        return match key {
+            Key::Tab => Some(Command::SwitchPanel),
+            // F44.1 (T217, Q247): plain F1 opens the Keyboard shortcuts
+            // window - the field keeps its text and its focus
+            // (`Command::ShowKeyHelp`'s dispatch arm never touches
+            // `command_line`). Listed in `ui/key_help.rs::KEY_HELP` (F44) -
+            // change both together; its coverage test fails otherwise.
+            Key::F1 => Some(Command::ShowKeyHelp),
+            _ => None,
+        };
     }
     // F20.1: Alt+F1/Alt+F2 open the drive menus even while the field has
     // focus. The field keeps its text and its focus. F3/F4 are not mapped
@@ -226,6 +240,17 @@ pub fn map_command_line_key(key: Key, mods: Modifiers) -> Option<Command> {
         };
     }
     None
+}
+
+/// Whether `key`/`mods` is exactly plain F1 (`Modifiers::NONE`) - F44.1's
+/// "open (or focus) the Keyboard shortcuts window" key. `map_key`/
+/// `map_command_line_key` already map it through their own plain-F1 arm
+/// (`Command::ShowKeyHelp`); this standalone check is for the other windows
+/// (viewer, compare, Settings, Queue, T219/T220), whose own key reading does
+/// not go through either of those two functions, and for `map_key_help_key`
+/// (T218) to recognise the key the window itself ignores (F44.6).
+pub fn is_key_help_key(key: Key, mods: Modifiers) -> bool {
+    key == Key::F1 && mods.matches_exact(Modifiers::NONE)
 }
 
 /// Maps one key press to a [`Command`] while a drive menu (F20) is open, per
@@ -535,7 +560,12 @@ mod tests {
     fn unmapped_keys_return_none() {
         assert_eq!(map_key(Key::A, Modifiers::NONE), None);
         assert_eq!(map_key(Key::Escape, Modifiers::NONE), None);
-        assert_eq!(map_key(Key::F1, Modifiers::NONE), None);
+        // F44.1 (T217): plain F1 is no longer unmapped - it opens the
+        // Keyboard shortcuts window. See `plain_f1_opens_key_help` below.
+        assert_eq!(
+            map_key(Key::F1, Modifiers::NONE),
+            Some(Command::ShowKeyHelp)
+        );
     }
 
     /// F6.1/Q20's shortcut, and the task's own worked example: Ctrl (only) +
@@ -893,12 +923,16 @@ mod tests {
         );
     }
 
-    /// F20.1: plain F1/F2, Shift+Alt, Ctrl+Alt (AltGr, Q26) and other Alt
-    /// keys do nothing - `map_key`'s Alt branch is exact-Alt only, and Q71
-    /// keeps every other Alt key unmapped.
+    /// F20.1: plain F2 (plain F1 now opens the Keyboard shortcuts window,
+    /// F44.1/T217 - see `plain_f1_opens_key_help`), Shift+Alt, Ctrl+Alt
+    /// (AltGr, Q26) and other Alt keys do nothing - `map_key`'s Alt branch is
+    /// exact-Alt only, and Q71 keeps every other Alt key unmapped.
     #[test]
     fn f1_f2_without_exact_alt_and_other_alt_keys_give_none() {
-        assert_eq!(map_key(Key::F1, Modifiers::NONE), None);
+        assert_eq!(
+            map_key(Key::F1, Modifiers::NONE),
+            Some(Command::ShowKeyHelp)
+        );
         assert_eq!(map_key(Key::F2, Modifiers::NONE), None);
         assert_eq!(map_key(Key::F1, Modifiers::SHIFT | Modifiers::ALT), None);
         assert_eq!(map_key(Key::F1, Modifiers::CTRL | Modifiers::ALT), None);
@@ -907,7 +941,8 @@ mod tests {
     }
 
     /// F20.1: `map_command_line_key` maps the same two Alt keys, and nothing
-    /// else new.
+    /// else new. Plain F1 now opens the Keyboard shortcuts window (F44.1,
+    /// T217) - see `plain_f1_opens_key_help`.
     #[test]
     fn map_command_line_key_maps_alt_f1_and_alt_f2() {
         assert_eq!(
@@ -918,7 +953,10 @@ mod tests {
             map_command_line_key(Key::F2, Modifiers::ALT),
             Some(Command::DriveMenu(Side::Right))
         );
-        assert_eq!(map_command_line_key(Key::F1, Modifiers::NONE), None);
+        assert_eq!(
+            map_command_line_key(Key::F1, Modifiers::NONE),
+            Some(Command::ShowKeyHelp)
+        );
         assert_eq!(map_command_line_key(Key::F2, Modifiers::NONE), None);
         assert_eq!(
             map_command_line_key(Key::F1, Modifiers::SHIFT | Modifiers::ALT),
@@ -929,6 +967,65 @@ mod tests {
             None
         );
         assert_eq!(map_command_line_key(Key::F3, Modifiers::ALT), None);
+    }
+
+    /// F44.1 (T217): plain F1 (exact `Modifiers::NONE`) opens the Keyboard
+    /// shortcuts window, in both `map_key` and `map_command_line_key`.
+    #[test]
+    fn plain_f1_opens_key_help() {
+        assert_eq!(
+            map_key(Key::F1, Modifiers::NONE),
+            Some(Command::ShowKeyHelp)
+        );
+        assert_eq!(
+            map_command_line_key(Key::F1, Modifiers::NONE),
+            Some(Command::ShowKeyHelp)
+        );
+    }
+
+    /// F44.1: Shift+F1, Ctrl+F1, Ctrl+Shift+F1 and Ctrl+Alt+F1 (AltGr, Q26)
+    /// do nothing, in both `map_key` and `map_command_line_key` - only the
+    /// exact-`NONE` and exact-`ALT` combinations give F1 a meaning.
+    #[test]
+    fn modified_f1_gives_none() {
+        let combos = [
+            Modifiers::SHIFT,
+            Modifiers::CTRL,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::ALT,
+        ];
+        for mods in combos {
+            assert_eq!(map_key(Key::F1, mods), None);
+            assert_eq!(map_command_line_key(Key::F1, mods), None);
+        }
+    }
+
+    /// F44.1/F20.1: Alt (only) + F1 still opens the left drive menu, unchanged
+    /// by F44 - plain F1 and Alt+F1 are different exact-modifier branches.
+    #[test]
+    fn alt_f1_still_opens_the_left_drive_menu() {
+        assert_eq!(
+            map_key(Key::F1, Modifiers::ALT),
+            Some(Command::DriveMenu(Side::Left))
+        );
+    }
+
+    /// F44.1: `is_key_help_key` is true only for plain F1 (exact
+    /// `Modifiers::NONE`) - every other key, and F1 with any modifier, is
+    /// `false`.
+    #[test]
+    fn is_key_help_key_matches_only_plain_f1() {
+        assert!(is_key_help_key(Key::F1, Modifiers::NONE));
+        assert!(!is_key_help_key(Key::F2, Modifiers::NONE));
+        assert!(!is_key_help_key(Key::F1, Modifiers::ALT));
+        assert!(!is_key_help_key(Key::F1, Modifiers::SHIFT));
+        assert!(!is_key_help_key(Key::F1, Modifiers::CTRL));
+        assert!(!is_key_help_key(
+            Key::F1,
+            Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(!is_key_help_key(Key::F1, Modifiers::CTRL | Modifiers::ALT));
+        assert!(!is_key_help_key(Key::Escape, Modifiers::NONE));
     }
 
     /// F20.3: the full `map_drive_menu_key` table.

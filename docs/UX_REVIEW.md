@@ -2471,3 +2471,30 @@ users who never mark. (Leaving the silent cross-panel fallback itself as designe
 fine; this only changes the error wording.)
 
 - [ ] T222 (F43): When Shift+F2 falls back to cursor mode and F37.2's cursor check fails while the active panel has one or more marks, show `To compare, mark two files in this panel, or put the cursor on a file in both panels.` instead of F37.2's text; unchanged text when nothing is marked. Updates F43.5's `[sub]`-and-`c.txt` example and its test.
+
+### 72. F1 does nothing, with no feedback, inside the drive menu, the bookmark popup and the history popup - the places a user is most likely to want the key list (Low; found during T217's UX review)
+
+**Context:** after F44 (T217), plain F1 opens the Keyboard shortcuts window from the panels
+(with or without a quick search) and from the command line. Per Q247 it is swallowed by the drive
+menu (Alt+F1/Alt+F2), the bookmark popup (Ctrl+D) and the history popup (Ctrl+Up/Ctrl+Down),
+and by the path field. Verified headlessly through `CommanderApp::frame` with synthetic `RawInput`
+(`ui/mod.rs` test `f1_does_nothing_with_a_popup_open`): the popup stays open and
+`key_help_window` stays `false`; nothing on screen changes.
+
+**Why it matters:** F1 is the conventional "help" key on Windows, and the help window F44.4
+plans has dedicated sections for exactly these three popups (`Drive menu`, `Bookmark popup`,
+`Command history popup`). A user who opens one of them and wonders which keys it takes is the
+user most likely to press F1 - and gets a silent no-op. The popups are transient and hold no
+typed state worth protecting (unlike the path field, which closes on focus loss and would lose
+its edited text, so Q247's exclusion of the path field is right). Closing a popup first is
+already what every other dispatched command does (5.2/5.8/5.17).
+
+**Proposed fix:** take Q247's recorded alternative for the three popups only: in
+`map_drive_menu_key`, `map_bookmark_menu_key` and `map_history_menu_key`, map plain F1 (exact
+`Modifiers::NONE`) to `Command::ShowKeyHelp`; the existing dispatch preamble closes the popup and
+opens (or focuses) the window. Keep the path field and modal dialogs unchanged. Update
+`KEY_HELP`'s `Everywhere` row (or the three popup sections) so the F44.8 coverage test still
+passes. Optional - only worth doing once T219 makes the window visible; leaving Q247 as is
+remains a defensible choice.
+
+- [ ] T223 (F44): Plain F1 in the drive menu, the bookmark popup and the history popup closes the popup and opens (or focuses) the Keyboard shortcuts window, via `Command::ShowKeyHelp` in `map_drive_menu_key`/`map_bookmark_menu_key`/`map_history_menu_key`; the path field and modal dialogs still ignore F1 (Q247). Updates Q247, F44.1, F44.9's "drive menu open" example, `KEY_HELP` and their tests. Deps: T219.

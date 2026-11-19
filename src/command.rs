@@ -204,4 +204,14 @@ pub enum Command {
     /// active one (Q180), for cursor mode; marked mode never reads the
     /// inactive panel (F43.1).
     Compare,
+    /// F44.1: plain F1 (exact `Modifiers::NONE`) opens the (non-modal)
+    /// Keyboard shortcuts window (`AppState::key_help_window`), or - if it is
+    /// already open - brings it to the front (`AppState::
+    /// key_help_focus_request`), mirroring `Command::OpenSettings`'s own
+    /// "already open -> focus request" shape (F10.3). `ui/keys.rs::map_key`/
+    /// `map_command_line_key` map plain F1 to this from T217 onward; the
+    /// viewer, compare, Settings and Queue windows (T220) call
+    /// `AppState::open_key_help` directly instead of going through a
+    /// `Command` (5.23 "Dispatch (F44)").
+    ShowKeyHelp,
 }

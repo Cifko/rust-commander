@@ -557,6 +557,9 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
         Command::QuickSearchNext,
         Command::QuickSearchPrev,
         Command::QuickSearchClose,
+        // F44.1: ShowKeyHelp is an ordinary command too, blocked by the same
+        // top-of-dispatch dialog guard.
+        Command::ShowKeyHelp,
     ] {
         state.dispatch(cmd);
     }
@@ -580,6 +583,11 @@ fn dispatch_is_ignored_while_a_dialog_is_open() {
         state.settings_window.is_none(),
         "F10.7: OpenSettings must not open the (non-modal) Settings window \
          either while a modal dialog is open"
+    );
+    assert!(
+        !state.key_help_window,
+        "F44.1: ShowKeyHelp must not open the (non-modal) Keyboard \
+         shortcuts window either while a modal dialog is open"
     );
     assert!(
         !state.left.is_marked(state.left.cursor),
@@ -16989,6 +16997,162 @@ fn archive_refusal_wins_over_a_simultaneous_missing_file_condition() {
         other => panic!("expected the archive refusal, got {other:?}"),
     }
     assert!(state.compares.is_empty());
+}
+
+// ---- T217 (F44): Command::ShowKeyHelp, its state, and plain F1 -----------
+
+/// F44.1: dispatching `ShowKeyHelp` opens the Keyboard shortcuts window.
+#[test]
+fn show_key_help_opens_the_window() {
+    let (_left, _right, mut state) = two_panel_state();
+    assert!(!state.key_help_window, "sanity");
+
+    state.dispatch(Command::ShowKeyHelp);
+
+    assert!(state.key_help_window);
+    assert!(!state.key_help_focus_request);
+}
+
+/// F44.1: there is at most one Keyboard shortcuts window. Dispatching
+/// `ShowKeyHelp` again while it is open keeps it open and asks the UI to
+/// bring it to the front via `key_help_focus_request`, mirroring F10.3's
+/// "already open -> focus request" rule for Settings.
+#[test]
+fn show_key_help_again_keeps_one_window_and_requests_focus() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.dispatch(Command::ShowKeyHelp);
+    assert!(state.key_help_window);
+    assert!(!state.key_help_focus_request);
+
+    state.dispatch(Command::ShowKeyHelp);
+
+    assert!(
+        state.key_help_window,
+        "a second ShowKeyHelp must keep exactly one window open"
+    );
+    assert!(
+        state.key_help_focus_request,
+        "F44.1: a second ShowKeyHelp must set key_help_focus_request"
+    );
+}
+
+/// F44.1 (5.23 "Dispatch (F44)"): `ShowKeyHelp` goes through the normal
+/// dispatch preamble, so it closes an open quick search first, like every
+/// other non-`QuickSearch*` command (F8.11).
+#[test]
+fn show_key_help_closes_an_open_quick_search() {
+    let (_left, _right, mut state) = f8_example_state();
+    state.dispatch(Command::QuickSearchType('c'));
+    assert!(state.search.is_some(), "sanity");
+
+    state.dispatch(Command::ShowKeyHelp);
+
+    assert!(
+        state.search.is_none(),
+        "F44.1: opening the Keyboard shortcuts window must close an open \
+         quick search first (F8.11)"
+    );
+    assert!(state.key_help_window);
+}
+
+/// F44.1: `ShowKeyHelp`'s dispatch arm never reads or writes `command_line` -
+/// with the field focused and text typed in it, dispatching it leaves the
+/// text untouched (egui focus itself is `ui/mod.rs`'s job, not dispatch's,
+/// so there is nothing to check here beyond the text).
+#[test]
+fn show_key_help_leaves_command_line_text_untouched() {
+    let (_left, _right, mut state) = two_panel_state();
+    state.command_line = "dir".to_string();
+
+    state.dispatch(Command::ShowKeyHelp);
+
+    assert_eq!(state.command_line, "dir");
+    assert!(state.key_help_window);
+}
+
+/// Independent acceptance check (not one of the programmer's/reviewers' own
+/// T217 tests above): F44.1's "like every other command, it ends a Shift
+/// sweep (F7.4)" bullet, specifically for `ShowKeyHelp`. Exactly mirrors
+/// `view_ends_a_shift_sweep`'s own method with `ShowKeyHelp` in place of
+/// `View`: `a.txt` starts unmarked, so the sweep has `s = true` and marks
+/// it (not the landing row `b.txt` - `PanelState::mark_and_move`'s own
+/// exclusive range only marks the row(s) passed over). `ShowKeyHelp` then
+/// ends the sweep; `b.txt` is marked by hand; a sweep still running would
+/// keep `b.txt` marked on the next Shift+Down, but a fresh sweep recomputes
+/// `s` from `b.txt`'s mark (`true`, so `s = false` here) and unmarks it.
+#[test]
+fn show_key_help_ends_a_shift_sweep() {
+    let (_root, mut state, _requests) = view_state(Ok(()));
+    state.left.focus_name("a.txt");
+    state.dispatch(Command::SelectDown);
+    let b = left_row(&state, "b.txt");
+    assert_eq!(state.left.cursor, b);
+
+    state.dispatch(Command::ShowKeyHelp);
+    state.left.toggle_mark_at(b);
+    state.dispatch(Command::SelectDown);
+
+    assert!(
+        !state.left.is_marked(b),
+        "a fresh sweep recomputes s from b.txt's mark and unmarks it - a sweep still \
+         running from before ShowKeyHelp would have kept it marked instead"
+    );
+}
+
+/// Independent acceptance check: 5.23 "Dispatch (F44)" says `ShowKeyHelp`
+/// "goes through the normal dispatch preamble", the same preamble that
+/// closes any open drive menu/bookmark popup/history popup for every
+/// non-popup command (5.8/5.10/5.17) - checked here directly against
+/// `AppState::dispatch` for all three popups, one at a time. The keyboard
+/// itself never actually sends `ShowKeyHelp` while a popup is open (Q247;
+/// see `ui/mod.rs::key_help_acceptance_tests`'s own `f1_does_nothing_with_
+/// the_drive_menu_open_alone`/`..._bookmark_popup_..`/`..._history_popup_..`
+/// for that side of it), but a direct dispatch is still guaranteed to tidy
+/// up a popup left open by some other means.
+#[test]
+fn show_key_help_closes_any_open_popup_via_dispatch() {
+    let (_left, _right, mut state) = two_panel_state();
+
+    state.drive_menu = Some(commander::app::DriveMenu {
+        side: Side::Left,
+        drives: Vec::new(),
+        highlighted: 0,
+        labels: Vec::new(),
+        nav_generation: 0,
+    });
+    state.dispatch(Command::ShowKeyHelp);
+    assert!(
+        state.drive_menu.is_none(),
+        "ShowKeyHelp must close an open drive menu, like every other non-DriveMenu* command"
+    );
+    assert!(state.key_help_window);
+
+    state.key_help_window = false;
+    state.bookmark_menu = Some(BookmarkMenu {
+        side: Side::Left,
+        highlighted: 0,
+        error: None,
+        nav_generation: 0,
+    });
+    state.dispatch(Command::ShowKeyHelp);
+    assert!(
+        state.bookmark_menu.is_none(),
+        "ShowKeyHelp must close an open bookmark popup, like every other non-Bookmark* command"
+    );
+    assert!(state.key_help_window);
+
+    state.key_help_window = false;
+    state.history_menu = Some(commander::app::HistoryMenu {
+        highlighted: None,
+        query: String::new(),
+        nav_generation: 0,
+    });
+    state.dispatch(Command::ShowKeyHelp);
+    assert!(
+        state.history_menu.is_none(),
+        "ShowKeyHelp must close an open history popup, like every other non-History* command"
+    );
+    assert!(state.key_help_window);
 }
 
 // ---- T174 (F39): the egui-free core of drag-and-drop, app-level wiring ---

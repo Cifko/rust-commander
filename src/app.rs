@@ -666,6 +666,23 @@ pub struct AppState {
     /// clears this back to `false`, mirroring `settings_focus_request`
     /// (F10.3). `AppState::new`/`new_with_repaint` leave this `false`.
     pub queue_focus_request: bool,
+    /// F44.3: `true` while the (non-modal) Keyboard shortcuts window should
+    /// be showing. Like `queue_window` there is no separate draft to hold -
+    /// the window only ever renders the static `ui/key_help.rs::KEY_HELP`
+    /// table (T218), so a plain flag is all this needs.
+    /// `ui/key_help_view.rs::show_window` (T219) shows/hides the real
+    /// viewport from this flag exactly the way `ui/queue_view.rs::
+    /// show_window` does from `queue_window`. `AppState::new`/
+    /// `new_with_repaint` leave this `false`.
+    pub key_help_window: bool,
+    /// F44.1: set by a second [`AppState::open_key_help`] call while
+    /// `key_help_window` is already `true`, asking the UI to bring the
+    /// existing window to the front and focus it (there is at most one
+    /// Keyboard shortcuts window). `ui/key_help_view.rs::show_window` (T219)
+    /// sends `ViewportCommand::Focus` and clears this back to `false`,
+    /// mirroring `queue_focus_request`/`settings_focus_request`.
+    /// `AppState::new`/`new_with_repaint` leave this `false`.
+    pub key_help_focus_request: bool,
     /// F36 (T131): every currently open viewer window, each a separate OS
     /// window (`ui/viewer_view.rs::show_windows`, mirroring `settings_window`/
     /// `queue_window` above), in no particular order - unlike Settings/Queue,
@@ -1625,6 +1642,8 @@ impl AppState {
             history_menu: None,
             queue_window: false,
             queue_focus_request: false,
+            key_help_window: false,
+            key_help_focus_request: false,
             viewers: Vec::new(),
             next_viewer_id: 1,
             temp_files: TempFiles::new(crate::archive::temp::session_dir()),
@@ -2368,6 +2387,12 @@ impl AppState {
             // `open_compare`'s own F37.2 checks cover both panels directly
             // (Q180), rather than only the active one that guard reads.
             Command::Compare => self.open_compare(),
+            // F44.1 (5.23 "Dispatch (F44)"): goes through the normal
+            // dispatch preamble above, so it is ignored while a dialog is
+            // open, ends a Shift sweep and closes a quick search and any
+            // popup, same as every other command. Not in
+            // `is_blocked_in_share_list` (F44.1 applies everywhere).
+            Command::ShowKeyHelp => self.open_key_help(),
         }
     }
 
@@ -5189,6 +5214,33 @@ impl AppState {
     /// otherwise controls any job (F16.8).
     pub fn close_queue_window(&mut self) {
         self.queue_window = false;
+    }
+
+    /// F44.1: opens the Keyboard shortcuts window
+    /// (`AppState::key_help_window`) - `Command::ShowKeyHelp`'s dispatch arm
+    /// calls this from the main window (plain F1), and the viewer, compare,
+    /// Settings and Queue windows (T220) call it directly from their own key
+    /// reading, bypassing `dispatch` entirely so a modal dialog in the main
+    /// window never blocks them (F44.2). There is at most one window
+    /// (F44.1): if it is already open, this only asks the UI to bring it to
+    /// the front (`key_help_focus_request`), mirroring `AppState::
+    /// open_queue_window`'s own "already open -> focus request" shape -
+    /// there is no draft to keep untouched, since the window's whole content
+    /// is the static `KEY_HELP` table (T218).
+    pub fn open_key_help(&mut self) {
+        if self.key_help_window {
+            self.key_help_focus_request = true;
+            return;
+        }
+        self.key_help_window = true;
+    }
+
+    /// F44.3: closes the Keyboard shortcuts window - `ui/key_help_view.rs::
+    /// show_window` (T219) calls this for Esc and the native close button,
+    /// the same way `AppState::close_queue_window` closes the Queue window.
+    /// Never asks for confirmation.
+    pub fn close_key_help(&mut self) {
+        self.key_help_window = false;
     }
 
     /// F36.4 (T131): closes exactly one viewer window - `ui/viewer_view.rs::

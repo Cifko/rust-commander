@@ -6157,10 +6157,11 @@ fn bookmark_menu_event(event: &egui::Event, state: &mut AppState) -> bool {
 /// - a key press [`keys::map_history_menu_key`] maps (Up/Down/Ctrl+Up/
 ///   Ctrl+Down/Enter/Esc) dispatches that command and is consumed;
 /// - otherwise, a key press [`keys::map_command_line_key`] would map (Tab,
-///   the F11 Ctrl keys, Ctrl+Comma, Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1/Alt+F2)
-///   is consumed too, but does nothing (F30.6: no panel switch, no
-///   navigation, no Settings, no bookmark popup, no sorting and no drive
-///   menu while the popup is open);
+///   the F11 Ctrl keys, Ctrl+Comma, Ctrl+D, Ctrl+F3-Ctrl+F6, Alt+F1/Alt+F2,
+///   plain F1/F44.1) is consumed too, but does nothing (F30.6: no panel
+///   switch, no navigation, no Settings, no bookmark popup, no sorting, no
+///   drive menu and no Keyboard shortcuts window while the popup is open,
+///   Q247);
 /// - every other event (every other key press, every key release, `Text`,
 ///   `Paste`, `Cut`, `Copy`, `Ime`, and pointer events) is left in the queue,
 ///   for the field's own `TextEdit` to handle once it is built later this
@@ -22984,8 +22985,12 @@ mod drive_menu_tests {
         assert!(app.state.drive_menu.is_none());
     }
 
+    /// F44.1 (T217): plain F1 opens the Keyboard shortcuts window instead,
+    /// not a drive menu - updated from this test's pre-F44 name/assertions,
+    /// which only checked that plain F1 opened no drive menu.
+    /// Shift+Alt+F1 still opens neither window.
     #[test]
-    fn plain_f1_and_shift_alt_f1_open_nothing() {
+    fn plain_f1_opens_key_help_and_shift_alt_f1_open_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path(), DriveSelector::Combo);
         let ctx = egui::Context::default();
@@ -22996,6 +23001,15 @@ mod drive_menu_tests {
             vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
             SIZE,
         );
+
+        assert!(app.state.drive_menu.is_none());
+        assert!(
+            app.state.key_help_window,
+            "F44.1: plain F1 with the panels focused opens the Keyboard \
+             shortcuts window"
+        );
+
+        app.state.key_help_window = false;
         frame(
             &ctx,
             &mut app,
@@ -23007,6 +23021,10 @@ mod drive_menu_tests {
         );
 
         assert!(app.state.drive_menu.is_none());
+        assert!(
+            !app.state.key_help_window,
+            "Shift+Alt+F1 must not open the Keyboard shortcuts window either"
+        );
     }
 
     #[test]
@@ -28847,6 +28865,167 @@ mod history_menu_tests {
         assert!(app.state.history_menu.is_none());
     }
 
+    // ---- F44.1 (T217): plain F1 opens the Keyboard shortcuts window ----
+
+    /// F44.1: with the panels focused, plain F1 opens the Keyboard shortcuts
+    /// window.
+    #[test]
+    fn plain_f1_with_the_panels_focused_opens_key_help() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        assert!(!app.state.key_help_window, "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.key_help_window);
+    }
+
+    /// F44.1: with a quick search open, plain F1 closes the search and opens
+    /// the Keyboard shortcuts window (F8.11).
+    #[test]
+    fn quick_search_open_f1_closes_search_and_opens_key_help() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.dispatch(Command::QuickSearchType('a'));
+        assert!(app.state.search.is_some(), "sanity: search is open");
+        let ctx = egui::Context::default();
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.search.is_none());
+        assert!(app.state.key_help_window);
+    }
+
+    /// F44.1: with the command line focused and holding text, plain F1 opens
+    /// the Keyboard shortcuts window and the field keeps its text and focus
+    /// (as with Ctrl+D, F24.1).
+    #[test]
+    fn command_line_focused_f1_opens_key_help_and_keeps_text_and_focus() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        let ctx = egui::Context::default();
+        app.state.command_line = "dir".to_string();
+        settle(&ctx, &mut app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        settle(&ctx, &mut app, SIZE, 1);
+        assert!(has_command_line_focus(&ctx), "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(app.state.key_help_window);
+        assert_eq!(app.state.command_line, "dir", "the field keeps its text");
+        assert!(
+            has_command_line_focus(&ctx),
+            "the field keeps its focus (F44.1, like Ctrl+D)"
+        );
+    }
+
+    /// F44.1: with the drive menu, the bookmark popup or the history popup
+    /// open, plain F1 does nothing - the window stays closed and the popup
+    /// stays open (each popup takes every key itself, Q247).
+    #[test]
+    fn f1_does_nothing_with_a_popup_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(l_dir.path().display().to_string());
+        let ctx = egui::Context::default();
+
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        assert!(app.state.drive_menu.is_some(), "sanity");
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(!app.state.key_help_window, "the drive menu takes the key");
+        assert!(app.state.drive_menu.is_some(), "and stays open");
+        app.state.close_drive_menu();
+
+        app.state.dispatch(Command::BookmarkMenu);
+        assert!(app.state.bookmark_menu.is_some(), "sanity");
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            !app.state.key_help_window,
+            "the bookmark popup takes the key"
+        );
+        assert!(app.state.bookmark_menu.is_some(), "and stays open");
+        app.state.close_bookmark_menu();
+
+        app.state.dispatch(Command::HistoryMenu);
+        assert!(app.state.history_menu.is_some(), "sanity");
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+        assert!(
+            !app.state.key_help_window,
+            "the history popup takes the key"
+        );
+        assert!(app.state.history_menu.is_some(), "and stays open");
+    }
+
+    /// F44.1: with the path field focused, plain F1 does nothing - the field
+    /// keeps the key (which types nothing) and its focus, and the window
+    /// stays closed.
+    #[test]
+    fn f1_does_nothing_with_the_path_field_focused() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) =
+            app_in(l_dir.path(), r_dir.path(), DriveSelector::Combo);
+        app.state.begin_path_edit(Side::Left);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, SIZE, 1);
+        ctx.memory_mut(|m| m.request_focus(panel_view::path_edit_id(Side::Left)));
+        settle(&ctx, &mut app, SIZE, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+            SIZE,
+        );
+
+        assert!(!app.state.key_help_window);
+        assert!(app.state.path_edit.is_some(), "the field stays open");
+        assert!(
+            ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+            "the field keeps its focus"
+        );
+    }
+
     /// F30.9: with an empty history, Ctrl+Up shows "No commands yet.", and
     /// Enter, Up and Down do nothing.
     #[test]
@@ -30686,6 +30865,594 @@ mod history_menu_tests {
             "a no-op ArrowDown at the newest match, after a manual scroll \
              carried the highlight off-screen, must still bring it back \
              into view: area {area:?}, row {row39:?}"
+        );
+    }
+}
+
+// ---- Independent acceptance pass, T217 (F44): plain F1 -> ----------------
+// `Command::ShowKeyHelp`, through the real keyboard-routing path
+// (`CommanderApp::frame`), not `AppState::dispatch` called directly.
+// `tests/app.rs` and this file's own `drive_menu_tests`/`history_menu_tests`
+// already carry the programmer's and reviewers' own ~9 tests for T217; the
+// scenarios below are a separate, independent check against DESIGN.md's
+// F44.1 and Q247, built from scratch rather than reusing those fixtures.
+#[cfg(test)]
+mod key_help_acceptance_tests {
+    use super::*;
+    use crate::panel::PanelState;
+    use crate::settings::{DriveSelector, SettingsLocation};
+
+    const SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn text_event(text: &str) -> egui::Event {
+        egui::Event::Text(text.to_string())
+    }
+
+    /// The real Windows modifier combination a Ctrl+key event carries
+    /// (egui-winit mirrors ctrl into command on non-macOS platforms), the
+    /// same form `history_menu_tests::ctrl`/`command_line_keyboard_tests::
+    /// ctrl` pin.
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+    }
+
+    /// One whole frame of `app` with `events`, at [`SIZE`].
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut CommanderApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// `passes` whole frames with no input.
+    fn settle(ctx: &egui::Context, app: &mut CommanderApp, passes: usize) {
+        for _ in 0..passes {
+            frame(ctx, app, Vec::new());
+        }
+    }
+
+    fn tmp_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+    }
+
+    /// A `CommanderApp` with the left panel (active) in `l_dir` and the
+    /// right in `r_dir`, a fixed `[C:\, D:\]` drive list.
+    fn app_in(
+        l_dir: &std::path::Path,
+        r_dir: &std::path::Path,
+    ) -> (tempfile::TempDir, SettingsLocation, CommanderApp) {
+        let settings_dir = tempfile::tempdir().unwrap();
+        let loc = SettingsLocation::in_app_dir(settings_dir.path().to_path_buf());
+        let left = PanelState::open(l_dir.to_path_buf()).unwrap();
+        let right = PanelState::open(r_dir.to_path_buf()).unwrap();
+        let mut state = AppState::new(left, right);
+        state.settings_location = Some(loc.clone());
+        state.settings.panels.drive_selector = DriveSelector::Combo;
+        state.active = Side::Left;
+        state.drives = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        (settings_dir, loc, CommanderApp::new(state))
+    }
+
+    fn has_command_line_focus(ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(command_line::command_line_id()))
+    }
+
+    /// Scenario 1 (independent of `history_menu_tests::
+    /// plain_f1_with_the_panels_focused_opens_key_help`, which only checks
+    /// `key_help_window`): plain F1 with the panels focused dispatches
+    /// `Command::ShowKeyHelp` through the real keyboard path and opens the
+    /// window, with the cursor, the active panel, marks and every popup
+    /// slot completely untouched (F44.1: "Nothing else changes: no cursor,
+    /// mark, path or popup").
+    #[test]
+    fn plain_f1_opens_key_help_with_no_other_state_change() {
+        let (l_dir, r_dir) = tmp_pair();
+        std::fs::File::create(l_dir.path().join("a.txt")).unwrap();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        app.state.left.toggle_mark_at(1);
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        let cursor_before = app.state.left.cursor;
+        let active_before = app.state.active;
+        let marked_before = app.state.left.is_marked(1);
+        assert!(!app.state.key_help_window, "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(app.state.key_help_window);
+        assert!(
+            !app.state.key_help_focus_request,
+            "the first ShowKeyHelp must not ask for focus - there was nothing to focus"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "F44.1: no cursor change"
+        );
+        assert_eq!(app.state.active, active_before, "F44.1: no panel switch");
+        assert_eq!(
+            app.state.left.is_marked(1),
+            marked_before,
+            "F44.1: no mark change"
+        );
+        assert!(app.state.dialog.is_none());
+        assert!(app.state.drive_menu.is_none());
+        assert!(app.state.bookmark_menu.is_none());
+        assert!(app.state.history_menu.is_none());
+    }
+
+    /// Scenario 2: pressing F1 twice in a row (as two separate real key
+    /// presses, i.e. two separate frames) leaves exactly one "open" state -
+    /// `key_help_window` stays `true` throughout - and `key_help_focus_
+    /// request` is set only starting with the second press, mirroring
+    /// F10.3's Settings shortcut. A third press (after the simulated UI
+    /// consumes the first focus request, as `key_help_view::show_window`,
+    /// T219, will) checks the flag is set again rather than only once.
+    #[test]
+    fn two_f1_presses_keep_one_window_and_set_focus_request_from_the_second_on() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+        assert!(app.state.key_help_window, "first press opens it");
+        assert!(
+            !app.state.key_help_focus_request,
+            "first press: nothing to focus yet"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+        assert!(app.state.key_help_window, "still exactly one window open");
+        assert!(
+            app.state.key_help_focus_request,
+            "second press asks the UI to bring the window to the front"
+        );
+
+        // The real `key_help_view::show_window` (T219) would consume this
+        // and clear it; simulated here so the third press's own assertion
+        // below actually proves it gets set again, not that it never got
+        // cleared.
+        app.state.key_help_focus_request = false;
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+        assert!(
+            app.state.key_help_window,
+            "a third press still keeps it open"
+        );
+        assert!(
+            app.state.key_help_focus_request,
+            "and asks for focus again, not just the one time"
+        );
+    }
+
+    /// Scenario 3a: F1 is ignored while an `Error` dialog is open - the
+    /// window stays closed and the dialog itself is untouched.
+    #[test]
+    fn f1_does_nothing_with_an_error_dialog_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        app.state.dialog = Some(Dialog::Error {
+            message: "Something went wrong.".to_string(),
+        });
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            !app.state.key_help_window,
+            "F1 must be ignored while a modal dialog is open"
+        );
+        assert!(
+            matches!(
+                &app.state.dialog,
+                Some(Dialog::Error { message }) if message == "Something went wrong."
+            ),
+            "the Error dialog must be completely untouched"
+        );
+    }
+
+    /// Scenario 3b: F1 is ignored while a `ConfirmDelete` dialog is open - a
+    /// second, differently-shaped dialog type from 3a, so this does not just
+    /// prove `Dialog::Error` specifically is exempt.
+    #[test]
+    fn f1_does_nothing_with_a_confirm_delete_dialog_open() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let target = l_dir.path().join("a.txt");
+        app.state.dialog = Some(Dialog::ConfirmDelete {
+            sources: vec![target.clone()],
+            message: "Delete a.txt?".to_string(),
+            permanent: false,
+        });
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            !app.state.key_help_window,
+            "F1 must be ignored while a modal dialog is open"
+        );
+        assert!(
+            matches!(
+                &app.state.dialog,
+                Some(Dialog::ConfirmDelete { sources, message, permanent })
+                    if sources == std::slice::from_ref(&target)
+                        && message == "Delete a.txt?"
+                        && !permanent
+            ),
+            "the ConfirmDelete dialog must be completely untouched"
+        );
+    }
+
+    /// Scenario 4: with a quick search open, plain F1 closes the search and
+    /// opens the Keyboard shortcuts window in the very same keyboard batch
+    /// (F8.11), and does nothing else - the cursor and an unrelated mark
+    /// elsewhere in the panel are untouched by F1 itself.
+    #[test]
+    fn f1_closes_quick_search_and_opens_key_help_leaving_cursor_and_marks_untouched() {
+        let (l_dir, r_dir) = tmp_pair();
+        for name in ["apple.txt", "apricot.txt", "banana.txt"] {
+            std::fs::File::create(l_dir.path().join(name)).unwrap();
+        }
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        // banana.txt is unrelated to the "ap" query below.
+        let banana = app
+            .state
+            .left
+            .entries
+            .iter()
+            .position(|e| e.name == "banana.txt")
+            .expect("banana.txt should be listed");
+        app.state.left.toggle_mark_at(banana);
+
+        app.state.dispatch(Command::QuickSearchType('a'));
+        app.state.dispatch(Command::QuickSearchType('p'));
+        assert!(app.state.search.is_some(), "sanity: the search is open");
+        let cursor_before = app.state.left.cursor;
+        let marked_before = app.state.left.is_marked(banana);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            app.state.search.is_none(),
+            "F1 closes the open quick search (F8.11)"
+        );
+        assert!(
+            app.state.key_help_window,
+            "and opens the Keyboard shortcuts window, in the same batch"
+        );
+        assert_eq!(
+            app.state.left.cursor, cursor_before,
+            "F1 itself must not move the cursor any further"
+        );
+        assert_eq!(
+            app.state.left.is_marked(banana),
+            marked_before,
+            "F1 itself must not change an unrelated mark"
+        );
+    }
+
+    /// Scenario 5: with the command line focused, holding text, and the
+    /// text cursor explicitly moved to a *mid-text* position (not just
+    /// wherever typing left it), plain F1 opens the Keyboard shortcuts
+    /// window while leaving the field's text, its egui focus and that exact
+    /// cursor position untouched (F44.1, like Ctrl+D/F24.1).
+    #[test]
+    fn command_line_focused_f1_leaves_text_and_mid_text_cursor_position_untouched() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        ctx.memory_mut(|m| m.request_focus(command_line::command_line_id()));
+        settle(&ctx, &mut app, 1);
+        assert!(
+            has_command_line_focus(&ctx),
+            "sanity: focus request took effect"
+        );
+
+        let typed: Vec<egui::Event> = "explore"
+            .chars()
+            .map(|c| text_event(&c.to_string()))
+            .collect();
+        frame(&ctx, &mut app, typed);
+        assert_eq!(
+            app.state.command_line, "explore",
+            "sanity: typing landed in the field"
+        );
+
+        // Move the cursor two characters left of the end.
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key_press(egui::Key::ArrowLeft, egui::Modifiers::NONE),
+                key_press(egui::Key::ArrowLeft, egui::Modifiers::NONE),
+            ],
+        );
+        let range_before =
+            egui::text_edit::TextEditState::load(&ctx, command_line::command_line_id())
+                .expect("the field's TextEditState should have been stored")
+                .cursor
+                .char_range();
+        assert_ne!(
+            range_before,
+            Some(egui::text::CCursorRange::one(egui::text::CCursor::new(7))),
+            "sanity: the cursor should no longer be at the end (7 chars)"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(app.state.key_help_window);
+        assert_eq!(
+            app.state.command_line, "explore",
+            "the field keeps its text"
+        );
+        assert!(
+            has_command_line_focus(&ctx),
+            "the field keeps its egui focus"
+        );
+        assert!(
+            app.state.command_line_pending_enter.is_none(),
+            "F1 must never be treated as a deferred Enter"
+        );
+        let range_after =
+            egui::text_edit::TextEditState::load(&ctx, command_line::command_line_id())
+                .expect("the field's TextEditState should have been stored")
+                .cursor
+                .char_range();
+        assert_eq!(
+            range_after, range_before,
+            "the cursor's position inside the field is untouched"
+        );
+    }
+
+    /// Scenario 6a: F1 does nothing while the drive menu is open - the menu
+    /// (every field of it, not just whether it's `Some`) is completely
+    /// unaffected.
+    #[test]
+    fn f1_does_nothing_with_the_drive_menu_open_alone() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        app.state.dispatch(Command::DriveMenu(Side::Left));
+        let before = app.state.drive_menu.clone();
+        assert!(before.is_some(), "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(!app.state.key_help_window, "the drive menu takes the key");
+        assert_eq!(
+            app.state.drive_menu, before,
+            "the menu is entirely unaffected"
+        );
+    }
+
+    /// Scenario 6b: F1 does nothing while the bookmark popup is open.
+    #[test]
+    fn f1_does_nothing_with_the_bookmark_popup_open_alone() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        app.state
+            .settings
+            .bookmarks
+            .paths
+            .push(l_dir.path().display().to_string());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        app.state.dispatch(Command::BookmarkMenu);
+        let before = app.state.bookmark_menu.clone();
+        assert!(before.is_some(), "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            !app.state.key_help_window,
+            "the bookmark popup takes the key"
+        );
+        assert_eq!(
+            app.state.bookmark_menu, before,
+            "the popup is entirely unaffected"
+        );
+    }
+
+    /// Scenario 6c: F1 does nothing while the command history popup is
+    /// open.
+    #[test]
+    fn f1_does_nothing_with_the_history_popup_open_alone() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        app.state.settings.command_history.commands = vec!["dir".to_string()];
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        app.state.dispatch(Command::HistoryMenu);
+        let before = app.state.history_menu.clone();
+        assert!(before.is_some(), "sanity");
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            !app.state.key_help_window,
+            "the history popup takes the key"
+        );
+        assert_eq!(
+            app.state.history_menu, before,
+            "the popup is entirely unaffected"
+        );
+    }
+
+    /// Scenario 7: F1 does nothing while the path field has focus, even with
+    /// text already typed into it - the field keeps the key (which types
+    /// nothing), its text and its focus (Q247).
+    #[test]
+    fn f1_does_nothing_with_the_path_field_focused_and_text_already_typed() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        app.state.begin_path_edit(Side::Left);
+        app.state.path_edit.as_mut().expect("just opened").text = r"C:\some\where".to_string();
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+        ctx.memory_mut(|m| m.request_focus(panel_view::path_edit_id(Side::Left)));
+        settle(&ctx, &mut app, 1);
+        assert!(
+            ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+            "sanity"
+        );
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::NONE)],
+        );
+
+        assert!(
+            !app.state.key_help_window,
+            "F1 does nothing while the path field has focus (Q247)"
+        );
+        assert_eq!(
+            app.state.path_edit.as_ref().map(|e| e.text.as_str()),
+            Some(r"C:\some\where"),
+            "the field's text is untouched"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(panel_view::path_edit_id(Side::Left))),
+            "the field keeps its focus"
+        );
+    }
+
+    /// Scenario 8a: every F1 modifier combination other than plain
+    /// (`Modifiers::NONE`) and Alt-only gives no command at all, through the
+    /// full keyboard-routing path - not just `map_key`/`map_command_line_
+    /// key` called directly, as `ui/keys.rs::tests::modified_f1_gives_none`
+    /// already does.
+    #[test]
+    fn every_other_f1_modifier_combination_gives_no_command_end_to_end() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        let combos = [
+            ("Shift+F1", egui::Modifiers::SHIFT),
+            ("Ctrl+F1", ctrl()),
+            ("Ctrl+Shift+F1", ctrl() | egui::Modifiers::SHIFT),
+            (
+                "Ctrl+Alt+F1 (AltGr)",
+                egui::Modifiers::CTRL | egui::Modifiers::ALT,
+            ),
+        ];
+        for (label, mods) in combos {
+            frame(&ctx, &mut app, vec![key_press(egui::Key::F1, mods)]);
+            assert!(
+                !app.state.key_help_window,
+                "{label} must not open the Keyboard shortcuts window"
+            );
+            assert!(
+                app.state.drive_menu.is_none(),
+                "{label}: no drive menu either"
+            );
+            assert!(
+                app.state.bookmark_menu.is_none(),
+                "{label}: no bookmark popup either"
+            );
+            assert!(
+                app.state.history_menu.is_none(),
+                "{label}: no history popup either"
+            );
+        }
+    }
+
+    /// Scenario 8b: Alt+F1 still opens the left drive menu (F20.1), not the
+    /// Keyboard shortcuts window - a fresh, standalone check through the
+    /// full `CommanderApp::frame` route.
+    #[test]
+    fn alt_f1_opens_the_drive_menu_not_key_help_end_to_end() {
+        let (l_dir, r_dir) = tmp_pair();
+        let (_settings_dir, _loc, mut app) = app_in(l_dir.path(), r_dir.path());
+        let ctx = egui::Context::default();
+        settle(&ctx, &mut app, 1);
+
+        frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::F1, egui::Modifiers::ALT)],
+        );
+
+        assert!(
+            app.state.drive_menu.is_some(),
+            "Alt+F1 must still open the left drive menu"
+        );
+        assert_eq!(app.state.drive_menu.as_ref().unwrap().side, Side::Left);
+        assert!(
+            !app.state.key_help_window,
+            "and must not open the Keyboard shortcuts window"
         );
     }
 }
