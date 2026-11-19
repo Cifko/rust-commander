@@ -6288,6 +6288,10 @@ Acceptance criteria:
     - `the user name is empty`;
     - `the password is empty`;
     - `it contains a space or a control character in the server name`;
+    - `it contains a quote character before the path` (T194's own addition during review: a
+      literal `"` anywhere in the authority before the path is rejected outright, rather than
+      risking it ending up inside what was intended as a password - see F41.23's redaction note
+      below);
     - `plain ftp:// is not supported; use ftps://` (for `ftp://`, which is also recognised as a
       URL, only so that it can get this text).
   - Other schemes (`http://`, `smb://`) are not URLs here. They go to the existing `cd` rules,
@@ -6675,7 +6679,14 @@ Acceptance criteria:
     `Saving passwords is not supported on this system.`
 - F41.23 **What must never happen.**
   - A password reaches a file, a log, the history, a bookmark's text, a `Debug` output or an
-    error text. Tests check every `Debug` impl and every message helper.
+    error text. Tests check every `Debug` impl and every message helper. This applies to a
+    *typed* password (F41.1), not only one that went on to form a valid, connectable URL - a
+    rejected/malformed URL's own typed password text must be redacted from its error text and
+    from the history exactly as a valid one's would be, with no narrower exception. (T194's own
+    review found and closed two concrete gaps here: a password containing `/` or `"` was
+    previously echoed verbatim for a rejected URL, on the reasoning that it never became a real
+    credential - this reasoning doesn't hold against this rule's own wording, and both are now
+    redacted/rejected per F41.1's quote-rejection text above.)
   - A host key mismatch connects without the F41.4 dialog.
   - FTPS sends `USER` or `PASS` before TLS has been established and verified.
   - A shell command is built with a path that is not single-quoted (F41.19).
