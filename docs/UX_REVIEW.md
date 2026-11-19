@@ -2446,3 +2446,28 @@ matching row - using `LAST_CHUNK_SENTINEL`/`LAST_ROW_SENTINEL` when that chunk i
 repeating until the page is actually full or there's nothing earlier left to show. No task filed
 yet; this needs someone to confirm the fix is worth the complexity against how common
 very-long-single-line files actually are in practice, versus leaving it as a documented gap.
+
+### 71. Shift+F2's cursor-mode fallback message does not mention marking, and a "two items marked, one a folder" selection silently falls back to a cross-panel compare (Low; found during T216's UX review)
+
+**Context:** after F43 (T216), Shift+F2 has two modes: two or more marked files in the active
+panel compare the first two in shown order; otherwise the two panels' cursor files are compared
+(F37.1). Verified headlessly through the real keyboard path (`CommanderApp::frame` with synthetic
+`RawInput`): with `c.txt` marked and the cursor on `[sub]`, Shift+F2 shows F37.2's
+`To compare, put the cursor on a file in both panels.`; with `[sub]` and `c.txt` marked and the
+cursor on `a.txt`, it silently compares `a.txt` against the *other* panel's cursor file.
+
+**Why it matters:** in both cases the user has visibly marked things right before pressing
+Shift+F2, so they most likely meant marked mode. The F37.2 message only describes the cursor
+route, so a user who marked one file (or one file and a folder) is not told that marking a
+second file is the other way to compare. The silent cross-panel fallback is recoverable (the
+compare window's title and pane headers name both files), but the error text is the one place the
+app can explain the mode rules at the moment of confusion.
+
+**Proposed fix:** when cursor mode fails F37.2's check *and* the active panel has at least one
+mark, show a message that names both routes, e.g.
+`To compare, mark two files in this panel, or put the cursor on a file in both panels.`
+Keep the existing F37.2 text when nothing is marked, so the pre-F43 behavior is unchanged for
+users who never mark. (Leaving the silent cross-panel fallback itself as designed - Q245 - is
+fine; this only changes the error wording.)
+
+- [ ] T222 (F43): When Shift+F2 falls back to cursor mode and F37.2's cursor check fails while the active panel has one or more marks, show `To compare, mark two files in this panel, or put the cursor on a file in both panels.` instead of F37.2's text; unchanged text when nothing is marked. Updates F43.5's `[sub]`-and-`c.txt` example and its test.

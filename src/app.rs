@@ -5253,15 +5253,34 @@ impl AppState {
         self.compares.retain(|compare| compare.id != id);
     }
 
-    /// F37.1/F37.2 (T155): `Command::Compare`'s dispatch arm. Compares the
-    /// left panel's cursor file with the right panel's (always in that
-    /// order, whichever panel is active, Q180) and opens a new compare
-    /// window on success. Applies F37.2's checks in its exact order: both
-    /// panels' kinds (`compare_cursor_path`, left then right), then left
-    /// exists, then right exists, then `Compare::open` (which opens left
-    /// then right) - the first failure wins, and no compare window opens for
-    /// any of them.
+    /// F43.1/T216: `Command::Compare`'s dispatch arm. First computes the
+    /// active panel's marked files (`PanelState::marked_files`, Q243/Q244);
+    /// with 2 or more, it runs **marked mode** (F43.1-F43.2): the active
+    /// panel's archive refusal, then `open_compare_pair` on the first two -
+    /// the inactive panel is never read. Otherwise (0 or 1 marked files,
+    /// Q245) it runs today's F37.1/F37.2 **cursor mode** unchanged: the left
+    /// panel's cursor file against the right panel's, in that order,
+    /// whichever panel is active (Q180), then `open_compare_pair`.
     fn open_compare(&mut self) {
+        let marked = self.active_panel().marked_files();
+        if marked.len() >= 2 {
+            // F40.10 (T185): the active panel being inside an archive is
+            // refused before the existence checks, same as cursor mode.
+            if self.active_panel().archive.is_some() {
+                self.show_error(COMPARE_IN_ARCHIVE_ERROR.to_string());
+                return;
+            }
+            // TODO(T202): F43.2 step 2 - once F41's `open_compare` remote
+            // refusal exists, add the active panel's remote check here
+            // (`COMPARE_REMOTE_ERROR`, F41.15), before the existence checks
+            // below.
+            let mut marked = marked.into_iter();
+            if let (Some(first), Some(second)) = (marked.next(), marked.next()) {
+                self.open_compare_pair(first, second);
+            }
+            return;
+        }
+
         let left_path = match self.compare_cursor_path(Side::Left) {
             Ok(path) => path,
             Err(()) => {
@@ -5288,24 +5307,28 @@ impl AppState {
             self.show_error(COMPARE_IN_ARCHIVE_ERROR.to_string());
             return;
         }
-        if !left_path.is_file() {
-            self.show_error(format!(
-                "The file \"{}\" does not exist.",
-                left_path.display()
-            ));
+        self.open_compare_pair(left_path, right_path);
+    }
+
+    /// F37.2/F43.2's shared tail (T216): the first path existing, then the
+    /// second, then `Compare::open` (which opens the first then the second
+    /// for reading) - the first failure wins, and no compare window opens
+    /// for any of them. `first` goes in the compare window's left pane,
+    /// `second` in its right pane (F37.1/F43.1), regardless of which mode
+    /// picked them.
+    fn open_compare_pair(&mut self, first: PathBuf, second: PathBuf) {
+        if !first.is_file() {
+            self.show_error(format!("The file \"{}\" does not exist.", first.display()));
             return;
         }
-        if !right_path.is_file() {
-            self.show_error(format!(
-                "The file \"{}\" does not exist.",
-                right_path.display()
-            ));
+        if !second.is_file() {
+            self.show_error(format!("The file \"{}\" does not exist.", second.display()));
             return;
         }
 
         let id = self.next_compare_id;
         self.next_compare_id += 1;
-        match Compare::open(id, left_path, right_path, self.repaint.clone()) {
+        match Compare::open(id, first, second, self.repaint.clone()) {
             Ok(compare) => self.compares.push(compare),
             Err((path, e)) => self.show_error(format!("Cannot open \"{}\": {e}", path.display())),
         }

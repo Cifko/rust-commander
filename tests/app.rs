@@ -16229,6 +16229,768 @@ fn open_compare_does_not_block_or_count_as_work_in_progress_on_close() {
     );
 }
 
+// ---- T216 (F43): Shift+F2 compares the active panel's first two marked
+// files, falling back to F37's cursor mode with 0 or 1 marked. -----------
+
+/// F43.5's own fixture: the left panel active, showing a temp dir at Name
+/// ascending holding `[sub]`, `a.txt`, `b.txt`, `c.txt`, `d.txt`; the right
+/// panel showing a second temp dir holding `x.txt`, `y.txt`, `z.txt`, cursor
+/// on `x.txt`.
+fn compare_state_f43() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("sub")).expect("create sub");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    for name in ["x.txt", "y.txt", "z.txt"] {
+        File::create(right_dir.path().join(name)).expect("create file");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.right.focus_name("x.txt");
+    (left_dir, right_dir, state)
+}
+
+/// F43.5's first example: with nothing marked, Shift+F2 still compares the
+/// left panel's cursor file against the right panel's cursor file, exactly
+/// as F37.1 did before F43.
+#[test]
+fn f43_example_no_marks_compares_cursor_files_as_before() {
+    let (left_dir, right_dir, mut state) = compare_state_f43();
+    state.left.focus_name("c.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("c.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+}
+
+/// F43.5's second example: `b.txt` and `d.txt` marked (shown order), left
+/// cursor elsewhere - marked mode compares `b.txt` (left pane) against
+/// `d.txt` (right pane), and both marks survive the compare.
+#[test]
+fn f43_example_two_marks_compares_the_first_two_in_shown_order() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    state.left.focus_name("a.txt");
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("b.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("d.txt"));
+    assert!(state.left.is_marked(b_idx), "b.txt must stay marked");
+    assert!(state.left.is_marked(d_idx), "d.txt must stay marked");
+}
+
+/// F43.5's third example: marking `d.txt`, `b.txt` and `a.txt` in that
+/// order (Q244: marks have no order of their own, only `BTreeSet<String>`
+/// membership) still compares `a.txt` with `b.txt` - the first two in the
+/// panel's *shown* order - and leaves `d.txt` out entirely.
+#[test]
+fn f43_example_three_marks_use_shown_order_not_marking_order() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let a_idx = row_named(&state, Side::Left, "a.txt");
+    state.left.toggle_mark_at(d_idx);
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(a_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("b.txt"));
+}
+
+/// F43.5's fourth example: the same three marks (`d.txt`, `b.txt`, `a.txt`)
+/// after a sort reversal (Ctrl+F3, Name descending) pick the *reverse*
+/// pair - `d.txt` against `b.txt` - because the shown order itself
+/// reversed, proving F43.1's "sort order matters only through the shown
+/// order" rule (F28.6).
+#[test]
+fn f43_example_three_marks_after_sort_reversal_pick_the_reverse_pair() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let a_idx = row_named(&state, Side::Left, "a.txt");
+    state.left.toggle_mark_at(d_idx);
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(a_idx);
+    state.left.set_sort_order(SortOrder {
+        column: SortColumn::Name,
+        direction: SortDirection::Descending,
+    });
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("d.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("b.txt"));
+}
+
+/// F43.5's fifth example/Q245: `[sub]` and `c.txt` marked is only *one*
+/// marked file (directories are skipped, Q243), so Shift+F2 falls back to
+/// cursor mode - here the left cursor is on `a.txt`, so it compares `a.txt`
+/// against the right panel's cursor file, not `c.txt`.
+#[test]
+fn f43_example_one_marked_file_falls_back_to_cursor_mode() {
+    let (left_dir, right_dir, mut state) = compare_state_f43();
+    let sub_idx = row_named(&state, Side::Left, "sub");
+    let c_idx = row_named(&state, Side::Left, "c.txt");
+    state.left.toggle_mark_at(sub_idx);
+    state.left.toggle_mark_at(c_idx);
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+}
+
+/// F43.5's sixth example: the same `[sub]`/`c.txt` marks (one marked file,
+/// so cursor mode), but with the left cursor itself on `[sub]` - cursor mode
+/// then shows F37.2's cursor message, and `[sub]` being marked changes
+/// nothing (F43.1 never reaches `Command::Compare`'s marked branch).
+#[test]
+fn f43_example_one_marked_file_with_cursor_on_non_file_falls_back_and_shows_cursor_message() {
+    let (_left_dir, _right_dir, mut state) = compare_state_f43();
+    let sub_idx = row_named(&state, Side::Left, "sub");
+    let c_idx = row_named(&state, Side::Left, "c.txt");
+    state.left.toggle_mark_at(sub_idx);
+    state.left.toggle_mark_at(c_idx);
+    state.left.cursor = sub_idx;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        })
+    );
+}
+
+/// F43.5's seventh example: only `c.txt` marked (one marked file, so cursor
+/// mode) with the left cursor on `a.txt` - compares `a.txt` against the
+/// right panel's cursor file, and the mark on `c.txt` is untouched.
+#[test]
+fn f43_example_one_marked_file_stays_marked_after_cursor_mode_compare() {
+    let (left_dir, right_dir, mut state) = compare_state_f43();
+    let c_idx = row_named(&state, Side::Left, "c.txt");
+    state.left.toggle_mark_at(c_idx);
+    state.left.focus_name("a.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+    assert!(state.left.is_marked(c_idx), "the c.txt mark must stay");
+}
+
+/// F43.5's eighth example/Q243: `b.txt` and `d.txt` marked in the **right**
+/// (inactive) panel, nothing marked in the active left panel - cursor mode,
+/// because only the active panel's marks ever count.
+#[test]
+fn f43_example_inactive_panels_marks_are_never_considered() {
+    let (left_dir, right_dir, mut state) = compare_state_f43();
+    state.left.focus_name("a.txt");
+    let y_idx = row_named(&state, Side::Right, "y.txt");
+    let z_idx = row_named(&state, Side::Right, "z.txt");
+    state.right.toggle_mark_at(y_idx);
+    state.right.toggle_mark_at(z_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("a.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("x.txt"));
+}
+
+/// F43.5's ninth example: the right panel active with `y.txt`/`z.txt`
+/// marked, and the left panel's cursor still on `[..]` (its default, never
+/// moved) - marked mode compares `y.txt` (left pane) against `z.txt` (right
+/// pane); the left panel's own cursor plays no part.
+#[test]
+fn f43_example_right_panel_active_with_two_marks_ignores_lefts_parent_cursor() {
+    let (_left_dir, right_dir, mut state) = compare_state_f43();
+    state.dispatch(Command::SwitchPanel);
+    assert_eq!(
+        state.active,
+        Side::Right,
+        "sanity: the right panel is active"
+    );
+    let y_idx = row_named(&state, Side::Right, "y.txt");
+    let z_idx = row_named(&state, Side::Right, "z.txt");
+    state.right.toggle_mark_at(y_idx);
+    state.right.toggle_mark_at(z_idx);
+    assert_eq!(
+        state.left.entries[state.left.cursor].kind,
+        EntryKind::Parent,
+        "sanity: the left cursor is still on [..]"
+    );
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, right_dir.path().join("y.txt"));
+    assert_eq!(state.compares[0].right_path, right_dir.path().join("z.txt"));
+}
+
+/// F43.5's tenth example: `b.txt` and `d.txt` marked, `d.txt` deleted
+/// outside the app since the last refresh - `M[1]`'s own F22.6 "does not
+/// exist" message, naming `d.txt`'s path, and no compare window.
+#[test]
+fn f43_example_marked_file_deleted_before_compare_gives_does_not_exist() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+    std::fs::remove_file(left_dir.path().join("d.txt")).expect("delete d.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: format!(
+                "The file \"{}\" does not exist.",
+                left_dir.path().join("d.txt").display()
+            ),
+        })
+    );
+}
+
+/// F43.5's eleventh example: cursor on `b.txt`, nothing marked; Shift+Down
+/// twice marks `b.txt` and `c.txt` (F7) and leaves the cursor on `d.txt`;
+/// Shift+F2 (here, `Command::Compare` dispatched with those same marks
+/// still in place, mirroring "F2 while Shift is still held") then compares
+/// `b.txt` against `c.txt`.
+#[test]
+fn f43_example_shift_sweep_then_f2_compares_the_swept_pair() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    state.left.focus_name("b.txt");
+
+    state.dispatch(Command::SelectDown);
+    state.dispatch(Command::SelectDown);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("b.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("c.txt"));
+}
+
+/// F43.5's twelfth example/F43.2 step 1: inside `pack.zip\docs` (F40) with
+/// `a.txt` and `b.md` marked - the active panel's archive refusal
+/// (`COMPARE_IN_ARCHIVE_ERROR`) wins in marked mode too, before any
+/// existence check on the (never real) member paths, and opens no window.
+#[test]
+fn f43_example_inside_archive_with_two_marks_gives_archive_error() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"), "sanity");
+    let a_idx = row_named(&state, Side::Left, "a.txt");
+    let b_idx = row_named(&state, Side::Left, "b.md");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+
+    state.dispatch(Command::Compare);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_IN_ARCHIVE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(state.compares.is_empty());
+}
+
+/// F43.2/F36.3: in marked mode, a first marked file that exists but can't
+/// be opened for reading gives `Cannot open "<path>": <reason>` - checked,
+/// and so opened, before the second (mirrors `compare_with_a_left_file_
+/// locked_against_reading_shows_the_cannot_open_error` for cursor mode).
+#[cfg(windows)]
+#[test]
+fn f43_marked_mode_reports_an_unreadable_first_marked_file_before_the_second() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+    let b_path = left_dir.path().join("b.txt");
+    let d_path = left_dir.path().join("d.txt");
+    let _b_locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&b_path)
+        .expect("lock the file with no shared access");
+    let _d_locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&d_path)
+        .expect("lock the file with no shared access");
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty());
+    match &state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert!(
+                message.starts_with(&format!("Cannot open \"{}\": ", b_path.display())),
+                "got {message:?}"
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+}
+
+/// F43.3: marks, both cursors and `active` are all unchanged after a
+/// *successful* marked-mode compare - compare is not a file operation, so
+/// F1.16's "clear marks on success" never applies here.
+#[test]
+fn f43_marks_cursors_and_active_are_unchanged_after_a_successful_marked_compare() {
+    let (_left_dir, _right_dir, mut state) = compare_state_f43();
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+    state.left.focus_name("a.txt");
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1, "sanity: the compare opened");
+    assert!(state.left.is_marked(b_idx));
+    assert!(state.left.is_marked(d_idx));
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(state.active, active_before);
+}
+
+/// F43.3, the error-path counterpart: marks, both cursors and `active` are
+/// also unchanged after a *failed* marked-mode compare (here, `d.txt`
+/// deleted).
+#[test]
+fn f43_marks_cursors_and_active_are_unchanged_after_a_failed_marked_compare() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+    std::fs::remove_file(left_dir.path().join("d.txt")).expect("delete d.txt");
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty(), "sanity: the compare failed");
+    assert!(state.left.is_marked(b_idx));
+    assert!(state.left.is_marked(d_idx));
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(state.active, active_before);
+}
+
+/// F43.1/F43.2: in marked mode the inactive panel is never read - here its
+/// cursor sits on `[..]`, which would trip F37.2's cursor message in cursor
+/// mode, but marked mode never looks at it.
+#[test]
+fn marked_mode_never_reads_the_inactive_panels_cursor_on_parent() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    state.right.cursor = 0;
+    assert_eq!(
+        state.right.entries[0].kind,
+        EntryKind::Parent,
+        "sanity: the right cursor is on [..]"
+    );
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("b.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("d.txt"));
+}
+
+/// The same, with the inactive panel's listing entirely empty (not even
+/// `[..]`) instead - another F37.2 cursor-mode failure that marked mode
+/// never reaches.
+#[test]
+fn marked_mode_never_reads_the_inactive_panels_empty_listing() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    state.right.entries.clear();
+    state.right.cursor = 0;
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("b.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("d.txt"));
+}
+
+/// The same, with the inactive panel showing a server's share list (F23.14)
+/// instead - the strongest F37.2 cursor-mode failure, also never reached in
+/// marked mode.
+#[test]
+fn marked_mode_never_reads_the_inactive_panels_share_list() {
+    let mut net = net_rig(None, false);
+    std::fs::write(net.local.path().join("c.txt"), b"c").expect("write c.txt");
+    net.state.left = PanelState::open(net.local.path().to_path_buf()).expect("reopen left");
+    let b_idx = row_named(&net.state, Side::Left, "b.txt");
+    let c_idx = row_named(&net.state, Side::Left, "c.txt");
+    net.state.left.toggle_mark_at(b_idx);
+    net.state.left.toggle_mark_at(c_idx);
+    net.state.command_line = r"cd \\srv".to_string();
+    net.state.run_command_line(Side::Right);
+    await_result(&mut net, 1);
+    assert!(
+        !net.state.right.entries.is_empty(),
+        "sanity: the right panel now shows a share list"
+    );
+    assert_eq!(
+        net.state.active,
+        Side::Left,
+        "sanity: the left panel stays active"
+    );
+
+    net.state.dispatch(Command::Compare);
+
+    assert_eq!(net.state.dialog, None);
+    assert_eq!(net.state.compares.len(), 1);
+    assert_eq!(
+        net.state.compares[0].left_path,
+        net.local.path().join("b.txt")
+    );
+    assert_eq!(
+        net.state.compares[0].right_path,
+        net.local.path().join("c.txt")
+    );
+}
+
+// ---- Tester-added independent acceptance pass for T216/F43 ---------------
+//
+// Fresh scenarios (own fixtures, not `compare_state_f43`/F43.5's worked
+// example) re-checking docs/DESIGN.md's F43.1-F43.6 against the already
+// reviewed T216 diff.
+
+/// F43.1/Q244: exactly two marks, marked in the *reverse* of the panel's
+/// shown order, still put the higher-shown file in the left pane - marking
+/// order never matters, only shown order.
+#[test]
+fn exactly_two_marks_in_reverse_marking_order_still_put_the_higher_shown_file_left() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    for name in [
+        "file1.txt",
+        "file2.txt",
+        "file3.txt",
+        "file4.txt",
+        "file5.txt",
+        "file6.txt",
+    ] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    File::create(right_dir.path().join("other.txt")).expect("create file");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.right.focus_name("other.txt");
+    // Mark file5 first, then file2 - the reverse of their shown order.
+    let f5_idx = row_named(&state, Side::Left, "file5.txt");
+    let f2_idx = row_named(&state, Side::Left, "file2.txt");
+    state.left.toggle_mark_at(f5_idx);
+    state.left.toggle_mark_at(f2_idx);
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(
+        state.compares[0].left_path,
+        left_dir.path().join("file2.txt")
+    );
+    assert_eq!(
+        state.compares[0].right_path,
+        left_dir.path().join("file5.txt")
+    );
+}
+
+/// F43.1/Q243/Q244: four marked files interleaved with unmarked rows, plus a
+/// marked directory thrown in, compare only the first two files in shown
+/// order - every later mark, and the marked directory, are ignored.
+#[test]
+fn four_or_more_marks_interleaved_with_unmarked_rows_use_only_the_first_two() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("zdir")).expect("create dir");
+    for name in ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt"] {
+        File::create(left_dir.path().join(name)).expect("create file");
+    }
+    File::create(right_dir.path().join("other.txt")).expect("create file");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.right.focus_name("other.txt");
+    // Mark the directory and f1, f3, f5, f6 - f2 and f4 stay unmarked, so
+    // the marked rows are not contiguous on screen.
+    for name in ["zdir", "f1.txt", "f3.txt", "f5.txt", "f6.txt"] {
+        let idx = row_named(&state, Side::Left, name);
+        state.left.toggle_mark_at(idx);
+    }
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(state.compares[0].left_path, left_dir.path().join("f1.txt"));
+    assert_eq!(state.compares[0].right_path, left_dir.path().join("f3.txt"));
+}
+
+/// F43.1/Q245: zero marks anywhere falls back to exactly F37's original
+/// cursor-file compare - a fixture with only one file per side, so there is
+/// nothing else a bug could pick.
+#[test]
+fn zero_marks_falls_back_to_plain_cursor_compare() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    File::create(left_dir.path().join("only_left.txt")).expect("create file");
+    File::create(right_dir.path().join("only_right.txt")).expect("create file");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.left.focus_name("only_left.txt");
+    state.right.focus_name("only_right.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(
+        state.compares[0].left_path,
+        left_dir.path().join("only_left.txt")
+    );
+    assert_eq!(
+        state.compares[0].right_path,
+        right_dir.path().join("only_right.txt")
+    );
+}
+
+/// F43.1/Q245: exactly one marked file also falls back to cursor mode, with
+/// the mark and the cursor on two different files - the mark must stay
+/// untouched and unused.
+#[test]
+fn exactly_one_mark_falls_back_to_cursor_compare_and_keeps_the_mark() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    File::create(left_dir.path().join("cursor_here.txt")).expect("create file");
+    File::create(left_dir.path().join("marked_here.txt")).expect("create file");
+    File::create(right_dir.path().join("right_cursor.txt")).expect("create file");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.right.focus_name("right_cursor.txt");
+    let marked_idx = row_named(&state, Side::Left, "marked_here.txt");
+    state.left.toggle_mark_at(marked_idx);
+    state.left.focus_name("cursor_here.txt");
+
+    state.dispatch(Command::Compare);
+
+    assert_eq!(state.compares.len(), 1);
+    assert_eq!(
+        state.compares[0].left_path,
+        left_dir.path().join("cursor_here.txt")
+    );
+    assert_eq!(
+        state.compares[0].right_path,
+        right_dir.path().join("right_cursor.txt")
+    );
+    assert!(state.left.is_marked(marked_idx), "the lone mark must stay");
+}
+
+/// Q243: two files marked in the INACTIVE panel only, with the active
+/// panel's cursor on a directory (not a file) - if marked mode ever read
+/// the inactive panel's marks it would succeed; instead cursor mode must
+/// run and hit F37.2's message, proving the inactive panel's marks are
+/// never consulted. Also checks F43.3's error-path guarantee: marks, both
+/// cursors and `active` stay unchanged.
+#[test]
+fn marks_in_the_inactive_panel_never_promote_to_marked_mode() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(left_dir.path().join("subdir")).expect("create dir");
+    File::create(right_dir.path().join("r1.txt")).expect("create file");
+    File::create(right_dir.path().join("r2.txt")).expect("create file");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let mut state = AppState::new(left, right);
+    state.left.focus_name("subdir");
+    let r1_idx = row_named(&state, Side::Right, "r1.txt");
+    let r2_idx = row_named(&state, Side::Right, "r2.txt");
+    state.right.toggle_mark_at(r1_idx);
+    state.right.toggle_mark_at(r2_idx);
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty(), "marked mode must not have run");
+    assert_eq!(
+        state.dialog,
+        Some(Dialog::Error {
+            message: "To compare, put the cursor on a file in both panels.".to_string(),
+        }),
+        "cursor mode must run and hit F37.2, not a successful marked-mode compare"
+    );
+    assert!(state.right.is_marked(r1_idx));
+    assert!(state.right.is_marked(r2_idx));
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(state.active, active_before);
+}
+
+/// F43.2/F43.3: marks, both cursors and `active` are unchanged after the
+/// *archive* error specifically - the existing suite's own "unchanged after
+/// a failed compare" test uses a deleted file, not an archive refusal, so
+/// this covers a case it does not.
+#[test]
+fn marks_cursors_and_active_are_unchanged_after_an_archive_refusal() {
+    let (_left_dir, _right_dir, mut state, count, zip_path) = archive_rig();
+    enter_archive(&mut state, &count, "pack.zip");
+    state.command_line = "cd docs".to_string();
+    state.run_command_line(state.active);
+    assert_eq!(state.left.path, zip_path.join("docs"), "sanity");
+    let a_idx = row_named(&state, Side::Left, "a.txt");
+    let b_idx = row_named(&state, Side::Left, "b.md");
+    state.left.toggle_mark_at(a_idx);
+    state.left.toggle_mark_at(b_idx);
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty(), "sanity: the compare was refused");
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_IN_ARCHIVE_ERROR),
+        other => panic!("expected the archive refusal, got {other:?}"),
+    }
+    assert!(state.left.is_marked(a_idx));
+    assert!(state.left.is_marked(b_idx));
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(state.active, active_before);
+}
+
+/// F43.2/F43.3 (Windows-only): marks, both cursors and `active` are also
+/// unchanged after the "cannot open for reading" error - the existing
+/// suite's own unreadable-file test does not check this.
+#[cfg(windows)]
+#[test]
+fn marks_cursors_and_active_are_unchanged_after_an_unreadable_file_error() {
+    let (left_dir, _right_dir, mut state) = compare_state_f43();
+    let b_idx = row_named(&state, Side::Left, "b.txt");
+    let d_idx = row_named(&state, Side::Left, "d.txt");
+    state.left.toggle_mark_at(b_idx);
+    state.left.toggle_mark_at(d_idx);
+    let b_path = left_dir.path().join("b.txt");
+    let _b_locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&b_path)
+        .expect("lock the file with no shared access");
+    let left_cursor_before = state.left.cursor;
+    let right_cursor_before = state.right.cursor;
+    let active_before = state.active;
+
+    state.dispatch(Command::Compare);
+
+    assert!(state.compares.is_empty(), "sanity: the compare failed");
+    assert!(state.left.is_marked(b_idx));
+    assert!(state.left.is_marked(d_idx));
+    assert_eq!(state.left.cursor, left_cursor_before);
+    assert_eq!(state.right.cursor, right_cursor_before);
+    assert_eq!(state.active, active_before);
+}
+
+/// F43.2's stated error order: the active panel is simultaneously inside an
+/// archive *and* its two highest marked files' own (virtual) paths are not
+/// real files on disk - every archive member path fails that existence
+/// check, so the two conditions always coincide for marked files inside an
+/// archive. The archive refusal (step 1) must still win over the existence
+/// check (steps 3/4): the dialog must be the archive message, never "does
+/// not exist".
+#[test]
+fn archive_refusal_wins_over_a_simultaneous_missing_file_condition() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let zip_path = left_dir.path().join("two.zip");
+    {
+        let file = File::create(&zip_path).expect("create");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("one.txt", opts).expect("start_file");
+        zip.write_all(b"1").expect("write_all");
+        zip.start_file("two.txt", opts).expect("start_file");
+        zip.write_all(b"2").expect("write_all");
+        zip.finish().expect("finish");
+    }
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    enter_archive(&mut state, &count, "two.zip");
+    let one_idx = row_named(&state, Side::Left, "one.txt");
+    let two_idx = row_named(&state, Side::Left, "two.txt");
+    state.left.toggle_mark_at(one_idx);
+    state.left.toggle_mark_at(two_idx);
+
+    // Sanity: the "missing file" condition genuinely also holds here - the
+    // marked member's own `child_path` is not a real file on disk, so
+    // without the archive check this would otherwise hit the "does not
+    // exist" branch instead.
+    let member_path = state.left.child_path("one.txt");
+    assert!(
+        !member_path.is_file(),
+        "sanity: the archive member path must not be a real file"
+    );
+
+    state.dispatch(Command::Compare);
+
+    match &state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_IN_ARCHIVE_ERROR),
+        other => panic!("expected the archive refusal, got {other:?}"),
+    }
+    assert!(state.compares.is_empty());
+}
+
 // ---- T174 (F39): the egui-free core of drag-and-drop, app-level wiring ---
 
 /// F39.3: a drop lands on the panel that was *not* active, which that drop

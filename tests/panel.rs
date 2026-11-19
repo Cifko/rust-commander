@@ -980,6 +980,113 @@ fn targets_with_marks_ignores_cursor_on_unrelated_unmarked_directory() {
     );
 }
 
+/// F43/T216 regression: `targets()`'s output - full paths, in shown order,
+/// files and directories alike - must be unchanged by factoring its walk
+/// into the `marked_entries()` helper `marked_files()` now also uses.
+/// Marking in an order different from the shown (Name ascending) order
+/// confirms the walk still follows `entries`, not the marks' own
+/// (non-existent) order.
+#[test]
+fn targets_order_is_unchanged_by_the_marked_entries_refactor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create a.txt");
+    File::create(root.join("c.txt")).expect("create c.txt");
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("c.txt");
+    panel.toggle_mark();
+    panel.focus_name("sub");
+    panel.toggle_mark();
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+
+    assert_eq!(
+        panel.targets(),
+        vec![root.join("sub"), root.join("a.txt"), root.join("c.txt")],
+        "targets() must walk entries top to bottom (shown order), not marking order"
+    );
+}
+
+/// F43 (Q244): `marked_files()` returns only the marked *files*, in the
+/// panel's shown order at Name ascending - mirrors F43.5's own worked
+/// example (marking `d.txt`, `b.txt`, `a.txt` in that order).
+#[test]
+fn marked_files_shown_order_at_name_ascending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("d.txt");
+    panel.toggle_mark();
+    panel.focus_name("b.txt");
+    panel.toggle_mark();
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+
+    assert_eq!(
+        panel.marked_files(),
+        vec![root.join("a.txt"), root.join("b.txt"), root.join("d.txt")],
+        "marked_files() must follow shown order, not marking order"
+    );
+}
+
+/// F43.1/F28.6: the same marks, after a sort reversal (Name descending),
+/// pick the reverse order - the shown order, not the marks, drives
+/// `marked_files()`.
+#[test]
+fn marked_files_shown_order_at_name_descending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        File::create(root.join(name)).expect("create file");
+    }
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("d.txt");
+    panel.toggle_mark();
+    panel.focus_name("b.txt");
+    panel.toggle_mark();
+    panel.focus_name("a.txt");
+    panel.toggle_mark();
+    panel.set_sort_order(t97_order(SortColumn::Name, SortDirection::Descending));
+
+    assert_eq!(
+        panel.marked_files(),
+        vec![root.join("d.txt"), root.join("b.txt"), root.join("a.txt")],
+        "the same marks after a sort reversal must pick the reverse order"
+    );
+}
+
+/// F43.1/Q243: a marked directory is skipped by `marked_files()` - compare
+/// only ever works on files - leaving just the marked file(s).
+#[test]
+fn marked_files_skips_a_marked_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    File::create(root.join("a.txt")).expect("create a.txt");
+    File::create(root.join("c.txt")).expect("create c.txt");
+    std::fs::create_dir(root.join("sub")).expect("create sub");
+
+    let mut panel = PanelState::open(root.to_path_buf()).expect("open");
+    panel.focus_name("sub");
+    panel.toggle_mark();
+    panel.focus_name("c.txt");
+    panel.toggle_mark();
+
+    assert_eq!(
+        panel.marked_files(),
+        vec![root.join("c.txt")],
+        "a marked directory must be skipped, leaving only the marked file"
+    );
+}
+
 /// "Marks cleared on directory change": `change_dir` clears marks.
 #[test]
 fn marks_cleared_on_change_dir() {

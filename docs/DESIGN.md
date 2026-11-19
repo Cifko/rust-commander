@@ -18355,7 +18355,16 @@ The user marked F43 and F44 as priority. They do not depend on any unfinished F4
 remaining T200-T215. Every task below touches `src/ui/**` (at least `ui/keys.rs`), so each one
 also needs the ux-reviewer's APPROVE, alongside the code review. No crate is added.
 
-- [ ] T216 (F43): Shift+F2 compares the active panel's first two marked files.
+- [x] T216 (F43): Shift+F2 compares the active panel's first two marked files.
+  Done: `PanelState::marked_files()` (shares a private walk with `targets()`, which is provably
+  unchanged by the refactor) plus `AppState::open_compare`'s marked-mode-first logic and shared
+  `open_compare_pair` tail. A `TODO(T202)` marks where F41's remote-panel refusal belongs once
+  that task lands - no remote-panel concept exists on `PanelState` yet. Code review: APPROVE
+  (mutation-tested 7 scenarios, traced F43.5 by hand). UX review: APPROVE (one low-priority,
+  non-blocking follow-up filed as Finding 71/T222 in docs/UX_REVIEW.md). Final independent tester
+  pass (25 fresh test scenarios covering marking order, interleaved marks, both panels, both error
+  paths, and an archive-vs-missing-file race): RESULT: PASS. `cargo build`/`cargo test`/
+  `cargo clippy -D warnings`/`cargo fmt --check` all clean.
   - `panel.rs`: a private `marked_entries()` walk shared by `targets()` (its output unchanged) and
     the new `pub fn marked_files(&self) -> Vec<PathBuf>` (files only, shown order, `child_path`).
   - `app.rs`: `open_compare` runs marked mode first (5.23 "Compare (F43)": active-panel archive

@@ -28,8 +28,9 @@ use crate::viewer::ViewerAction;
 /// T101); **Ctrl (only) + Left/Right** syncs one panel's path to the other
 /// (F35, T127); **Shift (only)** together with ArrowUp/ArrowDown/PageUp/
 /// PageDown marks and moves (F7, T24), and with F2 opens a compare window
-/// on the two panels' cursor files (F37.1, T155); plain F3/F4 view and edit
-/// the cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the
+/// on the active panel's first two marked files, or else the two panels'
+/// cursor files (F37.1, T155; changed by F43, T216); plain F3/F4 view and
+/// edit the cursor's file (F22.1); **Ctrl+Shift (only) + Enter** copies the
 /// active panel's cursor entry's full path to the clipboard (F34, T126);
 /// every other modifier combination (Shift+Alt, Ctrl+Alt,
 /// Ctrl+Shift-with-anything-else, Ctrl+anything-else,

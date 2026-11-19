@@ -435,6 +435,15 @@ impl PanelState {
             .is_some_and(|e| self.marked.contains(&e.name))
     }
 
+    /// The marked rows, in shown order (top to bottom) - the walk shared by
+    /// `targets()` (F1.13) and `marked_files()` (F43, T216). Empty when
+    /// nothing is marked.
+    fn marked_entries(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| self.marked.contains(&e.name))
+    }
+
     /// Operation targets (F1.13): every marked item's full path if the panel
     /// has at least one mark, otherwise the cursor item, unless the cursor is
     /// on `..` or the panel is empty, in which case there is no target.
@@ -446,9 +455,7 @@ impl PanelState {
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.marked.is_empty() {
             return self
-                .entries
-                .iter()
-                .filter(|e| self.marked.contains(&e.name))
+                .marked_entries()
                 .map(|e| self.child_path(&e.name))
                 .collect();
         }
@@ -456,6 +463,18 @@ impl PanelState {
             Some(entry) if entry.kind != EntryKind::Parent => vec![self.child_path(&entry.name)],
             _ => Vec::new(),
         }
+    }
+
+    /// F43 (Q244, T216): the active panel's marked *files* (`EntryKind::
+    /// File`), in shown order - the same walk `targets()` uses (F1.13), minus
+    /// directories (Q243). Paths via `child_path`, like `targets()`.
+    /// `open_compare` (`app.rs`) calls this on the active panel only; the
+    /// inactive panel's marks are never read.
+    pub fn marked_files(&self) -> Vec<PathBuf> {
+        self.marked_entries()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| self.child_path(&e.name))
+            .collect()
     }
 
     /// Computes the marked/total byte and item counts behind the status line
