@@ -126,11 +126,30 @@ and copying into an archive are refused with a message. The user chose the forma
 RAR) and the read-only scope. This changes F38 for these two extensions only: Enter on `pack.zip`
 browses it instead of opening it with its associated program (Q204).
 
+**SPEC items 39 and 40 (F41, F42).**
+- **F41: SFTP, SCP and FTPS servers.** A panel opens one when its URL is typed in `cd`, in the
+  path field or in a bookmark: `sftp://user@host/path`, `scp://...` or `ftps://...`.
+  - The remote folder then works like a local one: listing, sorting, marking, quick search, F3,
+    F4, Enter, F5, F6, F7 and F8.
+  - Passwords are asked for each session and never saved. The one exception is that the bookmark
+    popup can save a password, but only when the user asks for it explicitly.
+  - SSH host keys are trusted on first use, and a changed key gets a loud warning. FTPS checks
+    the server's certificate as a browser does.
+  - Plain FTP is still out of scope.
+- **F42: embedded external viewers.** A new opt-in setting, off by default. When it is on, F3 on
+  an image, video, audio, PDF or Office file runs that file type's default application. The app
+  then tries to show the application's window inside the viewer window. If it cannot, the
+  application stays in its own window, and the viewer window says so.
+- Both features are Windows-only in this pass (Q81). F41's code is pure Rust and portable, but
+  it is only built and tested on Windows in this pass.
+
 **Non-goals (explicitly not built this pass):**
 - Plugins, FTP/SFTP/FTPS, Samba/network shares, UNC paths (SPEC "Out of scope" / "Later").
   *(Changed by F23: Samba shares opened by their UNC path are now in scope. Browsing the network,
   other network file systems and drive-letter mapping are still out, see "Non-goals added with
-  F23".)*
+  F23".)* *(Changed by F41: SFTP, SCP and FTPS servers opened by URL are now in scope too. Plain,
+  unencrypted FTP, WebDAV, `smb://` URLs, S3 and other protocols are still out, see "Non-goals
+  added with F41".)*
 - Menu bar (**changed by F6:** except the single `Settings` entry that F6 adds; there are
   no other menus and no Alt-letter menu mnemonics, see Q20), button bar, drive button bar
   (**changed by F18:** available as a setting), free-space display, command line (**changed by
@@ -383,6 +402,44 @@ browses it instead of opening it with its associated program (Q204).
   app exits (Q208).
 - A key that opens a `.zip` or `.7z` with its associated program instead of browsing it (Q204,
   pending the user's answer).
+
+**Non-goals added with F41 (SFTP/SCP/FTPS):**
+- Plain, unencrypted FTP (SPEC "Out of scope"). WebDAV, SMB over URLs (`smb://`), S3 and other
+  protocols are also out.
+- SSH sign-in with a key: no key files, no ssh-agent or Pageant, no certificates, no Kerberos.
+  Only password and keyboard-interactive sign-in are built *(Decided: password/keyboard-
+  interactive only; key-based auth deferred to a future task, Q222)*.
+- Reading or writing OpenSSH's own `~/.ssh/known_hosts` or `~/.ssh/config`. Host aliases,
+  `ProxyJump` and jump hosts are not supported (Q223).
+- FTPS client certificates, a setting to accept an invalid certificate, active-mode FTP, and
+  FTP proxies (Q224).
+- Changing remote permissions, owners or attributes. The panel has no chmod or chown, and no
+  attribute or owner columns (SPEC: no attributes).
+- Server-side copy (SFTP `copy-data`, FXP between two FTP servers). A copy between two servers
+  always streams through this app (Q226).
+- Resuming an interrupted transfer, and limiting bandwidth.
+- Browsing an archive that sits on a remote server without copying it to a local folder first
+  (Q231).
+- Dragging rows out of a remote panel (F39) (Q231).
+- Noticing that a remote folder changed outside the app. A remote panel is only read again on
+  the F1.16/F2.7 refreshes, as a share is.
+- A key, menu entry or button that disconnects a server. Sessions end when the app exits
+  (F41.16).
+- Saving passwords for SMB shares (F23.5 is unchanged), and saving passwords anywhere except
+  through the bookmark popup's explicit choice (F41.17).
+
+**Non-goals added with F42 (embedded external viewers):**
+- A per-file-type choice (which types embed, or which program to use). The setting is one global
+  on/off switch, and the set of file types is fixed (Q234).
+- Embedding a custom `Viewer` program (F22.4), or embedding anything for F4 (edit) or Enter
+  (F38).
+- Embedding on macOS or Linux. There the setting has no effect (F42.11).
+- Our own rendering of images, video, PDF or any other rich format. The external application
+  draws everything.
+- Keeping the external application in the viewer after the viewer closes, moving an embedded
+  application between viewer windows, and tabs.
+- Forwarding the viewer's own keys (F2, the arrows, PageUp/PageDown) to the embedded
+  application, or the application's keys back to the viewer (F42.6).
 
 ## 2. Reference analysis
 
@@ -1411,6 +1468,72 @@ Not observed: the wording for several items or for directories, a permanent-dele
   with `floor`, a display path and background reads. F40 follows the same shape (5.20). The
   differences: an archive is a static, local-or-share file that is read once into memory. It has
   no connect, credentials, disconnect or timeout, and it is never written.
+
+### 2.34 SFTP, FTPS and SCP (F41). Source: SPEC item 39 and the orchestrator's fixed decisions only
+- **No artifact.** Nothing in `reference/` covers these features. There is no screenshot, note
+  or sample file of remote connections. Total Commander only offers SFTP through a plugin, and
+  SPEC.md's "Out of scope" excludes plugins. So there is no reference behaviour to match. The
+  T172/T190 testing notes handled the tall-line viewer work the same way. Every UI text and
+  flow below is our own choice and is recorded as Q218-Q233.
+- **Inputs and outputs.**
+  - Input: a URL typed where item 23 accepts `\\server\share` (`cd`, the path field), plus a
+    bookmark (item 24).
+  - Output: a remote folder listed with the existing columns. The existing F3-F8 flows (dialogs,
+    jobs, the operations strip, the Queue window) act on it.
+- **What SPEC item 39 fixes.**
+  - The three schemes, and the entry point (the item 23 path field and `cd`).
+  - Folder-like handling "to the extent each protocol supports" it.
+  - Credentials asked for each session, never saved by default. Saving a password is a separate,
+    explicit bookmark-popup choice.
+  - Trust on first use for SSH host keys, with a loud warning when a key changes.
+  - Browser-style TLS certificate checks for FTPS, with no silent override.
+  - A server with no path opens its home folder.
+- **Fixed decisions (orchestrator and user, not reopened here).**
+  - The crates: `russh` 0.65.2 with `ring`, `russh-sftp` 3.0.1, SCP done by hand over an SSH
+    exec channel, and `suppaftp` 13.0.0 with its rustls+ring TLS. `tokio` 1.54.1 runs only
+    inside the new remote module, and everything else stays synchronous.
+  - Host keys use trust on first use (TOFU).
+  - Credentials are kept for the session only.
+- **Under-documented, so assumed:**
+  - the URL syntax details (Q220);
+  - which user name to use when the URL has none (Q221);
+  - how SCP lists folders, because the SCP protocol itself cannot (Q225);
+  - explicit or implicit FTPS (Q224);
+  - how edits get back to the server (Q228);
+  - what the bookmark popup's saved-password choice looks like (Q230).
+- **Platforms.** SPEC item 39 says "on Windows, macOS and Linux". Q81 (the user's decision,
+  "Windows first") still applies. The F41 code has no OS-specific calls except the Q229 secret
+  store, but this pass only builds and tests it on Windows, as F40.17 did.
+
+### 2.35 Embedding the default application in the viewer (F42). Source: SPEC item 40 and the user's three answers only
+- **No artifact.** Nothing in `reference/` covers it. Total Commander's Lister plugins are a
+  different mechanism, and plugins are out of scope anyway. Every layout and text choice below is
+  ours (Q234-Q242).
+- **The user's answers, which are fixed:**
+  1. Embedding is only for file types the built-in viewer "genuinely can't show at all". SPEC's
+     setting is one global switch, not a per-type picker.
+  2. When embedding is not possible, the application silently opens in its own normal window, as
+     F22.2 does today. The viewer shows a short message and no error dialog.
+  3. The setting is off by default.
+- **Fixed mechanism (orchestrator).**
+  - Look up the file's association, run it, and find its new top-level window by process id
+    within a time limit.
+  - Reparent that window into the viewer (`SetParent`), remove its caption and frame styles, and
+    keep it sized to the viewer's content area.
+  - Notice when the external process exits.
+  - Every failure falls back to a normal separate window, and nothing ever freezes.
+  - All of this sits behind a trait seam, so automated tests never start a real process or create
+    a real window (CLAUDE.md).
+- **Correction of one premise in the brief.** The project depends on neither the `windows` nor
+  the `windows-sys` crate.
+  - Every Win32 call in the codebase so far uses a module-private `extern "system"` block. That
+    is the Q83/Q119 pattern in `src/net/windows.rs`, `src/icons/windows.rs`, `src/fs/volume.rs`,
+    `src/dnd/windows.rs` and `src/window_geometry.rs`.
+  - `launch.rs` says so explicitly ("A local constant, so no `windows-sys` crate is needed").
+  - F42 follows that pattern, and no Windows binding crate is added (Q240).
+  - F22.2 itself does not call `ShellExecuteExW` either. `launch::launch_system` runs a hidden
+    `<ComSpec> /C start "" "<file>"`, which gives no process handle. F42 therefore makes its own
+    `ShellExecuteExW` call (Q235).
 
 ## 3. Tech choices
 
@@ -4723,15 +4846,23 @@ assumption, not a confirmed answer):
   megabytes). A hard split is marked with a small muted `↩` (`palette.muted_text`) at the end of
   the split display line, not part of the copyable content, so it reads differently from a real
   line break or a soft wrap (T141, F36 Finding 40 - a live repro during T132's review found that,
-  unmarked, it did not). A line over 1024 bytes can split at slightly different points when
-  reached from above than from below (Q171). Lone-CR (classic Mac) files show as one long line.
-  *Alternatives:* no wrapping plus a horizontal scroll bar; CR as a third line end.
+  unmarked, it did not). A line over 1024 bytes splits at the same points whether reached from
+  above or below (Q171), as long as the run is no more than 64 KiB long (T191, F36 Finding 67 -
+  before that fix, walking backward across such a line could land on a different point than
+  walking forward through it, and PageUp could show part of it twice). Lone-CR (classic Mac)
+  files show as one long line. *Alternatives:* no wrapping plus a horizontal scroll bar; CR as a
+  third line end.
 - **Q171 - Scrolling model.** *Assumption:* the view's position is a byte offset, not a line
   number. Nothing ever scans the whole file: going down reads forward from the top, and going up
   searches back up to 3 + `MAX_LINE_BYTES` bytes (1027, widened from an original 1025 during
-  T132's review to also reach past a 1024-byte CRLF line's own preceding LF) for the previous LF,
-  falling back to a direct `line_at(0)` check when that window reaches byte 0. The scroll bar is
-  therefore proportional to bytes, not lines, there are no line numbers, and End steps back from
+  T132's review to also reach past a 1024-byte CRLF line's own preceding LF) for the previous LF.
+  Not found, and that window did not already reach byte 0: `prev_line_start` keeps searching
+  backward for one, bounded by a further 64 KiB (`text::PREV_LINE_START_EXTENDED_SEARCH`, T191, F36
+  Finding 67) - found (or byte 0 reached within that bound), the exact chunk boundary a forward
+  read of the same hard-split run would have produced is re-derived from there, rather than
+  guessed at; only a single LF-less run longer than that combined bound still falls back to the
+  older, approximate `start - MAX_LINE_BYTES` guess. The scroll bar is therefore proportional to
+  bytes, not lines, there are no line numbers, and End steps back from
   the end of the file by the current frame's own measured page height (T132's review found the
   *previous* frame's height left the view short of a full page after a drag/resize near the end;
   fixed by re-measuring and walking back within the same frame until the page is full or `top`
@@ -6095,6 +6226,940 @@ Acceptance criteria:
   - `Entry::hidden` is always `false` inside an archive.
   - *Alternatives:* use the Zip extended-timestamp extra field (UTC) when present, which is more
     precise and timezone-safe; restore the DOS read-only attribute, as F3.7 does for copies.
+
+### F41 - SFTP, SCP and FTPS servers by URL (SPEC item 39)
+Sources: 2.34, SPEC item 39 and the orchestrator's fixed decisions. Nothing in `reference/`
+applies. The mechanism is in 5.21, and the tasks are T194-T209.
+
+**What a remote panel is (Q218).** An SMB share is a real Windows path, so every `std::fs`-based
+code path works in it unchanged (F23, 5.9). An SFTP, SCP or FTPS folder has **no local path**.
+So F41 does not reuse F23's `Mount`/`NetBackend`, which hand back a `local_root`. A remote panel
+works like an archive panel (F40) instead:
+- the panel holds a typed location (`PanelState::remote`);
+- every operation that would touch `std::fs` is routed to a remote-aware branch first;
+- the existing dialogs, jobs, strip and Queue window are reused unchanged.
+
+The examples below use a fake connector (5.21 "Test seam") with these servers:
+- `sftp://srv` and `scp://srv` (port 22). Both map to the same tempdir, laid out as below, and
+  the home folder is `/home/bob`:
+
+  ```
+  /
+  ├── etc/
+  │   └── motd            (12 bytes)
+  └── home/
+      └── bob/
+          ├── docs/
+          │   └── a.txt   (5 bytes)
+          ├── photo.jpg   (2,000 bytes)
+          └── notes.txt   (100 bytes)
+  ```
+- `ftps://ftp.example` (port 21), with home `/` and the same `docs/` and `notes.txt`.
+- Credentials: `srv` accepts `bob`/`pw` only. `ftp.example` accepts `alice`/`secret` only.
+- Host key: `srv` presents the key `K1`, whose fingerprint is
+  `SHA256:AAAA1111` (ED25519). The fake can be switched to `K2`, with fingerprint
+  `SHA256:BBBB2222`.
+
+The local panel is `L`, a local tempdir holding `b.txt` (3 bytes). The left panel is active and
+starts at `L`.
+
+Acceptance criteria:
+- F41.1 **URL text.** Typed text is a remote URL when, after trimming and removing one pair of
+  surrounding double quotes, it starts with `sftp://`, `scp://` or `ftps://` (scheme compared
+  ignoring ASCII case). Form (Q220):
+  `<scheme>://[<user>[:<password>]@]<host>[:<port>][/<path>]`
+  - `<host>` is a host name, an IPv4 address, or an IPv6 address in brackets (`[::1]`). It is
+    compared ignoring ASCII case.
+  - `<port>` is 1-65535. The defaults are 22 for `sftp` and `scp`, and 21 for `ftps` (Q224).
+  - `<user>` and `<password>` are percent-decoded (`%40` is `@`, `%3A` is `:`). They may not be
+    empty when present: `sftp://@srv` and `sftp://bob:@srv` are rejected.
+  - `<path>` is taken literally, with no percent-decoding (Q220). `/` separates folders. Repeated
+    `/` count as one. `.` parts are dropped, and `..` removes the previous part but stops at `/`.
+    A trailing `/` is dropped, except on the root.
+  - Path meaning (Q220):
+    - no path at all (`sftp://srv`) is the home folder;
+    - `/` (`sftp://srv/`) is the server's root folder;
+    - `/x/y` is absolute;
+    - a first part `~` (`sftp://srv/~/docs`) is relative to the home folder.
+  - These are rejected with an Error dialog, and nothing is contacted. The text is
+    `"<text>" is not a supported address: <why>`, where `<why>` is one of:
+    - `the server name is missing`;
+    - `the port must be a number from 1 to 65535`;
+    - `the user name is empty`;
+    - `the password is empty`;
+    - `it contains a space or a control character in the server name`;
+    - `plain ftp:// is not supported; use ftps://` (for `ftp://`, which is also recognised as a
+      URL, only so that it can get this text).
+  - Other schemes (`http://`, `smb://`) are not URLs here. They go to the existing `cd` rules,
+    which give F12.8's errors.
+  - Where URL text is accepted:
+    - `cd`, in every F12.5 form (`cd /d sftp://srv`, `cd "sftp://srv/my docs"`);
+    - the path field (F23.2);
+    - bookmarks (F24.4);
+    - the Copy/Move target field, but only for a server already open in either panel
+      (F41.9);
+    - F35's path sync, which goes through `open_typed_path`.
+  - A typed password is used for that connection only (F41.5). It never appears in the path
+    header, the prompt, a bookmark, the command history (F41.17), the Queue window or any error
+    text.
+- F41.2 **Opening a server.** When typed URL text names a server with no open session (F41.16),
+  the panel keeps its current folder while the app connects and reads in the background. This is
+  F23.3's mechanism and F23.9's rules.
+  - The status line shows `Connecting to sftp://srv...` in `muted_text`. The address is the
+    scheme, the user when one is known and the host, plus `:<port>` when it is not the default.
+  - When the session is already open and only a folder is read, the status line shows
+    `Reading sftp://bob@srv/home/bob/docs...`.
+  - The `cd` text is cleared, and an open quick search and a Shift sweep end, as soon as the
+    request starts (F12.7).
+  - The F23.9 rules apply unchanged:
+    - a new navigation of that panel replaces the request;
+    - a result that arrives while a modal dialog is open waits until it closes;
+    - after 20 seconds (`NET_TIMEOUT`) with no result, the error is
+      `The server "srv" did not respond within 20 seconds.`, and a late result is ignored.
+  - The 20 seconds cover the whole request: connecting, the host-key check, signing in and the
+    first listing. Time spent in a host-key or credentials dialog does not count, because each
+    dialog answer starts a new request.
+  - Success: the panel shows the folder, with the cursor on row 0 and no marks. When the target
+    is the parent of the current folder, the cursor is on the folder just left instead (F12.7).
+- F41.3 **How a remote location is shown.** In the path header, the command-line prompt, the
+  path field's prefill, the Copy/Move prefill, the status texts, the error texts, bookmarks
+  (F24.5) and Ctrl+Shift+C/F34, a remote folder is written
+  `<scheme>://<user>@<host>[:<port>]<absolute path>`.
+  - The scheme is lower case. The host is written as first typed.
+  - The user is always shown once known, also when the URL had none and it came from the
+    dialog (F41.5).
+  - The port is shown only when it is not the default.
+  - The path is always the absolute path the server reports, never `~`. For example
+    `sftp://bob@srv/home/bob/docs`, `sftp://bob@srv/` for the root, and
+    `ftps://alice@ftp.example:2121/pub`.
+  - Front elision (T44) applies.
+  - The drive combo shows `//` while the panel is remote, and no drive is highlighted, in the
+    combo list or among the drive buttons. This mirrors F23.6's `\\`.
+  - The drive menu (F20) lists local drives only. In a remote panel it highlights its first
+    entry, as in a share (F23.11).
+- F41.4 **Host keys: trust on first use (SFTP and SCP only).** After the SSH handshake, the
+  server's host key is checked against the trusted keys (F41.18's store, Q223), looked up by host
+  (ignoring case) and port.
+  - **Known and matching:** the connection continues with no dialog.
+  - **Unknown host:** the connection is closed. A modal dialog titled `Unknown server` opens with
+    this text:
+    `This is the first connection to "srv" (port 22). Its ED25519 key fingerprint is SHA256:AAAA1111. Trust this server and connect?`
+    - Buttons `Trust and connect` (default; Enter) and `Cancel` (Esc). F32's Tab order applies.
+    - Trust: the key is stored (F41.18), and the connection starts again from the beginning,
+      with F41.2's status. It is a new 20-second request.
+    - Cancel: the panel stays where it was, and no error is shown. Nothing is stored.
+  - **Known host, different key:** the connection is closed. A modal dialog titled
+    `Warning: server key changed` opens. Its first line is in `error_text`:
+    `The key of "srv" (port 22) has CHANGED since you last connected. Someone may be intercepting the connection (a man-in-the-middle attack), or the server's key may have been replaced by its administrator.`
+    Then, in normal text:
+    `Trusted key: ED25519 SHA256:AAAA1111` and `Key now offered: ED25519 SHA256:BBBB2222`.
+    - Buttons `Cancel` (the default: Enter and Esc both cancel) and `Replace the key and connect`.
+      F32's Tab order applies, and Tab reaches the replace button.
+    - Replace: the old key for that host and port is removed, the new one is stored, and the
+      connection starts again.
+    - Cancel: nothing changes, and nothing is stored.
+  - There is no "connect once without trusting" choice (Q223).
+  - The key the user accepted is compared again on the reconnect. If the server offers yet
+    another key by then, the changed-key dialog opens again, comparing against the key just
+    stored.
+  - `sftp://srv` and `scp://srv` on the same host and port share one trusted key, because the SSH
+    host key belongs to the host, not the protocol.
+  - FTPS has no host keys. F41.20 covers its certificates.
+- F41.5 **Signing in and credentials.**
+  - **SFTP and SCP.** After the host key is accepted, the app signs in with a user name and
+    password. It tries `password`, then `keyboard-interactive` with every prompt answered with
+    the password (Q222). The credentials come from the first source that has them:
+    1. the URL's `user:password`;
+    2. the session credentials for that scheme, host and port, if the user name matches or the
+       URL has no user;
+    3. a saved password for that scheme, user, host and port (F41.17);
+    4. otherwise, the dialog below.
+  - A URL with a user but no password, and no session or saved password for that user, opens the
+    dialog with the user name filled in. Nothing is sent to the server first.
+  - A URL with no user and no session credentials opens the dialog with an empty user name
+    (Q221).
+  - **FTPS.** The same sources and dialog apply. The login is `USER` and `PASS` over the TLS
+    control channel. There is no anonymous login unless the user types `anonymous` as the user
+    name.
+  - **The dialog.** It is F23.5's `Connect to server` dialog, with the same fields, buttons, keys,
+    focus rules, OK-disabled-while-blank rule and Tab order. Its text is
+    `The server "sftp://srv" needs a user name and password.` The address in the text is the
+    scheme and host, plus the port when it is not the default.
+    - OK starts the connection again with these credentials (F41.2's status).
+    - Accepted: the folder opens. The credentials are kept in memory for that scheme, host and
+      port for the rest of the session. Other panels and later navigations use them without
+      asking.
+    - Refused: the dialog opens again with the user name kept, an empty password, and the line
+      `The user name or password was not accepted.` in `error_text`.
+    - Cancel closes the dialog. The panel stays where it was, and no error is shown.
+  - **A server that accepts no password-type sign-in** (its list of allowed methods has neither
+    `password` nor `keyboard-interactive`) gives an Error dialog, with no credentials dialog:
+    `The server "srv" does not accept password sign-in (it allows: publickey). Signing in with a key is not supported yet.`
+  - **Session-only (F23.5's rule).** Credentials, including a password typed into a URL, are never
+    written to the settings file, any other file, the command history, a log or a `Debug`
+    output. The only exception is F41.17's explicit choice. They are dropped when the app exits
+    (F41.16).
+- F41.6 **The listing.**
+  - Rows use the existing columns and rules: the Name/Ext split, `<DIR>`, sizes with thousands
+    separators, and the Date column in local time from the server's modification time.
+  - Sorting (F28), the status line (F1.14), marking (F1.12, F7), quick search (F8) and file icons
+    by extension (F25) work as in a local folder.
+  - Every folder except `/` has a `[..]` row. The home folder has one, because it is not a root.
+  - `.` and `..` entries from the server are never listed.
+  - Names are shown as the server sends them, decoded as UTF-8. Invalid bytes become U+FFFD (Q231).
+  - Hidden-file handling: `Entry::hidden` is `false` for every remote row (Q231).
+  - **Symbolic links (Q231):**
+    - a link to a folder is listed as a folder, and a link to a file as a file, with the target's
+      size and date;
+    - a broken link, or one whose target cannot be read, is listed as a file of size 0 with the
+      link's own date;
+    - links show no marker.
+  - SCP listings come from shell commands (F41.19). FTPS listings use `MLSD` when the server
+    supports it, and `LIST` otherwise (F41.20).
+- F41.7 **Moving around inside a server.**
+  - Enter, a double-click or Ctrl+PageDown on a folder row opens it, with the cursor on row 0.
+  - Enter on `[..]`, Backspace and Ctrl+PageUp go to the parent folder, with the cursor on the
+    folder just left. At `/` they do nothing (F1.3).
+  - Ctrl+\ goes to `/`, and does nothing when the panel is already there (F11.6).
+  - `cd` and the path field, while the active panel is remote. The text is resolved against the
+    remote folder (Q232):
+    - `\` is read as `/` in the typed text;
+    - text starting with `/` is absolute on the same server;
+    - `~` or `~/x` is relative to that server's home folder;
+    - any other text is relative to the current folder;
+    - `.` and `..` fold as in F41.1, and `cd ..` at `/` does nothing;
+    - examples: `cd docs`, `cd /etc`, `cd ~`, `cd ..`.
+  - Text with a drive letter (`C:\x`), a UNC path or a URL leaves for that place, as any other
+    navigation does. Choosing a drive (F1.15, F18, F20) or a bookmark leaves too.
+  - Remote names are case-sensitive. `cd DOCS` does not open `docs` (Q232).
+  - Every remote listing runs in the background (F41.2's `Reading ...` status).
+- F41.8 **Errors while opening or reading.** These open an Error dialog in the main window, and
+  the panel stays where it was. They follow F23.8's rules, including waiting while another
+  dialog is open. A silent (`Keep`) refresh shows nothing. `<reason>` is the library's or the
+  server's own text.
+  - The host name cannot be resolved, or the connection is refused, reset or unreachable:
+    `Cannot reach the server "srv": <reason>`
+  - No answer within 20 seconds: `The server "srv" did not respond within 20 seconds.`
+  - The SSH or TLS handshake fails for a reason other than the host key or the certificate:
+    `Cannot connect securely to "srv": <reason>`
+  - The folder does not exist: `The directory "sftp://bob@srv/home/bob/nope" does not exist.`
+  - The path is a file: `"sftp://bob@srv/home/bob/notes.txt" is not a directory.`
+  - Permission denied, or any other failure to read the folder:
+    `Cannot open "sftp://bob@srv/etc/secret": <reason>`
+  - SSH only, when the server does not offer the `sftp` subsystem (for `sftp://`):
+    `The server "srv" does not offer SFTP: <reason>. Try scp:// instead.`
+  - SCP only: F41.19's shell error.
+  - FTPS only: F41.20's TLS and certificate errors.
+- F41.9 **Copy (F5) to, from and between servers.** F5 in a remote panel, or from any panel while
+  the other one is remote, opens F3.1's Copy dialog. The title, text and keys are unchanged.
+  - **Prefill.** A file target gives `<other panel's shown path>/<file name>` when the other
+    panel is remote, for example `sftp://bob@srv/home/bob/docs/b.txt`. Otherwise it is
+    `<shown path>/`. With a local or share target panel, the prefill is unchanged (F3.1).
+  - **Target text resolution (F3.3), in this order:**
+    1. URL text: its server must have an open session (F41.16). Otherwise the dialog stays open
+       with `The server "sftp://bob@srv" is not open. Open it in a panel first.` (the F23.6
+       pattern).
+    2. When the active panel is remote, text that is not absolute locally (no drive letter, not
+       UNC, not a URL) is resolved against the active panel's remote folder by F41.7's rules.
+    3. Everything else follows F3.3 unchanged.
+  - **What the target is.** F3.3's cases apply, with the existence checks run against the
+    destination side, remote or local. They run on a background thread with the dialog kept
+    open (Q227): OK shows `Checking the target...` in `muted_text` under the field, and OK is
+    disabled until the check finishes.
+    - A remote target that is an existing folder gives `IntoDir`.
+    - A missing target with one source gives copy-as.
+    - A missing target with several sources gives `Target directory does not exist`.
+  - **F3.4's checks**, for the same server and the same path:
+    - `Cannot copy a file onto itself`;
+    - `Cannot copy a directory into itself`.
+    "The same server" means the same scheme, user, host and port, and paths are compared
+    case-sensitively. The same file reached through `sftp://` and `scp://` counts as different
+    (Q231).
+  - **The job.** OK queues one Copy job (F3.5). F3.6-F3.12 apply unchanged: progress in bytes,
+    the conflict prompt with the shown path, Cancel, the per-file error list, the Queue window
+    and the refresh afterwards.
+    - Folders are copied recursively, empty folders included.
+    - File contents are identical.
+    - The modification time is kept where the protocol allows it: SFTP always, SCP always (`-p`),
+      and FTPS only when the server supports `MFMT` (Q233). Otherwise the server's own time
+      stays.
+    - The read-only attribute and Unix permissions are not carried over in either direction
+      (Q233). New remote files get the server's default permissions.
+    - Cancel stops at the next 1 MiB chunk and removes the partial destination file (F3.9). A
+      remote partial file is removed best effort, and if that removal fails, it is added to the
+      error list.
+  - Directions: local or share to remote, remote to local or share, remote to the same server,
+    and remote to another server. Every direction with a remote side streams through the app
+    (Q226).
+  - A symbolic link to a folder is followed when copying. A folder nested more than 64 levels
+    below the copied item gives the per-item error
+    `<path>: too many nested folders (a symbolic link loop?)`, and that branch is skipped (Q231).
+- F41.10 **Move (F6).** F4.1's dialog, with F41.9's prefill and resolution rules.
+  - On the same server (the same scheme, user, host and port), each item is renamed on the server
+    (F4.3): SFTP `rename`, SCP `mv`, FTPS `RNFR`/`RNTO`. A rename that fails because the target
+    exists asks the F3.8 conflict question first. Overwrite then deletes the target and retries
+    the rename once.
+  - Otherwise each item is copied (F41.9) and then removed from its source. The source is only
+    removed once its whole copy succeeded (F4.4).
+  - F4.2's `Cannot move a file onto itself` and the move-into-itself check apply on the same
+    server.
+- F41.11 **Delete (F8, Delete).** It opens F23.7's permanent-delete confirmation, with the same
+  texts and the same reason sentence (`Files in a network folder cannot be moved to the recycle
+  bin.`).
+  - Yes queues a `Deleting` job (F5.3, F5.4). Each item is removed permanently: a file, or a
+    folder with everything in it.
+  - A symbolic link is removed as a link. A link to a folder is never followed while deleting.
+  - Per-item failures are reported as in F5.4.
+- F41.12 **Create directory (F7).** It opens F2.1's dialog, with the prompt showing the remote
+  shown path. `/` and `\` in the name both separate folders (F2.5), and missing intermediate
+  folders are created.
+  - OK closes the dialog, and the folder is created in the background (Q227). The status line
+    shows `Creating sftp://bob@srv/home/bob/new...`.
+  - Success: the panel is read again with the cursor on the new (first-level) folder. The other
+    panel is read again too, if it shows the same remote folder (F2.7).
+  - Failure: an Error dialog shows `"new" already exists` when the name exists. Otherwise it
+    shows `Cannot create "sftp://bob@srv/home/bob/new": <reason>`. The panel does not change.
+    (F2.6 shows these inside the dialog. A remote folder cannot be created synchronously, so here
+    they come after it, Q227.)
+- F41.13 **View (F3) and open (Enter, F38).** The file is first downloaded to a new temporary
+  file with the same name. This is F40.8's mechanism and `TempFiles`, in the background
+  (Q228).
+  - The status line shows `Downloading photo.jpg...` in `muted_text`. A new navigation, or another
+    F3, F4 or Enter in that panel, cancels the download, and the partial temporary file is
+    removed.
+  - Then F40.8's rules apply:
+    - F3 with an empty `Viewer` opens the built-in viewer, titled with the remote path
+      (`notes.txt - sftp://bob@srv/home/bob - Viewer`). F42 applies to it when it is on;
+    - F3 with a `Viewer` program set starts that program with the temporary file (F22.4);
+    - Enter opens the temporary file with its association (F38.1).
+  - Errors give an Error dialog `Cannot open "sftp://bob@srv/home/bob/notes.txt": <reason>`.
+  - There is no time limit (as for Unpack, Q209). A large file shows its download status until it
+    finishes or is cancelled.
+  - Enter on a `.zip` or `.7z` in a remote panel shows
+    `"pack.zip" is on a remote server. Copy it to a local folder first (F5) to open it.`
+    (F40 is not extended to remote archives, Q231.) F3 views its bytes after the download.
+- F41.14 **Edit (F4).** F22.3's program-file check runs first, as for a local file. Then the file
+  is downloaded as in F41.13 (status `Downloading notes.txt...`), and F22's editor request is
+  started with the temporary file (the `Editor` setting, or the association).
+  - From then on, for the rest of the session, the app watches the temporary file:
+    - when its size or modification time changes, and both then stay the same for 1 second, an
+      upload job is queued: `Uploading notes.txt`, kind Copy, 1 item, To: the remote path;
+    - the upload overwrites the remote file without a conflict prompt (Q228);
+    - the remote file's modification time becomes the temporary file's;
+    - its progress, errors and Queue entry are F3's;
+    - after it finishes, panels showing that remote folder are read again (F1.16).
+  - Each later save uploads again.
+  - The watch stops when the app exits. A save after that is not uploaded, and the temporary file
+    is left in place (F40's `cleanup_session` removes it best effort, Q208).
+  - If the remote file was changed by someone else meanwhile, the upload still overwrites it
+    (Q228).
+  - If the session has been lost, the upload reconnects (F41.16). If that needs a dialog, the
+    upload fails with the per-file error
+    `<path>: the server needs you to sign in again; open it in a panel first`.
+- F41.15 **Other commands in a remote panel (Q231).**
+  - F37 compare: a cursor file in a remote panel on either side shows
+    `Files on a remote server cannot be compared. Copy them to a local folder first (F5).`
+  - F39 drag and drop:
+    - a drop on a remote panel opens F41.9's Copy dialog, with the drop's files as sources;
+    - rows in a remote panel are not draggable, like archive rows (F40.10).
+  - F21 command line: a command typed while the active panel is remote starts in the Windows
+    folder (the F23.14 share-list rule).
+  - F34 (Ctrl+Shift+Enter) copies the item's shown URL, for example
+    `sftp://bob@srv/home/bob/notes.txt`.
+  - F35 (Ctrl+Left/Right) sends the other panel to the shown URL through `open_typed_path`.
+  - F24 Insert adds the shown URL, which never includes a password.
+  - Inside an archive (F40) nothing changes. Archives are local or on shares only.
+- F41.16 **Sessions.**
+  - One session is kept open per scheme, user, host and port. It is shared by both panels and by
+    every job that uses that server.
+  - It stays open until the app exits. SSH keepalives go every 30 seconds.
+  - A session that fails, closes or times out is dropped. The next navigation or job on that
+    server reconnects, using the session credentials without asking, and any dialog that
+    reconnect needs (host key, credentials) opens as in F41.4 and F41.5.
+  - A job never opens a dialog. If its reconnect needs one, the affected items fail with
+    `<path>: the server needs you to sign in again; open it in a panel first`.
+  - FTPS: each job opens its own second control connection with the session's credentials, so a
+    long transfer never blocks the panels' listings (Q226).
+  - **Exit (F23.10).** When the exit is approved, every session is closed: SSH disconnect and FTP
+    `QUIT`. This is best effort, within the same 2-second total budget as F23.10's SMB
+    disconnects. The session credentials are dropped from memory. Closing never asks anything
+    and never fails because of this.
+- F41.17 **Bookmarks, saved passwords and the command history.**
+  - **Insert** in the bookmark popup (F24.5) on a remote panel adds its shown URL, for example
+    `sftp://bob@srv/home/bob/docs`. Duplicate detection compares URLs as F41.9's "same server"
+    does, with the path case-sensitive (Q232).
+  - **Saving a password is a separate, explicit choice (SPEC item 39).** In the popup,
+    **Ctrl+P** on a highlighted remote bookmark (Q230):
+    - with no password saved for that bookmark's scheme, user, host and port, and with session
+      credentials for that server and user: the password is saved (F41.18). The row then shows a
+      trailing ` · password saved` in `muted_text`;
+    - with a password already saved: it is removed, and the marker goes away;
+    - with no session credentials for that server and user: the popup's error line shows
+      `Connect to sftp://bob@srv once in this session first, then press Ctrl+P to save its password.`
+      and nothing is saved;
+    - on a local, UNC or archive bookmark: the error line shows
+      `Passwords can only be saved for sftp://, scp:// and ftps:// bookmarks.`
+    - when the store fails: the error line shows `The password could not be saved: <reason>`,
+      or `... removed: <reason>`.
+  - The hint line gains `· Ctrl+P: save/forget password`.
+  - Insert never saves a password, and no other key or flow does either.
+  - Delete on a bookmark removes its saved password too, but only when no other bookmark uses the
+    same scheme, user, host and port.
+  - A saved password is used by F41.5 step 3 for any connection to that scheme, user, host and
+    port (Q230).
+  - If the server refuses it, the credentials dialog opens as usual. A password that is then
+    accepted is not saved again automatically. The user has to press Ctrl+P again.
+  - **Command history (F30).** Before a submitted command is recorded, every URL in it that
+    contains `:<password>@` is recorded without the password. For example,
+    `cd sftp://bob:pw@srv/x` is stored as `cd sftp://bob@srv/x`. The `cd` itself still uses the
+    password.
+- F41.18 **Stored state.**
+  - **Trusted host keys:** the file `known_hosts` in the app folder (F6.9's
+    `%APPDATA%\Commander`), not the settings folder (Q223). It uses OpenSSH's line format,
+    `[host]:port key-type base64-key`, or `host key-type base64-key` for port 22, written by us
+    and read leniently.
+    - It is written the F6.5 way, to `known_hosts.tmp` and then renamed.
+    - With no app folder (F6.9), and in every test's `AppState`, trusted keys are kept in memory
+      for the session only.
+    - A write failure shows an Error dialog
+      `The server key could not be saved: <reason>. It is trusted for this session only.`, and
+      the connection still continues.
+  - **Saved passwords:** *(Decided: Windows Credential Manager, per option 1 under Q229.)* They
+    are never in `settings.toml` or `known_hosts`.
+  - **Session credentials:** in memory only (F41.5).
+- F41.19 **SCP specifics (Q225).** The SCP protocol only copies files. So `scp://` does
+  everything else with POSIX shell commands over SSH exec channels, as WinSCP's SCP mode does:
+  - home: `pwd`;
+  - list: `ls -lanL --full-time`, falling back to `ls -lanL` once per session when the first
+    form fails because of an option error;
+  - mkdir: `mkdir`; delete: `rm -f` for a file and `rm -rf` for a folder or link; rename: `mv`;
+  - every command runs with `LC_ALL=C`, and every path is single-quoted.
+  - File transfers use the classic SCP protocol: `scp -f` for downloads and `scp -t -p` for
+    uploads, so times are kept.
+  - A server whose shell does not run these commands (for example Windows OpenSSH with the
+    default `cmd.exe` shell), or that has no `scp` program, gives
+    `The server "srv" could not run the commands scp:// needs (a POSIX shell with ls, rm, mv, mkdir and scp): <reason>. Try sftp:// instead.`
+  - A name that contains a line break cannot be handled. Such a row is not listed, and it is
+    counted in the panel's status line (F1.14) as
+    `<status> · <N> name(s) with line breaks not shown`.
+  - With the POSIX `ls` fallback, dates have only minute precision. A date without a year is
+    taken as the latest such date that is not more than one day in the future, and dates are read
+    as UTC.
+- F41.20 **FTPS specifics (Q224).**
+  - `ftps://` uses explicit FTPS (`AUTH TLS` after connecting) on the given port (default 21),
+    with `PROT P`, so the data connections are encrypted too. Port 990 uses implicit FTPS (TLS
+    from the first byte).
+  - A server that refuses `AUTH TLS` gives
+    `The server "ftp.example" does not support FTPS (it refused AUTH TLS). Plain FTP is not supported.`
+  - **Certificates are checked as a browser does**, against the operating system's trust store,
+    including the host name check and validity dates. There is no override and no
+    "accept anyway" button.
+  - A failed check gives an Error dialog, and no credentials are ever sent:
+    `The server "ftp.example" presented a certificate that cannot be trusted: <reason>. The connection was not made.`
+  - Transfers use binary mode (`TYPE I`) and passive mode (`EPSV`, falling back to `PASV`).
+  - Listing uses `MLSD` when `FEAT` lists `MLST`. Otherwise it uses `LIST -a`, parsed as Unix or
+    DOS style. Lines that cannot be parsed are skipped and counted in the status line as
+    `<status> · <N> line(s) the server sent could not be read`.
+  - Operations the server does not implement give the per-file error
+    `<path>: the server does not support this (<command>)`. This is SPEC's "modulo whatever its
+    server actually implements".
+- F41.21 **Large folders and transfers.** The UI never waits for a server. Opening, listing and
+  downloading for F3, F4 and Enter run on background threads. Copy, move, delete and upload run as
+  jobs. Directory creation runs in the pending slot (F41.12). A folder of 20,000 entries lists
+  without freezing the UI. The Copy dialog's target check runs in the background (F41.9).
+- F41.22 **Platforms.** Windows only in this pass (Q81).
+  - The code is pure Rust except Q229's store.
+  - The `ring` crypto backend and rustls are chosen so that macOS and Linux need no OpenSSL and no
+    `aws-lc` C build later.
+  - On other OSes, Q229's store reports `unsupported`, and F41.17's Ctrl+P shows
+    `Saving passwords is not supported on this system.`
+- F41.23 **What must never happen.**
+  - A password reaches a file, a log, the history, a bookmark's text, a `Debug` output or an
+    error text. Tests check every `Debug` impl and every message helper.
+  - A host key mismatch connects without the F41.4 dialog.
+  - FTPS sends `USER` or `PASS` before TLS has been established and verified.
+  - A shell command is built with a path that is not single-quoted (F41.19).
+  - The UI thread blocks on the network (F41.21).
+- F41.24 **Examples** (fake connector, 5.21 "Test seam"). The steps follow on from each other
+  until the first separate example.
+  - `cd sftp://srv`: the status line shows `Connecting to sftp://srv...`, and the field is empty.
+    The result is the `Unknown server` dialog with
+    `... Its ED25519 key fingerprint is SHA256:AAAA1111. ...`.
+  - `Trust and connect`: then `Connect to server` opens with
+    `The server "sftp://srv" needs a user name and password.` and an empty user name.
+  - OK with `bob`/`bad`: the dialog again, with `bob`, an empty password and
+    `The user name or password was not accepted.`
+  - OK with `bob`/`pw`: the header shows `sftp://bob@srv/home/bob`. The rows are `[..]`,
+    `[docs]`, `notes.txt` and `photo.jpg`, and the cursor is on row 0.
+  - Backspace: `sftp://bob@srv/home` with the cursor on `[bob]`. Ctrl+\: `sftp://bob@srv/`,
+    with no `[..]`. `cd ~/docs`: `sftp://bob@srv/home/bob/docs` with `[..]` and `a.txt`.
+  - In the right panel, `cd sftp://srv/etc`: no dialog (trusted key and session credentials).
+    The header shows `sftp://bob@srv/etc`.
+  - The trusted-key store holds one entry for `srv`. No file in the test's settings tempdir
+    contains `pw`.
+  Separate examples, each starting from a session already opened as above:
+  - F5 on `b.txt` (local, active) with the right panel at `sftp://bob@srv/home/bob/docs`: the
+    prefill is `sftp://bob@srv/home/bob/docs/b.txt`. After the job, the fake's tempdir holds
+    `home/bob/docs/b.txt` with the same bytes and modification time.
+  - In the remote panel, F5 on `[docs]` to `L`: `L\docs\a.txt` exists with the same bytes.
+  - F6 on `notes.txt` with the target `sftp://bob@srv/home/bob/docs/`: the fake records a
+    `rename` and no read or write.
+  - F8 on `[docs]`: the permanent-delete text. Yes: the folder is gone, and no trasher was called.
+  - F7 `x/y`: the status shows `Creating ...`. Then the panel shows `[x]` with the cursor on it,
+    and `x/y` exists.
+  - F3 on `notes.txt`: `Downloading notes.txt...`, then a viewer opens, titled
+    `notes.txt - sftp://bob@srv/home/bob - Viewer`, showing the file's bytes.
+  - F4 on `notes.txt` (with the editor `notepad.exe`): the recording launcher gets
+    `notepad.exe "<temp>\notes.txt"`. Writing new bytes to that temp file makes an `Uploading
+    notes.txt` job appear within about 2 seconds. Afterwards the fake's `notes.txt` has the new
+    bytes.
+  - The fake switches `srv` to key `K2`. `cd sftp://srv` in a fresh app state that has `K1`
+    stored opens `Warning: server key changed`, listing both fingerprints. Enter cancels, and the
+    store still holds `K1`.
+  - `cd ftps://ftp.example`, OK with `alice`/`secret`: the header shows `ftps://alice@ftp.example/`.
+  - The fake reports a certificate failure for `ftps://bad.example`: F41.20's certificate text,
+    and the fake records no `USER` or `PASS`.
+  - `cd ftp://srv`: `"ftp://srv" is not a supported address: plain ftp:// is not supported; use ftps://`
+  - `cd sftp://bob:pw@srv/x` submitted from the command line: the history holds
+    `cd sftp://bob@srv/x`.
+  - The fake blocks the connect for `srv`. While `Connecting...` is shown, Tab, Down and F7 work.
+    After the (shortened) timeout, the timeout error is shown, and the late result is ignored.
+  - Approving the close: the fake records one `close` per open session.
+
+**Open questions and assumptions (Q218-Q233).** Each one is an assumption, not a confirmed answer,
+unless it says otherwise.
+- **Q218 - Remote locations are not paths, and `NetBackend` is not reused.** *Assumption:*
+  - a new `remote` module with its own `RemoteConnector` trait and `RemoteFs` sessions;
+  - `PanelState::remote: Option<RemoteLoc>`, the parallel of F40's `archive`;
+  - remote checks come first in every routing function.
+  - Why `NetBackend` does not fit: its `connect` returns a `Mount` with a `local_root: PathBuf`
+    that every later operation simply hands to `std::fs`. That only works because Windows maps
+    UNC paths into the file system. SFTP, SCP and FTPS have no such mapping on Windows. Extending
+    `NetBackend` would force every method to grow a "no local path" case that SMB never uses.
+  - *Alternatives:*
+    - mount through an external FUSE/WinFsp driver, which needs an installed driver and is a
+      large external dependency;
+    - a general VFS trait under every local operation too, which would rewrite F1-F8's tested
+      engine.
+- **Q219 - The async runtime stays inside `remote` (fixed decision, recorded here).**
+  - `tokio` is used only inside `src/remote/`.
+  - One runtime is built lazily on the first remote use and is owned by the real connector:
+    `tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all()`.
+  - It is multi-thread rather than current-thread so that russh's background connection task
+    (keepalives, channel demultiplexing) keeps running between requests. A current-thread
+    runtime only runs tasks during a `block_on`.
+  - Every other thread (the per-request worker threads and the `JobQueue` worker) calls
+    `runtime.block_on(..)`, so `RemoteFs` is a synchronous trait.
+  - No `async` type appears outside `src/remote/ssh.rs` and `src/remote/ftps.rs`.
+- **Q220 - URL syntax.** *Assumption:*
+  - `scheme://host` is home and `scheme://host/` is root. That follows the SFTP URI draft and
+    curl, where `/path` is absolute and `/~/path` is home-relative. It keeps every displayed
+    path, including the root `sftp://bob@srv/`, retypable exactly.
+  - The path is not percent-decoded, so `sftp://srv/My Docs` works as typed and a file literally
+    named `a%20b` can still be reached.
+  - User and password are decoded, so `@` and `:` can be typed in them.
+  - *Alternatives:*
+    - `sftp://host/` also means home (FileZilla), which leaves no way to type the root;
+    - full RFC 3986 decoding of the path.
+- **Q221 - No user in the URL.** *Assumption:* use the session's user for that server, or else
+  open the credentials dialog with an empty user name. SSH needs a user name before any
+  password attempt.
+  - *Alternatives:*
+    - default to the Windows user name (`%USERNAME%`), as OpenSSH does;
+    - try FTPS `anonymous` first.
+- **Q222 - Key-based SSH sign-in.** *(Decided: password/keyboard-interactive only; key-based auth
+  deferred to a future task.)* SPEC item 39 only describes passwords, and keys add an
+  ssh-agent or Pageant client and key-file parsing with passphrase prompts.
+  - Many servers allow keys only. They get F41.5's clear `does not accept password sign-in`
+    error, never a silent failure.
+  - The sign-in step is an ordered list in `remote/ssh.rs` (5.21), so adding key files and an
+    agent later is one task.
+  - *Alternatives considered:*
+    - also try unencrypted `%USERPROFILE%\.ssh\id_ed25519`, `id_ecdsa` and `id_rsa`;
+    - also try the Windows OpenSSH agent's named pipe and Pageant;
+    - a passphrase dialog.
+- **Q223 - The trusted-key store.** *Assumption:* our own `known_hosts` in the app folder, using
+  OpenSSH's line format so that a user can inspect it or seed it by hand.
+  - It is not the settings folder, so F6.15's folder move needs no change, and trust stays with
+    the machine profile.
+  - OpenSSH's `~/.ssh/known_hosts` is never read or written, so the app neither inherits nor
+    pollutes OpenSSH trust.
+  - The SHA-256 fingerprint is shown in OpenSSH's `SHA256:<base64>` form.
+  - There is no "connect once without trusting" button. It would be a third dialog path for
+    little gain.
+  - The parser is ours and pure: only `[host]:port`/`host`, key type and base64. Hashed and
+    `@cert-authority` lines are skipped. It needs no russh API, so the code that a mismatch
+    depends on is plain, unit-tested Rust.
+  - *Alternatives:*
+    - also read `~/.ssh/known_hosts` as a source of trust, without writing it;
+    - a TOML store;
+    - store it in the settings folder.
+- **Q224 - FTPS mode and certificate checks.** *Assumption:*
+  - explicit FTPS on port 21 by default, and implicit only for port 990. FileZilla and WinSCP
+    spell explicit `ftpes://`, but SPEC only names `ftps://`, and explicit is by far the more
+    common deployment today;
+  - certificate checks through `rustls-platform-verifier`, which hands the chain to Windows'
+    own verifier (the same trust store and revocation behaviour Edge and Chrome use). That is
+    the closest match to "the same way a browser would", including enterprise roots.
+  - T205 must confirm that its dependency tree stays `ring`-only, with no `aws-lc-sys` and no
+    `cmake`.
+  - If it does not, the fallback is `webpki-roots` (Mozilla's bundled roots, pure Rust). That
+    misses enterprise roots and OS revocation. T205 reports which one was used.
+  - Many servers require TLS session reuse on the data channel (vsftpd `require_ssl_reuse`).
+    T205 checks that suppaftp's rustls backend resumes sessions, and records it if it does not.
+  - *Alternatives:* `ftpes://` as a fourth scheme; implicit as `ftps://`'s default.
+- **Q225 - How `scp://` lists, deletes and renames.** *Assumption:* POSIX shell commands over SSH
+  exec channels (F41.19), the approach WinSCP's SCP mode uses. The SCP protocol has no listing,
+  delete or rename, and SPEC asks for all of them.
+  - `ls -n` keeps owner and group numeric, so the fields never contain spaces.
+  - `-L` follows links, so the type is the target's.
+  - `--full-time` gives exact times on GNU and BusyBox `ls`.
+  - Names with line breaks cannot be parsed from `ls` output and are reported as F41.19 says.
+  - *Alternatives:*
+    - use the SFTP subsystem for everything except transfers, which makes `scp://` mostly an
+      SFTP alias and fails on SCP-only servers, the only reason to choose `scp://`;
+    - refuse listing for `scp://`.
+- **Q226 - Sessions and connections.** *Assumption:*
+  - one long-lived session per scheme, user, host and port, kept until exit, with SSH keepalives;
+  - a lost session reconnects lazily on the next use;
+  - SSH channels multiplex, so jobs share the panels' session;
+  - FTP has one command at a time per control connection, so each FTPS job logs in on a second
+    connection (`RemoteFs::fork`);
+  - there is no server-side copy. Remote-to-remote copies always stream through this app.
+  - *Alternatives:*
+    - close idle sessions after N minutes;
+    - one session per panel;
+    - FXP.
+- **Q227 - Remote checks that F3.3 and F2 do synchronously.** *Assumption:* never block the UI
+  thread on a server, not even briefly. The SMB pass accepted that (Q90), because a share's
+  `metadata` is one OS call. A remote stat is a network round trip over an async stack.
+  - The Copy/Move dialog keeps itself open and checks in the background (`Checking the
+    target...`).
+  - F7 closes its dialog and reports errors afterwards.
+  - *Alternative:* `block_on` with a 2-second limit on the UI thread, which risks visible
+    stalls.
+- **Q228 - View, open and edit by downloading.** *Assumption:* download to F40's `TempFiles`, then
+  reuse F36, F22 and F38 unchanged (the F40.8 pattern).
+  - Edits go back through a per-file watcher thread (a 1-second poll of size and time, with a
+    1-second settle), which queues an upload job that overwrites without asking. This is what
+    WinSCP's and FileZilla's "edit" features do by default.
+  - Not built:
+    - detecting that the remote file changed since the download;
+    - a confirmation per upload;
+    - "stop watching" before exit.
+  - *Alternatives:*
+    - ask before each upload;
+    - compare the remote time first and use the F3.8 conflict prompt.
+- **Q229 - Where a saved password is stored at rest.** *(Decided: Windows Credential Manager, per
+  option 1 below.)*
+  - SPEC item 39 allows saving a password only through an explicit bookmark-popup choice. The
+    options considered:
+    1. **Windows Credential Manager** (`CredWriteW`/`CredReadW`/`CredDeleteW`/`CredEnumerateW`,
+       type `CRED_TYPE_GENERIC`, target `Commander:<scheme>://<user>@<host>:<port>`,
+       persistence `CRED_PERSIST_LOCAL_MACHINE`).
+       - It is protected by DPAPI with the user's logon, visible and removable in Control Panel,
+         and never in our files.
+       - It is reached through a module-private `extern "system"` block (Q240), so no new crate
+         is needed.
+       - The later macOS and Linux passes would add Keychain and Secret Service backends behind
+         the same trait. The `keyring` crate is the usual cross-platform choice.
+       - **Decided: this option.**
+    2. **DPAPI-encrypted blob in `settings.toml`** (`CryptProtectData`). It travels with the
+       settings folder (F6.15), but the encrypted secret then sits in a file that users copy
+       around and share, and only the same Windows user on the same machine can decrypt it.
+       Not chosen.
+    3. **Plaintext in `settings.toml`.** Not chosen: anyone who can read the file has the
+       password.
+  - The bookmark text in `[bookmarks] paths` never contains the password. F41.17's UI and the
+    `SecretStore` trait (5.21) are the same for every option, so only T208's backend part depends
+    on this choice.
+- **Q230 - The saved-password UX in the bookmark popup.** *Assumption:*
+  - Ctrl+P is a toggle on the highlighted remote bookmark. The popup is keyboard-only (F24.6,
+    Q99), Ctrl+P is free in the popup, and P suggests "password".
+  - It saves the password of the session that is already authenticated, never a new prompt, so
+    the saved value is known to work.
+  - The key is the scheme, user, host and port, not the bookmark text. Two bookmarks on the same
+    server share it, and a typed URL to the same server uses it too (F41.5 step 3). Keeping it
+    "bookmark-only" would make the same server behave differently depending on how it was
+    reached.
+  - *Alternatives:*
+    - a confirmation prompt line right after Insert ("Also save the password? Y/N");
+    - a checkbox in the `Connect to server` dialog (rejected, because SPEC puts the choice in the
+      bookmark popup).
+- **Q231 - Smaller choices for remote panels.**
+  - Compare is refused with a message.
+  - Drag-out is refused. It would need virtual-file drag (`CFSTR_FILEDESCRIPTOR`), which F39
+    left out.
+  - Drop-in opens the Copy dialog.
+  - Archives on remote servers are refused with a message. They would need a download first, and
+    then a two-level location like Q214's nested archives.
+  - `hidden` is always `false`. Remote dot-files have no Windows hidden attribute, and the panels
+    do not hide hidden files anyway.
+  - Symlinks are followed for type and copying, but never for delete, with a 64-level depth
+    guard against loops.
+  - Names are decoded lossily as UTF-8.
+  - `sftp://` and `scp://` to the same host are different servers for F3.4's "onto itself" check.
+    Proving otherwise would need a remote `realpath` across protocols, and copying a file onto
+    itself through two protocols is a user error that the conflict prompt already catches.
+- **Q232 - Typing paths in a remote panel.** *Assumption:*
+  - `\` is turned into `/` in typed `cd` text, as F12.6 turns `/` into `\` locally. Windows users
+    type `\` from habit, and a remote name with a real `\` can still be opened with Enter.
+  - Name matching is case-sensitive (POSIX servers).
+  - Bookmark duplicate checks are case-sensitive on the path.
+  - *Alternative:* a case-insensitive fallback like F40.4's.
+- **Q233 - Times, permissions, and the limit for slow operations.** *Assumption:*
+  - modification times are kept (SFTP setstat, SCP `-p`, FTPS `MFMT` when advertised);
+  - permissions, owners and the read-only attribute are not mapped;
+  - the 20-second `NET_TIMEOUT` covers connecting and listing;
+  - transfers, downloads, deletes and directory creation have no overall limit. They can be
+    cancelled, and a stalled connection surfaces as the library's own I/O timeout, set to 60
+    seconds of inactivity on the SSH and FTP connections.
+
+### F42 - Embedded external viewers in the F3 viewer window (SPEC item 40)
+Sources: 2.35, SPEC item 40 and the user's three answers. Nothing in `reference/` applies. The
+mechanism is in 5.22, and the tasks are T210-T215.
+
+The examples use `D:\x` with `photo.jpg`, `clip.mp4`, `paper.pdf`, `notes.txt` and `setup.exe`,
+and a fake host (5.22 "Test seam").
+
+Acceptance criteria:
+- F42.1 **The setting.** The `Programs` tab of Settings (F22.7) gains a checkbox in the
+  `Viewer (F3)` group, below the `Program:` field:
+  `Show images, video, audio, PDF and Office files inside the viewer, using their default application`
+  - Below it is a hint in `muted_text`:
+    `Only when Program is empty. If a program cannot be shown inside the viewer, it opens in its own window.`
+  - The checkbox is unchecked by default.
+  - It is stored as `embed_external_viewers` (a boolean, default `false`) in `[programs]`. A
+    non-boolean value makes the settings file invalid (F6.6).
+  - It takes effect on OK, as every Programs setting does (F22.7). Viewers that are already open
+    do not change.
+  - The checkbox is always enabled, also when `Program:` is not empty. It just has no effect
+    then. F32's Tab order includes it, after `Program:`.
+- F42.2 **When it applies.** F3 opens an **embedded viewer** (F42.4) instead of F36's Text mode
+  only when all of these hold:
+  1. the `Viewer` setting is empty (F36.1), so a custom viewer program always wins (F36.2);
+  2. `embed_external_viewers` is on;
+  3. the file's name passes F42.3;
+  4. the app's external-app host is supported. It is on Windows. Everywhere else, and in every
+     test that does not install a fake host, F3 behaves as F36 (F42.11).
+  - This includes the temporary copies of an archive member (F40.8) and of a remote file
+    (F41.13), checked by the member's or remote file's own name.
+  - Everything else is unchanged: `notes.txt` with the setting on opens in Text mode, as do
+    every type outside the list and every file when the setting is off. F36.3's errors (a file
+    that does not exist or cannot be read) still come first, in the main window, and then no
+    viewer opens and nothing is launched.
+  - F4 and Enter (F38) are unchanged.
+- F42.3 **The file types (Q234).** A file counts when its extension, compared ignoring ASCII case,
+  is one of:
+  - images: `bmp gif jpg jpeg jpe jfif png tif tiff webp heic heif avif ico`;
+  - video: `mp4 m4v mkv avi mov wmv webm mpg mpeg flv 3gp`;
+  - audio: `mp3 wav flac ogg oga opus m4a aac wma`;
+  - documents: `pdf xps oxps epub doc docx xls xlsx ppt pptx odt ods odp`.
+  No program type is in the list, and a test checks that none of F22.3's program extensions is
+  in it. So F42 can never run a program (F42.10). The list is a fixed constant, not a setting.
+- F42.4 **An embedded viewer.** It is an F36 viewer window, with the same title, size, minimum
+  size, theme, focus-on-open and independence (F36.4), whose content area holds the external
+  application instead of the Text/Hex panes.
+  - **Starting.**
+    1. The window opens.
+    2. Its content area shows `Opening photo.jpg with its default application...`, centred, in
+       `muted_text`.
+    3. The status bar shows `Embedded`, then `<size> bytes` (F36.11), and the hint
+       `Esc: close`. There is no `%`.
+  - **Launching.** On a background thread, the file is opened with its default application,
+    the same association and the same "open" action as F22.2 (Q235).
+  - **Finding the window.** For up to 10 seconds, the app looks for a top-level window of the
+    launched process (Q237).
+  - **Embedding.** When the window is found, it is moved into the viewer's content area:
+    - it loses its own title bar and frame;
+    - it fills the content area exactly (the area between the window's top edge and the status
+      bar, with the same margins F36 uses), in physical pixels for the window's own scale;
+    - it follows every resize, maximise, restore and DPI change of the viewer window within one
+      frame;
+    - it moves with the viewer window, and is minimised and restored with it.
+  - **Visibility.** While it is embedded, the content area shows only the application. The
+    starting message is gone.
+- F42.5 **Falling back to a separate window.** In every case below the external application stays
+  (or becomes) an ordinary separate window, as F22.2 opens it today. **No Error dialog appears.**
+  The viewer window stays open, and its content area shows, centred, in `muted_text`:
+  `photo.jpg could not be shown inside this window, so it opened in its own window.`
+  The cases:
+  - no window of the launched process appears within 10 seconds;
+  - the launched process exits without showing a window. This is the usual case when an
+    already-running application (Edge for a PDF, many single-instance players) takes the file
+    over;
+  - the launch gave no process to track. This is typical of Store apps such as Photos, and of
+    DDE hand-offs;
+  - the window found is a Store/UWP frame (class `ApplicationFrameWindow`), which is never
+    reparented;
+  - reparenting fails, for example because UIPI blocks it when the application runs elevated;
+  - the viewer window's own native window cannot be identified (Q236), including when egui runs
+    the viewer as an `EmbeddedWindow` (F36's fallback with no real OS window).
+  When reparenting fails after the window was found, the window is left exactly as it was: its
+  styles, parent and position are untouched. If anything was already changed, it is restored.
+- F42.6 **Keys and focus.**
+  - A click on the embedded application gives it the keyboard. Its own keys then go to it, the
+    viewer never sees them, and Esc goes to the application.
+  - A click on the viewer's status bar gives the keyboard back to the viewer. Then Esc closes the
+    viewer (F42.8).
+  - The viewer's own keys while it has focus:
+    - Esc closes the viewer;
+    - F2 does nothing (there is no Text/Hex in an embedded viewer, Q241);
+    - the movement keys (F36.5) do nothing;
+    - the mouse wheel over the content area goes to the application, because it is a real
+      window there.
+  - The window's own close button and Alt+F4 while the viewer itself has focus close it.
+  - Keys pressed in the main window never reach a viewer, as F36.4 says.
+  - When the viewer opens, it takes the keyboard (F36.4). Once the application is embedded, the
+    keyboard stays where the user last put it. The app does not move focus into the application.
+- F42.7 **The application exits.** When the embedded application's process exits, or its window
+  is destroyed, the content area shows `The application showing photo.jpg was closed.` in
+  `muted_text`. The viewer window stays open until Esc or its close button. Nothing is launched
+  again.
+- F42.8 **Closing an embedded viewer** (Esc, the close button, Alt+F4, or closing the main window
+  after F17):
+  1. the application's window is moved back out. It gets its original styles and parent back,
+     and is placed where it was on screen (over the viewer's content area);
+  2. then it is asked to close, as its own close button would (`WM_CLOSE`). If it asks to save,
+     or refuses, it simply stays open as a normal window;
+  3. the process is never killed;
+  4. then the viewer window closes. Other viewers are untouched (F36.4).
+  - Closing a viewer that is still at "Opening..." or still looking for the window never touches
+    the application. If its window appears later, it stays a normal separate window.
+  - Closing the main window does this for every embedded viewer before the app exits, within the
+    F23.10 exit budget.
+- F42.9 **Nothing ever hangs.**
+  - Launching runs on its own thread.
+  - Looking for the window is one non-blocking pass per frame, for at most 10 seconds.
+  - Placing the window is asynchronous (`SWP_ASYNCWINDOWPOS`), so a hung application never
+    blocks the viewer's resize.
+  - The aliveness check is a zero-timeout wait.
+  - Reparenting and detaching are refused for a window Windows reports as hung (`IsHungAppWindow`),
+    so a hung application is left alone (F42.5's message, or F42.8's close is skipped).
+  - **Known residual risk (Q239):** reparenting across processes attaches the two programs' input
+    queues. An application that hangs *after* it is embedded can make the viewer, and possibly
+    the main window, stop responding to input until it recovers or exits. This is inherent to
+    cross-process embedding and is the reason the feature is off by default. It is documented in
+    the setting's hint, not engineered away.
+- F42.10 **Security.** The embedded path never starts anything F22.2 would not start for the same
+  file:
+  - only the association's default "open" action is used;
+  - only F42.3's types qualify, and none of them is a program;
+  - a custom `Viewer` setting disables F42 (F42.2).
+- F42.11 **Platforms.** Windows only. Elsewhere `NoAppHost` is installed, its `supported()` is
+  `false`, and F3 behaves exactly as F36. The setting is still shown and saved, so that a
+  settings file is portable, but it has no effect.
+- F42.12 **Examples** (fake host, 5.22). The setting is on and `Viewer` is empty.
+  - F3 on `notes.txt`: a Text-mode viewer (F36), and the fake records no launch.
+  - F3 on `photo.jpg`: a viewer opens in embedded mode, showing `Opening photo.jpg with its
+    default application...`. The fake records `launch(D:\x\photo.jpg)` once.
+    - The fake reports the window `W1` after 3 polls: `embed(W1, host)` is recorded. Then a frame
+      with a content rect of 900x600 points at `pixels_per_point` 1.5 records
+      `place(W1, 0, <top>, 1350, 900)` (physical pixels, F42.4).
+    - The window is resized: one new `place` call with the new size. A frame with no size change
+      makes no `place` call.
+    - The fake reports the process exited: `The application showing photo.jpg was closed.`
+    - Esc: the viewer closes, and `release` is not called (nothing is embedded any more).
+  - F3 on `paper.pdf`, where the fake's process exits after 1 poll with no window: the fallback
+    message, and no `embed` call.
+  - F3 on `clip.mp4`, where the fake never reports a window and the clock moves 10 seconds on:
+    the fallback message, and no `embed` call after that, even if the window then shows up.
+  - F3 on `photo.jpg`, embedded, then Esc: the fake records `release(W1)` and then the close is
+    complete.
+  - F3 on `photo.jpg` while the fake's `embed` returns `Err(AccessDenied)`: the fallback message.
+    Nothing more is recorded for `W1`.
+  - F3 on `photo.jpg` with the setting off: Text mode, and no launch.
+  - F3 on `photo.jpg` with `Viewer` = `notepad.exe`: the recording launcher gets
+    `notepad.exe "D:\x\photo.jpg"`, and the fake host gets nothing.
+  - F3 on `setup.exe`: Text mode (F36.1), and no launch.
+  - With `NoAppHost`, F3 on `photo.jpg`: Text mode.
+  - Closing the main window with two embedded viewers: `release` is called once for each.
+
+**Open questions and assumptions (Q234-Q242).**
+- **Q234 - Which files the built-in viewer "can't show at all".** *Assumption:* a fixed extension
+  list of common rich media and document types (F42.3).
+  - Strictly, F36 can show any file as Text or Hex. "Can't show" has to mean "can't show
+    meaningfully", which is a judgement about formats, and an extension list is the only
+    UI-thread-cheap and predictable test.
+  - SVG, HTML, RTF, JSON, source code and other text formats stay in Text mode, because Text mode
+    does show them meaningfully.
+  - *Alternatives:*
+    - sniff magic bytes (one 64 KiB page read, already done by `FileSource`), which catches a
+      misnamed `photo.dat`;
+    - "any file that is not valid UTF-8 text", which would wrongly embed binary files that have
+      no useful handler.
+- **Q235 - The launch call.** *Assumption:* `ShellExecuteExW` with the default verb (null,
+  "open"), `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_DDEWAIT`, on a background
+  thread that ran `CoInitializeEx(COINIT_APARTMENTTHREADED)` first.
+  - It resolves the association exactly as `cmd /C start` (F22.2's path) and Explorer do, but it
+    returns a process handle, which `start` cannot. `GetProcessId(hProcess)` gives the id.
+  - A null `hProcess` (DDE, Store apps, a hand-off to an existing instance) means "nothing to
+    track", which is F42.5's fallback, and the app is already open by then.
+  - A failure with `ERROR_CANCELLED` (the user closed the "How do you want to open this file?"
+    prompt) shows `No application was chosen to open photo.jpg.` in the content area.
+  - Any other failure shows `Cannot open photo.jpg with its default application: <OS text>` in
+    `error_text`.
+  - Neither of those retries through `Launcher`, so there is never a second launch.
+  - `AssocQueryStringW` is not needed for the launch. It is used only for the Store-app check
+    (`ASSOCSTR_APPID`), to skip the 10-second search when the handler is known to be packaged
+    (F42.5's fallback at once).
+  - *Alternative:* `AssocQueryStringW(ASSOCSTR_COMMAND)` and `CreateProcessW` ourselves, which
+    gives a PID every time but reimplements `%1`/`%L`/`%*` expansion, DDE and verb rules.
+- **Q236 - Finding the viewer's own native window.** egui 0.36 gives an immediate viewport's
+  callback no window handle. `CreationContext` only has the root window's handle, which F39/T175
+  already use. *Assumption:*
+  - On the first frame where the viewer's viewport reports `focused == Some(true)` (it asks for
+    focus when it opens, F36.4), the UI layer asks the host for the foreground window, and
+    accepts it only when it belongs to this process and its title equals the viewer's title.
+  - If that has not happened within 2 seconds, it accepts the single top-level window of this
+    process with exactly that title.
+  - If there are none or several (two viewers on the same file), it falls back (F42.5).
+  - This runs before the launch starts, so the external application can never take the
+    foreground first.
+  - *Alternatives:*
+    - a temporary unique title for one frame (visible flicker);
+    - patching eframe to expose child-viewport handles (a fork);
+    - matching `ViewportInfo::outer_rect` against `GetWindowRect`.
+- **Q237 - Finding the application's window.** *Assumption:* a visible, unowned top-level window
+  of the launched process id, not a tool window, at least 100x100 physical pixels, with the
+  largest area winning. Splash screens are usually owned or smaller.
+  - It is polled once per frame for at most 10 seconds (a cold Office or Acrobat start can take
+    that long).
+  - Launchers that start a child process and exit (some Adobe and media apps) are not followed
+    into the child. That is F42.5's fallback.
+  - *Alternatives:*
+    - follow child processes with a job object or a toolhelp snapshot;
+    - a 5- or 20-second limit.
+- **Q238 - What closing an embedded viewer does to the application.** *Assumption:* detach it,
+  then `WM_CLOSE`, and never kill it (F42.8).
+  - Destroying our window with a foreign child still attached would send it `WM_DESTROY` from
+    outside its own process, which applications do not expect.
+  - Detaching first means that a "save changes?" prompt or a refusal leaves an ordinary,
+    usable window.
+  - *Alternative:* leave the application running as a normal window (detach without closing).
+- **Q239 - Residual risks only a real-OS check can settle (needs the user's permission, T215).**
+  1. Input-queue attachment hangs (F42.9).
+  2. **Whether the viewer's renderer paints over the child window.** winit creates its windows
+     with `WS_CLIPCHILDREN`. This must be verified with eframe's renderer (glow or wgpu, whichever
+     the build uses), because a flip-model DXGI swap chain's interaction with cross-process child
+     windows is not something this design can prove headlessly. If it does paint over, the user
+     decides between shipping it behind the off-by-default setting with a known glitch, or
+     dropping F42.
+  3. The DPI scale of a child from a per-monitor-DPI-unaware process.
+  T215 checks these by hand with the user's explicit, up-front permission (CLAUDE.md), and
+  records the results here.
+- **Q240 - Win32 bindings.** *Decision:* module-private `extern "system"` blocks in
+  `src/viewer/embed_windows.rs` (the Q83/Q119 pattern), and **no** `windows` or `windows-sys`
+  crate. The project has neither (2.35). F41's Q229 option 1 uses the same pattern.
+- **Q241 - Viewer keys in embedded mode.** *Assumption:*
+  - F2 and the movement keys do nothing. Esc closes.
+  - A Hex view of the same file was considered and left out: it would have to hide and re-show a
+    foreign window on every toggle, adding failure modes for no request.
+  - *Alternative:* F2 hides the application and shows F36's Hex mode, and F2 again shows the
+    application.
+- **Q242 - Both features in one pass.** *Assumption:* F41 and F42 are independent, and their task
+  lists may be interleaved. The only shared code is F41.13's use of F42 for downloaded files,
+  which needs nothing extra: F42 keys off the shown name (5.22).
 
 ## 5. Architecture
 
@@ -10783,6 +11848,768 @@ Rules:
   - External launches use the existing fake launcher, which records the request.
   - No test opens a real external program.
 
+### 5.21 Additions and rules for F41 (SFTP, SCP, FTPS)
+
+New and changed files:
+
+```
+src/
+  remote/
+    mod.rs          # egui-free core: Scheme, ServerKey, RemoteUrl, RemotePath, RemoteLoc, parse_url,
+                    #   looks_like_url, resolve_typed, RemoteEntry/RemoteMeta -> Entry, RemoteFs,
+                    #   RemoteWriter, RemoteError (+ reason texts), ConnectError, AuthInput,
+                    #   RemoteConnector, NoRemoteConnector, Sessions (the session map), message helpers,
+                    #   redact_urls (F41.17 history)
+    known_hosts.rs  # KnownHosts: OpenSSH line format parse/serialise, check -> Trust, add/replace,
+                    #   load(path)/save(path) (.tmp + rename), in-memory when path is None
+    localdir.rs     # #[doc(hidden)] LocalDirFs: a RemoteFs over a local folder (tests only; never
+                    #   installed by main.rs) + FakeConnector building blocks
+    worker.rs       # RemoteJob, RemoteOutcome, RemoteResult, spawn (thread per request)
+    transfer.rs     # Endpoint, plan (local/remote trees), copy_job / move_job / delete_job -> JobRun,
+                    #   upload_job (F41.14)
+    edit.rs         # EditWatch: per-file watcher thread -> EditEvent channel (F41.14)
+    secrets.rs      # SecretStore trait, NoSecretStore, MemorySecretStore (tests), + the Q229 backend (T208)
+    ssh.rs          # real: tokio runtime ownership (Q219), SshConnector, auth, host-key capture,
+                    #   SftpFs (russh-sftp), SshExec (exec-channel helper used by scp.rs)
+    scp.rs          # real: ScpFs over SshExec; pure: scp_codec (C/T/D/E records), parse_ls, posix_quote
+    ftps.rs         # real: FtpsConnector/FtpsFs (suppaftp + rustls); pure: parse_mlsd, LIST fallback glue
+  panel.rs          # PanelState::remote: Option<RemoteLoc>
+  app.rs            # routing (remote first), PendingKind::{RemoteOpen, RemoteList, RemoteMkdir,
+                    #   RemoteDownload, RemoteCheck}, Dialog::{RemoteCredentials, HostKey}, remote_rx,
+                    #   remote_credentials, edit watches, history redaction, disconnect_all extension
+  settings.rs       # BookmarkSettings unchanged; same_url_folder() helper for F41.17 duplicates
+  command.rs        # + BookmarkTogglePassword (Ctrl+P in the popup)
+  main.rs           # installs SshFtpsConnector (Windows), KnownHosts at <app folder>\known_hosts,
+                    #   the Q229 SecretStore once decided
+  ui/
+    dialogs.rs      # RemoteCredentials (reuses show_credentials), HostKey (new), Transfer's
+                    #   `Checking the target...` line
+    panel_view.rs   # `//` combo label for remote panels; bookmark row password marker + hint
+    keys.rs         # map_bookmark_menu_key: CTRL+P -> BookmarkTogglePassword
+    mod.rs          # exit: disconnect_all already called - its body now also closes sessions
+tests/
+  remote.rs         # app-level F41.24 flows with FakeConnector over LocalDirFs
+  remote_ssh.rs     # loopback russh server (in-process, 127.0.0.1) for SftpFs/SshConnector
+```
+
+### Key interfaces
+
+```rust
+// remote/mod.rs (egui-free)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scheme { Sftp, Scp, Ftps }
+impl Scheme { pub fn default_port(self) -> u16; pub fn as_str(self) -> &'static str; pub fn is_ssh(self) -> bool; }
+
+/// One session's identity (F41.16). host is stored lowercased for Eq/Hash; `host_shown` keeps
+/// the typed spelling for display.
+#[derive(Debug, Clone)]
+pub struct ServerKey { pub scheme: Scheme, pub user: String, pub host: String, pub host_shown: String, pub port: u16 }
+// PartialEq/Eq/Hash on (scheme, user, host lowercased, port) only.
+impl ServerKey {
+    pub fn address(&self) -> String;          // `sftp://srv` / `sftp://srv:2222` (F41.2/F41.5 texts, no user)
+    pub fn address_with_user(&self) -> String; // `sftp://bob@srv`
+}
+/// Where credentials and host keys are keyed: no user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Endpoint { pub scheme: Scheme, pub host: String /* lowercased */, pub port: u16 }
+
+/// An absolute POSIX path, already folded (F41.1). Always starts with '/'.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemotePath(String);
+impl RemotePath {
+    pub fn root() -> Self; pub fn as_str(&self) -> &str;
+    pub fn is_root(&self) -> bool;
+    pub fn parent(&self) -> Option<RemotePath>; pub fn file_name(&self) -> Option<&str>;
+    pub fn child(&self, name: &str) -> RemotePath;      // name must not contain '/'
+    pub fn is_same_or_inside(&self, other: &RemotePath) -> bool; // component-wise, case-sensitive
+}
+pub enum UrlPath { Home, HomeRelative(Vec<String>), Absolute(RemotePath) }
+pub struct RemoteUrl {                                  // what was typed
+    pub scheme: Scheme, pub user: Option<String>, pub password: Option<String>,
+    pub host: String, pub port: Option<u16>, pub path: UrlPath,
+}
+impl std::fmt::Debug for RemoteUrl { /* password as "***" */ }
+pub fn looks_like_url(text: &str) -> bool;              // F41.1 (trim, one pair of quotes; incl. ftp://)
+pub fn parse_url(text: &str) -> Result<RemoteUrl, String>; // Err = the full F41.1 message
+/// F41.7 / Q232: resolve `cd`/path-field text typed while the panel is at `current`.
+pub enum Typed { Path(RemotePath), Home(Vec<String>) }
+pub fn resolve_typed(current: &RemotePath, text: &str) -> Typed;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLoc { pub server: ServerKey, pub path: RemotePath }
+impl RemoteLoc { pub fn shown(&self) -> String; }      // F41.3's display text
+
+pub enum RemoteKind { File, Dir }
+pub struct RemoteMeta { pub kind: RemoteKind, pub size: u64, pub modified: Option<SystemTime>, pub is_link: bool }
+pub struct RemoteEntry { pub name: String, pub meta: RemoteMeta }
+pub fn to_entries(listing: Vec<RemoteEntry>, has_parent: bool) -> Vec<Entry>; // F41.6 (unsorted; apply_listing sorts)
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteError {
+    NotFound, NotDir, Exists, PermissionDenied(String), Unsupported(String /* command */),
+    ConnectionLost(String), NeedsSignIn, Io(String), ShellMissing(String), NameNotSupported,
+}
+impl RemoteError { pub fn reason(&self) -> String; }   // per-file texts (F41.9-F41.20)
+
+/// Synchronous by design (Q219): implementations block_on internally. Send + Sync because jobs
+/// and worker threads share one session.
+pub trait RemoteFs: Send + Sync {
+    fn home(&self) -> Result<RemotePath, RemoteError>;
+    fn stat(&self, p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError>;   // follows links; None = missing
+    fn lstat(&self, p: &RemotePath) -> Result<Option<RemoteMeta>, RemoteError>;  // for delete planning
+    fn list(&self, dir: &RemotePath) -> Result<RemoteListing, RemoteError>;
+    fn open_read(&self, p: &RemotePath) -> Result<Box<dyn Read + Send>, RemoteError>;
+    fn create(&self, p: &RemotePath, size: u64, modified: Option<SystemTime>)
+        -> Result<Box<dyn RemoteWriter>, RemoteError>;  // size up front: SCP needs it
+    fn mkdir(&self, p: &RemotePath) -> Result<(), RemoteError>;
+    fn remove_file(&self, p: &RemotePath) -> Result<(), RemoteError>;    // also removes a link
+    fn remove_dir(&self, p: &RemotePath) -> Result<(), RemoteError>;     // empty folder
+    fn remove_tree(&self, p: &RemotePath) -> Result<(), RemoteError> { /* default: lstat-walk + remove_* */ }
+    fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<(), RemoteError>;
+    fn fork(self: Arc<Self>) -> Result<Arc<dyn RemoteFs>, RemoteError>;  // FTPS: new connection; else self
+    fn close(&self);                                                     // best effort, non-blocking-ish
+}
+pub struct RemoteListing { pub entries: Vec<RemoteEntry>, pub skipped: usize, pub skipped_kind: SkipKind } // F41.19/F41.20 counts
+pub trait RemoteWriter: Write + Send { fn finish(self: Box<Self>) -> Result<(), RemoteError>; } // commits; drop = abort
+
+pub enum AuthInput { None, Password(Credentials) }       // net::Credentials reused (Debug redacts)
+pub struct HostKeyInfo { pub key_type: String, pub key_base64: String, pub fingerprint: String /* "SHA256:..." */ }
+#[derive(Debug)]
+pub enum ConnectError {
+    Unreachable(String), Timeout, Handshake(String),
+    HostKeyUnknown(HostKeyInfo), HostKeyChanged { trusted: HostKeyInfo, offered: HostKeyInfo },
+    NeedsCredentials,                     // no usable credentials were given (NoUser or no password)
+    AuthFailed,                           // credentials refused
+    NoPasswordMethods(Vec<String>),       // F41.5 publickey-only
+    NoSftp(String), ShellMissing(String), // F41.8 / F41.19
+    TlsRefused, Certificate(String),      // F41.20
+    Other(String),
+}
+pub trait RemoteConnector: Send + Sync + 'static {
+    /// One full connect: TCP, handshake, host-key check against `trust` (never writes it),
+    /// authenticate with `auth`, open the subsystem. Blocking; the caller's worker thread waits.
+    fn connect(&self, server: &ServerKey, auth: &AuthInput, trust: &KnownHosts)
+        -> Result<Arc<dyn RemoteFs>, ConnectError>;
+    fn shutdown(&self, budget: Duration);   // close the runtime (5.21 "Exit")
+}
+pub struct NoRemoteConnector;              // connect: Err(Other("Remote servers are disabled in this build (no remote connector configured)."))
+
+/// Shared by AppState (UI thread) and worker/job threads.
+pub struct Sessions { /* Mutex<HashMap<ServerKey, Arc<dyn RemoteFs>>> */ }
+impl Sessions {
+    pub fn get(&self, key: &ServerKey) -> Option<Arc<dyn RemoteFs>>;
+    pub fn insert(&self, key: ServerKey, fs: Arc<dyn RemoteFs>);
+    pub fn drop_session(&self, key: &ServerKey);         // after a ConnectionLost
+    pub fn is_open(&self, key: &ServerKey) -> bool;
+    pub fn close_all(&self) -> Vec<Arc<dyn RemoteFs>>;   // F41.16 exit
+}
+/// F41.17: every `scheme://user:pass@` in `text` loses `:pass`.
+pub fn redact_urls(text: &str) -> String;
+// message helpers returning F41.8/F41.15/F41.19/F41.20's exact texts:
+pub fn connect_error_message(err: &ConnectError, server: &ServerKey) -> String;
+pub fn folder_error_message(err: &RemoteError, shown: &str) -> String;
+pub const COMPARE_REMOTE_ERROR: &str;
+pub fn remote_archive_message(name: &str) -> String;
+pub fn not_open_message(server: &ServerKey) -> String;
+
+// remote/known_hosts.rs
+pub enum Trust { Known, Unknown, Changed { trusted: HostKeyInfo } }
+#[derive(Debug, Clone, Default)]
+pub struct KnownHosts { /* entries; path: Option<PathBuf> */ }
+impl KnownHosts {
+    pub fn load(path: Option<PathBuf>) -> (Self, Option<String> /* F6.6-style read error text */);
+    pub fn check(&self, host: &str, port: u16, key_type: &str, key_base64: &str) -> Trust;
+    pub fn trust(&mut self, host: &str, port: u16, key: &HostKeyInfo) -> Result<(), String>; // replaces; saves when path
+    pub fn parse(text: &str) -> Self;  pub fn serialise(&self) -> String;   // pure, round-trip tested
+}
+
+// remote/worker.rs
+pub enum RemoteJob {
+    Open { url_path: UrlPath, server: ServerKey, auth: AuthInput, has_user: bool },
+    List { loc: RemoteLoc },
+    Mkdir { loc: RemoteLoc, name: String },              // F41.12; creates intermediates
+    Download { loc: RemoteLoc, dest: PathBuf, cancel: Arc<AtomicBool> }, // F41.13/F41.14
+    CheckTarget { loc: RemoteLoc },                      // F41.9 background stat
+}
+pub enum RemoteOutcome {
+    Listed { loc: RemoteLoc, listing: RemoteListing },   // loc.path is the resolved absolute path
+    OpenFailed(ConnectError),
+    Failed(RemoteError),
+    Created { loc: RemoteLoc, first: String },
+    Downloaded(Result<PathBuf, RemoteError>),
+    Checked(Result<Option<RemoteMeta>, RemoteError>),
+}
+pub struct RemoteResult { pub id: u64, pub side: Side, pub session: Option<(ServerKey, Arc<dyn RemoteFs>)>, pub outcome: RemoteOutcome }
+pub fn spawn(id: u64, side: Side, job: RemoteJob, sessions: Arc<Sessions>, connector: Arc<dyn RemoteConnector>,
+             trust: KnownHosts /* snapshot */, tx: Sender<RemoteResult>, repaint: Arc<dyn Fn() + Send + Sync>);
+
+// remote/transfer.rs
+pub enum EndpointRef { Local(PathBuf), Remote { fs: Arc<dyn RemoteFs>, shown: String, path: RemotePath } }
+pub fn copy_job(sources: Vec<EndpointRef>, dest: TransferDest) -> JobRun;   // F41.9
+pub fn move_job(sources: Vec<EndpointRef>, dest: TransferDest) -> JobRun;   // F41.10
+pub fn delete_job(fs: Arc<dyn RemoteFs>, items: Vec<(RemotePath, String /* shown */)>) -> JobRun; // F41.11
+pub fn upload_job(local: PathBuf, fs: Arc<dyn RemoteFs>, path: RemotePath, shown: String) -> JobRun; // F41.14
+pub enum TransferDest { IntoDir(EndpointRef), As(EndpointRef) }            // mirrors ops::Destination
+
+// remote/secrets.rs
+pub trait SecretStore: Send + Sync {
+    fn supported(&self) -> bool;
+    fn list(&self) -> Result<Vec<ServerKey>, String>;             // for the popup marker (cached by app)
+    fn get(&self, key: &ServerKey) -> Result<Option<String>, String>;
+    fn put(&self, key: &ServerKey, password: &str) -> Result<(), String>;
+    fn remove(&self, key: &ServerKey) -> Result<(), String>;
+}
+pub struct NoSecretStore;       // supported() == false
+pub struct MemorySecretStore;   // tests
+
+// remote/edit.rs
+pub struct EditWatch { /* thread handle detached; stop flag */ }
+pub enum EditEvent { Changed { watch: u64 } }
+pub fn start_watch(id: u64, file: PathBuf, tx: Sender<EditEvent>, repaint: Arc<dyn Fn() + Send + Sync>,
+                   poll: Duration /* 1 s; tests shorten */) -> EditWatch; // Drop sets stop
+
+// panel.rs (addition)
+pub struct PanelState { /* ... */ pub remote: Option<RemoteLoc> }  // None outside a remote panel
+
+// app.rs additions
+pub enum Dialog { /* ...existing... */
+    RemoteCredentials { side: Side, url: RemoteUrl, server_addr: String, user: String, password: String, error: Option<String> },
+    HostKey { side: Side, url: RemoteUrl, server: ServerKey, kind: HostKeyPrompt },
+}
+pub enum HostKeyPrompt { New(HostKeyInfo), Changed { trusted: HostKeyInfo, offered: HostKeyInfo } }
+pub struct AppState { /* ...existing... */
+    pub remote_connector: Arc<dyn RemoteConnector>,   // NoRemoteConnector from new()
+    pub known_hosts: KnownHosts,                       // in-memory from new()
+    pub secrets: Arc<dyn SecretStore>,                 // NoSecretStore from new()
+    // private: sessions: Arc<Sessions>, remote_tx/remote_rx,
+    //          remote_credentials: HashMap<Endpoint, Credentials>,
+    //          saved_password_keys: HashSet<ServerKey> (cache of secrets.list()),
+    //          edit_watches: Vec<(u64, EditWatch, RemoteLoc /* file */, PathBuf /* temp */)>, edit_rx
+}
+```
+
+### Rules
+
+- **Where "remote" lives.** `PanelState::remote` is the parallel of F40's `archive`:
+  - it is `Some` exactly while the panel shows a remote folder;
+  - every listing the app applies sets it, to `Some(loc)` for a remote listing and to `None` for
+    every other kind;
+  - `PanelState::go_to` (the local helper) sets it to `None`, as it does `archive`;
+  - while it is `Some`, `panel.path` holds `PathBuf::from(loc.shown())`. That path is a display
+    value only. No remote branch ever reads it, and every remote branch uses `loc`;
+  - `floor` and `archive` are `None` in a remote panel.
+- **Order of checks.** In `navigate`, `refresh_side`, `open_typed_path`, `enter_row`, `dispatch`
+  (`GoUp`, `GoRoot`, `View`, `Edit`, `MkDir`, `Copy`, `Move`, `Delete`) and `confirm_dialog`, the
+  remote check comes **before** the archive checks, which come before the `mounts.is_network`
+  checks. A remote panel's `panel.path` must never reach `std::fs`, `archive_candidates` or
+  `NetJob`. A debug assertion in `navigate` checks this: `!panel.path.to_string_lossy().contains("://")`
+  on the local branch.
+- **`open_typed_path(side, text)`.**
+  - **Step 0, before the existing UNC check:** `looks_like_url(text)` gives
+    `url = parse_url(text)?` and then `open_url(side, url)`.
+  - **Step 0b:** when the panel has `remote: Some(loc)` and the text is not drive-letter text, UNC
+    or a URL, call `resolve_typed(&loc.path, text)`. This gives `navigate_remote(side, loc.server,
+    path, landing)`, with `cd_landing`'s rules (`Focus(<name just left>)` when the target is the
+    parent). A `Home(rest)` result starts an `Open` with `UrlPath::HomeRelative(rest)` on the open
+    session.
+  - Everything else is unchanged.
+- **`open_url(side, url)`.**
+  1. Build the `ServerKey`:
+     - `user` comes from the URL, else the session credentials for the `Endpoint`, else none;
+     - with no user anywhere, open `Dialog::RemoteCredentials` with an empty user name at once.
+  2. If `sessions.is_open(&key)` and the path is `Absolute(p)`, call `navigate_remote(side, key,
+     p, landing)`.
+  3. Otherwise start `RemoteJob::Open`.
+     - `auth` is the first source in F41.5's order: the URL's password, then the session
+       credentials, then `secrets.get(&key)`.
+     - With none of those, open `Dialog::RemoteCredentials` with the user name filled in, without
+       contacting the server.
+     - The status is `Connecting to <key.address()>...`, kind `PendingKind::RemoteOpen(url)`, and
+       the F23.9 timeout applies.
+- **`navigate_remote(side, server, path, landing)`.** Drop the side's pending request, then start
+  `RemoteJob::List`. The status is `Reading <shown>...`, kind `RemoteList`, with the timeout. A
+  `Keep` refresh shows no status and fails silently, as for shares.
+- **Routing inside a remote panel.**
+  - `enter_row`:
+    - a folder row gives `navigate_remote(.., loc.path.child(name), Top)`;
+    - `[..]` gives the parent with `Focus(<left>)`;
+    - a file row gives `start_remote_download(side, For::Open)`, except for F40.1 archive names,
+      which get `remote_archive_message`.
+  - `GoUp` gives the parent (nothing at `/`), and `GoRoot` gives `/` (nothing when already
+    there).
+  - `refresh_side` gives `List` with `Keep`, and does nothing while a request is pending.
+- **Worker (`remote::worker::spawn`).** One `std::thread::spawn` per request, the
+  `net/worker.rs` pattern.
+  - `Open`:
+    - `connector.connect(&server, &auth, &trust)`;
+    - on success, `fs.home()` when the path is `Home` or `HomeRelative`, then `stat` and `list`
+      the target;
+    - the result carries `session: Some((server, fs))` whenever the connect succeeded, also when
+      the listing then failed, so `poll_net` always stores the session.
+  - `List`, `Mkdir`, `Download` and `CheckTarget` take the session from `sessions.get`. If it is
+    missing, they connect with the session credentials found in the job's `AuthInput`, which the
+    app filled in when it started the job.
+  - On `RemoteError::ConnectionLost`, the worker calls `sessions.drop_session(&key)`, so the next
+    request reconnects (F41.16).
+  - `List`'s `stat` turns into `NotFound` or `NotDir` before `list` is called (F41.8).
+  - `Download`:
+    - writes through a 1 MiB buffer, checking `cancel` between chunks;
+    - on cancel or error it removes the partial file;
+    - it sets the local modification time from the remote one.
+- **`poll_net`** also drains `remote_rx`, with the same rules: nothing while a dialog is open, and
+  stale ids dropped.
+  - A session in the result is always passed to `sessions.insert`, even for a stale result.
+  - `Listed`: apply it with `remote = Some(loc)`, `floor = None` and `archive = None`. If the
+    request used credentials, store them in `remote_credentials[endpoint]`.
+  - `OpenFailed`:
+    - `HostKeyUnknown` and `HostKeyChanged` open `Dialog::HostKey`;
+    - `NeedsCredentials` and `AuthFailed` open `Dialog::RemoteCredentials`, with the error line
+      only for `AuthFailed`, and the user name prefilled as F23.5 does;
+    - everything else gives `show_error(connect_error_message(..))`.
+  - `Failed`: `show_error(folder_error_message(..))`.
+  - `Created`: refresh the panel with `Focus(first)`, and refresh the other panel when
+    `remote == loc` (F2.7).
+  - `Downloaded(Ok(file))`:
+    - `For::View` gives `open_internal_viewer_shown(file, PathBuf::from(shown))`, or F22's
+      launcher when `Viewer` is set (the F40.8 rules);
+    - `For::Open` gives `open_entered_file(file, <its folder>)`;
+    - `For::Edit` gives F22's editor request with `file`, then `start_watch` (F41.14).
+  - `Checked`: finish F41.9's dialog step (below).
+  - The F23.9 timeout applies to `RemoteOpen`, `RemoteList` and `RemoteCheck`. `RemoteDownload`
+    and `RemoteMkdir` are exempt (Q233). For `RemoteCheck`, a timeout puts the timeout text into
+    the dialog's error line.
+- **Dialogs.**
+  - `confirm_dialog` on `RemoteCredentials` follows the F23.5 rules:
+    - a blank user name does nothing;
+    - otherwise the user name (trimmed) and the password are **moved** into `Credentials`, the
+      dialog closes, and a new `Open` starts with `AuthInput::Password` and a `ServerKey` whose
+      `user` is the typed one.
+  - `confirm_dialog` on `HostKey` (the trust button): `known_hosts.trust(host, port, offered)`.
+    On `Err(m)`, queue the F41.18 save error **after** the reconnect starts, so the connection
+    still goes ahead. Then start `Open` again with the same `url`.
+  - `cancel_dialog` on either closes it and does nothing else.
+  - `Dialog`'s manual `Debug` redacts `password` in `RemoteCredentials`, and `RemoteUrl`'s own
+    `Debug` redacts too.
+  - Button roles for F32:
+    - `HostKey(New)` has Trust (default) and Cancel;
+    - `HostKey(Changed)` has Cancel (default, also for Enter) and Replace. `DialogButton`'s default
+      index is per variant.
+- **Transfers (F41.9, F41.10, F41.11).**
+  - `Command::Copy` and `Command::Move` in or toward a remote panel open the existing `Transfer`
+    dialog. The prefill comes from `transfer_prefill`, which uses `loc.shown()` plus `/` when the
+    other panel is remote.
+  - `confirm_dialog` on `Transfer`:
+    1. **Map the target text.** URL text gives `parse_url`, and the server must have an open
+       session, otherwise `not_open_message` with the dialog kept open. Relative text while the
+       active panel is remote gives `resolve_typed` on the active panel's location. Other text
+       follows the existing path.
+    2. If either the target or any source is remote, start `RemoteJob::CheckTarget` for a remote
+       target, or run the existing local checks for a local one. Store the pending step in
+       `Dialog::Transfer`, which gains `checking: bool`, so the UI shows `Checking the
+       target...` and disables OK.
+    3. On `Checked(meta)`, apply F3.3's cases through
+       `resolve_destination_with(base, text, n, single_is_dir)` with the remote meta in place of
+       `metadata`, then F3.4's same-server checks with `RemotePath::is_same_or_inside`.
+    4. Build `EndpointRef`s:
+       - remote sources come from the active panel's `loc` plus the target names (F1.13);
+       - local sources come from the existing `targets()`;
+       - a source in an archive panel copying to a remote target is refused with
+         `Archives can only be copied to a local folder or a share in this version.` (the
+         extract job writes only local files).
+    5. Submit `copy_job` or `move_job` with
+       `JobMeta { kind, sources: <shown paths as PathBuf>, destination: <shown> }`.
+  - `Command::Delete` in a remote panel gives `ConfirmDelete { permanent: true }` with F23.7's
+    texts. On Yes, `delete_job(fs, items)`.
+  - **The job engine.** `transfer.rs` plans with `stat`/`list` on remote sides and
+    `symlink_metadata`/`read_dir` on local ones, with a depth limit of 64 (Q231). It then copies:
+    - each file through a 1 MiB buffer, from `open_read` or `File` into `create(dest, size,
+      mtime)` or a new local file, checking `ctx.is_cancelled()` between chunks;
+    - on success it calls `writer.finish()`. On a local destination it calls
+      `File::set_modified`;
+    - on cancel or error it drops the writer (abort) and calls `remove_file` on the destination,
+      best effort (F3.9);
+    - conflicts go through `ctx.ask_conflict(PathBuf::from(shown_dest))` (F3.8), with
+      Overwrite-all and Skip-all remembered for the job;
+    - progress counts bytes. `current` is the shown source path. Errors are
+      `(shown path, reason)`;
+    - `completed` is filled in as in F3/F40.
+  - **Move on the same server** (`ServerKey` equal): `rename` per item. If the target exists,
+    ask the conflict question first. Overwrite removes the target (`remove_tree` for a folder)
+    and renames once more.
+  - **Move otherwise:** copy the item, then `remove_tree` or `remove_file` on the source only when
+    every file of that item succeeded (F4.4).
+  - **Delete:** `lstat` first. A link gets `remove_file`, a folder gets `remove_tree`, and a file
+    gets `remove_file`.
+  - Every job thread first calls `fs.clone().fork()` once per remote endpoint (Q226).
+- **F7 (F41.12).** `Command::MkDir` in a remote panel opens `Dialog::MkDir` with the remote prompt.
+  `confirm_dialog` on it, for a remote panel:
+  - the name is split on `/` and `\`;
+  - an empty name keeps OK disabled (F2.4);
+  - OK closes the dialog and starts `RemoteJob::Mkdir` with status `Creating <shown>...`;
+  - the worker calls `mkdir` part by part and treats `Exists` on a folder that is already there as
+    success for every part except the last, so an existing last part gives `"name" already
+    exists`.
+- **F3, F4, Enter (F41.13, F41.14).** `start_remote_download(side, For)` mirrors `start_unpack`:
+  - `PendingKind::RemoteDownload { for_, shown }` with the status `Downloading <name>...`;
+  - a cancel guard dropped with the pending entry (the `UnpackCancelGuard` pattern);
+  - the destination is `temp_files.alloc(name)`.
+  - `Edit` runs F22.3's program-file check before the download.
+- **Edit watches (F41.14).**
+  - `start_watch` spawns a thread that runs `fs::metadata(file)` every `poll` interval (1
+    second).
+  - Once (size, modified) differs from the last uploaded or initial state and has stayed the same
+    for one more poll, it sends `EditEvent::Changed`, calls `repaint` and records the new state.
+  - The thread exits when the send fails (the app has gone) or when the stop flag is set
+    (`EditWatch`'s `Drop`).
+  - `poll_net` drains `edit_rx` and submits `upload_job(temp, fs, path, shown)` with
+    `JobMeta { kind: Copy, sources: [temp], destination: Some(shown) }`. The strip shows
+    `Copying` (F3.6's verb). The Queue window's `To:` shows the remote path.
+  - `fs` comes from `sessions.get`. With no session, the job reconnects with the session
+    credentials, and if that needs a dialog it fails with `NeedsSignIn` (F41.14).
+- **Other commands (F41.15).**
+  - `open_compare` checks remote panels and shows `COMPARE_REMOTE_ERROR`, next to the archive
+    check.
+  - `run_command_line`'s terminal folder gets one more `match` arm, `remote.is_some()`, which
+    gives `windows_folder()`.
+  - Drag start in `ui/mod.rs`: rows of a remote panel are not draggable (the archive rule).
+  - A drop on a remote panel goes through the existing F39 path to the Copy dialog, and the
+    dialog's confirm then follows "Transfers".
+  - F34 and F35 use `display_path`. `display_path(panel.path)` returns the URL text unchanged,
+    because no mount contains it.
+- **History redaction (F41.17).** `run_command_line` records `redact_urls(&self.command_line)`
+  instead of the raw text. The command is then parsed from the raw text, so the password is still
+  used.
+- **Bookmarks (F41.17).**
+  - `BookmarkSettings::position` and `add` compare a URL entry with `same_url_folder`: parse
+    both, compare the `ServerKey`s and compare the paths exactly. Non-URL entries keep
+    `same_folder`.
+  - `Command::BookmarkTogglePassword` (CTRL+P in `map_bookmark_menu_key`) is ignored while no
+    popup is open.
+  - The marker comes from `saved_password_keys`, refreshed from `secrets.list()` at startup and
+    after every put or remove, never per frame.
+  - Delete's cleanup removes the stored password only when no remaining bookmark parses to the
+    same `ServerKey`.
+- **Exit (F41.16).** `disconnect_all(budget)` also:
+  1. drops `edit_watches`;
+  2. calls `sessions.close_all()` and `close()` on each, on the same helper thread as the SMB
+     disconnects;
+  3. calls `remote_connector.shutdown(remaining budget)`;
+  4. clears `remote_credentials`.
+  The existing `recv_timeout(budget)` bounds the whole thing.
+- **The real connector (`ssh.rs`, `scp.rs`, `ftps.rs`).**
+  - **One struct** `SystemRemoteConnector { runtime: OnceLock<tokio::runtime::Runtime> }` handles
+    all three schemes. The runtime is built on the first `connect`, as in Q219, and a build
+    failure gives `ConnectError::Other(<text>)`.
+  - `connect` is `runtime.block_on(tokio::time::timeout(NET_TIMEOUT, inner))`. The app's own
+    timeout (F23.9) also fires on the UI side, and whichever comes first wins.
+  - **SSH:**
+    - `russh::client::connect` with a `Config` that has `keepalive_interval = 30 s` and
+      `inactivity_timeout = 60 s`;
+    - the `Handler::check_server_key` callback copies the offered key into a shared slot and
+      returns `Ok(trust.check(..) == Trust::Known)`. A `false` makes russh abort, and `connect`
+      then maps the slot to `HostKeyUnknown` or `HostKeyChanged`;
+    - authentication: `authenticate_none` to learn the server's allowed methods, then
+      `authenticate_password`, then `authenticate_keyboard_interactive_start`/`_respond`,
+      answering every prompt with the password, at most 3 rounds;
+    - `sftp`: open a session channel, `request_subsystem("sftp")`, and
+      `russh_sftp::client::SftpSession::new(channel.into_stream())`;
+    - `scp`: no subsystem. `ScpFs` holds the `client::Handle` and opens one exec channel per
+      operation.
+  - **`SftpFs`** maps each `RemoteFs` method to the `SftpSession` call:
+    - home: `canonicalize(".")`;
+    - list: `read_dir`, then `metadata` per link entry to get the target's type and size;
+    - reading: `open` behind a blocking `Read` adapter whose every `read` is one `block_on(read up
+      to 1 MiB)`;
+    - writing: `create`, plus `set_metadata(mtime)` in `finish`.
+    - SFTP status codes map as: `NoSuchFile` to `NotFound`, `PermissionDenied` to
+      `PermissionDenied`, `OpUnsupported` to `Unsupported`, and a closed channel to
+      `ConnectionLost`.
+  - **`ScpFs`** (F41.19):
+    - `posix_quote(s)` gives `'` + `s` with every `'` turned into `'\''` + `'`, and refuses a
+      string that contains NUL or a line break (`NameNotSupported`);
+    - every command is `LC_ALL=C <cmd> -- <quoted>...`;
+    - `parse_ls` reads `ls -lanL` lines in both the `--full-time` and the POSIX date forms. It
+      skips `total`, `.` and `..`. The name is the rest of the line after the eighth field (the
+      eighth and ninth with `--full-time`);
+    - `scp_codec` encodes and decodes the `C<mode> <size> <name>\n`, `T<m> 0 <a> 0\n`,
+      `D`/`E`, `\0`, `\x01msg` and `\x02msg` records;
+    - `open_read`: exec `scp -f -- '<p>'`, send `\0`, read `T` then `C`, stream exactly `size`
+      bytes, then send and expect the trailing `\0`;
+    - `create`: exec `scp -t -p -- '<p>'`, wait for `\0`, send `T`, wait for `\0`, send
+      `C0644 <size> <basename>`, wait for `\0`, then stream. `finish` sends `\0` and waits for
+      the `\0` acknowledgement;
+    - a `\x02` or `\x01` record becomes `Io(msg)`, `PermissionDenied` or `NotFound`, chosen by
+      the message text (`No such file`, `Permission denied`);
+    - exit status 127 or `not found` on stderr for `ls` or `scp` gives `ShellMissing`;
+    - all of this sits behind a small `ExecTransport` trait (`run(cmd) -> (stdout, stderr,
+      status)`, `stream(cmd) -> Box<dyn ExecStream>`), so `ScpFs` is unit-tested against a fake
+      transport with scripted bytes.
+  - **FTPS** (`suppaftp`, async tokio + rustls, `ring` provider; the exact feature names are
+    confirmed in T205):
+    - explicit TLS: connect, then `into_secure(..)`, which sends `AUTH TLS`, `PBSZ 0` and
+      `PROT P`;
+    - implicit TLS on port 990: the crate's implicit connect, if present. Otherwise the error is
+      `Implicit FTPS (port 990) is not supported by this build.`;
+    - the rustls `ClientConfig` comes from the Q224 verifier. `dangerous()` APIs are never
+      used, and a code-review checklist item greps for them;
+    - only after TLS is up: `USER` and `PASS`, `TYPE I`, `FEAT` (remembering MLST and MFMT),
+      `PWD` for home, `MLSD` or `LIST -a` for listing, `RETR` and `STOR` as streams, `MKD`,
+      `DELE`, `RMD`, `RNFR`/`RNTO`, and `MFMT` in `finish` when advertised;
+    - each `FtpsFs` holds one control connection behind a `tokio::sync::Mutex`, and `fork` logs
+      in a new one (Q226);
+    - certificate errors (`rustls::Error::InvalidCertificate(..)`) map to
+      `ConnectError::Certificate(<text>)`, and a refused `AUTH TLS` maps to `TlsRefused`.
+- **Test seam (the F23 pattern).**
+  - `AppState::new` and `new_with_repaint` install `NoRemoteConnector`, an in-memory
+    `KnownHosts` and `NoSecretStore`. Only `main.rs` installs the real ones, so no test can open
+    a network connection to a real server.
+  - **`LocalDirFs`** (`remote/localdir.rs`, `#[doc(hidden)] pub`) implements `RemoteFs` over a
+    local folder. `/` maps to its root, and a forbidden `..` can never escape it. It can be
+    scripted to fail specific calls, to block on a channel (pending and timeout tests), to record
+    every call, and to make `fork` hand back a recorded clone.
+  - **`FakeConnector`** (also in `localdir.rs`) maps a `ServerKey` (ignoring the user) to a
+    `LocalDirFs` and a home path. It scripts host keys (`K1`/`K2`), accepted credentials, and any
+    `ConnectError`, and it records every `connect`, with its credentials, plus every `close`.
+  - App tests in `tests/remote.rs` drive `run_command_line`, `dispatch`, `confirm_dialog` and
+    `cancel_dialog`, and wait on `poll_net` with the existing `wait_until` helpers. They never
+    sleep a fixed time.
+  - **Real-protocol tests** (`tests/remote_ssh.rs`) start an in-process `russh` server with the
+    `russh-sftp` server side on `127.0.0.1:0`, inside the test, serving a tempdir. They check
+    `SshConnector` and `SftpFs` end to end: the host key in the unknown, known and changed states,
+    password and keyboard-interactive sign-in, refused credentials, listing, a 3 MiB round trip,
+    a mtime round trip, rename, delete, and a dropped connection.
+    - No external process, no real server and no window is involved. Loopback sockets are allowed
+      by CLAUDE.md's headless rule, which is about windows and OS input only.
+    - If russh's server API cannot be driven this way in 0.65, T203 reports it and falls back to
+      the pure tests plus T209's manual check.
+  - The pure parts get unit tests with fixed inputs: `parse_url`, `resolve_typed`, `RemotePath`,
+    `redact_urls`, `KnownHosts::parse`/`serialise`/`check`, `parse_ls`, `scp_codec`,
+    `posix_quote`, `parse_mlsd`, and the message helpers.
+- **Spacing invariant (F19.7).** F41 changes no spacing, margin or size.
+  - The `//` combo label fits the combo's fixed width, as `\\` does.
+  - The two new dialogs and the `Checking the target...` line use the existing dialog frame,
+    spacing and wrapped-label pattern.
+  - The bookmark marker is part of the row's label text.
+
+### 5.22 Additions and rules for F42 (embedded external viewers)
+
+New and changed files:
+
+```
+src/
+  viewer/
+    embed.rs          # egui-free: is_embeddable_name, ExternalAppHost trait, HostWindow/ForeignWindow/
+                      #   LaunchedApp/EmbedHandle/PhysRect, HostError, EmbedSession state machine,
+                      #   EmbedState, messages, EMBED_FIND_TIMEOUT, HOST_WINDOW_TIMEOUT, NoAppHost
+    embed_windows.rs  # #[cfg(windows)] Win32AppHost (module-private extern "system" blocks);
+                      #   pure helpers built on every OS: strip_frame_styles, pick_candidate
+    mod.rs            # Viewer gains `embed: Option<EmbedSession>`
+  settings.rs         # ProgramSettings::embed_external_viewers (bool, default false)
+  app.rs              # open_internal_viewer(+_shown) choose embedded mode; launch thread + embed_rx;
+                      #   poll_embeds(now); close_viewer releases; release_all_embeds()
+  main.rs             # installs Win32AppHost on Windows
+  ui/
+    settings_view.rs  # the checkbox + hint (F42.1)
+    viewer_view.rs    # embedded body/status bar; host-window discovery; place() each frame on change;
+                      #   repaint while launching/searching; F2/movement ignored in embedded mode
+    mod.rs            # exit path: state.release_all_embeds() before ViewportCommand::Close
+```
+
+```rust
+// viewer/embed.rs (egui-free)
+pub const EMBED_FIND_TIMEOUT: Duration = Duration::from_secs(10);   // Q237
+pub const HOST_WINDOW_TIMEOUT: Duration = Duration::from_secs(2);   // Q236
+pub const EMBEDDABLE_EXTENSIONS: &[&str] = &[/* F42.3, lowercase */];
+pub fn is_embeddable_name(name: &str) -> bool;                      // F42.3
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct HostWindow(pub isize);    // our viewer's HWND
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ForeignWindow(pub isize); // the app's HWND
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct PhysRect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+pub struct LaunchedApp { pub pid: Option<u32>, /* private: process handle (Win32), closed on drop */ }
+pub struct EmbedHandle { pub window: ForeignWindow, /* private: saved styles, saved parent, saved rect */ }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError { Unsupported, Cancelled, Launch(String), AccessDenied, NotEmbeddable, Hung, Other(String) }
+
+/// The seam (CLAUDE.md: headless tests). Every method is non-blocking except `launch`, which the
+/// app only ever calls on a background thread.
+pub trait ExternalAppHost: Send + Sync + 'static {
+    fn supported(&self) -> bool;
+    fn launch(&self, file: &Path, cwd: &Path) -> Result<LaunchedApp, HostError>;     // Q235
+    fn handler_is_packaged(&self, file: &Path) -> bool;                               // Q235 AssocQueryString
+    fn own_foreground_window(&self, title: &str) -> Option<HostWindow>;               // Q236
+    fn own_windows_titled(&self, title: &str) -> Vec<HostWindow>;                     // Q236
+    fn find_window(&self, app: &LaunchedApp) -> Option<ForeignWindow>;               // Q237, one pass
+    fn has_exited(&self, app: &LaunchedApp) -> bool;                                  // zero-timeout wait
+    fn embed(&self, child: ForeignWindow, parent: HostWindow) -> Result<EmbedHandle, HostError>;
+    fn place(&self, h: &EmbedHandle, rect: PhysRect);                                 // SWP_ASYNCWINDOWPOS
+    fn is_alive(&self, h: &EmbedHandle, app: &LaunchedApp) -> bool;                   // IsWindow + !has_exited
+    fn release(&self, h: EmbedHandle);                                                // F42.8: restore, detach, WM_CLOSE
+}
+pub struct NoAppHost;   // supported() == false; every other method is unreachable-safe (returns Unsupported/None/false)
+
+pub enum EmbedState {
+    WaitingForHost { since: Instant },          // Q236: before launch
+    Launching,                                  // background thread running host.launch
+    Searching { app: LaunchedApp, since: Instant },
+    Embedded { app: LaunchedApp, handle: EmbedHandle, last_rect: Option<PhysRect> },
+    Fallback,                                   // F42.5 message
+    Closed,                                     // F42.7 message
+    Failed(String),                             // Q235 launch failure / cancelled message (full text)
+}
+pub struct EmbedSession { pub file: PathBuf, pub name: String, pub state: EmbedState, pub host_window: Option<HostWindow> }
+impl EmbedSession {
+    pub fn new(file: PathBuf, name: String, now: Instant) -> Self;
+    /// The UI reports the host window (or that it has none, `class == EmbeddedWindow`).
+    pub fn set_host_window(&mut self, w: Option<HostWindow>, now: Instant) -> bool /* launch now */;
+    pub fn on_launched(&mut self, r: Result<LaunchedApp, HostError>, host: &dyn ExternalAppHost, now: Instant);
+    /// One per frame: search / embed / aliveness, all bounded.
+    pub fn poll(&mut self, host: &dyn ExternalAppHost, now: Instant);
+    /// Called by the UI with the content rect in physical client pixels; calls place() only on change.
+    pub fn track(&mut self, host: &dyn ExternalAppHost, rect: PhysRect);
+    pub fn release(self, host: &dyn ExternalAppHost);   // F42.8; only Embedded calls host.release
+    pub fn message(&self) -> Option<String>;            // F42.4/F42.5/F42.7/Q235 texts
+    pub fn needs_repaint_after(&self) -> Option<Duration>; // 100 ms while WaitingForHost/Launching/Searching, 500 ms while Embedded
+}
+
+// viewer/mod.rs
+pub struct Viewer { /* ...existing... */ pub embed: Option<EmbedSession> }
+
+// app.rs
+pub struct AppState { /* ... */ pub app_host: Arc<dyn ExternalAppHost> /* NoAppHost from new() */,
+                      /* private: embed_tx/embed_rx: (viewer id, Result<LaunchedApp, HostError>) */ }
+impl AppState {
+    pub fn poll_embeds(&mut self, now: Instant);        // drain embed_rx, then poll each session
+    pub fn embed_host_window(&mut self, viewer_id: u64, w: Option<HostWindow>, now: Instant); // UI -> state; may start launch
+    pub fn release_all_embeds(&mut self);               // F42.8 main-window close
+}
+```
+
+Rules:
+- **Choosing the mode.** `open_internal_viewer(path)` and `open_internal_viewer_shown(file, shown)`
+  already run only when `Viewer` is empty (F36.1, F40.8, F41.13).
+  - They now set `viewer.embed = Some(EmbedSession::new(file, <shown file name>, now))` when
+    `settings.programs.embed_external_viewers && app_host.supported() &&
+    is_embeddable_name(<shown file name>)`.
+  - The name test uses the shown name, so an archive member or a remote file is judged by its own
+    name.
+  - `Viewer::open` still runs first, so F36.3's errors come first and no launch happens for an
+    unreadable file. `Viewer::mode` stays `Text`. It is simply not rendered while `embed` is
+    `Some`.
+- **Launching.** `embed_host_window(id, w, now)` runs when `set_host_window` returns `true`.
+  - It spawns `std::thread::spawn(move || host.launch(&file, &cwd))`, where `host` is an `Arc`
+    clone.
+  - The thread sends `(id, result)` on `embed_tx` and calls `repaint`.
+  - `cwd` is the file's folder.
+  - A result for a viewer id that no longer exists is dropped, and its `LaunchedApp` (with its
+    process handle) is dropped with it. The app's window, if it ever appears, stays separate
+    (F42.8).
+- **The state machine (`EmbedSession`), with every transition bounded:**
+  - `WaitingForHost`:
+    - `Some(w)` moves to `Launching`;
+    - `None` (the `EmbeddedWindow` class), or no window after `HOST_WINDOW_TIMEOUT`, means the
+      app is launched anyway and the state becomes `Fallback` once `Launched` arrives. It is
+      still opened, as F22.2 would, and the message is F42.5's.
+  - `on_launched`:
+    - `Err(Cancelled)` and `Err(Launch(m))` move to `Failed` (Q235 texts);
+    - `Err(Unsupported)` cannot happen, because `supported()` gated it;
+    - `Ok(app)` with `pid == None`, or with `host.handler_is_packaged(file)` true, moves to
+      `Fallback`;
+    - otherwise it moves to `Searching`.
+  - `poll` while `Searching`:
+    - when `has_exited` is true, move to `Fallback`;
+    - when `find_window` returns `Some(fw)`, call `embed(fw, host_window)`. `Ok(h)` moves to
+      `Embedded` and `Err(_)` moves to `Fallback`;
+    - when `now - since >= EMBED_FIND_TIMEOUT`, move to `Fallback`.
+  - `poll` while `Embedded`: at most every 500 ms, `!is_alive` moves to `Closed`. The handle is
+    dropped **without** `release`, because the window is gone.
+  - `Fallback`, `Closed` and `Failed` are final.
+- **The UI (`ui/viewer_view.rs::show_one`).**
+  - **Host window**, while the session is `WaitingForHost`:
+    - on `class == EmbeddedWindow`, call `embed_host_window(id, None, now)`;
+    - otherwise, when `child_ctx.input(|i| i.viewport().focused) == Some(true)`, call
+      `app_host.own_foreground_window(&title)`;
+    - after `HOST_WINDOW_TIMEOUT`, use `own_windows_titled(&title)` and accept it only when
+      there is exactly one;
+    - in each case the result goes to `embed_host_window`.
+  - **Body.** When `viewer.embed` is `Some`, `show_body` is replaced:
+    - the `CentralPanel`'s content rect is computed exactly as `split_content_and_scrollbar`
+      would compute the content area, but without the scroll bar;
+    - in `Embedded` it paints nothing there (the child window covers it) and calls `track(host,
+      PhysRect)`. The rect is `content_rect` in points, converted to the viewport's client
+      coordinates and multiplied by `child_ctx.pixels_per_point()`, with origin and size rounded
+      to the nearest pixel;
+    - otherwise it shows `message()` centred: `muted_text`, or `error_text` for `Failed` with a
+      launch error.
+  - **Status bar.** `Embedded`, then `<size> bytes`, then the right-aligned hint `Esc: close`
+    (F36.11's layout without `%`).
+  - **Keys.** `viewer_key_actions`' results are filtered: with `embed` `Some`, only `Close` is
+    applied. The wheel handler is skipped.
+  - **Repaint.** `ctx.request_repaint_after(session.needs_repaint_after())`, so searching and
+    aliveness run without input.
+  - **Closing.** `show_windows` calls `state.close_viewer(id)`, which now takes the `Viewer`,
+    calls `embed.release(&*self.app_host)` when it is `Some`, and drops it.
+  - **Exit.** In `ui/mod.rs`, on the frame where `exit_approved` becomes `true`, call
+    `state.release_all_embeds()` before `disconnect_all` and `ViewportCommand::Close`.
+    `release` posts its messages asynchronously and does not wait.
+- **The real host (`Win32AppHost`, Q235-Q240).** It uses only module-private `extern "system"`
+  blocks (`shell32`, `user32`, `kernel32`, `ole32`, `shlwapi`).
+  - **`launch`:**
+    - `CoInitializeEx(null, COINIT_APARTMENTTHREADED)` (and `CoUninitialize` when it succeeded);
+    - `SHELLEXECUTEINFOW { fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC |
+      SEE_MASK_FLAG_DDEWAIT, lpVerb: null, lpFile, lpDirectory: cwd, nShow: SW_SHOWNORMAL }`;
+    - `GetLastError() == ERROR_CANCELLED` (1223) gives `Cancelled`;
+    - a `hProcess` gives `pid = GetProcessId(hProcess)`, and the handle is kept in `LaunchedApp`,
+      closed on drop.
+  - **`handler_is_packaged`:** `AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_APPID,
+    ".<ext>", null, ..)` returns a non-empty AppUserModelID only for packaged handlers. Any
+    failure gives `false`.
+  - **`find_window`:** one `EnumWindows` pass. Each candidate's `GetWindowThreadProcessId` must
+    equal `pid`, and the candidate must be `IsWindowVisible`, have `GetWindow(GW_OWNER) == 0`, not
+    have `WS_EX_TOOLWINDOW`, and have a `GetWindowRect` of at least 100x100. The class name
+    `ApplicationFrameWindow` gives "not embeddable", which `embed` turns into `NotEmbeddable`.
+    The largest area wins. The selection logic is the pure `pick_candidate(&[Candidate]) ->
+    Option<isize>`.
+  - **`embed`:**
+    1. `IsHungAppWindow` gives `Hung`;
+    2. save `GetWindowLongPtrW(GWL_STYLE)`, `GWL_EXSTYLE`, `GetParent` and `GetWindowRect`;
+    3. `SetParent(child, host)`. A null result gives `AccessDenied` or `Other(GetLastError)`, and
+       nothing has changed yet;
+    4. new style = `strip_frame_styles(old)`: remove `WS_CAPTION | WS_THICKFRAME | WS_SYSMENU |
+       WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_POPUP` and add `WS_CHILD`. New ex-style: remove
+       `WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME`;
+    5. `SetWindowPos(.., SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+       SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)`;
+    6. if step 4 or 5 fails, restore the old styles and parent, and return `Err`.
+  - **`place`:** `SetWindowPos(child, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE |
+    SWP_ASYNCWINDOWPOS)`.
+  - **`release`:** if the window is still a window and is not hung:
+    1. restore the styles, then `SetParent(child, saved parent, normally 0)`;
+    2. move it to the screen rect the viewer's content area had
+       (`MapWindowPoints(host, 0, ..)`) with `SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED`;
+    3. `PostMessageW(child, WM_CLOSE, 0, 0)`.
+    It never calls `TerminateProcess`.
+  - **Window styles of the host.** No change. winit already creates its windows with
+    `WS_CLIPCHILDREN`. T214 asserts this at run time with `GetWindowLongPtrW` before the first
+    `embed`, and returns `NotEmbeddable` when it is missing, so a future winit change degrades to
+    the fallback instead of painting over the child.
+- **Test seam.**
+  - `AppState::new` installs `NoAppHost`. Only `main.rs` installs `Win32AppHost`.
+  - `FakeAppHost` lives in the tests, and `viewer/embed.rs` also has a `#[cfg(test)]` copy for
+    unit tests. It records every call, scripts `find_window` results per poll number, scripts
+    `has_exited` and `embed` results, and uses fake windows (`ForeignWindow(1)`), so it never
+    touches a real process or window.
+  - Time is passed in as `Instant`s built from a fixed base, the same as the F23.9 timeout tests.
+  - The UI tests for `place` use the existing real immediate-viewport renderer pattern
+    (`show_one_wires_viewer_title_into_the_real_viewport_builder`). They set the viewport's
+    `pixels_per_point` and `focused: true`, and have the fake's `own_foreground_window` return
+    `HostWindow(7)`.
+  - `Win32AppHost` is only checked by the pure-helper unit tests (`strip_frame_styles`,
+    `pick_candidate`) and by T215's manual check.
+- **Spacing invariant (F19.7).** No spacing changes.
+  - The settings checkbox and its hint use the Programs tab's existing group layout.
+  - The embedded body occupies exactly the content rect that Text and Hex use.
+  - The status bar keeps its height.
+
 ## 6. Tasks
 
 Each task must build and pass `cargo test`, clippy (`-D warnings`) and `cargo fmt --check`.
@@ -15458,6 +17285,341 @@ Note: T145 (F1, Finding 44, the external-`SetWindowPos`-resize crash) is **not**
 Three separate attempts already failed even to reproduce it in this sandbox and one fix attempt
 shipped nothing (see UX_REVIEW.md Finding 44's "Status" note in full before trying again) - pick
 it up only if the user asks for another attempt, with a plan for getting a real repro first.
+
+### Tasks for F41 (SFTP, SCP, FTPS) (T194-T209)
+
+The tasks that touch `src/ui/**` also need the ux-reviewer's APPROVE (CLAUDE.md): T198, T200
+(the dialog's checking line), T206, T207 and T208. Every other task is egui-free. Crates are added
+only in T203 (`tokio`, `russh`, `russh-sftp`) and T205 (`suppaftp`, `rustls`, plus the Q224
+verifier). Each one must be noted and justified in that task's report.
+
+- [ ] T194 (F41): The pure URL and path core in `remote/mod.rs`. No crate is added and nothing
+  touches the network.
+  - `Scheme`, `ServerKey` (with its Eq and Hash rule), `Endpoint`, `RemotePath`, `UrlPath`,
+    `RemoteUrl` (with a redacting `Debug`), `looks_like_url`, `parse_url`, `resolve_typed`,
+    `RemoteLoc::shown`, `redact_urls`.
+  - Unit tests:
+    - every F41.1 form and rejection text, including `[::1]`, `:2222`, `%40` in a user,
+      `sftp://srv` vs `sftp://srv/` vs `sftp://srv/~/docs`, and folding of `..` and `//`;
+    - `ftp://` gets its own text;
+    - F41.3's display forms (default port hidden, root with `/`);
+    - `resolve_typed`: `docs`, `/etc`, `~`, `~/x`, `..` at `/`, and `\` turned into `/`;
+    - `redact_urls` on `cd sftp://bob:pw@srv/x` and on two URLs in one line;
+    - `format!("{:?}")` of a `RemoteUrl` that holds a password contains no password.
+  Deps: none.
+- [ ] T195 (F41): The remote core types and session map in `remote/mod.rs` and `remote/localdir.rs`.
+  - `RemoteKind`, `RemoteMeta`, `RemoteEntry`, `RemoteListing`, `to_entries` (F41.6: `[..]`
+    rule, no `.`/`..`, `hidden == false`);
+  - `RemoteError` with `reason()`, `ConnectError`, `AuthInput`, `HostKeyInfo`;
+  - the `RemoteFs` and `RemoteWriter` traits, including the default `remove_tree`, which must
+    never follow a link;
+  - the `RemoteConnector` trait, `NoRemoteConnector` and `Sessions`;
+  - the message helpers;
+  - `LocalDirFs` and `FakeConnector` (5.21 "Test seam").
+  - Tests:
+    - `LocalDirFs` cannot escape its root, whatever `..` and absolute tricks it is given;
+    - `remove_tree` deletes a folder holding a symlink to an outside folder without touching that
+      outside folder (create the link only when the OS allows it, otherwise skip with a note);
+    - `Sessions` insert, get and drop behave as documented;
+    - every message helper gives its exact text.
+  Deps: T194.
+- [ ] T196 (F41): The trusted-key store in `remote/known_hosts.rs`.
+  - `KnownHosts::{parse, serialise, load, check, trust}`, with F41.18's file rules (`.tmp` then
+    rename; in memory when the path is `None`).
+  - Tests:
+    - parse/serialise round trip, including the `[host]:port` form and plain `host` for port 22;
+    - comment, blank, hashed (`|1|`) and `@cert-authority` lines are skipped but kept on save;
+    - `check` gives Known, Unknown and Changed, with the host compared ignoring case;
+    - `trust` replaces the old key for the same host and port;
+    - a save into an unwritable folder returns `Err` and keeps the in-memory trust.
+  Deps: T195.
+- [ ] T197 (F41): The worker and the app wiring for opening, listing and navigating (F41.1-F41.3,
+  F41.6-F41.8, F41.16's reconnect, F41.17's history redaction), egui-free.
+  - `remote/worker.rs` with the `Open`, `List` and `CheckTarget` jobs.
+  - `PanelState::remote`.
+  - The routing rules of 5.21: remote first; `open_typed_path` steps 0 and 0b; `open_url`;
+    `navigate_remote`; `enter_row`, `GoUp` and `GoRoot` in remote panels; `refresh_side`;
+    draining `poll_net` and its timeout rules.
+  - `PendingKind::{RemoteOpen, RemoteList, RemoteCheck}`.
+  - `run_command_line` records `redact_urls(..)`.
+  - Credentials and host-key failures open the new `Dialog` variants as **data only**. Their
+    rendering is T198.
+  - Tests in `tests/remote.rs` with `FakeConnector`, for every F41.24 navigation step that needs
+    no dialog rendering:
+    - the dialogs are asserted as `state.dialog` values;
+    - `confirm_dialog` and `cancel_dialog` are driven directly;
+    - the timeout, supersession, `ConnectionLost` with reconnect, and the history redaction.
+  - The new `Dialog` variants come with their `confirm_dialog` and `cancel_dialog` arms, and the
+    debug-redaction test is here too.
+  Deps: T195, T196.
+- [ ] T198 (F41): Render the two dialogs in `ui/dialogs.rs`.
+  - `RemoteCredentials` reuses `show_credentials` with F41.5's text.
+  - `HostKey` is new:
+    - the title, the text and the wrapped fingerprint lines;
+    - for `Changed`, its first line in `error_text`;
+    - its buttons and per-variant default (Cancel for `Changed`);
+    - F32's Tab order.
+  - Headless UI tests:
+    - each dialog's texts render;
+    - Enter on `Changed` cancels;
+    - Tab reaches `Replace the key and connect`, and Enter then replaces the key;
+    - typing user and password plus Tab works as in F23.5's existing tests.
+  - Needs ux-reviewer APPROVE.
+  Deps: T197.
+- [ ] T199 (F41): The transfer engine in `remote/transfer.rs` (F41.9-F41.11 jobs and F41.14's
+  `upload_job`), egui-free.
+  - `EndpointRef`, `TransferDest`, the planner with the 64-level guard, and `copy_job`,
+    `move_job`, `delete_job` and `upload_job` returning `JobRun`.
+  - Tests with `LocalDirFs` on both sides and a local tempdir:
+    - every direction copies byte-identical files with their times;
+    - empty folders survive;
+    - Skip and Overwrite on a conflict;
+    - Cancel mid-file removes the partial file on both a local and a remote destination;
+    - a remote `create` that fails is reported per file while the other files continue;
+    - a same-server move records only `rename`;
+    - a cross-server move removes a source only after its full copy succeeded;
+    - delete never follows a folder link;
+    - `fork` is called once per job per remote side;
+    - progress totals are correct.
+  - No `src/ui/**` changes.
+  Deps: T195.
+- [ ] T200 (F41): App wiring for F5, F6, F7 and F8 with remote panels (F41.9-F41.12, F41.15's drop
+  rule).
+  - The URL-aware `transfer_prefill`, the target mapping, `not_open_message`, and
+    `Dialog::Transfer.checking` with `RemoteJob::CheckTarget`.
+  - Submitting T199's jobs.
+  - The permanent-delete confirmation for remote panels.
+  - `RemoteJob::Mkdir`, `PendingKind::RemoteMkdir`, and F41.12's texts and refreshes.
+  - The archive-to-remote refusal.
+  - `ui/dialogs.rs`: the `Checking the target...` line, with OK disabled while `checking`.
+  - Tests:
+    - F41.24's F5, F6, F8 and F7 examples, plus the same-path and into-itself refusals;
+    - the not-open text;
+    - a relative target typed in a remote panel;
+    - a drop on a remote panel (through `handle_drop`) opens the Copy dialog.
+  - Needs ux-reviewer APPROVE (the dialog line).
+  Deps: T197, T199.
+- [ ] T201 (F41): F3, F4 and Enter in remote panels (F41.13, F41.14).
+  - `RemoteJob::Download`, `PendingKind::RemoteDownload` with its cancel guard, and
+    `start_remote_download`.
+  - The View, Open and Edit outcomes, `remote/edit.rs` with `start_watch`, `edit_rx`, and the
+    upload submission.
+  - Remote archive names get `remote_archive_message`.
+  - Tests:
+    - F3 opens a viewer whose `shown_path` is the URL, holding the exact bytes;
+    - Enter gives the recording launcher an `Associated` request for the temporary file;
+    - F4 gives the editor request;
+    - writing to the temporary file queues exactly one upload after it settles (shortened poll);
+    - a second write queues a second upload;
+    - a navigation during a blocked download cancels it and leaves no partial file;
+    - F22.3's program check comes before any download for F4 on `setup.exe`.
+  Deps: T197, T199.
+- [ ] T202 (F41): Other commands and bookmarks without saved passwords (F41.15, F41.17's Insert
+  and duplicate rule).
+  - `open_compare`'s refusal, the terminal folder, non-draggable remote rows, and F34/F35 with
+    URLs.
+  - `same_url_folder` in `BookmarkSettings::{position, add}`.
+  - Tests for each F41.15 bullet. Insert in a remote panel stores the URL without a password.
+  - No `src/ui/**` change except the drag-start guard in `ui/mod.rs`. If the guard lands there,
+    it needs ux-reviewer APPROVE.
+  Deps: T197.
+- [ ] T203 (F41): The SSH connector and SFTP (`remote/ssh.rs`).
+  - **Before adding the crates,** run a checklist in the Q210/Q211 style and report the results:
+    - `cargo info russh` and `cargo info russh-sftp` show 0.65.2 and 3.0.1, recent releases,
+      permissive licences, and an MSRV the stable toolchain meets;
+    - the crypto feature: `russh` with `default-features = false` and its `ring` feature (confirm
+      the real feature name in the downloaded `Cargo.toml`);
+    - `cargo tree -i aws-lc-sys` and `cargo tree -i cmake` are empty;
+    - `tokio` 1.54.1 with only `rt-multi-thread`, `net`, `time`, `io-util`, `sync` and `macros`
+      (the last only if russh's handler trait needs it).
+  - Then implement:
+    - `SystemRemoteConnector` with its lazily built runtime (Q219);
+    - the SSH connect with the host-key capture slot;
+    - sign-in in F41.5's order, mapping `authenticate_none`'s method list to
+      `NoPasswordMethods`;
+    - `SftpFs` with every `RemoteFs` method and its error mapping;
+    - `shutdown(budget)`.
+  - Tests:
+    - `tests/remote_ssh.rs` with the in-process loopback server (5.21 "Test seam"). If the server
+      API makes that impossible, stop and report, and the orchestrator decides between the
+      fallback and a dev-dependency;
+    - unit tests for the status-code mapping.
+  - `main.rs` is not changed yet (T206).
+  Deps: T195, T196.
+- [ ] T204 (F41): SCP in `remote/scp.rs`.
+  - `posix_quote`, `parse_ls` (GNU `--full-time`, POSIX, BusyBox, and the macOS/BSD sample lines
+    from the 5.21 rules), `scp_codec`, `ExecTransport`, and `ScpFs` over it.
+  - The real `ExecTransport` over a russh exec channel, in `ssh.rs`.
+  - The `--full-time` fallback, remembered per session.
+  - Unit tests, no network:
+    - every `ls` sample parses to the expected entries;
+    - `total`, `.`, `..` and names with spaces are handled, and a line-break name is counted as
+      skipped;
+    - `posix_quote` on `it's`, `$(rm -rf /)`, a backtick, and a newline (refused);
+    - a codec round trip including `\x01` and `\x02` errors;
+    - `ScpFs` on a fake transport issues exactly the expected command strings for `mkdir`,
+      `rm -f`, `rm -rf`, `mv`, `scp -f` and `scp -t -p`, with every path single-quoted;
+    - exit 127 gives `ShellMissing`.
+  - If T203's loopback server supports exec, add one end-to-end upload and download through a
+    test exec handler that speaks the sink and source protocol.
+  Deps: T203.
+- [ ] T205 (F41): FTPS in `remote/ftps.rs`.
+  - **Before adding the crate,** confirm suppaftp 13.0.0's real feature names for tokio-async plus
+    rustls, by reading its downloaded `Cargo.toml` under `~/.cargo/registry/src/...` after
+    `cargo add`, never by guessing.
+    - Also confirm that the async flavour is tokio-based, and that the rustls backend can use the
+      `ring` provider.
+    - If a tokio+rustls(ring) combination does not exist, **stop and report**. Do not switch to
+      `native-tls`. The orchestrator decides, and one option is suppaftp's synchronous rustls API
+      on the worker thread, which keeps every F41 invariant.
+  - Choose the certificate verifier per Q224 and record the choice: `rustls-platform-verifier` if
+    `cargo tree` stays ring-only, `webpki-roots` otherwise. Check TLS session resumption on the
+    data channel.
+  - Implement `FtpsConnector` and `FtpsFs`: explicit TLS and implicit TLS on 990, with
+    `USER`/`PASS` only after TLS, plus FEAT, MLSD or LIST, RETR, STOR, MKD, DELE, RMD,
+    RNFR/RNTO, MFMT, and `fork`.
+  - Unit tests:
+    - `parse_mlsd` and the LIST fallback on Unix and DOS samples, with unparseable lines counted;
+    - error mapping, including `InvalidCertificate` to `Certificate`;
+    - a grep-style test that `ftps.rs` contains no `dangerous(`.
+  - A real FTPS server is only checked in T209.
+  Deps: T195.
+- [ ] T206 (F41): Install the real pieces and close sessions at exit.
+  - `main.rs` installs `SystemRemoteConnector` and loads `KnownHosts` from
+    `<app folder>\known_hosts`. A read error goes into F6.6's single startup error dialog as
+    `Trusted server keys "<path>" could not be read (<reason>). No server is trusted until you accept it again.`
+  - `disconnect_all` gets its 5.21 "Exit" additions, and `ui/mod.rs` keeps calling it.
+  - Tests:
+    - `disconnect_all` with `FakeConnector` closes every session once within the budget, and
+      returns within the budget even when the fake's `close` blocks;
+    - `AppState::new` uses `NoRemoteConnector`, whose error text is shown.
+  - Needs ux-reviewer APPROVE if `ui/mod.rs` changes.
+  Deps: T197, T203, T205.
+- [ ] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
+  - The `//` combo label, and no highlighted drive in the combo list or among the drive buttons.
+  - The status-line suffixes of F41.19 and F41.20 (`· N name(s) ...`).
+  - Headless UI tests:
+    - a remote panel shows `//` and its header text;
+    - the pending status line text;
+    - the skipped-count suffix;
+    - no rect changes compared to a local panel (F19.7).
+  - Needs ux-reviewer APPROVE.
+  Deps: T197.
+- [ ] T208 (F41): Saved passwords in the bookmark popup (F41.17).
+  - The `SecretStore` trait with `NoSecretStore` and `MemorySecretStore`, plus the backend Q229
+    decided (Windows Credential Manager: a module-private `extern "system"` Credential Manager
+    block, no crate).
+  - `Command::BookmarkTogglePassword`, CTRL+P in `map_bookmark_menu_key`, and the
+    `saved_password_keys` cache.
+  - The marker and hint text in the popup, and the Delete cleanup rule.
+  - F41.5 step 3 in `open_url`.
+  - Tests with `MemorySecretStore`:
+    - every F41.17 Ctrl+P case and its exact error-line text;
+    - Insert never saves;
+    - Delete removes the stored password only when no other bookmark uses it;
+    - a saved password is used without a dialog;
+    - a refused saved password opens the dialog;
+    - `settings.toml` never contains the password.
+  - A real-backend test that writes to the user's real credential store is **not** part of
+    `cargo test`. It is a manual check with the user's permission.
+  - Needs ux-reviewer APPROVE.
+  Deps: T202, T206.
+- [ ] T209 (F41): **Manual check against real servers - requires the user's own explicit,
+  up-front permission for this session before it may be dispatched** (CLAUDE.md's narrow
+  exception: nothing here can be observed any other way). Run by the user or with that
+  permission and a server of their choosing. No real server is ever contacted by `cargo test`.
+  - OpenSSH over SFTP and SCP: first-use trust, a changed key (by editing `known_hosts`), password
+    sign-in, browse, copy both ways, move, delete, mkdir, view, and edit with upload.
+  - One FTPS server, explicit TLS, with a valid certificate and a self-signed one (which must be
+    refused).
+  - Record the real error texts of every F41.8, F41.19 and F41.20 case into the tests, as T74 and
+    T75 did for SMB.
+  Deps: T201, T204, T205, T206.
+
+### Tasks for F42 (embedded external viewers) (T210-T215)
+
+The tasks that touch `src/ui/**` (T210, T213) also need the ux-reviewer's APPROVE. No crate is
+added (Q240).
+
+- [ ] T210 (F42): The setting (F42.1).
+  - `ProgramSettings::embed_external_viewers` (serde default `false`), the `[programs]` schema
+    line, and the Programs-tab checkbox with its hint in `ui/settings_view.rs` (draft, OK, Cancel,
+    Tab order).
+  - Tests:
+    - an older file without the key loads as `false`;
+    - a non-boolean value makes the file invalid;
+    - round trip (F6.8);
+    - headless Settings UI tests: the checkbox toggles the draft, Cancel drops it, and Tab reaches
+      it after `Program:`.
+  - Needs ux-reviewer APPROVE.
+  Deps: none.
+- [ ] T211 (F42): The egui-free embed core in `viewer/embed.rs`.
+  - `is_embeddable_name` and the F42.3 list, including the test that no F22.3 program extension
+    is in it.
+  - The `ExternalAppHost` trait and its value types, `HostError`, `NoAppHost`, `EmbedSession` with
+    every transition of 5.22, `message()` with F42.4, F42.5, F42.7 and Q235's exact texts, and
+    `needs_repaint_after`.
+  - Unit tests with a fake host and fixed `Instant`s:
+    - every transition: found on poll 3; exited with no window; timeout at exactly 10 s and not at
+      9.99 s; `embed` `Err`; packaged handler; `pid == None`; Cancelled; Launch error;
+      `EmbeddedWindow` (no host); host-window timeout;
+    - `track` calls `place` only when the rect changes;
+    - `release` calls `host.release` only from `Embedded`;
+    - `Closed` drops the handle without `release`.
+  Deps: none.
+- [ ] T212 (F42): App wiring (F42.2, F42.6's key filtering, F42.8).
+  - `Viewer::embed`, and mode selection in `open_internal_viewer` and
+    `open_internal_viewer_shown` (by the shown name).
+  - `AppState::app_host` (`NoAppHost` by default), the launch thread with `embed_rx`,
+    `embed_host_window`, `poll_embeds`, the `close_viewer` release, and `release_all_embeds`.
+  - Tests (fake host):
+    - every F42.12 app-level example;
+    - an archive member and a remote file (with the T201 fakes, if T201 is done; otherwise only
+      the archive case, with a note) are judged by their own names;
+    - F36.3's errors come before any launch;
+    - a late launch result for a closed viewer is dropped and its handle closed.
+  Deps: T211.
+- [ ] T213 (F42): Viewer UI for embedded mode in `ui/viewer_view.rs`, plus the exit hook in
+  `ui/mod.rs`.
+  - Host-window discovery (Q236), the embedded body (message or tracked rect), the status bar,
+    the filtered keys, the skipped wheel, and repaint scheduling.
+  - `release_all_embeds` on approved exit.
+  - Headless tests with the real immediate-viewport renderer pattern and a fake host:
+    - F42.12's `place` example at `pixels_per_point` 1.5;
+    - one `place` per actual resize;
+    - the `EmbeddedWindow` class gives the fallback message;
+    - the starting, fallback, closed and failed messages render in the right colours;
+    - F2 and PageDown change nothing while Esc closes;
+    - the status bar shows `Embedded` and `Esc: close` with no `%`;
+    - approving exit calls `release` for each embedded viewer.
+  - Needs ux-reviewer APPROVE.
+  Deps: T210, T212.
+- [ ] T214 (F42): The real `Win32AppHost` in `viewer/embed_windows.rs`.
+  - Module-private `extern "system"` blocks, every method per 5.22, and the `WS_CLIPCHILDREN`
+    run-time assertion.
+  - `main.rs` installs it on Windows.
+  - Unit tests only for the pure helpers (`strip_frame_styles` bit math, and `pick_candidate`
+    over synthetic candidate lists: owner, tool window, size, `ApplicationFrameWindow`, largest
+    wins). The OS-calling methods are **not** exercised by `cargo test`. They never launch a
+    process or touch a real window (CLAUDE.md).
+  - A doc comment on each `unsafe` block states its invariant. Reviewers check every
+    `SetParent`, `SetWindowLongPtrW` and `SetWindowPos` call against 5.22's flag list.
+  Deps: T211.
+- [ ] T215 (F42): **Manual exploratory check - requires the user's own explicit, up-front
+  permission for each session before it may be dispatched** (CLAUDE.md's narrow exception: real
+  OS window behaviour cannot be observed any other way).
+  - Check, with the setting on:
+    - an image in a classic Win32 viewer (for example IrfanView or Paint), which should embed;
+    - Photos, which should fall back;
+    - a PDF in Edge, which should fall back via the hand-off;
+    - a video in VLC or Media Player Classic;
+    - an Office file if Office is installed.
+  - For each, record: embed or fallback, the visual result (Q239 item 2: does the viewer paint
+    over the child?), resize and DPI behaviour on a mixed-DPI setup if available, Esc and close
+    behaviour (the app closes, or stays as its own window with a save prompt), main-window exit,
+    and any hang.
+  - Write the findings into Q239. If item 2 fails, stop and ask the user (Q239).
+  Deps: T213, T214.
 
 ## 7. Open questions (resolved)
 
