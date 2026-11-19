@@ -8411,6 +8411,7 @@ terminal = ""                       # F21.3: "" = the default terminal
 terminal_arguments = "/K {command}" # F21.4: used only when terminal is not ""
 viewer = ""                         # F22.2: "" = the Windows file association
 editor = ""                         # F22.2
+embed_external_viewers = false      # F42.1: only when viewer is ""
 ```
 
 Key interfaces added or changed (signatures; programmers may add private helpers):
@@ -12469,6 +12470,11 @@ impl EmbedSession {
     pub fn release(self, host: &dyn ExternalAppHost);   // F42.8; only Embedded calls host.release
     pub fn message(&self) -> Option<String>;            // F42.4/F42.5/F42.7/Q235 texts
     pub fn needs_repaint_after(&self) -> Option<Duration>; // 100 ms while WaitingForHost/Launching/Searching, 500 ms while Embedded
+    /// True once `now` is HOST_WINDOW_TIMEOUT or more past `WaitingForHost`'s own `since` (T211
+    /// addition, not originally in this sketch: a pure, read-only boundary query so T213's "after
+    /// HOST_WINDOW_TIMEOUT" check (5.22 "The UI", host-window discovery) reuses this instead of
+    /// re-deriving its own >/>= comparison against `since`). `false` outside `WaitingForHost`.
+    pub fn host_window_wait_expired(&self, now: Instant) -> bool;
 }
 
 // viewer/mod.rs
@@ -12528,7 +12534,8 @@ Rules:
     - on `class == EmbeddedWindow`, call `embed_host_window(id, None, now)`;
     - otherwise, when `child_ctx.input(|i| i.viewport().focused) == Some(true)`, call
       `app_host.own_foreground_window(&title)`;
-    - after `HOST_WINDOW_TIMEOUT`, use `own_windows_titled(&title)` and accept it only when
+    - once `session.host_window_wait_expired(now)` is true (T211's own boundary check - don't
+      re-derive this from `since` here), use `own_windows_titled(&title)` and accept it only when
       there is exactly one;
     - in each case the result goes to `embed_host_window`.
   - **Body.** When `viewer.embed` is `Some`, `show_body` is replaced:
