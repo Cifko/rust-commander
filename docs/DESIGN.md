@@ -12452,7 +12452,8 @@ pub enum EmbedState {
     WaitingForHost { since: Instant },          // Q236: before launch
     Launching,                                  // background thread running host.launch
     Searching { app: LaunchedApp, since: Instant },
-    Embedded { app: LaunchedApp, handle: EmbedHandle, last_rect: Option<PhysRect> },
+    Embedded { app: LaunchedApp, handle: EmbedHandle, last_rect: Option<PhysRect>,
+               last_alive_check: Instant }, // T211 addition: gates is_alive to EMBED_ALIVE_POLL_INTERVAL (500ms)
     Fallback,                                   // F42.5 message
     Closed,                                     // F42.7 message
     Failed(String),                             // Q235 launch failure / cancelled message (full text)
