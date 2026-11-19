@@ -6613,10 +6613,27 @@ Acceptance criteria:
     port (Q230).
   - If the server refuses it, the credentials dialog opens as usual. A password that is then
     accepted is not saved again automatically. The user has to press Ctrl+P again.
-  - **Command history (F30).** Before a submitted command is recorded, every URL in it that
-    contains `:<password>@` is recorded without the password. For example,
-    `cd sftp://bob:pw@srv/x` is stored as `cd sftp://bob@srv/x`. The `cd` itself still uses the
-    password.
+  - **Command history (F30).** Before a submitted command is recorded, a password in it is
+    redacted. *(Decided during T194's round-5 review, after 5 rounds of two independently-written
+    "where does the URL/password end" rules drifting apart - the guarantee is now two-tier, to
+    make the primary case exact-by-construction rather than another heuristic:*
+    - *for a recognised `cd` form (F12.5's forms), the entire target text - the same text
+      `parse_url` itself is given, found the same way `cd`'s own target-extraction already finds
+      it (one dequoted argument, no further internal boundary) - is redacted exactly: if it parses
+      `Ok`, the stored text is rebuilt from the parsed `RemoteUrl`'s own fields (never the raw
+      text), so there is no password-shaped substring left to miss; if it's `Err`, the WHOLE
+      target text is treated as sensitive and blanked from the stored command (not scanned for a
+      narrower password-shaped region within it, since nothing else on a `cd` line needs
+      protecting from over-redaction). This is the exact, guaranteed case - F41.1's URL text
+      always reaches here as the one dequoted `cd` argument.*
+    - *for anything else (a URL-shaped substring appearing elsewhere in a non-`cd` command, or
+      free text around a `cd` this app doesn't otherwise recognise as a URL form), a best-effort
+      pass still redacts an obvious `scheme://user:password@` pattern, but this is explicitly
+      approximate defense-in-depth, not a guarantee - an unusual composite case (e.g. a password
+      containing a space, found outside a recognised `cd` form) may not be perfectly redacted
+      here. This is an accepted, narrow limitation outside the primary guarantee above.*)*
+    For example, `cd sftp://bob:pw@srv/x` is stored as `cd sftp://bob@srv/x`. The `cd` itself
+    still uses the password.
 - F41.18 **Stored state.**
   - **Trusted host keys:** the file `known_hosts` in the app folder (F6.9's
     `%APPDATA%\Commander`), not the settings folder (Q223). It uses OpenSSH's line format,
