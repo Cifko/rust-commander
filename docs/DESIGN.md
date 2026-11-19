@@ -14695,6 +14695,32 @@ earlier one landing differently than planned.
   were filed as Findings 67–69 in `docs/UX_REVIEW.md` for a future task: `text::prev_line_start`'s
   pre-existing hard-split PageUp-asymmetry, a sub-1KB TAB-dense tall-line wheel/LineUp gap, and
   two cosmetic cleanups (`pending_pages`'s misleading name, a duplicated offset formula).)*
+- [ ] T191 (F36, Finding 67): Fix `text::prev_line_start` so that, for a line over
+  `MAX_LINE_BYTES` (a hard split), walking backward across it lands on the same start byte that
+  walking forward through it would have produced - not the fallback's `start - MAX_LINE_BYTES`,
+  which assumes the query position is deep inside one long hard-split run rather than just past
+  the end of one. Correct Q170/Q171's wording once this no longer needs to be an accepted
+  limitation. Headless test: on a 1034-byte physical line (just over one hard split) followed by
+  ordinary lines, `prev_line_start` called on the display line immediately after the hard split
+  returns the hard split's own start, matching forward decoding - and T190's
+  `page_up_exactly_reverses_the_page_down_sequence...`-style test now passes for a hard-split
+  tall line too, not only one ending in a real LF.
+- [ ] T192 (F36, Finding 68): Drop `is_likely_tall`'s byte-length gate when buffering a
+  freshly-entered line's speculative wheel/LineUp/LineDown step - always accumulate into
+  `pending_rows`/`pending_pages` regardless of byte length (safe now that T190's
+  replay-if-not-tall path is lossless), so a short but TAB-dense tall line (under
+  `MAX_LINE_BYTES`) is stepped through one row at a time instead of being jumped over. Resolve
+  the pending sentinel before painting the frame it's recorded in, not after, so a line that
+  turns out not to need chunking doesn't show a one-frame "catch-up" lag. Headless test: a
+  TAB-dense line under 1024 bytes that still wraps past the content area - a wheel notch/LineUp
+  entering it from below steps one row at a time, with no stall and no skipped row, and the
+  frame the notch lands on already shows the resolved result (no visible lag).
+- [ ] T193 (F36, Finding 69): Rename/redocument `Viewer::pending_pages` to reflect that it holds
+  a row count (`row_capacity` at record-time), not a page count, and factor the "resolve a
+  sentinel to its last-chunk start" formula (`((total_rows - 1) / row_capacity) * row_capacity`),
+  currently duplicated between `layout_text_page` and the forward-correction loop in
+  `show_text_content`, into one shared helper used by both. No behavior change - existing T190
+  tests must still pass unchanged.
 - [x] T173 (F23, Finding 61): Give a share root (`\\srv\share\`) a `[..]` row, reversing Q131's
   assumption. Enter, double-click and Ctrl+PageDown on that row go up to the server's share list
   (`\\srv`), exactly as Backspace and Ctrl+PageUp already do there (F23.15) - same background
