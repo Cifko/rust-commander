@@ -2,12 +2,13 @@
 //! real connector"): [`SystemRemoteConnector`] (F41.2/F41.4/F41.5, Q219's
 //! lazily built runtime) and [`SftpFs`] (F41.6-F41.13, `russh-sftp`).
 //!
-//! `scp://` and `ftps://` are later tasks (T204/T205); [`SystemRemoteConnector`]
-//! refuses them for now with a plain [`ConnectError::Other`] rather than
-//! matching on [`Scheme`] only partially elsewhere. Nothing here is wired
-//! into `main.rs` yet (T206) - `AppState::new`/`new_with_repaint` keep
-//! installing [`super::NoRemoteConnector`], so no existing test can open a
-//! real network connection (5.21 "Test seam").
+//! `scp://` (T204) and `ftps://` (T205, `super::ftps::connect_ftps`) are
+//! dispatched from [`connect_inner`] below, sharing this module's lazily
+//! built runtime and `shut_down` flag; `ftps://` has no host keys of its own,
+//! so it never touches `trust`. Nothing here is wired into `main.rs` yet
+//! (T206) - `AppState::new`/`new_with_repaint` keep installing
+//! [`super::NoRemoteConnector`], so no existing test can open a real network
+//! connection (5.21 "Test seam").
 //!
 //! **The host-key capture (F41.4).** `russh::client::connect` only ever
 //! reports whether the whole handshake succeeded, never which host key it
@@ -209,9 +210,9 @@ async fn connect_inner(
     match server.scheme {
         Scheme::Sftp => connect_sftp(server, auth, trust, runtime_handle, shut_down).await,
         Scheme::Scp => connect_scp(server, auth, trust, runtime_handle, shut_down).await,
-        Scheme::Ftps => Err(ConnectError::Other(
-            "ftps:// is not supported yet.".to_string(),
-        )),
+        Scheme::Ftps => {
+            super::ftps::connect_ftps(server, auth, trust, runtime_handle, shut_down).await
+        }
     }
 }
 

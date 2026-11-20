@@ -30,6 +30,7 @@
 //! scripted stand-in.
 
 pub mod edit;
+pub mod ftps;
 pub mod known_hosts;
 pub mod localdir;
 pub mod scp;

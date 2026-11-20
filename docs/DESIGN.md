@@ -12256,15 +12256,17 @@ src/
     ssh.rs          # real: tokio runtime ownership (Q219), SshConnector, auth, host-key capture,
                     #   SftpFs (russh-sftp), SshExec (exec-channel helper used by scp.rs)
     scp.rs          # real: ScpFs over SshExec; pure: scp_codec (C/T/D/E records), parse_ls, posix_quote
-    ftps.rs         # real: FtpsConnector/FtpsFs (suppaftp + rustls); pure: parse_mlsd, LIST fallback glue
+    ftps.rs         # real: connect_ftps (dispatched from SystemRemoteConnector, same pattern as
+                    #   scp.rs's connect_scp - no separate FtpsConnector type) + FtpsFs (suppaftp +
+                    #   rustls); pure: parse_mlsd, LIST fallback glue
   panel.rs          # PanelState::remote: Option<RemoteLoc>
   app.rs            # routing (remote first), PendingKind::{RemoteOpen, RemoteList, RemoteMkdir,
                     #   RemoteDownload, RemoteCheck}, Dialog::{RemoteCredentials, HostKey}, remote_rx,
                     #   remote_credentials, edit watches, history redaction, disconnect_all extension
   settings.rs       # BookmarkSettings unchanged; same_url_folder() helper for F41.17 duplicates
   command.rs        # + BookmarkTogglePassword (Ctrl+P in the popup)
-  main.rs           # installs SshFtpsConnector (Windows), KnownHosts at <app folder>\known_hosts,
-                    #   the Q229 SecretStore once decided
+  main.rs           # installs SystemRemoteConnector (Windows), KnownHosts at
+                    #   <app folder>\known_hosts, the Q229 SecretStore once decided
   ui/
     dialogs.rs      # RemoteCredentials (reuses show_credentials), HostKey (new), Transfer's
                     #   `Checking the target...` line
@@ -18516,7 +18518,7 @@ verifier). Each one must be noted and justified in that task's report.
     untouched by this task, passed cleanly in isolation) - noted for awareness, not acted on here.
     T209's manual check against a real server remains the only way to confirm literal fish-shell
     behavior and a real `MaxSessions`-limited OpenSSH server, per DESIGN.md's own test-seam split.
-- [ ] T205 (F41): FTPS in `remote/ftps.rs`.
+- [x] T205 (F41): FTPS in `remote/ftps.rs`.
   - **Before adding the crate,** confirm suppaftp 13.0.0's real feature names for tokio-async plus
     rustls, by reading its downloaded `Cargo.toml` under `~/.cargo/registry/src/...` after
     `cargo add`, never by guessing.
@@ -18528,7 +18530,9 @@ verifier). Each one must be noted and justified in that task's report.
   - Choose the certificate verifier per Q224 and record the choice: `rustls-platform-verifier` if
     `cargo tree` stays ring-only, `webpki-roots` otherwise. Check TLS session resumption on the
     data channel.
-  - Implement `FtpsConnector` and `FtpsFs`: explicit TLS and implicit TLS on 990, with
+  - Implement FTPS connect (a free function dispatched from `SystemRemoteConnector`, the same
+    pattern `scp.rs`'s `connect_scp` already uses - no separate `FtpsConnector` type) and
+    `FtpsFs`: explicit TLS and implicit TLS on 990, with
     `USER`/`PASS` only after TLS, plus FEAT, MLSD or LIST, RETR, STOR, MKD, DELE, RMD,
     RNFR/RNTO, MFMT, and `fork`.
   - Unit tests:
@@ -18537,6 +18541,56 @@ verifier). Each one must be noted and justified in that task's report.
     - a grep-style test that `ftps.rs` contains no `dangerous(`.
   - A real FTPS server is only checked in T209.
   Deps: T195.
+  - Done: checklist passed - suppaftp's real feature is `tokio-rustls-ring` (tokio-based,
+    rustls/`ring`), confirmed by reading its downloaded `Cargo.toml`; `cargo tree -i aws-lc-sys`/
+    `-i cmake` stayed empty, so `rustls-platform-verifier` was used per Q224 (not the
+    `webpki-roots` fallback); TLS session resumption on the data channel was confirmed by reading
+    suppaftp's source (the control connection's `ClientConfig`/resumption cache is reused by every
+    data connection), not by a live-server test, which stays T209's job. This was the most
+    iteration-heavy review of the F41 tasks so far - 3 fix rounds. Round 1 found a BLOCKER
+    (deleting a symlink to a folder could delete the target's contents, because `lstat`
+    delegated to `stat` with no real link detection) plus 4 MAJORs (the control connection could
+    desync when a command landed while a RETR/STOR was still in flight on the same connection;
+    copying within the same server always failed because the forked session's reader and writer
+    shared one connection and collided; no EPSV support and unconditional trust of a PASV reply's
+    address, breaking IPv6 and risking a NAT/redirect issue; no timeout anywhere after connect,
+    so a stalled server could hang a job's fork or back up every later call behind a held mutex)
+    and 8 MINORs (wrong error text for an unsupported command; a line-break filename misreported
+    as a lost connection; MFMT corrupting pre-1970 dates and retrying every file after a server
+    already refused it; suppaftp's trace logging being able to write a password to a log; the TLS
+    builder relying on the process-wide default crypto provider instead of pinning `ring`
+    explicitly; only one spelling of the MLSD symlink fact recognized; the Unix LIST regex
+    rejecting ACL/xattr suffixes). Round 1's fix for the BLOCKER (listing the parent via
+    `LIST`/`MLSD` to detect links, instead of delegating to `stat`) turned out to be incomplete:
+    round 2 found it still used MLSD when a server advertised MLST support, and RFC 3659 doesn't
+    require MLSD to report a symlink as a link at all (some servers, e.g. ProFTPD's default
+    `mod_facts`, report it using the target's own type) - re-fixed by basing *delete-time* link
+    detection on `LIST -a` specifically, never MLSD, both for the top-level `lstat` check and for
+    a `remove_tree` override that walks every level of the recursive delete the same way (normal
+    panel listings still prefer MLSD, unaffected). Round 2 also fixed the 4 MAJORs (a connection
+    pool now gives every transfer its own connection, separate from the control connection and
+    from each other, which also fixes the same-server-copy failure; EPSV-first with a remembered
+    PASV+NAT-workaround fallback; a timeout wrapper on every method, plus a `poisoned` flag that
+    stops a job's session from reading a stale reply after a mid-command timeout) and all 8
+    MINORs. Round 3 confirmed the delete-safety fix was complete and found only MINORs: a stale
+    pooled connection isn't retried for vsftpd's specific "421 Timeout" reply shape (only a
+    transport-level error triggers the existing retry); a parent-listing row missing for the
+    target name is treated as "already gone" rather than falling back to a direct stat; and the
+    recursive delete re-lists each parent at every level (a performance note, not a correctness
+    bug) - all three deferred as known, documented limitations rather than spending a 4th fix
+    round, since none of them is a regression from where this task started and all are
+    unit-tested to prove the limitation is understood, not just asserted. Added the two specific
+    MLST-server/non-MLST-server symlink-delete checks this review surfaced to T209's own entry,
+    so they aren't lost before the manual check happens. `FtpsFs` has no injectable-transport
+    test seam (unlike `SftpFs`'s loopback server or `ScpFs`'s `ExecTransport`), so all testing
+    here - review and tester alike - is at the pure-parsing/decision-function level; the tester's
+    independent pass (75 `ftps.rs` unit tests, up from 38, plus a new
+    `tests/remote_ftps_t205_acceptance.rs`) found one more real, if minor, finding of its own:
+    `resolve_dateless_year` reads `SystemTime::now()` directly with no injectable seam, unlike
+    its sibling `scp.rs` function this was modeled on, which takes `now` as a parameter - worth a
+    look if a future task touches `ftps.rs`'s date handling. `cargo build`/`cargo test` (2191 lib
+    tests plus every integration test)/`cargo clippy --all-targets -- -D warnings`/
+    `cargo fmt --check` all clean throughout.
 - [ ] T206 (F41): Install the real pieces and close sessions at exit.
   - `main.rs` installs `SystemRemoteConnector` and loads `KnownHosts` from
     `<app folder>\known_hosts`. A read error goes into F6.6's single startup error dialog as
@@ -18587,6 +18641,18 @@ verifier). Each one must be noted and justified in that task's report.
     refused).
   - Record the real error texts of every F41.8, F41.19 and F41.20 case into the tests, as T74 and
     T75 did for SMB.
+  - T205's review found a real data-loss bug (deleting a symlink to a folder could empty the
+    link's target) that depends on whether the server advertises MLST and how it fills in the
+    symlink fact (e.g. ProFTPD's default `mod_facts` can report a link using its target's type).
+    The fix (basing delete-time link detection on `LIST -a`, never MLSD) is only unit-tested
+    against the parser, not against a live server, since `FtpsFs` has no injectable-transport
+    test seam the way `ScpFs` has `ExecTransport`. Before relying on this in production, check
+    specifically:
+    - on an MLST-advertising server (e.g. ProFTPD with default `mod_facts`) AND on a
+      non-MLST server (e.g. vsftpd), delete a top-level symlink to a folder and confirm only the
+      link itself is removed, never the target's contents;
+    - delete a folder that contains such a symlink as a child and confirm the link is removed but
+      its target is untouched.
   Deps: T201, T204, T205, T206.
 
 ### Tasks for F42 (embedded external viewers) (T210-T215)
