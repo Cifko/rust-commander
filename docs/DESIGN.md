@@ -18591,7 +18591,7 @@ verifier). Each one must be noted and justified in that task's report.
     look if a future task touches `ftps.rs`'s date handling. `cargo build`/`cargo test` (2191 lib
     tests plus every integration test)/`cargo clippy --all-targets -- -D warnings`/
     `cargo fmt --check` all clean throughout.
-- [ ] T206 (F41): Install the real pieces and close sessions at exit.
+- [x] T206 (F41): Install the real pieces and close sessions at exit.
   - `main.rs` installs `SystemRemoteConnector` and loads `KnownHosts` from
     `<app folder>\known_hosts`. A read error goes into F6.6's single startup error dialog as
     `Trusted server keys "<path>" could not be read (<reason>). No server is trusted until you accept it again.`
@@ -18602,6 +18602,47 @@ verifier). Each one must be noted and justified in that task's report.
     - `AppState::new` uses `NoRemoteConnector`, whose error text is shown.
   - Needs ux-reviewer APPROVE if `ui/mod.rs` changes.
   Deps: T197, T198, T201, T203, T205.
+  - Done: `ui/mod.rs` was not touched - `disconnect_all`'s existing call site works unmodified -
+    so no ux-reviewer pass was needed. `main.rs` installs the real `SystemRemoteConnector`
+    (unconditionally, no `cfg(windows)` gate - it has no Win32 dependency of its own) and loads
+    `KnownHosts` from the fixed `<app folder>\known_hosts` (never the settings folder, which can
+    move per F6.15 - matching `known_hosts.rs`'s own module doc), with a read error joining F6.6's
+    combined startup dialog alongside any other startup error. `disconnect_all` now clears
+    `remote_credentials`, drops `edit_watches` (stopping each watch thread, which only sets a flag
+    and never blocks), closes every session on the same helper thread as the SMB disconnects
+    (bounded by one shared `recv_timeout(budget)`, per 5.21's "Exit" requirement that a hung SMB
+    disconnect correctly starves the remote closes behind it, not a bug), then unconditionally
+    calls `remote_connector.shutdown` with whatever budget is left - even when nothing was open,
+    so a real runtime is never left running past exit, and even when the helper thread's wait
+    already timed out, so the connector still gets a (near-zero) chance to shut down cleanly.
+    Review found no BLOCKER/MAJOR findings, only 2 MINORs - both test gaps rather than production
+    bugs: the one test covering "returns within budget even when close blocks" never actually
+    proved `close` blocked (a future regression that let `open` consume one fewer gate token would
+    have let it pass vacuously), and never checked that `remote_connector.shutdown` still ran
+    after the helper's wait timed out (the exact budget-sharing case under review) - both fixed by
+    keeping typed handles and asserting on them directly. Independent tester pass added 6 new
+    tests: the F6.6 dialog genuinely combining a real known_hosts read error with a real settings
+    parse error in one dialog, in either push order; two live remote sessions plus a running edit
+    watch plus an owned SMB mount all unwinding within budget together, going past "didn't hang"
+    to prove the watch's background thread is truly stopped (a post-exit save never re-uploads)
+    and that credentials were truly cleared (a later connect re-prompts); the reviewer's
+    "acceptable" hung-SMB-disconnect scenario confirmed real rather than just plausible (the
+    remote session's `close()` never even runs, yet the connector still shuts down with well
+    under 100ms of a 300ms budget left); a known_hosts file that breaks mid-UTF-8-sequence (a
+    more realistic corruption shape than an existing whole-file test) confirmed never overwritten
+    by a later `trust()` call, byte-for-byte, with no stray `.tmp` file either; and `disconnect_all`
+    called three times in a row confirmed to never panic or double-close a session, while still
+    unconditionally calling `shutdown` every time per the task's own documented rule. One
+    non-reproducing timing flake was observed once in 10 full-suite runs, in an unrelated
+    pre-existing margin-based test (not in the new test file) - 13 further isolated/repeated runs
+    were all clean, consistent with the kind of scheduler-jitter the codebase's own comments
+    already acknowledge for `budget + 200ms`-style tests. `cargo build`/`cargo test` (2192 lib
+    tests plus every integration test)/`cargo clippy --all-targets -- -D warnings`/
+    `cargo fmt --check` all clean. Note: the implementation was committed directly by the
+    programmer (d5fd3d7) before review/test completed, ahead of the normal pipeline order - this
+    task's own content was unaffected (reviewed and tested as usual after the fact), but future
+    programmer dispatches are being told explicitly not to commit; only the orchestrator commits,
+    once review and testing have both passed.
 - [ ] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
   - The `//` combo label, and no highlighted drive in the combo list or among the drive buttons.
   - The status-line suffixes of F41.19 and F41.20 (`· N name(s) ...`).
