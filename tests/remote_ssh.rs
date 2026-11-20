@@ -15,11 +15,13 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use chrono::{DateTime, Utc};
 use russh::keys::PrivateKey;
 use russh::server::{
     Auth, ChannelOpenHandle, Config as ServerConfig, Msg, Response, RunningServerHandle,
@@ -353,6 +355,8 @@ struct TestSshServer {
     reject_password: bool,
     kbdint_rounds_required: u32,
     deny_path: Option<String>,
+    shell_flavor: ShellFlavor,
+    open_channels: Arc<AtomicUsize>,
 }
 
 impl ServerTrait for TestSshServer {
@@ -368,6 +372,9 @@ impl ServerTrait for TestSshServer {
             kbdint_rounds_required: self.kbdint_rounds_required,
             kbdint_round: 0,
             deny_path: self.deny_path.clone(),
+            exec_states: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            shell_flavor: self.shell_flavor,
+            open_channels: self.open_channels.clone(),
         }
     }
 }
@@ -394,6 +401,319 @@ struct SshSession {
     /// How many rounds have already been answered correctly so far - reset
     /// per connection (`new_client`), mutated by `auth_keyboard_interactive`.
     kbdint_round: u32,
+    /// T204's own minimal test exec handler (5.21 "Test seam" extended for
+    /// SCP): one state machine per exec'd `scp -t -p` upload, keyed by the
+    /// channel it runs on. `scp -f` downloads and `LC_ALL=C pwd` need no
+    /// state at all - they are answered in full, synchronously, from
+    /// `exec_request` itself.
+    exec_states: Arc<tokio::sync::Mutex<HashMap<ChannelId, ScpSinkState>>>,
+    /// T204 tester pass: which shell-quoting grammar `shell_tokenize` uses
+    /// when parsing an `mkdir`/`rm`/`rmdir`/`mv`/`scp` command line this
+    /// handler receives - see `ShellFlavor`'s own doc comment.
+    shell_flavor: ShellFlavor,
+    /// T204 tester pass (review MAJOR M4's own regression, taken further):
+    /// how many `scp -t -p` upload exec channels are currently open on this
+    /// connection - incremented right when an upload's state is inserted,
+    /// decremented in `channel_eof` once that state is removed (which only
+    /// happens once the real exec channel is about to close). A test
+    /// driving several uploads through the SAME session asserts this is
+    /// back to 0 between each one, proving no channel is left open past
+    /// the point production code's own `finish()` call returns.
+    open_channels: Arc<AtomicUsize>,
+}
+
+/// Where a single scripted `scp -t -p` upload, or `scp -f` download
+/// (T204's own loopback test) is up to, matching the REAL (review round
+/// 1's BLOCKER B3 fix) `scp` acking discipline: an ack after every `T`/`C`
+/// record, not just once at the end.
+enum ScpSinkPhase {
+    // `scp -t -p` (sink/upload):
+    AwaitingT,
+    AwaitingC,
+    ReceivingData {
+        remaining: u64,
+    },
+    // `scp -f` (source/download):
+    SourceAwaitingInitial,
+    /// T204 tester pass (item 2): real `scp -f` commonly sends a `T`
+    /// record (the preserved mtime) before its `C` record - this test
+    /// server now always does the same, from the file's own real mtime, so
+    /// every scripted download here is at least a two-record exchange
+    /// (`T` then `C`), not just the single-`C`-record shape the loopback
+    /// test previously only ever exercised.
+    SourceAwaitingTAck,
+    SourceAwaitingCAck,
+    // Shared: wait for the client's own trailing `\0` before the next
+    // step, which differs by direction - see `ScpSinkState::is_upload`'s
+    // own doc comment.
+    AwaitingFinalAck,
+    // Sink (upload) flow only, after sending the ack for
+    // `AwaitingFinalAck`: real `sink()` loops back to read another
+    // control byte and only exits once ITS OWN stdin reaches EOF
+    // (review round 1's MAJOR M4) - this phase just waits for that EOF
+    // (handled by `channel_eof`, not `data`); any stray byte arriving
+    // here is ignored.
+    AwaitingClientEof,
+}
+
+struct ScpSinkState {
+    phase: ScpSinkPhase,
+    buf: Vec<u8>,
+    /// Sink (upload) flow only: bytes received so far.
+    collected: Vec<u8>,
+    /// Sink (upload) flow only: where to write `collected` once complete.
+    dest: PathBuf,
+    /// Source (download) flow only: the `T` line to send once the
+    /// client's initial `\0` arrives (T204 tester pass, item 2) - always
+    /// populated now, from the file's own real mtime.
+    t_line: Vec<u8>,
+    /// Source (download) flow only: the `C` line to send once the
+    /// client's `T`-record ack arrives.
+    c_line: Vec<u8>,
+    /// Source (download) flow only: the file's bytes plus the trailing
+    /// status byte, sent once the client acks the `C` line.
+    data_and_status: Vec<u8>,
+    /// `true` for `scp -t -p` (upload), `false` for `scp -f` (download) -
+    /// the two directions close the channel differently once the final
+    /// ack is exchanged (review round 1's MAJOR M4): the upload side
+    /// (acting as `sink()`) must wait for the CLIENT's own EOF before the
+    /// (virtual) remote `scp -t` process can exit, while the download
+    /// side (acting as `source()`) exits on its own right after reading
+    /// that one ack byte.
+    is_upload: bool,
+}
+
+/// T204 independent acceptance pass (item 1): which shell-quoting grammar
+/// [`shell_tokenize`] uses. Both treat a single-quoted region as ending at
+/// the next `'` and an UNQUOTED `\` as escaping (and consuming) the very
+/// next character - the one place they differ is a `\` encountered WHILE
+/// already inside a single-quoted region: [`ShellFlavor::Posix`] (every
+/// POSIX `sh`/`bash`/`dash`) takes it completely literally, exactly like
+/// every other character there, while [`ShellFlavor::FishLike`] mirrors
+/// `fish`'s own documented single-quote rule (review round 1's BLOCKER
+/// B1): only `\\` and `\'` are recognised as escapes even inside a quoted
+/// region (and are consumed as `\`/`'` without ending the quote), any
+/// other `\` stays a literal backslash. `posix_quote`'s own fix (escaping
+/// `\` exactly like `'`) means a quoted result this test sends to the
+/// server never contains a raw `\` inside any quoted region at all, so
+/// both flavours must always tokenize the SAME wire command identically -
+/// which is exactly what makes a login shell's exact choice of grammar
+/// irrelevant to this module's safety.
+#[derive(Clone, Copy)]
+enum ShellFlavor {
+    Posix,
+    FishLike,
+}
+
+/// A real, from-scratch shell-word tokenizer (deliberately NOT calling or
+/// inverting `posix_quote` itself) for one full command line: splits on
+/// unquoted whitespace, honours single-quoted regions per `flavor`
+/// ([`ShellFlavor`]'s own doc comment), and treats an unquoted `\` as
+/// escaping the very next character. Used by `exec_request`'s own
+/// `mkdir`/`rm -f`/`rm -rf`/`rmdir`/`mv`/`scp -t -p`/`scp -f` handlers
+/// (T204 tester pass, item 1) to parse the REAL command string a real exec
+/// channel carried, the same way a real login shell's own word-splitting
+/// and quote removal would - replacing the old `unquote_simple` helper's
+/// naive "just trim the first and last character" approach, which could
+/// never have caught a quoting bug (an adversarial name is never just one
+/// already-isolated quoted token in a vacuum; a real shell's word
+/// splitting is the exact mechanism a broken quote lets an attacker
+/// escape).
+fn shell_tokenize(cmd: &str, flavor: ShellFlavor) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut have_token = false;
+    let mut in_quotes = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            have_token = true;
+            match c {
+                '\'' => in_quotes = false,
+                '\\' if matches!(flavor, ShellFlavor::FishLike) => match chars.peek() {
+                    Some('\\') | Some('\'') => current.push(chars.next().unwrap()),
+                    _ => current.push('\\'),
+                },
+                other => current.push(other),
+            }
+        } else if c == '\'' {
+            in_quotes = true;
+            have_token = true;
+        } else if c.is_whitespace() {
+            if have_token {
+                tokens.push(std::mem::take(&mut current));
+                have_token = false;
+            }
+        } else if c == '\\' {
+            if let Some(next) = chars.next() {
+                current.push(next);
+                have_token = true;
+            }
+        } else {
+            current.push(c);
+            have_token = true;
+        }
+    }
+    if have_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// T204 independent acceptance pass (item 1): a POSIX remote filesystem
+/// (what `ScpFs`/`posix_quote` are designed for) treats `\`, `:`, `*`,
+/// `?`, `"`, `<`, `>` and `|` as perfectly ordinary name bytes with no
+/// special meaning at all - but THIS test's own backing store is a real
+/// directory on whatever OS is actually running `cargo test`, and on
+/// Windows specifically every one of those is either a path separator or
+/// outright rejected within a single path component. Escaping exactly
+/// those bytes as `%XX` (never seen by the production code, the wire
+/// protocol, or `shell_tokenize` itself - this only decides how to name
+/// the REAL backing file on disk) lets this test still store a distinct,
+/// round-trippable file for an adversarial name containing one of them,
+/// on every OS this suite runs on. Applied consistently by every
+/// `exec_request` command handler below AND by every test's own on-disk
+/// assertions (`windows_safe_component`-wrapped the same way).
+fn windows_safe_component(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// One already-`shell_tokenize`d path token (always sftp-absolute, e.g.
+/// `"/a b"`) to the real local path under `root` - mirrors `FsHandler::
+/// local_path`'s own reason: joining a `PathBuf` with a leading `/` would
+/// replace the base entirely instead of appending to it. Every segment is
+/// passed through `windows_safe_component` (item 1's own doc comment).
+fn local_path_from_token(root: &Path, token: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for segment in token.split('/').filter(|s| !s.is_empty()) {
+        path = path.join(windows_safe_component(segment));
+    }
+    path
+}
+
+/// T204 independent acceptance pass (items 5/6): a from-scratch, test-only
+/// stand-in for `ls -lanL --full-time`'s own row shape, read from a REAL
+/// directory - including GNU `ls -lanL`'s own documented behaviour for a
+/// dangling symlink it could not dereference under `-L` (review round 1's
+/// MAJOR M2/M3): a `l?????????` placeholder row, plus exit status 1
+/// instead of 0, while every other, readable entry still gets its own
+/// normal row. Returns `(stdout, exit_status)`.
+fn fake_ls_lanl(dir: &Path) -> (Vec<u8>, i32) {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return (Vec::new(), 2),
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut out = String::new();
+    let mut status = 0;
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        if is_symlink {
+            match std::fs::metadata(&path) {
+                Ok(meta) => out.push_str(&format_row(&meta, &name)),
+                Err(_) => {
+                    status = 1;
+                    out.push_str(&format!("l????????? ? ? ? ? ? {name}\n"));
+                }
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            out.push_str(&format_row(&meta, &name));
+        }
+    }
+    (out.into_bytes(), status)
+}
+
+/// One GNU `ls -lanL --full-time` row for a real, readable `std::fs`
+/// entry: `perm links uid gid size YYYY-MM-DD HH:MM:SS.NNNNNNNNN +0000
+/// name` - permission bits and uid/gid are fixed placeholders (irrelevant
+/// to `parse_ls`, which only reads the type character, size, date and
+/// name), matching `full_time_regex`'s own expected shape in `scp.rs`.
+fn format_row(meta: &std::fs::Metadata, name: &str) -> String {
+    let perm = if meta.is_dir() {
+        "drwxr-xr-x"
+    } else {
+        "-rw-r--r--"
+    };
+    let size = if meta.is_dir() { 0 } else { meta.len() };
+    let modified: DateTime<Utc> = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+    format!(
+        "{perm} 1 0 0 {size} {} {}.000000000 +0000 {name}\n",
+        modified.format("%Y-%m-%d"),
+        modified.format("%H:%M:%S")
+    )
+}
+
+/// Parses a `C<mode> <size> <name>` control line's `size` field.
+fn parse_c_size(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix('C')?;
+    let mut parts = rest.splitn(3, ' ');
+    let _mode = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
+/// Emulates how a POSIX shell parses ONE already-whitespace-delimited
+/// command-line token (T204's own quoting-probe test handler, BLOCKER B1):
+/// toggles in/out of single-quoting on every `'`, and treats a `\` outside
+/// quotes as escaping the next character - exactly `posix_quote`'s own
+/// inverse, used here only to prove the production code's own quoting
+/// survives a real(istic) shell's parsing.
+fn posix_sh_unquote(token: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '\'' {
+                in_quotes = false;
+            } else {
+                out.push(c);
+            }
+        } else if c == '\'' {
+            in_quotes = true;
+        } else if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl SshSession {
+    /// Shared tail for the real `mkdir`/`rm -f`/`rm -rf`/`rmdir`/`mv`
+    /// command handlers (T204 tester pass, items 1 and 4): success/failure
+    /// is reported the same way `LC_ALL=C pwd`'s own handler already does
+    /// (review round 1's BLOCKER B2 order: `Eof` before the `exit-status`
+    /// request, then `Close`).
+    fn finish_simple_exec(
+        &self,
+        channel: ChannelId,
+        session: &mut Session,
+        status: i32,
+    ) -> Result<(), anyhow::Error> {
+        session.channel_success(channel)?;
+        session.eof(channel)?;
+        session.exit_status_request(channel, status as u32)?;
+        session.close(channel)?;
+        Ok(())
+    }
 }
 
 impl russh::server::Handler for SshSession {
@@ -471,7 +791,367 @@ impl russh::server::Handler for SshSession {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // MAJOR M4: an upload's own exec state is still present (in
+        // `AwaitingClientEof`) right up until the client sends EOF on its
+        // own exec channel - that is the signal the (virtual) remote
+        // `scp -t` process exits on, so the exit-status request belongs
+        // HERE, not any earlier. A channel with no exec state at all (the
+        // sftp subsystem's own channel, or a `scp -f`/`pwd`/`printf`
+        // exec that already closed itself) just closes as before.
+        if self.exec_states.lock().await.remove(&channel).is_some() {
+            // T204 tester pass, item 3: this removal is reached only for an
+            // upload's own `AwaitingClientEof` state (every download state
+            // is already removed earlier, from `data`'s own "finished"
+            // branch) - decrementing here, exactly where the (virtual)
+            // remote `scp -t` process is now considered gone, is what lets
+            // a test prove the channel is fully closed by the time
+            // production code's own blocking `finish()` call returns.
+            self.open_channels.fetch_sub(1, Ordering::SeqCst);
+            session.eof(channel)?;
+            session.exit_status_request(channel, 0)?;
+        }
         session.close(channel)?;
+        Ok(())
+    }
+
+    /// T204's own minimal test exec handler (5.21 "Test seam" extended for
+    /// SCP, per that task's own instructions): just enough to drive
+    /// `ScpFs`'s `home` (`LC_ALL=C pwd`) and quoting probe (`printf '%s'`,
+    /// both used by `connect_scp`'s own shell-compatibility checks) and
+    /// one `scp -t -p` upload / `scp -f` download, matching `ScpFs`'s own
+    /// (review round 1, BLOCKER B3's revised) acking discipline. Everything
+    /// else is refused outright - this loopback server exists only to
+    /// prove the wire protocol round-trips, not to be a general SCP
+    /// server.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        if command == "LC_ALL=C pwd" {
+            session.channel_success(channel)?;
+            session.data(channel, b"/\n".to_vec())?;
+            // Review round 1's BLOCKER B2: `Eof` before the `exit-status`
+            // request, then `Close` - the exact order a real server
+            // commonly uses, so this stays caught by the test going
+            // forward rather than the client's own bug going unexercised.
+            session.eof(channel)?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C printf '%s' ") {
+            let unquoted = posix_sh_unquote(rest);
+            session.channel_success(channel)?;
+            session.data(channel, unquoted.into_bytes())?;
+            session.eof(channel)?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+            return Ok(());
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C scp -t -p -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            if tokens.len() != 1 {
+                // T204 tester pass, item 1: a real shell would have split
+                // this into more (or fewer) words than the ONE path
+                // `posix_quote` was meant to produce - a quoting bug, not a
+                // well-formed single-path command. Fail loudly rather than
+                // silently guessing which token was "the" path.
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            let dest = local_path_from_token(&self.root, &tokens[0]);
+            session.channel_success(channel)?;
+            self.exec_states.lock().await.insert(
+                channel,
+                ScpSinkState {
+                    phase: ScpSinkPhase::AwaitingT,
+                    buf: Vec::new(),
+                    collected: Vec::new(),
+                    dest,
+                    t_line: Vec::new(),
+                    c_line: Vec::new(),
+                    data_and_status: Vec::new(),
+                    is_upload: true,
+                },
+            );
+            // T204 tester pass, item 3: tracks how many `scp -t -p` exec
+            // channels this connection currently has open - see
+            // `open_channels`'s own doc comment.
+            self.open_channels.fetch_add(1, Ordering::SeqCst);
+            session.data(channel, vec![0u8])?;
+            return Ok(());
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C scp -f -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            if tokens.len() != 1 {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            let local = local_path_from_token(&self.root, &tokens[0]);
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let bytes = std::fs::read(&local).unwrap_or_default();
+            // T204 tester pass, item 2: real `scp -f` commonly sends a `T`
+            // record (the file's own preserved mtime) before its `C`
+            // record - always doing the same here, from the file's real
+            // mtime, makes every download through this test server at
+            // least a two-record (`T` then `C`) exchange, not the
+            // single-`C`-record shape the loopback test previously only
+            // ever exercised.
+            let mtime = std::fs::metadata(&local)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let t_line = format!("T{mtime} 0 {mtime} 0\n").into_bytes();
+            let c_line = format!("C0644 {} {name}\n", bytes.len()).into_bytes();
+            let mut data_and_status = bytes;
+            data_and_status.push(0);
+            session.channel_success(channel)?;
+            // Review round 1's BLOCKER B3: real `scp -f`/`source()` waits
+            // for the client's initial `\0`, THEN waits for an ack after
+            // every `T`/`C` record it sends, before ever sending file data
+            // - nothing is sent here yet; `data` (below) drives the rest
+            // once those acks actually arrive.
+            self.exec_states.lock().await.insert(
+                channel,
+                ScpSinkState {
+                    phase: ScpSinkPhase::SourceAwaitingInitial,
+                    buf: Vec::new(),
+                    collected: Vec::new(),
+                    dest: PathBuf::new(),
+                    t_line,
+                    c_line,
+                    data_and_status,
+                    is_upload: false,
+                },
+            );
+            return Ok(());
+        }
+        // T204 tester pass (items 1 and 4): real `mkdir`/`rm -f`/`rm -rf`/
+        // `rmdir`/`mv` commands, parsed with the same real shell-word
+        // grammar as `scp -t -p`/`scp -f` above, and executed as real
+        // `std::fs` operations against this server's own tempdir - rather
+        // than the earlier version of this file, which never exercised
+        // these commands through the real loopback server at all.
+        if let Some(rest) = command.strip_prefix("LC_ALL=C mkdir -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            let status = if tokens.len() == 1 {
+                let local = local_path_from_token(&self.root, &tokens[0]);
+                i32::from(std::fs::create_dir(&local).is_err())
+            } else {
+                1
+            };
+            return self.finish_simple_exec(channel, session, status);
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C rm -f -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            if tokens.len() == 1 {
+                let local = local_path_from_token(&self.root, &tokens[0]);
+                let _ = std::fs::remove_file(&local); // `rm -f`: ignore "missing".
+            }
+            return self.finish_simple_exec(channel, session, 0);
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C rm -rf -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            let status = if tokens.len() == 1 {
+                let local = local_path_from_token(&self.root, &tokens[0]);
+                if !local.exists() {
+                    0
+                } else if local.is_dir() {
+                    i32::from(std::fs::remove_dir_all(&local).is_err())
+                } else {
+                    i32::from(std::fs::remove_file(&local).is_err())
+                }
+            } else {
+                1
+            };
+            return self.finish_simple_exec(channel, session, status);
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C rmdir -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            let status = if tokens.len() == 1 {
+                let local = local_path_from_token(&self.root, &tokens[0]);
+                // T204 tester pass, item 4: a genuinely non-recursive
+                // `std::fs::remove_dir` - it fails on its own (both on
+                // Unix's `ENOTEMPTY` and Windows's `ERROR_DIR_NOT_EMPTY`)
+                // when `local` is not already empty, giving the exact
+                // "already empty" contract `ScpFs::remove_dir`/`rmdir`
+                // relies on, with no risk of ever behaving like `rm -rf`.
+                i32::from(std::fs::remove_dir(&local).is_err())
+            } else {
+                1
+            };
+            return self.finish_simple_exec(channel, session, status);
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C mv -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            let status = if tokens.len() == 2 {
+                let from = local_path_from_token(&self.root, &tokens[0]);
+                let to = local_path_from_token(&self.root, &tokens[1]);
+                i32::from(std::fs::rename(&from, &to).is_err())
+            } else {
+                1
+            };
+            return self.finish_simple_exec(channel, session, status);
+        }
+        if let Some(rest) = command.strip_prefix("LC_ALL=C ls -lanL --full-time -- ") {
+            let tokens = shell_tokenize(rest, self.shell_flavor);
+            if tokens.len() == 1 {
+                let local = local_path_from_token(&self.root, &tokens[0]);
+                let (stdout, status) = fake_ls_lanl(&local);
+                session.channel_success(channel)?;
+                if !stdout.is_empty() {
+                    session.data(channel, stdout)?;
+                }
+                session.eof(channel)?;
+                session.exit_status_request(channel, status as u32)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+        }
+        session.channel_failure(channel)?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut finished = false;
+        {
+            let mut states = self.exec_states.lock().await;
+            if let Some(state) = states.get_mut(&channel) {
+                state.buf.extend_from_slice(data);
+                loop {
+                    match state.phase {
+                        ScpSinkPhase::AwaitingT => {
+                            let Some(pos) = state.buf.iter().position(|&b| b == b'\n') else {
+                                break;
+                            };
+                            state.buf.drain(..=pos);
+                            session.data(channel, vec![0u8])?;
+                            state.phase = ScpSinkPhase::AwaitingC;
+                        }
+                        ScpSinkPhase::AwaitingC => {
+                            let Some(pos) = state.buf.iter().position(|&b| b == b'\n') else {
+                                break;
+                            };
+                            let line: Vec<u8> = state.buf.drain(..=pos).collect();
+                            let text =
+                                String::from_utf8_lossy(&line[..line.len().saturating_sub(1)])
+                                    .into_owned();
+                            let size = parse_c_size(&text).unwrap_or(0);
+                            session.data(channel, vec![0u8])?;
+                            state.phase = ScpSinkPhase::ReceivingData { remaining: size };
+                        }
+                        ScpSinkPhase::ReceivingData { remaining } => {
+                            let take = (remaining as usize).min(state.buf.len());
+                            state.collected.extend(state.buf.drain(..take));
+                            let left = remaining - take as u64;
+                            if left > 0 {
+                                state.phase = ScpSinkPhase::ReceivingData { remaining: left };
+                                break;
+                            }
+                            let _ = std::fs::write(&state.dest, &state.collected);
+                            // Review round 2: real `sink()` does NOT ack
+                            // here - it only acks once it has read the
+                            // file's own trailing status byte (sent by
+                            // `source()` separately, right after the raw
+                            // data). An ack sent at this point, before
+                            // that byte has even been read, would make
+                            // the round-trip test pass even if the client
+                            // never sent its trailing `\0` at all. No
+                            // `session.data` call here: just advance to
+                            // `AwaitingFinalAck`, which still has
+                            // `state.buf`'s own leftover bytes (if the
+                            // trailing status arrived in the same `data`
+                            // call as the last of the file) to check on
+                            // the next loop iteration - this match arm
+                            // falls through without a `break`.
+                            state.phase = ScpSinkPhase::AwaitingFinalAck;
+                        }
+                        ScpSinkPhase::SourceAwaitingInitial => {
+                            if state.buf.is_empty() {
+                                break;
+                            }
+                            state.buf.clear();
+                            // T204 tester pass, item 2: send the `T` record
+                            // first (not the `C` record directly) - the
+                            // client's ack for it is handled by the new
+                            // `SourceAwaitingTAck` phase below, making this
+                            // a genuine two-record exchange before any file
+                            // data flows, exercising BLOCKER B3's
+                            // per-record acking beyond the single `C`
+                            // record this loopback test previously only
+                            // ever sent.
+                            let t_line = std::mem::take(&mut state.t_line);
+                            session.data(channel, t_line)?;
+                            state.phase = ScpSinkPhase::SourceAwaitingTAck;
+                        }
+                        ScpSinkPhase::SourceAwaitingTAck => {
+                            if state.buf.is_empty() {
+                                break;
+                            }
+                            state.buf.clear();
+                            let c_line = std::mem::take(&mut state.c_line);
+                            session.data(channel, c_line)?;
+                            state.phase = ScpSinkPhase::SourceAwaitingCAck;
+                        }
+                        ScpSinkPhase::SourceAwaitingCAck => {
+                            if state.buf.is_empty() {
+                                break;
+                            }
+                            state.buf.clear();
+                            let payload = std::mem::take(&mut state.data_and_status);
+                            session.data(channel, payload)?;
+                            state.phase = ScpSinkPhase::AwaitingFinalAck;
+                        }
+                        ScpSinkPhase::AwaitingFinalAck => {
+                            if state.buf.is_empty() {
+                                break;
+                            }
+                            state.buf.clear();
+                            if state.is_upload {
+                                // MAJOR M4: send the ack for the completed
+                                // file, then wait for the CLIENT's own EOF
+                                // (`channel_eof`, below) before exiting -
+                                // mirrors real `sink()` looping back to
+                                // read another control byte and only
+                                // returning once ITS stdin reaches EOF.
+                                session.data(channel, vec![0u8])?;
+                                state.phase = ScpSinkPhase::AwaitingClientEof;
+                            } else {
+                                // Download: real `source()` exits on its
+                                // own right after reading this one ack
+                                // byte - no need to wait for anything else
+                                // from the client.
+                                finished = true;
+                            }
+                            break;
+                        }
+                        ScpSinkPhase::AwaitingClientEof => break,
+                    }
+                }
+            }
+        }
+        if finished {
+            self.exec_states.lock().await.remove(&channel);
+            // Review round 1's BLOCKER B2: `Eof` before the `exit-status`
+            // request, then `Close` - the order a real server commonly
+            // uses.
+            session.eof(channel)?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+        }
         Ok(())
     }
 
@@ -503,6 +1183,10 @@ struct TestServer {
     port: u16,
     handle: RunningServerHandle,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// T204 tester pass, item 3: how many `scp -t -p` upload exec channels
+    /// are currently open on this server - see `SshSession::open_channels`'
+    /// own doc comment.
+    open_channels: Arc<AtomicUsize>,
 }
 
 impl TestServer {
@@ -564,6 +1248,10 @@ struct ServerScript {
     fixed_port: Option<u16>,
     /// See `FsHandler::deny`'s own doc comment.
     deny_path: Option<String>,
+    /// T204 tester pass, item 1: which shell-quoting grammar the server's
+    /// own `mkdir`/`rm`/`rmdir`/`mv`/`scp` command parsing uses - see
+    /// `ShellFlavor`'s own doc comment.
+    shell_flavor: ShellFlavor,
 }
 
 impl ServerScript {
@@ -576,6 +1264,7 @@ impl ServerScript {
             kbdint_rounds_required: 1,
             fixed_port: None,
             deny_path: None,
+            shell_flavor: ShellFlavor::Posix,
         }
     }
 }
@@ -613,6 +1302,8 @@ fn start_test_server_with_script(
 ) -> TestServer {
     let (ready_tx, ready_rx) = mpsc::channel();
     let host_key = load_host_key(host_key_pem);
+    let open_channels = Arc::new(AtomicUsize::new(0));
+    let open_channels_for_server = open_channels.clone();
 
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -668,6 +1359,8 @@ fn start_test_server_with_script(
                 reject_password: script.reject_password,
                 kbdint_rounds_required: script.kbdint_rounds_required,
                 deny_path: script.deny_path,
+                shell_flavor: script.shell_flavor,
+                open_channels: open_channels_for_server,
             };
             let running = server.run_on_socket(config, &listener);
             let handle = running.handle();
@@ -683,6 +1376,7 @@ fn start_test_server_with_script(
         port,
         handle,
         thread: Some(thread),
+        open_channels,
     }
 }
 
@@ -1685,6 +2379,471 @@ fn a_scripted_permission_refusal_gives_permission_denied_through_the_real_connec
     let mut contents = Vec::new();
     reader.read_to_end(&mut contents).expect("read_to_end");
     assert_eq!(contents, b"fine");
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+// ---- T204: one end-to-end scp:// upload and download ---------------------
+
+#[test]
+fn scp_upload_and_download_round_trip_through_the_loopback_server() {
+    // T204's own instructions: if this loopback server can drive an exec
+    // channel at all (confirmed above - `exec_request`/`data`/
+    // `Session::data` are all real, documented `russh::server` APIs), add
+    // one end-to-end upload and download through a test exec handler that
+    // speaks `ScpFs`'s own (simplified - see `scp.rs`'s own doc comment)
+    // sink/source protocol. This is that one test: it also exercises
+    // `connect_scp`'s own `LC_ALL=C pwd` shell probe (F41.19's
+    // `ShellMissing` check), since `SystemRemoteConnector::connect` is
+    // called exactly the way the real app would call it.
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("download.txt"), b"hello from the server")
+        .expect("seed download.txt");
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+
+    let server_key = ServerKey {
+        scheme: Scheme::Scp,
+        ..server.server_key("bob")
+    };
+    let fs = connector
+        .connect(&server_key, &password_auth("bob", "pw"), &trust)
+        .expect("connect over scp://");
+
+    // Upload: `ScpFs::create` ("scp -t -p").
+    let upload_path = RemotePath::root().child("uploaded.txt");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let upload_bytes: &[u8] = b"hello from the client";
+    let mut writer = fs
+        .create(&upload_path, upload_bytes.len() as u64, Some(modified))
+        .expect("create uploaded.txt");
+    writer.write_all(upload_bytes).expect("write_all");
+    writer.finish().expect("finish");
+    assert_eq!(
+        std::fs::read(root.path().join("uploaded.txt")).expect("read back uploaded.txt"),
+        upload_bytes
+    );
+
+    // Download: `ScpFs::open_read` ("scp -f") of the file seeded above.
+    let download_path = RemotePath::root().child("download.txt");
+    let mut reader = fs
+        .open_read(&download_path)
+        .expect("open_read download.txt");
+    let mut contents = Vec::new();
+    reader.read_to_end(&mut contents).expect("read_to_end");
+    assert_eq!(contents, b"hello from the server");
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+// ---- T204 independent tester pass: 6 additional real-protocol scenarios --
+
+fn scp_server_key(server: &TestServer, user: &str) -> ServerKey {
+    ServerKey {
+        scheme: Scheme::Scp,
+        ..server.server_key(user)
+    }
+}
+
+/// Every name in [`adversarial_filenames_round_trip_exactly_through_the_real_connector`]
+/// (item 1): a leading `-` combined with `\`, `'`, a backtick and a `$(...)`
+/// sequence all at once; the two bare option-lookalikes `-rf` and `--`
+/// `posix_quote`'s own leading `--` guard exists for; and a name starting
+/// with `~` (a shell home-directory expansion character the quoting itself
+/// must also neutralise, not just option parsing).
+fn adversarial_names() -> Vec<&'static str> {
+    vec!["-a'b\\c`d$(echo x)e", "-rf", "--", "~exploit", "~"]
+}
+
+#[test]
+fn adversarial_filenames_round_trip_exactly_through_the_real_connector() {
+    // T204 independent acceptance pass, item 1: every one of these names
+    // round-trips through a REAL `mkdir`/upload/download/rename/delete over
+    // the loopback server, parsed by `exec_request`'s own `shell_tokenize`
+    // (a from-scratch shell-word grammar, never `posix_quote`'s own
+    // inverse) - proving the end-to-end operation always targets the exact
+    // right file, never a shell-reinterpreted one, and that no quoting bug
+    // ever lets a name "escape" into a second shell word.
+    let root = tempfile::tempdir().expect("tempdir");
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp://");
+
+    for name in adversarial_names() {
+        let local_name = root.path().join(windows_safe_component(name));
+
+        // mkdir, then rmdir - both via the real connector.
+        let dir_path = RemotePath::root().child(name);
+        fs.mkdir(&dir_path)
+            .unwrap_or_else(|e| panic!("mkdir({name:?}) failed: {e:?}"));
+        assert!(
+            local_name.is_dir(),
+            "mkdir({name:?}) did not create a directory at the exact expected path"
+        );
+        fs.remove_dir(&dir_path)
+            .unwrap_or_else(|e| panic!("remove_dir({name:?}) failed: {e:?}"));
+        assert!(
+            !local_name.exists(),
+            "remove_dir({name:?}) left something behind"
+        );
+
+        // Upload, then download, a file with the SAME adversarial name.
+        // `Some(modified)` (not `None`): `ScpFs::create` only sends a `T`
+        // record when a modification time is given, and this test
+        // server's own `AwaitingT` phase (shared with every other test in
+        // this file) always expects one first.
+        let file_path = RemotePath::root().child(name);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = format!("payload for {name}").into_bytes();
+        let mut writer = fs
+            .create(&file_path, bytes.len() as u64, Some(modified))
+            .unwrap_or_else(|e| panic!("create({name:?}) failed: {e:?}"));
+        writer.write_all(&bytes).expect("write_all");
+        writer.finish().expect("finish");
+        assert_eq!(
+            std::fs::read(&local_name).unwrap_or_else(|e| panic!(
+                "{name:?} was not written to the exact expected path: {e}"
+            )),
+            bytes,
+            "upload({name:?}) wrote the wrong file"
+        );
+        let mut reader = fs
+            .open_read(&file_path)
+            .unwrap_or_else(|e| panic!("open_read({name:?}) failed: {e:?}"));
+        let mut read_back = Vec::new();
+        reader.read_to_end(&mut read_back).expect("read_to_end");
+        assert_eq!(
+            read_back, bytes,
+            "download({name:?}) read back the wrong bytes"
+        );
+
+        // Rename it to a plain, unambiguous name, then delete it.
+        let renamed_path = RemotePath::root().child("renamed_target.tmp");
+        fs.rename(&file_path, &renamed_path)
+            .unwrap_or_else(|e| panic!("rename({name:?} -> renamed_target.tmp) failed: {e:?}"));
+        assert!(
+            !local_name.exists(),
+            "rename({name:?}) left the original behind"
+        );
+        assert!(root.path().join("renamed_target.tmp").is_file());
+        fs.remove_file(&renamed_path).expect("remove_file");
+
+        // No injection side effect (e.g. a real shell running `echo x` from
+        // the `$(...)` in the first name) ever left a stray entry behind -
+        // the tempdir must be exactly empty again after each name.
+        let leftover: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "stray entries left behind after {name:?}: {leftover:?}"
+        );
+    }
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn adversarial_filenames_round_trip_exactly_under_a_fish_like_login_shell() {
+    // T204 independent acceptance pass, item 1 (direct BLOCKER B1
+    // regression): the SAME adversarial-name lifecycle as the test above,
+    // but with the test server's own command parsing set to
+    // `ShellFlavor::FishLike` - fish's own documented single-quote rule
+    // (only `\\`/`\'` are recognised as escapes, even inside a quoted
+    // region). `posix_quote`'s fix (escaping a raw `\` exactly like `'`)
+    // means a quoted result never contains a raw `\` inside any quoted
+    // region, so this must succeed identically to the plain-POSIX test
+    // above; before that fix, the name containing a `\` immediately before
+    // an escaped `'` would have let the quoted word close early under this
+    // exact grammar.
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut script = ServerScript::new("bob", "pw");
+    script.shell_flavor = ShellFlavor::FishLike;
+    let server = start_test_server_with_script(root.path().to_path_buf(), HOST_KEY_1_PEM, script);
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp:// to a fish-like login shell");
+
+    // The exact shape BLOCKER B1 was about: a raw `\` immediately before a
+    // `'`.
+    let name = "a\\'b";
+    let local_name = root.path().join(windows_safe_component(name));
+    let path = RemotePath::root().child(name);
+    fs.mkdir(&path)
+        .unwrap_or_else(|e| panic!("mkdir({name:?}) under a fish-like shell failed: {e:?}"));
+    assert!(local_name.is_dir());
+    fs.remove_dir(&path).expect("remove_dir");
+    assert!(!local_name.exists());
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn scp_download_of_a_multi_megabyte_file_completes_with_a_time_and_create_ack() {
+    // T204 independent acceptance pass, item 2: a real multi-megabyte
+    // `scp -f` download, through the real connector, now that EVERY
+    // download this test server answers sends a `T` record before its `C`
+    // record (see `exec_request`'s own doc comment) - this is therefore a
+    // genuine multi-record (`T` then `C`) exchange, not the single-record
+    // shape the loopback test previously only ever exercised, and it is
+    // large enough (4 MiB, well past any single `Data` frame/window size)
+    // to also prove the per-record acking fix does not stall partway
+    // through a long real transfer.
+    let root = tempfile::tempdir().expect("tempdir");
+    let size = 4 * 1024 * 1024;
+    let mut data = vec![0u8; size];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i % 253) as u8;
+    }
+    std::fs::write(root.path().join("big.bin"), &data).expect("seed big.bin");
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp://");
+
+    let mut reader = fs
+        .open_read(&RemotePath::root().child("big.bin"))
+        .expect("open_read big.bin");
+    let mut read_back = Vec::new();
+    reader.read_to_end(&mut read_back).expect("read_to_end");
+    assert_eq!(read_back.len(), data.len());
+    assert_eq!(read_back, data);
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn sequential_uploads_through_the_same_session_never_leave_an_exec_channel_open() {
+    // T204 independent acceptance pass, item 3 (MAJOR M4's own exact
+    // scenario): 4 sequential real uploads through the SAME
+    // `SystemRemoteConnector`/session - after each one's `finish()` call
+    // returns, the server-side exec channel it opened must already be
+    // fully closed (this server's own `open_channels` counter back at 0),
+    // proving `ScpWriteAdapter::finish`'s EOF-then-wait-for-exit fix
+    // actually runs to completion before the NEXT upload starts, rather
+    // than leaking the remote `scp -t` process/exec channel for the rest
+    // of the session.
+    let root = tempfile::tempdir().expect("tempdir");
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp://");
+
+    for i in 0..4 {
+        let name = format!("upload_{i}.txt");
+        let bytes = format!("contents of upload {i}").into_bytes();
+        // `Some(modified)`, not `None`: this test server's own `AwaitingT`
+        // phase always expects a `T` record first (`ScpFs::create` only
+        // sends one when a modification time is given) - every other
+        // upload test in this file already supplies one; omitting it here
+        // made the server misread the raw file bytes as a `T` line,
+        // stalling forever waiting for a `\n` that a binary-ish payload
+        // need never contain.
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64);
+        let mut writer = fs
+            .create(
+                &RemotePath::root().child(&name),
+                bytes.len() as u64,
+                Some(modified),
+            )
+            .unwrap_or_else(|e| panic!("create upload {i} failed: {e:?}"));
+        writer.write_all(&bytes).expect("write_all");
+        writer.finish().expect("finish");
+
+        assert_eq!(
+            server.open_channels.load(Ordering::SeqCst),
+            0,
+            "upload {i}'s own exec channel was still open right after `finish()` returned"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(&name)).expect("read back"),
+            bytes,
+            "upload {i} did not actually complete"
+        );
+    }
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn remove_dir_succeeds_when_empty_and_fails_without_deleting_contents_when_not() {
+    // T204 independent acceptance pass, item 4 (MAJOR M1's own exact
+    // scenario): `ScpFs::remove_dir` issues `rmdir`, never `rm -rf` -
+    // confirmed here through the REAL connector, both ways: a genuinely
+    // empty folder is removed, and a non-empty one fails cleanly, with its
+    // contents left completely untouched (never silently deleted).
+    let root = tempfile::tempdir().expect("tempdir");
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp://");
+
+    // An empty folder: `remove_dir` succeeds.
+    let empty_dir = RemotePath::root().child("empty_dir");
+    fs.mkdir(&empty_dir).expect("mkdir empty_dir");
+    fs.remove_dir(&empty_dir)
+        .expect("remove_dir of a genuinely empty folder must succeed");
+    assert!(!root.path().join("empty_dir").exists());
+
+    // A non-empty folder: `remove_dir` must fail, and leave the folder (and
+    // its contents) exactly as they were.
+    let full_dir = RemotePath::root().child("full_dir");
+    fs.mkdir(&full_dir).expect("mkdir full_dir");
+    std::fs::write(root.path().join("full_dir").join("inside.txt"), b"keep me")
+        .expect("seed inside.txt");
+    let err = fs
+        .remove_dir(&full_dir)
+        .expect_err("remove_dir of a non-empty folder must fail, not silently succeed");
+    let _ = err; // The exact RemoteError variant is not F41.19's own contract here - only that it fails.
+    assert!(
+        root.path().join("full_dir").is_dir(),
+        "the non-empty folder itself must still exist"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("full_dir").join("inside.txt")).expect("still readable"),
+        b"keep me",
+        "remove_dir on a non-empty folder must never delete its contents"
+    );
+
+    connector.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn list_succeeds_with_a_real_dangling_symlink_alongside_valid_files() {
+    // T204 independent acceptance pass, items 5 and 6 (MAJOR M2/M3's own
+    // exact scenario): a REAL dangling symlink (not a scripted `ls` row)
+    // sitting next to two ordinary files - `ScpFs::list` must still
+    // succeed (GNU `ls -lanL` exits 1 for the dangling symlink, which
+    // `run_ls` must tolerate when stdout is non-empty), show the broken
+    // link as its own broken-link entry, and keep listing the other, valid
+    // files alongside it rather than dropping them.
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("a.txt"), b"a").expect("seed a.txt");
+    std::fs::write(root.path().join("b.txt"), b"b").expect("seed b.txt");
+    let link_path = root.path().join("broken_link");
+    let target = root.path().join("definitely_missing_target_xyz");
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&target, &link_path).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&target, &link_path).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let created = false;
+    if !created {
+        eprintln!(
+            "skipping list_succeeds_with_a_real_dangling_symlink_alongside_valid_files: \
+             this test environment could not create a dangling symlink (likely missing the \
+             privilege Windows requires without Developer Mode/elevation) - ask the user to \
+             capture this scenario against a real server for reference/ instead"
+        );
+        return;
+    }
+
+    let server = start_test_server(
+        root.path().to_path_buf(),
+        "bob",
+        "pw",
+        HOST_KEY_1_PEM,
+        false,
+    );
+    let connector = SystemRemoteConnector::new();
+    let trust = trusted_known_hosts(&server);
+    let fs = connector
+        .connect(
+            &scp_server_key(&server, "bob"),
+            &password_auth("bob", "pw"),
+            &trust,
+        )
+        .expect("connect over scp://");
+
+    let listing = fs
+        .list(&RemotePath::root())
+        .expect("list must succeed despite the dangling symlink");
+    let mut names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["a.txt", "b.txt", "broken_link"]);
+
+    let broken = listing
+        .entries
+        .iter()
+        .find(|e| e.name == "broken_link")
+        .expect("broken_link must be listed");
+    assert_eq!(broken.meta.kind, RemoteKind::File);
+    assert_eq!(broken.meta.size, 0);
+    assert!(broken.meta.is_link);
+
+    for good in ["a.txt", "b.txt"] {
+        let entry = listing
+            .entries
+            .iter()
+            .find(|e| e.name == good)
+            .unwrap_or_else(|| panic!("{good} must still be listed alongside the broken link"));
+        assert_eq!(entry.meta.kind, RemoteKind::File);
+        assert!(!entry.meta.is_link);
+    }
 
     connector.shutdown(Duration::from_secs(1));
 }

@@ -47,6 +47,7 @@
 //! by value so `Runtime::shutdown_timeout` can bound its own teardown by
 //! `budget`.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -56,12 +57,13 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect};
+use russh::{Channel, ChannelMsg, Disconnect};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File as SftpFile;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, StatusCode};
 
+use super::scp::{ExecOutput, ExecStream, ExecTransport, ScpFs};
 use super::{
     lock, AuthInput, ConnectError, HostKeyInfo, KnownHosts, RemoteConnector, RemoteEntry,
     RemoteError, RemoteFs, RemoteKind, RemoteListing, RemoteMeta, RemotePath, RemoteWriter, Scheme,
@@ -206,9 +208,7 @@ async fn connect_inner(
 ) -> Result<Arc<dyn RemoteFs>, ConnectError> {
     match server.scheme {
         Scheme::Sftp => connect_sftp(server, auth, trust, runtime_handle, shut_down).await,
-        Scheme::Scp => Err(ConnectError::Other(
-            "scp:// is not supported yet.".to_string(),
-        )),
+        Scheme::Scp => connect_scp(server, auth, trust, runtime_handle, shut_down).await,
         Scheme::Ftps => Err(ConnectError::Other(
             "ftps:// is not supported yet.".to_string(),
         )),
@@ -511,6 +511,389 @@ async fn connect_sftp(
         ssh_handle: std::sync::Mutex::new(Some(ssh_handle)),
         shut_down: shut_down.clone(),
     }))
+}
+
+/// Every `russh::Error` reaching here is one exec-channel call (opening the
+/// channel, the exec request itself, or a mid-protocol read/write)
+/// failing: an `IO` error means the connection itself is gone
+/// ([`RemoteError::ConnectionLost`]); everything else has no closer match
+/// than [`RemoteError::Io`].
+fn map_exec_channel_error(e: russh::Error) -> RemoteError {
+    match e {
+        russh::Error::IO(io_err) => RemoteError::ConnectionLost(io_err.to_string()),
+        other => RemoteError::Io(other.to_string()),
+    }
+}
+
+/// Opens one exec-channel session (`SshExec`'s own window onto the
+/// server's shell): [`Channel::exec`], then waits for the server's
+/// `Success`/`Failure` reply to the exec REQUEST itself (never the
+/// command's own eventual exit status, which arrives later as a
+/// [`ChannelMsg::ExitStatus`] - see [`SshExecStream`]/[`exec_run`]).
+async fn exec_open(
+    handle: &client::Handle<ClientHandler>,
+    command: &str,
+) -> Result<Channel<client::Msg>, RemoteError> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(map_exec_channel_error)?;
+    channel
+        .exec(true, command.as_bytes())
+        .await
+        .map_err(map_exec_channel_error)?;
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(channel),
+            Some(ChannelMsg::Failure) => {
+                return Err(RemoteError::Io(
+                    "the server rejected the exec request".to_string(),
+                ))
+            }
+            Some(_) => continue,
+            None => {
+                return Err(RemoteError::ConnectionLost(
+                    "the connection closed before the server replied".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// [`ExecTransport::run`]'s real implementation: opens an exec channel,
+/// then collects every `Data`/`ExtendedData`/`ExitStatus` message until the
+/// channel actually closes.
+///
+/// Review round 1's BLOCKER B2: a real server commonly sends
+/// `CHANNEL_EOF` BEFORE the `exit-status` request, then `CHANNEL_CLOSE` -
+/// stopping at the first `Eof` (as an earlier version of this function
+/// did) loses the exit status outright, silently treating every command
+/// as if it had exited 0 (a failed `rm`/`mv`/`mkdir` reports success, a
+/// missing path's `ls` returns an empty listing instead of `NotFound`, and
+/// the 127-is-`ShellMissing` mapping becomes unreachable). This keeps
+/// reading past `Eof` until `Close` (`russh`'s own exec example does the
+/// same), and - since a `Close` with no `ExitStatus` ever having arrived
+/// would otherwise silently default to "exited 0" - reports that case as
+/// an error instead of guessing a status.
+async fn exec_run(
+    handle: &client::Handle<ClientHandler>,
+    command: &str,
+) -> Result<ExecOutput, RemoteError> {
+    let mut channel = exec_open(handle, command).await?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut status: Option<i32> = None;
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
+            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => stderr.extend_from_slice(&data),
+            Some(ChannelMsg::ExtendedData { .. }) => {}
+            Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status as i32),
+            // Keep reading - a real server often sends `Eof` before the
+            // `exit-status` request, so stopping here would lose it.
+            Some(ChannelMsg::Eof) => continue,
+            Some(ChannelMsg::Close) => break,
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    let status = status.ok_or_else(|| {
+        RemoteError::Io(
+            "the server closed the connection without reporting an exit status".to_string(),
+        )
+    })?;
+    Ok(ExecOutput {
+        stdout,
+        stderr,
+        status,
+    })
+}
+
+/// The real [`ExecTransport`] over one SSH connection (T204): `ScpFs`'s own
+/// window onto the server's shell, opening one exec channel per call
+/// ([`ExecTransport::run`]) or one long-lived channel per streamed
+/// transfer ([`ExecTransport::stream`]) - mirrors `SftpFs`'s own
+/// `check_alive`/`shut_down` handling (MINOR 4, T203's review).
+pub(crate) struct SshExec {
+    handle: Arc<client::Handle<ClientHandler>>,
+    rt: tokio::runtime::Handle,
+    shut_down: Arc<AtomicBool>,
+}
+
+impl SshExec {
+    fn check_alive(&self) -> Result<(), RemoteError> {
+        if self.shut_down.load(Ordering::SeqCst) {
+            Err(RemoteError::ConnectionLost(SHUT_DOWN_TEXT.to_string()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ExecTransport for SshExec {
+    fn run(&self, command: &str) -> Result<ExecOutput, RemoteError> {
+        self.check_alive()?;
+        self.rt.block_on(exec_run(&self.handle, command))
+    }
+
+    fn stream(&self, command: &str) -> Result<Box<dyn ExecStream>, RemoteError> {
+        self.check_alive()?;
+        let channel = self.rt.block_on(exec_open(&self.handle, command))?;
+        Ok(Box::new(SshExecStream {
+            channel: Some(channel),
+            rt: self.rt.clone(),
+            read_buf: VecDeque::new(),
+            stderr: Vec::new(),
+            exit_status: None,
+            eof_seen: false,
+        }))
+    }
+
+    fn close(&self) {
+        if !self.shut_down.load(Ordering::SeqCst) {
+            self.rt.block_on(polite_disconnect(&self.handle));
+        }
+    }
+}
+
+/// The live [`ExecStream`] behind `scp -f`/`scp -t -p`: a thin blocking
+/// adapter over one exec [`Channel`], buffering `Data` bytes for `Read`,
+/// sending via [`Channel::data_bytes`] for `Write`, and accumulating
+/// `ExtendedData` (stderr) throughout so [`ExecStream::finish`] can report
+/// it even when the error that triggered it was observed by `Read`/`Write`
+/// (T204's own `map_stream_io_error`, scp.rs).
+struct SshExecStream {
+    channel: Option<Channel<client::Msg>>,
+    rt: tokio::runtime::Handle,
+    read_buf: VecDeque<u8>,
+    stderr: Vec<u8>,
+    exit_status: Option<i32>,
+    eof_seen: bool,
+}
+
+impl SshExecStream {
+    fn channel_mut(&mut self) -> std::io::Result<&mut Channel<client::Msg>> {
+        self.channel
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("the exec channel has already finished"))
+    }
+}
+
+impl Read for SshExecStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if !self.read_buf.is_empty() {
+                let n = buf.len().min(self.read_buf.len());
+                for slot in buf.iter_mut().take(n) {
+                    *slot = self.read_buf.pop_front().expect("checked len above");
+                }
+                return Ok(n);
+            }
+            if self.eof_seen {
+                return Ok(0);
+            }
+            let rt = self.rt.clone();
+            let channel = self.channel_mut()?;
+            match rt.block_on(channel.wait()) {
+                Some(ChannelMsg::Data { data }) => self.read_buf.extend(data),
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    self.stderr.extend_from_slice(&data)
+                }
+                Some(ChannelMsg::ExtendedData { .. }) => {}
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status as i32)
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => self.eof_seen = true,
+                Some(_) => {}
+                None => self.eof_seen = true,
+            }
+        }
+    }
+}
+
+impl Write for SshExecStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rt = self.rt.clone();
+        let channel = self.channel_mut()?;
+        rt.block_on(channel.data_bytes(buf.to_vec()))
+            .map_err(std::io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ExecStream for SshExecStream {
+    /// Review round 1's MAJOR M4: this is also what `ScpFs::create`'s own
+    /// `finish` now calls (`scp.rs`) once its own ack exchange is done -
+    /// sending EOF on the exec channel's stdin and waiting for the
+    /// channel to actually close mirrors real `sink()`'s own "loop back
+    /// and read stdin until EOF" exit condition. BLOCKER B2's same fix
+    /// applies here too: keep reading past `Eof` until `Close`, and never
+    /// default a missing exit status to 0.
+    fn finish(&mut self) -> Result<(i32, Vec<u8>), RemoteError> {
+        let rt = self.rt.clone();
+        if let Some(channel) = self.channel.as_ref() {
+            let _ = rt.block_on(channel.eof());
+        }
+        let mut closed = false;
+        while !closed {
+            let Some(channel) = self.channel.as_mut() else {
+                break;
+            };
+            match rt.block_on(channel.wait()) {
+                Some(ChannelMsg::Data { .. }) => {}
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    self.stderr.extend_from_slice(&data)
+                }
+                Some(ChannelMsg::ExtendedData { .. }) => {}
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status as i32)
+                }
+                // Keep reading past `Eof`, same reasoning as `exec_run`'s
+                // own BLOCKER B2 fix - only a real `Close` ends this loop.
+                Some(ChannelMsg::Eof) => {}
+                Some(ChannelMsg::Close) => closed = true,
+                Some(_) => {}
+                None => closed = true,
+            }
+        }
+        self.eof_seen = true;
+        self.channel = None;
+        let status = self.exit_status.ok_or_else(|| {
+            RemoteError::ConnectionLost(
+                "the server closed the connection without reporting an exit status".to_string(),
+            )
+        })?;
+        Ok((status, std::mem::take(&mut self.stderr)))
+    }
+}
+
+impl Drop for SshExecStream {
+    /// Review round 1's MAJOR M4: every exec channel this type opens must
+    /// eventually be closed, including when a transfer is cancelled or
+    /// fails before `finish` is ever called (dropping `Box<dyn
+    /// RemoteWriter>`/`Box<dyn Read>` without committing, F3.9) - `Channel`
+    /// itself has no closing `Drop` of its own. `rt.spawn` (not
+    /// `block_on`) so dropping this on a UI/job thread never blocks it
+    /// waiting for the server, and is safe even if the connector's
+    /// runtime has already started shutting down (unlike `block_on`,
+    /// which panics in that case - see `SHUT_DOWN_TEXT`'s own callers);
+    /// the spawned task is simply never polled to completion if the
+    /// runtime disappears first, which is fine for a best-effort close.
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            self.rt.spawn(async move {
+                let _ = channel.eof().await;
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
+/// DESIGN.md's own quoting-probe sample (F41.19, review round 1's BLOCKER
+/// B1): contains `'`, `\`, `$`, a backtick and a space, so any of them
+/// being mis-handled by the login shell's own quoting rules (most
+/// notably `fish`, which treats `\` specially even inside single quotes)
+/// shows up as a mismatch between this and what the probe echoes back.
+const QUOTING_PROBE_SAMPLE: &str = "a'b\\c$d`e f";
+
+/// `exec_run`/the quoting probe both fail the same two ways: either the
+/// command genuinely could not be made to run (or ran and failed), which
+/// is `ShellMissing`, or the exec channel/connection itself is the
+/// problem, which is not a shell-compatibility question at all (review
+/// round 1's MINOR 3: an earlier version of this function reported EVERY
+/// probe `Err` as `ShellMissing`, even a plain dropped connection).
+fn probe_transport_err(e: RemoteError) -> ConnectError {
+    ConnectError::Other(e.reason())
+}
+
+/// The `<reason>` text for a probe that ran but reported failure -
+/// review round 1's MINOR 3: stderr is often empty for a non-POSIX shell
+/// (e.g. `cmd.exe`, which writes its complaint to stdout or just exits
+/// non-zero), which used to leave F41.19's dialog text reading `"...needs
+/// (...): . Try sftp://"` with nothing after the colon.
+fn probe_failure_reason(out: &ExecOutput) -> String {
+    let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if text.is_empty() {
+        format!("exit status {}", out.status)
+    } else {
+        text
+    }
+}
+
+/// Opens the exec-channel transport `scp.rs` needs (F41.19/T204): plain
+/// SSH, no subsystem - just the authenticated `Handle`, wrapped in
+/// [`SshExec`]. Two probes run right after connecting, mirroring
+/// [`connect_sftp`]'s own subsystem-open check:
+/// - `LC_ALL=C pwd`: a shell that cannot run it at all (for example
+///   Windows OpenSSH's default `cmd.exe`) is reported as
+///   [`ConnectError::ShellMissing`] here, rather than only surfacing later
+///   as a per-call `RemoteError::ShellMissing` the first time a panel
+///   tries to list the server;
+/// - the quoting probe (review round 1's BLOCKER B1): `LC_ALL=C printf
+///   '%s' <posix_quote(QUOTING_PROBE_SAMPLE)>`, with the echoed output
+///   required to equal [`QUOTING_PROBE_SAMPLE`] exactly - this catches a
+///   non-POSIX login shell (`fish`, in particular) that `pwd` alone would
+///   never catch, since `pwd` needs no quoting at all to run.
+///
+/// A POSIX shell that runs both probes fine but is missing one of
+/// `ls`/`rm`/`mv`/`mkdir`/`scp` specifically is not caught here - F41.19's
+/// own text names no single probe command that would catch that case up
+/// front, so it instead surfaces later, the same way, as a
+/// `RemoteError::ShellMissing` from whichever call hits it first.
+async fn connect_scp(
+    server: &ServerKey,
+    auth: &AuthInput,
+    trust: &KnownHosts,
+    runtime_handle: &tokio::runtime::Handle,
+    shut_down: &Arc<AtomicBool>,
+) -> Result<Arc<dyn RemoteFs>, ConnectError> {
+    let ssh_handle = ssh_connect(server, auth, trust).await?;
+    let handle = Arc::new(ssh_handle);
+
+    match exec_run(&handle, "LC_ALL=C pwd").await {
+        Ok(out) if out.status == 0 => {}
+        Ok(out) => {
+            polite_disconnect(&handle).await;
+            return Err(ConnectError::ShellMissing(probe_failure_reason(&out)));
+        }
+        Err(e) => {
+            polite_disconnect(&handle).await;
+            return Err(probe_transport_err(e));
+        }
+    }
+
+    let quoted_sample = super::scp::posix_quote(QUOTING_PROBE_SAMPLE)
+        .expect("QUOTING_PROBE_SAMPLE has no NUL byte or line break");
+    let probe_cmd = format!("LC_ALL=C printf '%s' {quoted_sample}");
+    match exec_run(&handle, &probe_cmd).await {
+        Ok(out) if out.status == 0 && out.stdout == QUOTING_PROBE_SAMPLE.as_bytes() => {}
+        Ok(out) if out.status == 0 => {
+            polite_disconnect(&handle).await;
+            return Err(ConnectError::ShellMissing(
+                "the login shell does not quote command arguments the way a POSIX shell does"
+                    .to_string(),
+            ));
+        }
+        Ok(out) => {
+            polite_disconnect(&handle).await;
+            return Err(ConnectError::ShellMissing(probe_failure_reason(&out)));
+        }
+        Err(e) => {
+            polite_disconnect(&handle).await;
+            return Err(probe_transport_err(e));
+        }
+    }
+
+    let exec = SshExec {
+        handle,
+        rt: runtime_handle.clone(),
+        shut_down: shut_down.clone(),
+    };
+    Ok(Arc::new(ScpFs::new(Arc::new(exec))))
 }
 
 /// F41.8's SFTP status-code mapping: `NoSuchFile` to `NotFound`,

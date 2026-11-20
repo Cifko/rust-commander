@@ -12712,22 +12712,61 @@ pub struct AppState { /* ...existing... */
       `PermissionDenied`, `OpUnsupported` to `Unsupported`, and a closed channel to
       `ConnectionLost`.
   - **`ScpFs`** (F41.19):
-    - `posix_quote(s)` gives `'` + `s` with every `'` turned into `'\''` + `'`, and refuses a
-      string that contains NUL or a line break (`NameNotSupported`);
+    - `posix_quote(s)` gives `'` + `s` with every `'` turned into `'\''` + `'` AND every `\`
+      turned into `'\\'` + `'` (both escapes applied in one left-to-right pass, so a quoted
+      result never contains an unescaped `\` - sshd runs the command through the user's login
+      shell, and some shells (fish) treat `\` specially even inside single quotes, so a bare `\`
+      inside the quoted text is not safe to assume is POSIX-sh-only), and refuses a string that
+      contains NUL or a line break (`NameNotSupported`);
     - every command is `LC_ALL=C <cmd> -- <quoted>...`;
+    - at connect time, after the handshake, run a quoting probe in addition to the `pwd`
+      shell-compatibility check: `LC_ALL=C printf '%s' <posix_quote(sample)>` with a sample
+      containing `'`, `\`, `$`, a backtick and a space; if the echoed output does not exactly
+      equal the sample, report `ConnectError::ShellMissing` (this catches a non-POSIX login
+      shell that `pwd` alone would not);
     - `parse_ls` reads `ls -lanL` lines in both the `--full-time` and the POSIX date forms. It
       skips `total`, `.` and `..`. The name is the rest of the line after the eighth field (the
-      eighth and ninth with `--full-time`);
+      eighth and ninth with `--full-time`). A row is only ever treated as a line-break
+      continuation of the row above it when it does not itself start with a 10-character
+      permission string - a device-node row (whose size field is `major, minor`) or an
+      `ls -lanL`-on-a-broken-link row (permissions `l?????????`, fields `?`) must still parse as
+      its own row, never be mistaken for a wrapped name and never drop the valid row before it;
+    - `list` must still succeed when `ls` exits 1 because of a dangling symlink in the folder
+      (GNU `ls -lanL` prints a `l?????????` row for it, writes to stderr, and exits 1) - accept
+      status 1 when stdout is non-empty and parse it, showing such entries as a broken link
+      (`File`, size 0, `is_link`) per F41.6's broken-link fallback, rather than reporting the
+      whole folder as `NotFound`;
     - `scp_codec` encodes and decodes the `C<mode> <size> <name>\n`, `T<m> 0 <a> 0\n`,
       `D`/`E`, `\0`, `\x01msg` and `\x02msg` records;
-    - `open_read`: exec `scp -f -- '<p>'`, send `\0`, read `T` then `C`, stream exactly `size`
-      bytes, then send and expect the trailing `\0`;
+    - `open_read`: exec `scp -f -- '<p>'`, send the initial `\0`; for each `T` record received,
+      reply `\0`; for the `C` record received, reply `\0`; only then stream exactly `size`
+      bytes; read the trailing status byte, then send the final `\0`. (Real `scp -f`/`source()`
+      waits for an ack after every `T`/`C` record before sending data - a client that only acks
+      once, at the end, deadlocks against a real server, since each side ends up waiting on the
+      other.);
     - `create`: exec `scp -t -p -- '<p>'`, wait for `\0`, send `T`, wait for `\0`, send
       `C0644 <size> <basename>`, wait for `\0`, then stream. `finish` sends `\0` and waits for
-      the `\0` acknowledgement;
+      the `\0` acknowledgement, THEN sends EOF on the exec channel's stdin and waits for the
+      channel to report exit status 0 before considering the upload done - real `scp -t`/
+      `sink()` loops back to read another record and only exits once its stdin reaches EOF, so
+      skipping this leaves the remote `scp` process and the exec channel open for the rest of
+      the session (a problem under a server's `MaxSessions` limit on a multi-file transfer).
+      Any exec channel this code opens must eventually be closed (including on cancellation -
+      drop should close it without blocking, never leak it);
     - a `\x02` or `\x01` record becomes `Io(msg)`, `PermissionDenied` or `NotFound`, chosen by
       the message text (`No such file`, `Permission denied`);
-    - exit status 127 or `not found` on stderr for `ls` or `scp` gives `ShellMissing`;
+    - reading a command's exit status must wait for the exec channel to fully close
+      (`ChannelMsg::Close`, after any `Eof`), not stop as soon as `Eof` is seen - a real server
+      commonly sends `CHANNEL_EOF` before the `exit-status` request, so stopping at `Eof` loses
+      the exit status and silently treats every command as if it exited 0;
+    - exit status 127, or a `: command not found` / `: not found` suffix on the LAST line of
+      stderr (not a bare substring match, since GNU tools often echo the offending path into
+      their own error text) for `ls` or `scp`, gives `ShellMissing`;
+    - `remove_dir` uses `rmdir`, not `rm -rf` - the trait's contract is "the folder is already
+      empty" (see `RemoteFs::remove_dir`'s own doc comment and `transfer.rs`'s
+      `remove_plan_source`, which relies on a non-recursive `remove_dir` never deleting anything
+      the plan itself didn't already account for); only the user-facing permanent-delete path
+      uses `rm -rf`, via `remove_tree`;
     - all of this sits behind a small `ExecTransport` trait (`run(cmd) -> (stdout, stderr,
       status)`, `stream(cmd) -> Box<dyn ExecStream>`), so `ScpFs` is unit-tested against a fake
       transport with scripted bytes.
@@ -18415,7 +18454,7 @@ verifier). Each one must be noted and justified in that task's report.
   `NotFound`/`PermissionDenied` mapping confirmed through the live SFTP client against a missing
   path and a server-scripted refusal. `tests/remote_ssh.rs` grew to 24 tests. No production code
   changed in this pass.
-- [ ] T204 (F41): SCP in `remote/scp.rs`.
+- [x] T204 (F41): SCP in `remote/scp.rs`.
   - `posix_quote`, `parse_ls` (GNU `--full-time`, POSIX, BusyBox, and the macOS/BSD sample lines
     from the 5.21 rules), `scp_codec`, `ExecTransport`, and `ScpFs` over it.
   - The real `ExecTransport` over a russh exec channel, in `ssh.rs`.
@@ -18432,6 +18471,51 @@ verifier). Each one must be noted and justified in that task's report.
   - If T203's loopback server supports exec, add one end-to-end upload and download through a
     test exec handler that speaks the sink and source protocol.
   Deps: T203.
+  - Done: this task's own review pass found real bugs serious enough that the F41.19/5.21 spec
+    text itself was rewritten mid-review (search "ScpFs" around line 12714 for the current,
+    corrected text) - the original design text had under-specified the wire protocol in ways
+    that would have failed against any real server. Review round 1 found 3 BLOCKERs: a real
+    shell-injection path through `posix_quote` under a fish login shell, where an unescaped `\`
+    inside a quoted name let `\'` end the quote early (fixed by escaping `\` the same way as `'`,
+    plus a connect-time `printf` quoting round-trip probe that now also catches other non-POSIX
+    login shells); `exec_run` stopping at `ChannelMsg::Eof` instead of waiting for `Close`, which
+    silently defaulted a lost exit status to 0 - meaning a failed `rm`/`mv`/`mkdir` reported as
+    success and `ls`/`stat` on a missing path returned the wrong result (fixed, with the test
+    server now sending `Eof` before `exit_status_request` so this stays caught); and a download
+    protocol bug where the client never acked `T`/`C` records before streaming, which deadlocks
+    against every real `scp -f` server rather than being a benign protocol variant (fixed to ack
+    after every `T` and the `C` record, matching real `scp -f`/`source()`). Plus 4 MAJORs:
+    `remove_dir` used `rm -rf` instead of `rmdir`, violating the "already empty" contract
+    `transfer.rs`'s move cleanup relies on and risking real data loss (fixed); a single dangling
+    symlink made GNU `ls -lanL` exit 1 and the whole folder listing fail instead of showing a
+    broken-link row (fixed, now accepts exit 1 with non-empty stdout and parses it per F41.6's
+    broken-link fallback); an unparseable row (a `/dev` device node, or the broken-link row
+    above) wrongly ate the valid row before it as a false line-break continuation (fixed via a
+    proper "does this look like a row at all" check); and uploads never sent EOF or closed their
+    exec channel, leaking a channel and a remote `scp` process for the session's life - a problem
+    under a server's `MaxSessions` limit on a multi-file upload (fixed: `finish` now sends EOF
+    and waits for exit 0, and the exec stream got a non-blocking `Drop` so cancelled transfers
+    don't leak either). Plus 5 MINORs (a stale `--full-time`-fallback trigger on a path whose
+    name happened to contain "option"; a "not found" substring match that could misfire on a
+    path containing that text; the connect probe conflating a refused shell command with a lost
+    connection; a wrong BusyBox doc comment; untested stat/lstat single-row paths - all fixed).
+    Independent tester pass hit a genuine hang while writing new tests - root-caused to a bug in
+    its own test harness (a missing `T` record left its fake server's state machine waiting
+    forever for a `\n` inside raw file bytes that legitimately never arrives), not in production
+    code - fixed, then added real-connector coverage for: adversarial filenames (leading `-`,
+    `'`, backtick, `$()` and `\` together, plus `-rf`, `--`, `~exploit`, bare `~`) round-tripping
+    correctly through mkdir/rmdir/upload/download/rename/delete, including a from-scratch
+    fish-grammar tokenizer re-parsing the exact wire commands as BLOCKER B1's own regression
+    test; a 4 MiB multi-record download; 4 sequential real uploads through the same session
+    confirming the server's open-exec-channel count returns to 0 after each `finish()` (M4's
+    regression test); `remove_dir`'s empty-only contract holding end to end; and a real dangling
+    symlink listed correctly alongside valid files. `cargo build`/`cargo test` (2116 lib tests
+    plus every integration test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check`
+    all clean. One pre-existing, unrelated flaky test was observed under full-suite parallel load
+    (`tests/remote.rs::two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_upload_in_order`,
+    untouched by this task, passed cleanly in isolation) - noted for awareness, not acted on here.
+    T209's manual check against a real server remains the only way to confirm literal fish-shell
+    behavior and a real `MaxSessions`-limited OpenSSH server, per DESIGN.md's own test-seam split.
 - [ ] T205 (F41): FTPS in `remote/ftps.rs`.
   - **Before adding the crate,** confirm suppaftp 13.0.0's real feature names for tokio-async plus
     rustls, by reading its downloaded `Cargo.toml` under `~/.cargo/registry/src/...` after
