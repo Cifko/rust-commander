@@ -32,11 +32,13 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::app::{
-    confirm_exit_message, credentials_message, credentials_ok_enabled, mkdir_ok_enabled,
-    transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
+    confirm_exit_message, credentials_message, credentials_ok_enabled, host_key_changed_error_text,
+    host_key_fingerprint_value, host_key_unknown_message_parts, mkdir_ok_enabled,
+    remote_credentials_message, transfer_ok_enabled, transfer_prompt, transfer_title, Dialog,
+    HostKeyPrompt,
 };
-use crate::net::UncTarget;
 use crate::ops::OpKind;
+use crate::remote::{HostKeyInfo, ServerKey};
 use crate::ui::palette::{set_text_field_selection, Palette};
 
 /// The space, in points, kept above every dialog's button row, so the row sits
@@ -291,8 +293,37 @@ fn restore_focus_lost_to_forced_resize(
 /// not) would reintroduce exactly the permanent-widening bug above, even
 /// with [`modal_needs_resize`]/[`modal`] left untouched.
 fn set_modal_width_bounds(ui: &mut egui::Ui, preferred_min_width: f32) {
-    let max_width =
-        (modal_max_width(ui.ctx()) - 2.0 * DIALOG_BUTTON_ROW_MARGIN).max(MODAL_MIN_WIDTH_FLOOR);
+    set_modal_width_bounds_with_cap(ui, preferred_min_width, f32::INFINITY);
+}
+
+/// Same as [`set_modal_width_bounds`], but additionally caps the modal's own
+/// width at `reading_width_cap` (T198, ux-review round 1 MINOR):
+/// `set_modal_width_bounds`'s own "whatever fits the window" width let the
+/// host-key dialogs' one-sentence/fingerprint lines stretch across almost
+/// the whole window at a wide size (a ~195-character row at 1200px) -
+/// `show_host_key` calls this with `480.0` for both of its dialogs instead,
+/// capping them at a comfortable reading width. Every other dialog still
+/// goes through [`set_modal_width_bounds`] above, which passes
+/// `f32::INFINITY` here so `reading_width_cap` never actually binds for
+/// them.
+///
+/// Reuses [`set_modal_width_bounds`]'s own `ui.is_sizing_pass()` gate
+/// unchanged (see its doc comment for why `ui.set_max_width` may only ever
+/// raise the ceiling outside a sizing pass, never lower it, without
+/// permanently widening what gets measured and cached): folding
+/// `reading_width_cap` into `max_width` itself, via a plain `.min(..)`
+/// *before* that gate runs, can only ever make the value this function was
+/// already about to use smaller, never larger - so it can never trigger that
+/// bug, including at a window narrow enough that the ordinary `max_width`
+/// (ignoring the cap) is itself already narrower than `reading_width_cap`.
+fn set_modal_width_bounds_with_cap(
+    ui: &mut egui::Ui,
+    preferred_min_width: f32,
+    reading_width_cap: f32,
+) {
+    let max_width = (modal_max_width(ui.ctx()) - 2.0 * DIALOG_BUTTON_ROW_MARGIN)
+        .max(MODAL_MIN_WIDTH_FLOOR)
+        .min(reading_width_cap);
     if ui.is_sizing_pass() {
         ui.set_max_width(max_width);
     }
@@ -427,11 +458,15 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
             let base = egui::Id::new("credentials_dialog");
             id == base.with("user") || id == base.with("password")
         }
-        // T198 gives `RemoteCredentials` its real rendering (reusing
-        // `show_credentials`'s own shape, per F41.5); until then
-        // `show_remote_placeholder` below has no text field at all, so
-        // this can never be true for either new variant yet.
-        Dialog::RemoteCredentials { .. } | Dialog::HostKey { .. } => false,
+        // T198: `RemoteCredentials` reuses `show_credentials`'s own shape
+        // (F41.5), under its own `"remote_credentials_dialog"` id so the two
+        // dialogs' fields can never be mistaken for one another.
+        Dialog::RemoteCredentials { .. } => {
+            let base = egui::Id::new("remote_credentials_dialog");
+            id == base.with("user") || id == base.with("password")
+        }
+        // `HostKey` (T198) has only buttons, no text field.
+        Dialog::HostKey { .. } => false,
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -454,10 +489,13 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
 /// too, rather than silently defaulting to "no live field".
 pub(crate) fn has_live_text_field(dialog: &Dialog) -> bool {
     match dialog {
-        Dialog::MkDir { .. } | Dialog::Transfer { .. } | Dialog::Credentials { .. } => true,
-        // See `is_live_text_field`'s matching arm above: no live field
-        // until T198's real rendering replaces `show_remote_placeholder`.
-        Dialog::RemoteCredentials { .. } | Dialog::HostKey { .. } => false,
+        Dialog::MkDir { .. }
+        | Dialog::Transfer { .. }
+        | Dialog::Credentials { .. }
+        | Dialog::RemoteCredentials { .. } => true,
+        // `HostKey` (T198) has only buttons, no text field - see
+        // `is_live_text_field`'s matching arm above.
+        Dialog::HostKey { .. } => false,
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -536,97 +574,318 @@ pub fn show(
             password,
             error,
             ..
-        } => show_credentials(
-            ctx,
-            target,
-            user,
-            password,
-            error.as_deref(),
-            just_opened,
-            palette,
-        ),
-        // T198 (F41.4/F41.5) gives these their real, reviewed rendering -
-        // `RemoteCredentials` reuses `show_credentials`'s own shape, and
-        // `HostKey` is new UI work; both need the ux-reviewer's own
-        // `VERDICT: APPROVE` CLAUDE.md requires for a `src/ui/**` change.
-        // This task (T197) only adds the `Dialog` variants/data and
-        // `AppState`'s own wiring (`egui`-free, per its own task text), so
-        // until T198 lands this is a minimal, Cancel-only stand-in - see
-        // `show_remote_placeholder`'s own doc comment.
-        Dialog::RemoteCredentials {
-            server_addr, error, ..
         } => {
-            let message = error.clone().unwrap_or_else(|| {
-                format!("The server \"{server_addr}\" needs a user name and password.")
-            });
-            show_remote_placeholder(
+            let message = credentials_message(target);
+            show_credentials(
                 ctx,
-                "remote_credentials_dialog_placeholder",
-                "Connect to server",
-                &message,
+                CredentialsParams {
+                    id_base: "credentials_dialog",
+                    message: &message,
+                },
+                user,
+                password,
+                error.as_deref(),
+                just_opened,
                 palette,
             )
         }
-        Dialog::HostKey { .. } => show_remote_placeholder(
-            ctx,
-            "host_key_dialog_placeholder",
-            "Server key",
-            "This server's identity needs to be confirmed (T198 implements this dialog).",
-            palette,
-        ),
+        // F41.5's "Connect to server" dialog, reusing `show_credentials`'s
+        // own shape under its own id, per this task's own bullet.
+        Dialog::RemoteCredentials {
+            server_addr,
+            user,
+            password,
+            error,
+            ..
+        } => {
+            let message = remote_credentials_message(server_addr);
+            show_credentials(
+                ctx,
+                CredentialsParams {
+                    id_base: "remote_credentials_dialog",
+                    message: &message,
+                },
+                user,
+                password,
+                error.as_deref(),
+                just_opened,
+                palette,
+            )
+        }
+        // F41.4's two host-key dialogs (new UI work, T198).
+        Dialog::HostKey { server, kind, .. } => {
+            show_host_key(ctx, server, kind, just_opened, palette)
+        }
     }
 }
 
-/// A minimal stand-in for `Dialog::RemoteCredentials`/`Dialog::HostKey`'s
-/// real rendering (F41.4/F41.5, task T197): T198 replaces this with the
-/// reviewed design once it lands - `RemoteCredentials` reusing `show_
-/// credentials`'s own shape (its own task bullet says so verbatim), and
-/// `HostKey` as new UI work, both through the ux-reviewer's own `VERDICT:
-/// APPROVE`. Until then, this only shows `message` with a single Cancel
-/// button that can always dismiss the dialog by clicking it - matching
-/// F41.4's/F41.5's own "Cancel: nothing changes, and nothing is stored"
-/// rule for *that* path.
+/// [`HostKeyPrompt::New`]'s one-sentence message, as a `LayoutJob` whose
+/// fingerprint substring is painted in a monospace font (T198, ux-review
+/// round 1 MAJOR - see [`show_host_key`]'s own doc comment for why) while
+/// the rest stays in the dialog's ordinary body font. The three pieces come
+/// from `crate::app::host_key_unknown_message_parts`, so concatenating them
+/// (which is exactly what happens here, just in a `LayoutJob`'s shared
+/// `text` buffer instead of a `String`) gives the same text
+/// `host_key_unknown_message`'s own plain-`String` version returns - a
+/// headless test can still find the whole sentence as one painted
+/// `Shape::Text` (`galley.job.text`), unaffected by the per-section font
+/// change. Every section's `color` is `Color32::PLACEHOLDER`, the same
+/// sentinel a plain `ui.label(&str)` resolves under the hood
+/// (`egui::WidgetText::into_layout_job`'s `Text` arm) - so this paints in
+/// exactly the same colour an unstyled label would, in every theme.
+fn host_key_unknown_job(
+    ui: &egui::Ui,
+    server: &ServerKey,
+    info: &HostKeyInfo,
+) -> egui::text::LayoutJob {
+    let (prefix, fingerprint, suffix) = host_key_unknown_message_parts(server, info);
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &prefix,
+        0.0,
+        egui::TextFormat {
+            font_id: body_font.clone(),
+            color: egui::Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &fingerprint,
+        0.0,
+        egui::TextFormat {
+            font_id: mono_font,
+            color: egui::Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &suffix,
+        0.0,
+        egui::TextFormat {
+            font_id: body_font,
+            color: egui::Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// One row of [`HostKeyPrompt::Changed`]'s `Trusted key:`/`Key now offered:`
+/// pair (T198, ux-review round 2 MAJOR - both the ux-reviewer and the code
+/// reviewer independently found the same root cause): `label` at a fixed
+/// `label_width` (the wider of the two labels' own measured widths, passed
+/// in by the caller so both rows share one value, rather than each row
+/// measuring only its own label - that is exactly what kept the two values'
+/// left edges aligned with the round 1 `egui::Grid` this replaces), then the
+/// `ED25519 SHA256:...`-shaped `value` in a monospace
+/// [`egui::Label::wrap`]ping label that takes whatever width is left in the
+/// row.
 ///
-/// T197 review round 1 (ux-reviewer Finding 77) found an earlier version of
-/// this doc comment wrongly claimed Enter could never reach a real
-/// confirm/trust decision through this stand-in at all. That is not true:
-/// this function never requests focus for its one Cancel button, so
-/// `ui/mod.rs::resolve_dialog_enter`'s own "nothing is focused" fallback is
-/// always the one that answers an Enter press here, not a button this file
-/// drew - and that fallback's default is Confirm (`AppState::confirm_dialog`,
-/// F41.4's own "Trust and connect (default; Enter)" for `HostKey::New`,
-/// and the ordinary default for `RemoteCredentials`, same as `Credentials`),
-/// except for `HostKey::Changed`, which `resolve_dialog_enter` special-cases
-/// to Cancel (F41.4: "Cancel (the default: Enter and Esc both cancel)").
-/// That routing lives in `ui/mod.rs`, not here, and is unaffected by
-/// whatever T198 ends up actually drawing for either dialog's buttons.
-/// Not reachable through a real connection today (`main.rs` only installs
-/// `NoRemoteConnector`; a later task installs the real one) and never
-/// exercised by T197's own tests, which are `egui`-free per its task text.
-fn show_remote_placeholder(
+/// The `egui::Grid` this replaces sized its value column to fit its
+/// longest cell, with no wrapping at all and no respect for
+/// `set_modal_width_bounds_with_cap`'s own 480pt reading-width cap, because
+/// a `Grid` column's width comes from its cells' own intrinsic desired
+/// width, not from the `Ui`'s `max_width`. A long `key_type` (SSH key types
+/// are not a fixed-width enum - `known_hosts.rs`'s own on-disk format uses
+/// OpenSSH's own names verbatim, e.g. `ecdsa-sha2-nistp256`) could then make
+/// the whole dialog wider than the window at the app's real minimum size
+/// (626x322, `min_inner_size_floor`), cutting off the very fingerprint text
+/// and buttons this security dialog exists to let the user check. A plain
+/// `ui.horizontal` row has no such column-sizing step - the value label's
+/// own wrap width is simply `ui.available_width()` at the point it is
+/// built, which already reflects the modal's real (possibly capped) width,
+/// so it wraps instead of overflowing.
+fn host_key_fingerprint_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    info: &HostKeyInfo,
+    label_width: f32,
+    row_height: f32,
+) {
+    ui.horizontal(|ui| {
+        // `add_sized` centres its content, which would leave the shorter
+        // label indented relative to the longer one; painting it directly
+        // into an exact-size, left-aligned allocation keeps both labels'
+        // text starting at the same left edge regardless of their own
+        // width, while still reserving exactly `label_width` so the value
+        // column after it stays aligned between the two rows.
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(label_width, row_height), egui::Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        ui.add(
+            egui::Label::new(egui::RichText::new(host_key_fingerprint_value(info)).monospace())
+                .wrap(),
+        );
+    });
+}
+
+/// F41.4's two host-key dialogs (`Dialog::HostKey`, T198): `kind` picks
+/// between `Unknown server` (a server never seen before,
+/// [`HostKeyPrompt::New`]) and `Warning: server key changed` (a known host
+/// offering a different key, [`HostKeyPrompt::Changed`]) - different title,
+/// body and buttons, but the same modal id/mechanics (forced-resize focus
+/// recovery, [`DialogButtons`] registration under [`main_dialog_scope`])
+/// every other dialog in this file shares, so Tab/Shift+Tab move focus
+/// between the two buttons and `ui/mod.rs::handle_keyboard` maps Enter to
+/// whichever one is actually focused (F32).
+///
+/// Each variant's *default* (focused-on-open) button is given focus the same
+/// before-and-after-build way [`confirm_modal_with_yes_id`]/
+/// [`show_confirm_exit_with_ids`] already do for Yes/No: `New`'s is `Trust
+/// and connect` (F41.4: "default; Enter"), built first; `Changed`'s is
+/// `Cancel` (F41.4: "the default: Enter and Esc both cancel"), also built
+/// first, so Tab from it lands on `Replace the key and connect` (F41.4/T198:
+/// "Tab reaches the replace button"). `ui/mod.rs::resolve_dialog_enter`'s own
+/// unconditional "nothing focused -> cancel" fallback for `Changed` stays in
+/// place as a second line of defence (e.g. a forced-resize frame that
+/// couldn't restore focus), but with Cancel actually focused from the first
+/// visible frame on, that fallback is no longer the only thing making Enter
+/// cancel here.
+///
+/// Both "Trust and connect" and "Replace the key and connect" are registered
+/// as [`DialogButton::Ok`] (the single affirmative action, same "OK-shaped"
+/// role `ui/mod.rs::resolve_dialog_enter`'s own doc comment already uses to
+/// describe this dialog's non-`Changed` default) rather than `Yes`; either
+/// maps to [`DialogOutcome::Confirm`] (`DialogButton::outcome`), so nothing
+/// behavioural depends on the choice.
+///
+/// ux-review fixes:
+/// - **MAJOR (fingerprint legibility, round 1).** A proportional font at two
+///   different horizontal offsets (the `Trusted key:`/`Key now offered:`
+///   labels have different widths) made the two fingerprints hard to
+///   compare character-by-character, and a proportional font also renders
+///   lowercase `l` and capital `I` almost identically - both matter here
+///   because a misread could mean accepting a MITM'd key. `Changed` now
+///   lays each row out as a label at a shared fixed width (the wider of the
+///   two labels', so both values still start at a common left edge) followed
+///   by the `ED25519 SHA256:...` value in a monospace font
+///   ([`host_key_fingerprint_row`]/[`host_key_fingerprint_value`]). `New`'s
+///   own sentence gets the matching treatment for its one fingerprint, via
+///   a manually-built `egui::text::LayoutJob` with just that substring in a
+///   monospace section ([`crate::app::host_key_unknown_message_parts`]) -
+///   the sentence's own text is unchanged, only its fingerprint's font.
+/// - **MAJOR (value wrapping, round 2 - both reviewers independently found
+///   the same root cause).** Round 1's fix used an `egui::Grid` for
+///   `Changed`'s two rows, which sized its value column to fit its longest
+///   cell with no wrapping at all, ignoring
+///   [`set_modal_width_bounds_with_cap`]'s own reading-width cap below (a
+///   `Grid` column's width is driven by its cells' intrinsic desired width,
+///   not the `Ui`'s `max_width`). A long `key_type` (SSH key types are not a
+///   fixed-width enum - e.g. `ecdsa-sha2-nistp256`) could then make the
+///   whole dialog wider than the window at the app's real minimum size,
+///   cutting off the very fingerprint text and buttons this security dialog
+///   exists to let the user check. [`host_key_fingerprint_row`] replaces the
+///   `Grid` with a plain `ui.horizontal` row per key instead, whose value
+///   label wraps ([`egui::Label::wrap`]) to whatever width
+///   `ui.available_width()` actually leaves after the fixed-width label -
+///   which already reflects the modal's real, possibly-capped width, so it
+///   wraps instead of overflowing. (Round 1 also made the offered row's
+///   value `.strong()`; dropped in round 2 - a MINOR finding that it had no
+///   visible effect in this app's `LIGHT` theme, where `strong` and body
+///   text share one colour, and the monospace/alignment change already does
+///   the actual distinguishing work.)
+/// - **MINOR (reading width).** [`set_modal_width_bounds_with_cap`] caps
+///   both dialogs at 480 points, rather than [`set_modal_width_bounds`]'s
+///   ordinary "whatever fits the window" rule, which let a one-sentence/
+///   fingerprint row stretch across almost the whole window at a wide size.
+/// - **MINOR (which button is "safe").** Every other two-button dialog in
+///   this app (including `New` above) keeps Cancel rightmost, but `Changed`
+///   keeps Cancel *first* (so Tab from it reaches Replace, per F41.4's own
+///   Tab-order text) - risky for a mouse user who habitually clicks the
+///   rightmost button to dismiss. Rather than reorder the buttons (which
+///   would contradict that same F41.4 text), `Replace the key and connect`'s
+///   own label is painted in `palette.error_text`, so it visually reads as
+///   the dangerous action rather than a neutral dismiss; an extra
+///   [`DIALOG_BUTTON_GAP`] of space before it also sets it further apart
+///   from Cancel than the row's own uniform button spacing would.
+fn show_host_key(
     ctx: &egui::Context,
-    id: &str,
-    title: &str,
-    message: &str,
+    server: &ServerKey,
+    kind: &HostKeyPrompt,
+    just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
-    let id = egui::Id::new(id);
+    let id = egui::Id::new("host_key_dialog");
     let forced_resize = modal_needs_resize(ctx, id);
     let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
     let mut outcome = None;
     let mut buttons = DialogButtons::default();
     modal(id, ctx, forced_resize).show(ctx, |ui| {
-        set_modal_width_bounds(ui, 320.0);
-        ui.heading(title);
-        ui.separator();
-        ui.colored_label(palette.error_text, message);
-        dialog_button_row(ui, |ui| {
-            let cancel_response = ui.button("Cancel");
-            buttons.push(&cancel_response, DialogButton::Cancel);
-            if cancel_response.clicked() {
-                outcome = Some(DialogOutcome::Cancel);
+        set_modal_width_bounds_with_cap(ui, 320.0, 480.0);
+        match kind {
+            HostKeyPrompt::New(info) => {
+                ui.heading("Unknown server");
+                ui.separator();
+                ui.label(host_key_unknown_job(ui, server, info));
+                dialog_button_row(ui, |ui| {
+                    if just_opened {
+                        let peeked_trust_id = ui.next_auto_id();
+                        ctx.memory_mut(|m| m.request_focus(peeked_trust_id));
+                    }
+                    let trust_response = ui.button("Trust and connect");
+                    if just_opened {
+                        trust_response.request_focus();
+                    }
+                    buttons.push(&trust_response, DialogButton::Ok);
+                    if trust_response.clicked() {
+                        outcome = Some(DialogOutcome::Confirm);
+                    }
+                    let cancel_response = ui.button("Cancel");
+                    buttons.push(&cancel_response, DialogButton::Cancel);
+                    if cancel_response.clicked() {
+                        outcome = Some(DialogOutcome::Cancel);
+                    }
+                });
             }
-        });
+            HostKeyPrompt::Changed { trusted, offered } => {
+                ui.heading("Warning: server key changed");
+                ui.separator();
+                ui.colored_label(palette.error_text, host_key_changed_error_text(server));
+                ui.add_space(4.0);
+                const TRUSTED_LABEL: &str = "Trusted key:";
+                const OFFERED_LABEL: &str = "Key now offered:";
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                let label_width =
+                    crate::ui::panel_view::measure_text(ui, TRUSTED_LABEL, body_font.clone()).max(
+                        crate::ui::panel_view::measure_text(ui, OFFERED_LABEL, body_font),
+                    );
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                host_key_fingerprint_row(ui, TRUSTED_LABEL, trusted, label_width, row_height);
+                ui.add_space(4.0);
+                host_key_fingerprint_row(ui, OFFERED_LABEL, offered, label_width, row_height);
+                dialog_button_row(ui, |ui| {
+                    if just_opened {
+                        let peeked_cancel_id = ui.next_auto_id();
+                        ctx.memory_mut(|m| m.request_focus(peeked_cancel_id));
+                    }
+                    let cancel_response = ui.button("Cancel");
+                    if just_opened {
+                        cancel_response.request_focus();
+                    }
+                    buttons.push(&cancel_response, DialogButton::Cancel);
+                    if cancel_response.clicked() {
+                        outcome = Some(DialogOutcome::Cancel);
+                    }
+                    ui.add_space(DIALOG_BUTTON_GAP);
+                    let replace_response = ui.button(
+                        egui::RichText::new("Replace the key and connect")
+                            .color(palette.error_text),
+                    );
+                    buttons.push(&replace_response, DialogButton::Ok);
+                    if replace_response.clicked() {
+                        outcome = Some(DialogOutcome::Confirm);
+                    }
+                });
+            }
+        }
     });
     restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &[]);
     buttons.store(ctx, main_dialog_scope());
@@ -1218,13 +1477,24 @@ pub(crate) fn show_confirm_exit_with_ids(
     (outcome, yes_id, no_id)
 }
 
-/// F23.5's "Connect to server" dialog (`Dialog::Credentials`): title, the
-/// share/server message ([`credentials_message`]), a `User name:` field, a
-/// `Password:` field (`egui::TextEdit::password`, F23.5's "shows each
-/// character as a bullet"), an inline error line in `palette.error_text`
-/// when `error` is `Some` (F23.5's "The user name or password was not
-/// accepted..." line), and OK (disabled while the user name is blank,
+/// F23.5's "Connect to server" dialog: title, `message` (the share/server
+/// text a caller already built - [`credentials_message`] for
+/// `Dialog::Credentials`, `remote_credentials_message` for
+/// `Dialog::RemoteCredentials`, F41.5), a `User name:` field, a `Password:`
+/// field (`egui::TextEdit::password`, F23.5's "shows each character as a
+/// bullet"), an inline error line in `palette.error_text` when `error` is
+/// `Some` (F23.5's "The user name or password was not accepted..." line),
+/// and OK (disabled while the user name is blank,
 /// [`credentials_ok_enabled`])/Cancel.
+///
+/// T198 (F41.5): `Dialog::RemoteCredentials` "reuses `show_credentials` with
+/// F41.5's text" verbatim (its own task bullet) - `id_base` is what makes
+/// that reuse safe despite the two dialogs never sharing one `egui::Id`
+/// scope: `Dialog::Credentials` passes `"credentials_dialog"` (unchanged from
+/// before this parameter existed) and `Dialog::RemoteCredentials` passes
+/// `"remote_credentials_dialog"`, so a `RemoteCredentials` dialog opening
+/// right after a `Credentials` one closed (or vice versa) starts with no
+/// cached `AreaState`/focus of its own to confuse with the other's.
 ///
 /// T70 brings this up to the same standard as [`text_input_modal`]'s own
 /// field, in three ways (all deferred by T68's own doc comment, which this
@@ -1259,14 +1529,30 @@ pub(crate) fn show_confirm_exit_with_ids(
 ///   pair.
 fn show_credentials(
     ctx: &egui::Context,
-    target: &UncTarget,
+    params: CredentialsParams,
     user: &mut String,
     password: &mut String,
     error: Option<&str>,
     just_opened: bool,
     palette: &Palette,
 ) -> Option<DialogOutcome> {
-    credentials_with_focus_snapshot(ctx, target, user, password, error, just_opened, palette).0
+    credentials_with_focus_snapshot(ctx, params, user, password, error, just_opened, palette).0
+}
+
+/// The fixed, per-call-site parameters [`show_credentials`]/[`credentials_
+/// with_focus_snapshot`] need, grouped into one struct so the function
+/// itself stays under clippy's `too_many_arguments` limit while still
+/// taking `user`/`password`/`error` as their own parameters (they are
+/// live-bound to the dialog's own fields, unlike `id_base`/`message`, which
+/// a caller computes once per call) - the same split [`TextModalParams`]
+/// already uses for [`text_input_modal`]. `id_base` is what lets
+/// `Dialog::Credentials` and `Dialog::RemoteCredentials` (T198, F41.5) share
+/// this one rendering function without sharing one `egui::Id` scope (see
+/// [`show_credentials`]'s own doc comment); `message` is each dialog's own
+/// already-built text (`credentials_message`/`remote_credentials_message`).
+pub(crate) struct CredentialsParams<'a> {
+    id_base: &'a str,
+    message: &'a str,
 }
 
 /// Same as [`show_credentials`], but also returns whether the User name and
@@ -1284,17 +1570,17 @@ fn show_credentials(
 /// itself just discards both.
 pub(crate) fn credentials_with_focus_snapshot(
     ctx: &egui::Context,
-    target: &UncTarget,
+    params: CredentialsParams,
     user: &mut String,
     password: &mut String,
     error: Option<&str>,
     just_opened: bool,
     palette: &Palette,
 ) -> (Option<DialogOutcome>, bool, bool) {
-    let id = egui::Id::new("credentials_dialog");
+    let CredentialsParams { id_base, message } = params;
+    let id = egui::Id::new(id_base);
     let forced_resize = modal_needs_resize(ctx, id);
     let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
-    let message = credentials_message(target);
     let user_field_id = id.with("user");
     let password_field_id = id.with("password");
     // F23.5: "Focus starts in `User name:` when it is empty, and otherwise
@@ -1316,7 +1602,7 @@ pub(crate) fn credentials_with_focus_snapshot(
         set_modal_width_bounds(ui, 320.0);
         ui.heading("Connect to server");
         ui.separator();
-        ui.label(&message);
+        ui.label(message);
         ui.add_space(4.0);
         ui.label("User name:");
         let user_response = ui
@@ -2112,7 +2398,7 @@ mod theme_wiring_tests {
 mod credentials_screen_tests {
     use super::*;
     use crate::app::Side;
-    use crate::net::parse_unc;
+    use crate::net::{parse_unc, UncTarget};
     use crate::theme::LIGHT;
     use std::path::Path;
 
@@ -2248,9 +2534,13 @@ mod credentials_screen_tests {
         let mut user_focused = true;
         let mut password_focused = false;
         let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            let message = credentials_message(&srv_share_target());
             let (_, u, p) = credentials_with_focus_snapshot(
                 &ctx,
-                &srv_share_target(),
+                CredentialsParams {
+                    id_base: "credentials_dialog",
+                    message: &message,
+                },
                 &mut user,
                 &mut password,
                 Some(&error),
@@ -2304,9 +2594,13 @@ mod credentials_screen_tests {
             });
 
             let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+                let message = credentials_message(&srv_share_target());
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_target(),
+                    CredentialsParams {
+                        id_base: "credentials_dialog",
+                        message: &message,
+                    },
                     &mut user,
                     &mut password,
                     None,
@@ -2317,9 +2611,13 @@ mod credentials_screen_tests {
             warm_up.textures_delta.clear();
 
             let mut visible = ctx.run_ui(windowed_input(), |_ui| {
+                let message = credentials_message(&srv_share_target());
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_target(),
+                    CredentialsParams {
+                        id_base: "credentials_dialog",
+                        message: &message,
+                    },
                     &mut user,
                     &mut password,
                     None,
@@ -2343,9 +2641,13 @@ mod credentials_screen_tests {
                 ..windowed_input()
             };
             let mut output = ctx.run_ui(settled_input, |_ui| {
+                let message = credentials_message(&srv_share_target());
                 let _ = credentials_with_focus_snapshot(
                     &ctx,
-                    &srv_share_target(),
+                    CredentialsParams {
+                        id_base: "credentials_dialog",
+                        message: &message,
+                    },
                     &mut user,
                     &mut password,
                     None,

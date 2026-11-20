@@ -6433,6 +6433,13 @@ Acceptance criteria:
   - `sftp://srv` and `scp://srv` on the same host and port share one trusted key, because the SSH
     host key belongs to the host, not the protocol.
   - FTPS has no host keys. F41.20 covers its certificates.
+  - T198's rendering departs from this section's literal wording in two small, ux-reviewer-
+    requested ways, kept here for the record: the fingerprint values are shown in a monospace
+    font (not plain body text) so visually similar characters like `l`/`I`/`1`/`0`/`O` stay
+    distinguishable, laid out in a shared-left-edge column so the trusted/offered values line up;
+    and `Replace the key and connect`'s label is painted in `error_text` (rather than a neutral
+    button style) so it doesn't read as the safe/dismiss choice despite sitting on the right.
+    Neither changes the wording, the button order, or the Tab/default-focus order above.
 - F41.5 **Signing in and credentials.**
   - **SFTP and SCP.** After the host key is accepted, the app signs in with a user name and
     password. It tries `password`, then `keyboard-interactive` with every prompt answered with
@@ -18122,7 +18129,7 @@ verifier). Each one must be noted and justified in that task's report.
   a full multi-step lost-connection-then-local-then-reconnect story, a two-independent-remote-panels
   non-interference test, and tests that lock in the exact current (expected, T199/T200-owned)
   RemoteCheck/dialog-open interaction. cargo build/test (3132+ tests)/clippy/fmt all clean.
-- [ ] T198 (F41): Render the two dialogs in `ui/dialogs.rs`.
+- [x] T198 (F41): Render the two dialogs in `ui/dialogs.rs`.
   - `RemoteCredentials` reuses `show_credentials` with F41.5's text.
   - `HostKey` is new:
     - the title, the text and the wrapped fingerprint lines;
@@ -18136,6 +18143,23 @@ verifier). Each one must be noted and justified in that task's report.
     - typing user and password plus Tab works as in F23.5's existing tests.
   - Needs ux-reviewer APPROVE.
   Deps: T197.
+  Done: RemoteCredentials reuses show_credentials via a generalized CredentialsParams{id_base,
+  message}; HostKey's New/Changed variants render per F41.4/F41.5 with F32's Tab order. The
+  fingerprint rows went through 3 ux-review rounds: an egui::Grid gave the trusted/offered
+  fingerprints a shared left edge and a monospace font (fixing a MAJOR legibility issue - l/I/1/0/O
+  are visually identical in the proportional font), but the Grid ignored the dialog's reading-width
+  cap and could overflow the real minimum window width with a long key type (a second MAJOR,
+  since it cut off both the fingerprint text and a button); replaced with a plain horizontal row
+  per key (fixed-width left-aligned label, wrapping monospace value) that respects the cap at any
+  window size. The Replace button's label is painted in error_text so it doesn't read as the
+  neutral/safe choice despite sitting on the right (F41.4 annotated with this and the monospace/
+  grid departures for the record). ux-reviewer Finding 78/T230 (spec wording for Changed's "what
+  to do" text) was filed for the designer, not addressed here. An independent tester pass added
+  acceptance tests for the full F41.5 flow through real dispatch (typed credentials actually
+  reaching the connector), real button clicks (not just Tab+Enter) for every Trust/Cancel/Replace
+  path, a double host-key-rotation scenario confirming the second Changed dialog compares against
+  the just-stored key not the original, and a regression test for the two labels' shared left
+  edge. cargo build/test (1994+ tests)/clippy/fmt all clean.
 - [ ] T199 (F41): The transfer engine in `remote/transfer.rs` (F41.9-F41.11 jobs and F41.14's
   `upload_job`), egui-free.
   - `EndpointRef`, `TransferDest`, the planner with the 64-level guard, and `copy_job`,

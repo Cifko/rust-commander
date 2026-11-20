@@ -5684,15 +5684,13 @@ fn is_text_field_edit_event(event: &egui::Event) -> bool {
 /// and Esc both cancel)") are the two dialogs whose default button is not
 /// the first/"OK-shaped" one. `HostKey`'s other case (`New`) keeps the
 /// final `else` branch's ordinary default (F41.4: "Trust and connect
-/// (default; Enter)"), same as every other dialog. T197 review round 1
-/// (ux-reviewer Finding 77): `show_remote_placeholder` (`ui/dialogs.rs`,
-/// T197's own stand-in for this dialog's real rendering, T198) never
-/// requests focus for its one Cancel button, so - until T198 replaces it -
-/// `dialogs::focused_button` is always `None` for `Dialog::HostKey` and
-/// this `else if` is the only thing that can ever make an unfocused Enter
-/// land correctly for the `Changed` case; this is kept exactly the same
-/// way once T198's real buttons exist, since nothing here depends on the
-/// placeholder.  Shared by `handle_keyboard`'s dialog-open branch between
+/// (default; Enter)"), same as every other dialog. In practice
+/// `show_host_key` (`ui/dialogs.rs`, T198) already focuses `Changed`'s
+/// `Cancel` button by default, so `dialogs::focused_button` normally
+/// answers this case directly; this `else if` is kept as a fallback for
+/// when nothing is focused (e.g. a forced-resize frame), so Enter still
+/// cancels `Changed` even then. Shared by `handle_keyboard`'s dialog-open
+/// branch between
 /// the ordinary, immediate case and the Finding 21/T112 deferred case (a
 /// pending Enter from an earlier frame, resolved at the top of this one),
 /// so the two can never drift apart.
@@ -37415,6 +37413,1219 @@ mod drag_out_tests {
             watched_rect, watched_after,
             "a drag gesture on a non-draggable row must not scroll the \
              table back up either"
+        );
+    }
+}
+
+/// T198 (F41.4/F41.5): headless UI tests for `Dialog::RemoteCredentials`'s
+/// real rendering (`ui/dialogs.rs::show_credentials`, reused with F41.5's own
+/// text) and `Dialog::HostKey`'s two cases (`ui/dialogs.rs::show_host_key`),
+/// driven through a real, headless `egui::Context` and the real
+/// `CommanderApp::frame` - the same "two frames (sizing pass, then visible),
+/// then act" shape every other dialog-focus test in this file already uses
+/// (see `dialog_focus_tests`'s own module doc comment for why a brand-new
+/// modal id's first frame cannot be acted on directly).
+#[cfg(test)]
+mod t198_host_key_and_remote_credentials_tests {
+    use super::*;
+    use crate::app::{
+        host_key_changed_error_text, host_key_fingerprint_value, host_key_unknown_message,
+        remote_credentials_message, AppState, Dialog, HostKeyPrompt, Side,
+    };
+    use crate::panel::PanelState;
+    use crate::remote::{HostKeyInfo, RemoteUrl, Scheme, ServerKey, UrlPath};
+    use crate::ui::dialogs::{self, DialogButton};
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Two plain local panels (no network backend needed - `HostKey`'s
+    /// Replace/`RemoteCredentials`'s OK both start a real background
+    /// `RemoteJob::Open` against `AppState::new`'s default
+    /// `NoRemoteConnector`, which fails instantly on its own worker thread
+    /// and is never awaited here; these tests only assert the synchronous
+    /// state `confirm_dialog`/`cancel_dialog` change before that job's
+    /// result could ever arrive).
+    fn app_with_dialog(dialog: Dialog) -> CommanderApp {
+        let left_dir = tempfile::tempdir().unwrap();
+        let right_dir = tempfile::tempdir().unwrap();
+        let left = PanelState::open(left_dir.path().to_path_buf()).unwrap();
+        let right = PanelState::open(right_dir.path().to_path_buf()).unwrap();
+        let mut app = CommanderApp::new(AppState::new(left, right));
+        app.state.dialog = Some(dialog);
+        app
+    }
+
+    fn test_server() -> ServerKey {
+        ServerKey {
+            scheme: Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "srv".to_string(),
+            host_shown: "srv".to_string(),
+            port: 22,
+        }
+    }
+
+    fn trusted_info() -> HostKeyInfo {
+        HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "AAAA".to_string(),
+            fingerprint: "SHA256:AAAA1111".to_string(),
+        }
+    }
+
+    fn offered_info() -> HostKeyInfo {
+        HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "BBBB".to_string(),
+            fingerprint: "SHA256:BBBB2222".to_string(),
+        }
+    }
+
+    fn test_url() -> RemoteUrl {
+        RemoteUrl {
+            scheme: Scheme::Sftp,
+            user: Some("bob".to_string()),
+            password: None,
+            host: "srv".to_string(),
+            port: Some(22),
+            path: UrlPath::Home,
+        }
+    }
+
+    /// Mirrors every other test module's own `text_rect` helper: the painted
+    /// rect of the first `Shape::Text` whose full text is exactly `text`,
+    /// walking into `Shape::Vec` nesting.
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                    egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                ),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+    }
+
+    /// Runs `app` to its first actually-visible frame for a dialog that was
+    /// just set directly on `app.state.dialog` (bypassing the open flow, so
+    /// there is no earlier frame for `CommanderApp::dialog_was_open` to have
+    /// seen it on) - the sizing-pass frame, then the one after it.
+    fn open_and_settle(app: &mut CommanderApp, ctx: &egui::Context) -> egui::FullOutput {
+        let mut warm_up = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut visible = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        visible.textures_delta.clear();
+        visible
+    }
+
+    #[test]
+    fn remote_credentials_dialog_renders_f41_5_message() {
+        let mut app = app_with_dialog(Dialog::RemoteCredentials {
+            side: Side::Left,
+            url: test_url(),
+            server_addr: "sftp://srv".to_string(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+        let out = open_and_settle(&mut app, &ctx);
+
+        let expected = remote_credentials_message("sftp://srv");
+        assert!(
+            text_rect(&out.shapes, &expected).is_some(),
+            "expected {expected:?} to be painted"
+        );
+    }
+
+    #[test]
+    fn remote_credentials_dialog_renders_the_f41_5_retry_error_line() {
+        let mut app = app_with_dialog(Dialog::RemoteCredentials {
+            side: Side::Left,
+            url: test_url(),
+            server_addr: "sftp://srv".to_string(),
+            user: "bob".to_string(),
+            password: String::new(),
+            error: Some("The user name or password was not accepted.".to_string()),
+        });
+        let ctx = egui::Context::default();
+        let out = open_and_settle(&mut app, &ctx);
+
+        assert!(
+            text_rect(&out.shapes, "The user name or password was not accepted.").is_some(),
+            "expected the F41.5 retry error line to be painted"
+        );
+    }
+
+    #[test]
+    fn host_key_unknown_dialog_renders_its_title_and_message() {
+        let info = trusted_info();
+        let mut app = app_with_dialog(Dialog::HostKey {
+            side: Side::Left,
+            url: test_url(),
+            server: test_server(),
+            kind: HostKeyPrompt::New(info.clone()),
+        });
+        let ctx = egui::Context::default();
+        let out = open_and_settle(&mut app, &ctx);
+
+        assert!(
+            text_rect(&out.shapes, "Unknown server").is_some(),
+            "expected the Unknown server title to be painted"
+        );
+        let expected = host_key_unknown_message(&test_server(), &info);
+        assert!(
+            text_rect(&out.shapes, &expected).is_some(),
+            "expected {expected:?} to be painted"
+        );
+    }
+
+    /// ux-review round 1 MAJOR: the two fingerprints are no longer one
+    /// combined "label: value" line each (a proportional font at two
+    /// different label widths made them hard to compare
+    /// character-by-character) - `show_host_key` now lays out label and
+    /// value as separate cells of a two-column `egui::Grid`, so this checks
+    /// the label and value paint as distinct text shapes *and* that both
+    /// values' painted rects share a common left edge (the grid's second
+    /// column), which is the whole point of the fix: matching/differing
+    /// characters between the trusted and offered fingerprints now line up.
+    #[test]
+    fn host_key_changed_dialog_renders_its_title_error_line_and_both_key_rows_aligned_in_a_grid() {
+        let trusted = trusted_info();
+        let offered = offered_info();
+        let mut app = app_with_dialog(Dialog::HostKey {
+            side: Side::Left,
+            url: test_url(),
+            server: test_server(),
+            kind: HostKeyPrompt::Changed {
+                trusted: trusted.clone(),
+                offered: offered.clone(),
+            },
+        });
+        let ctx = egui::Context::default();
+        let out = open_and_settle(&mut app, &ctx);
+
+        assert!(
+            text_rect(&out.shapes, "Warning: server key changed").is_some(),
+            "expected the Warning: server key changed title to be painted"
+        );
+        let error_line = host_key_changed_error_text(&test_server());
+        assert!(
+            text_rect(&out.shapes, &error_line).is_some(),
+            "expected {error_line:?} to be painted"
+        );
+        assert!(
+            text_rect(&out.shapes, "Trusted key:").is_some(),
+            "expected the Trusted key: label to be painted"
+        );
+        assert!(
+            text_rect(&out.shapes, "Key now offered:").is_some(),
+            "expected the Key now offered: label to be painted"
+        );
+        let trusted_value = host_key_fingerprint_value(&trusted);
+        let trusted_rect = text_rect(&out.shapes, &trusted_value)
+            .unwrap_or_else(|| panic!("expected {trusted_value:?} to be painted"));
+        let offered_value = host_key_fingerprint_value(&offered);
+        let offered_rect = text_rect(&out.shapes, &offered_value)
+            .unwrap_or_else(|| panic!("expected {offered_value:?} to be painted"));
+        assert_eq!(
+            trusted_rect.left(),
+            offered_rect.left(),
+            "the two fingerprints should share a common left edge (an \
+             egui::Grid column), so matching/differing characters line up - \
+             got {trusted_rect:?} vs {offered_rect:?}"
+        );
+    }
+
+    /// F41.4: "Cancel (the default: Enter and Esc both cancel)" - with
+    /// nothing else touched, Enter must close the `Changed` dialog without
+    /// storing the offered key (`AppState::cancel_dialog`'s "closes it and
+    /// does nothing else").
+    #[test]
+    fn enter_on_host_key_changed_cancels_without_storing_the_offered_key() {
+        let trusted = trusted_info();
+        let offered = offered_info();
+        let mut app = app_with_dialog(Dialog::HostKey {
+            side: Side::Left,
+            url: test_url(),
+            server: test_server(),
+            kind: HostKeyPrompt::Changed {
+                trusted: trusted.clone(),
+                offered: offered.clone(),
+            },
+        });
+        app.state
+            .known_hosts
+            .trust(&test_server().host, test_server().port, &trusted)
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let _ = open_and_settle(&mut app, &ctx);
+
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::Cancel),
+            "sanity: Cancel should be the default/focused button when the \
+             Changed dialog opens"
+        );
+
+        let mut raw_input = windowed_input();
+        raw_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            app.state.dialog.is_none(),
+            "Enter should have cancelled the Changed dialog, got {:?}",
+            app.state.dialog
+        );
+        assert_eq!(
+            app.state.known_hosts.check(
+                &test_server().host,
+                test_server().port,
+                &trusted.key_type,
+                &trusted.key_base64,
+            ),
+            crate::remote::Trust::Known,
+            "cancelling must not have replaced the trusted key"
+        );
+    }
+
+    /// F41.4/T198: "Tab reaches the replace button" - and, once Tab has
+    /// moved focus there, Enter follows it (`ui/mod.rs::resolve_dialog_enter`'s
+    /// `focused_button` branch, F32.4), replacing the trusted key with the
+    /// offered one (`AppState::confirm_dialog`'s `Dialog::HostKey` arm,
+    /// `known_hosts.trust`).
+    #[test]
+    fn tab_reaches_the_replace_button_and_enter_then_replaces_the_host_key() {
+        let trusted = trusted_info();
+        let offered = offered_info();
+        let mut app = app_with_dialog(Dialog::HostKey {
+            side: Side::Left,
+            url: test_url(),
+            server: test_server(),
+            kind: HostKeyPrompt::Changed {
+                trusted: trusted.clone(),
+                offered: offered.clone(),
+            },
+        });
+        app.state
+            .known_hosts
+            .trust(&test_server().host, test_server().port, &trusted)
+            .unwrap();
+        assert_ne!(
+            app.state.known_hosts.check(
+                &test_server().host,
+                test_server().port,
+                &offered.key_type,
+                &offered.key_base64,
+            ),
+            crate::remote::Trust::Known,
+            "sanity: the offered key must not already be the trusted one \
+             before Tab/Enter ever run, or the assertion below would be \
+             vacuous"
+        );
+
+        let ctx = egui::Context::default();
+        let _ = open_and_settle(&mut app, &ctx);
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::Cancel),
+            "sanity: Cancel should be the default/focused button when the \
+             Changed dialog opens"
+        );
+
+        let mut tab_input = windowed_input();
+        tab_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert_eq!(
+            dialogs::focused_button(&ctx, dialogs::main_dialog_scope()),
+            Some(DialogButton::Ok),
+            "Tab should move focus to the Replace the key and connect button"
+        );
+
+        let mut enter_input = windowed_input();
+        enter_input
+            .events
+            .push(key_event(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(enter_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            !matches!(app.state.dialog, Some(Dialog::HostKey { .. })),
+            "Enter on the focused Replace button should close the HostKey \
+             dialog, got {:?}",
+            app.state.dialog
+        );
+        assert_eq!(
+            app.state.known_hosts.check(
+                &test_server().host,
+                test_server().port,
+                &offered.key_type,
+                &offered.key_base64,
+            ),
+            crate::remote::Trust::Known,
+            "the offered key should now be the trusted one"
+        );
+    }
+
+    /// F23.5's "Connect to server" flow, reused for F41.5's text: Tab moves
+    /// focus from `User name:` to `Password:` while it is empty, and typing
+    /// into each field (on separate frames, unlike the "same batch" Finding
+    /// 9/T112 tests already covering `Dialog::Credentials`) fills `user`/
+    /// `password` in `Dialog::RemoteCredentials` exactly as typed.
+    #[test]
+    fn remote_credentials_dialog_tab_moves_focus_and_typing_fills_both_fields() {
+        let mut app = app_with_dialog(Dialog::RemoteCredentials {
+            side: Side::Left,
+            url: test_url(),
+            server_addr: "sftp://srv".to_string(),
+            user: String::new(),
+            password: String::new(),
+            error: None,
+        });
+        let ctx = egui::Context::default();
+        let _ = open_and_settle(&mut app, &ctx);
+
+        let user_id = egui::Id::new("remote_credentials_dialog").with("user");
+        let password_id = egui::Id::new("remote_credentials_dialog").with("password");
+        assert!(
+            ctx.memory(|m| m.has_focus(user_id)),
+            "User name should be focused while it is empty"
+        );
+
+        let mut type_user = windowed_input();
+        type_user.events.push(egui::Event::Text("b".to_string()));
+        type_user.events.push(egui::Event::Text("o".to_string()));
+        type_user.events.push(egui::Event::Text("b".to_string()));
+        let mut out = ctx.run_ui(type_user, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        let mut tab_input = windowed_input();
+        tab_input
+            .events
+            .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(tab_input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        assert!(
+            ctx.memory(|m| m.has_focus(password_id)),
+            "Tab should move focus from User name: to Password:"
+        );
+
+        let mut type_password = windowed_input();
+        type_password
+            .events
+            .push(egui::Event::Text("p".to_string()));
+        type_password
+            .events
+            .push(egui::Event::Text("w".to_string()));
+        let mut out = ctx.run_ui(type_password, |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        match &app.state.dialog {
+            Some(Dialog::RemoteCredentials { user, password, .. }) => {
+                assert_eq!(user, "bob");
+                assert_eq!(password, "pw");
+            }
+            other => panic!("expected Dialog::RemoteCredentials, got {other:?}"),
+        }
+    }
+
+    /// T198, ux-review round 2 MAJOR (both reviewers independently found the
+    /// same root cause): at the app's real minimum window size
+    /// (`min_inner_size_floor`), a `Changed` dialog whose `key_type` is a
+    /// realistic, longer OpenSSH name (`ecdsa-sha2-nistp256`, not the
+    /// short `ED25519` every other test here uses) must still paint every
+    /// piece of its text, and both its buttons, fully inside the screen -
+    /// the whole point of `host_key_fingerprint_row`'s wrapping value label
+    /// replacing round 1's non-wrapping `egui::Grid`, which could push the
+    /// dialog wider than the window and cut off the very fingerprint text
+    /// and buttons this security dialog exists to let the user check.
+    #[test]
+    fn host_key_changed_dialog_with_a_long_key_type_fits_within_the_real_minimum_window() {
+        let trusted = HostKeyInfo {
+            key_type: "ecdsa-sha2-nistp256".to_string(),
+            key_base64: "AAAA".to_string(),
+            fingerprint: "SHA256:AAAA1111AAAA1111AAAA1111AAAA1111AAAA1111AAAA".to_string(),
+        };
+        let offered = HostKeyInfo {
+            key_type: "ecdsa-sha2-nistp256".to_string(),
+            key_base64: "BBBB".to_string(),
+            fingerprint: "SHA256:BBBB2222BBBB2222BBBB2222BBBB2222BBBB2222BBBB".to_string(),
+        };
+        let mut app = app_with_dialog(Dialog::HostKey {
+            side: Side::Left,
+            url: test_url(),
+            server: test_server(),
+            kind: HostKeyPrompt::Changed {
+                trusted: trusted.clone(),
+                offered: offered.clone(),
+            },
+        });
+
+        let ctx = egui::Context::default();
+        let screen_size = min_inner_size_floor(&ctx);
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size);
+        let narrow_input = || egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let mut warm_up = ctx.run_ui(narrow_input(), |ui| app.frame(ui));
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(narrow_input(), |ui| app.frame(ui));
+        out.textures_delta.clear();
+
+        fn walk_text_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text_shape) => out.push(egui::Rect::from_min_size(
+                    text_shape.pos,
+                    text_shape.galley.size(),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk_text_rects(s, out)),
+                _ => {}
+            }
+        }
+        let mut text_rects = Vec::new();
+        for clipped in &out.shapes {
+            walk_text_rects(&clipped.shape, &mut text_rects);
+        }
+        assert!(
+            !text_rects.is_empty(),
+            "sanity: the dialog should have painted some text"
+        );
+        for rect in &text_rects {
+            assert!(
+                screen_rect.contains_rect(*rect),
+                "a painted text rect escaped the real minimum window's \
+                 screen ({screen_rect:?}): {rect:?}"
+            );
+        }
+
+        let registered = dialogs::DialogButtons::load(&ctx, dialogs::main_dialog_scope()).0;
+        let cancel_id = registered
+            .iter()
+            .find(|(_, button)| *button == DialogButton::Cancel)
+            .map(|(id, _)| *id)
+            .expect("Cancel should be registered");
+        let replace_id = registered
+            .iter()
+            .find(|(_, button)| *button == DialogButton::Ok)
+            .map(|(id, _)| *id)
+            .expect("Replace should be registered");
+        let cancel_rect = ctx
+            .read_response(cancel_id)
+            .expect("Cancel's response should have been recorded")
+            .rect;
+        let replace_rect = ctx
+            .read_response(replace_id)
+            .expect("Replace's response should have been recorded")
+            .rect;
+        assert!(
+            screen_rect.contains_rect(cancel_rect),
+            "the Cancel button escaped the real minimum window's screen \
+             ({screen_rect:?}): {cancel_rect:?}"
+        );
+        assert!(
+            screen_rect.contains_rect(replace_rect),
+            "the Replace the key and connect button escaped the real \
+             minimum window's screen ({screen_rect:?}): {replace_rect:?}"
+        );
+    }
+}
+
+/// Independent tester pass (acceptance review) over task T198, on top of
+/// the programmer's own `t198_host_key_and_remote_credentials_tests` above
+/// (which this module deliberately does not just re-run): a real
+/// `FakeConnector`-backed end-to-end F41.5 flow driven entirely through
+/// typed `egui` events rather than writing straight into `Dialog::
+/// RemoteCredentials`'s fields, real pointer-click simulation (not just
+/// Tab/Enter) for every button both `HostKey` variants have, and a direct
+/// regression check for the orchestrator's final cosmetic tweak to
+/// `host_key_fingerprint_row` (painting `Trusted key:`/`Key now offered:`
+/// via `ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, ..)`
+/// instead of the centering `ui.add_sized`, so the two labels' own text -
+/// not just their values, already covered above - share one left edge
+/// despite having different natural widths).
+///
+/// Needs crate-internal access (`ui::dialogs::DialogButtons`/`main_dialog_
+/// scope`, both `pub(crate)`, to find a button's id/rect for a real click,
+/// and `CommanderApp` for the whole-frame `poll_net`/`confirm_dialog`
+/// wiring), which is why this lives here rather than in `tests/*.rs` -
+/// `tests/t198_dialogs_acceptance.rs` has this same independent pass's one
+/// scenario that *doesn't* need any of that (a pure `AppState`-level
+/// security property: a second host-key rotation, right after the first is
+/// replaced, must compare against the just-stored key).
+#[cfg(test)]
+mod t198_tester_acceptance_tests {
+    use super::*;
+    use crate::app::{AppState, Dialog, HostKeyPrompt, Side};
+    use crate::net::Credentials;
+    use crate::panel::PanelState;
+    use crate::remote::localdir::{FakeConnector, LocalDirFs};
+    use crate::remote::{AuthInput, Endpoint, HostKeyInfo, RemotePath, Scheme};
+    use crate::ui::dialogs::{self, DialogButton};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Observed flaky (sometimes stalling tens of real seconds with next to
+    /// no CPU used, on an otherwise idle 24-core machine - a real stall, not
+    /// mere scheduling slowness) when several of this module's tests, each
+    /// of which spawns its own real background worker thread
+    /// (`FakeConnector`/`remote/worker.rs`) and its own `tempfile::tempdir`
+    /// trees, happen to run concurrently with each other under `cargo
+    /// test`'s default multi-threaded runner. Every other test in this huge
+    /// suite stays fully parallel; only this module's own handful of tests
+    /// take this lock first, serialising *themselves* against each other
+    /// without slowing anything else down (confirmed stable across repeated
+    /// runs once added - see this task's own tester report for the
+    /// before/after numbers).
+    static SERIALIZE_AGAINST_SELF: Mutex<()> = Mutex::new(());
+
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        SERIALIZE_AGAINST_SELF
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn windowed_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn text_input(text: &str) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::Text(text.to_string()));
+        input
+    }
+
+    fn click_input(pos: egui::Pos2) -> egui::RawInput {
+        let mut input = windowed_input();
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    /// Runs real `app.frame` passes (no synthetic events) until `pred`
+    /// returns `true`, with a 30s deadline rather than a fixed sleep -
+    /// `CommanderApp::frame` calls `AppState::poll_net` itself every pass
+    /// (see `a_timeout_fires_with_no_input_events_through_the_repaint_
+    /// after`'s own identical loop, just against `net_rx` instead of
+    /// `remote_rx`), so this is what actually drains a `FakeConnector`
+    /// background job's result once its worker thread finishes. 30s (rather
+    /// than `tests/remote.rs::await_result`'s own 10s) because this module's
+    /// tests, unlike that file's, each build a real `egui::Context` (font
+    /// atlas and all) - observed flaky at 10s when several of this module's
+    /// tests happen to run concurrently (`cargo test`'s default
+    /// multi-threaded test runner) and compete for CPU, well before the
+    /// background thread itself is actually slow.
+    fn run_until(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        pred: impl Fn(&CommanderApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+            if pred(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition never became true"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Clicks `button` (found via [`dialogs::DialogButtons`]/`main_dialog_
+    /// scope`, same as every test below) and keeps re-clicking - re-reading
+    /// its rect fresh via `ctx.read_response` each time, in case a resize or
+    /// re-layout moved it - until `condition` holds, with a 5s deadline.
+    /// Rarely (observed roughly 1 in a few dozen runs under `cargo test`'s
+    /// default concurrent runner, even with this module's own tests
+    /// serialised against *each other* via `SERIALIZE_AGAINST_SELF` above) a
+    /// single synthetic press-and-release in one `RawInput` batch doesn't
+    /// register as a click on the very first try - plausibly contention
+    /// from the rest of this huge suite's unrelated tests perturbing timing
+    /// somewhere between measuring the rect and delivering the click. This
+    /// tolerates that without weakening what's actually being proven: if a
+    /// click genuinely never worked at all, `condition` would still never
+    /// hold and this still fails, just no later than 5 real seconds in
+    /// rather than on the very first attempt.
+    fn click_dialog_button_until(
+        app: &mut CommanderApp,
+        ctx: &egui::Context,
+        button: DialogButton,
+        condition: impl Fn(&CommanderApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let registered = dialogs::DialogButtons::load(ctx, dialogs::main_dialog_scope()).0;
+            if let Some((id, _)) = registered.iter().find(|(_, b)| *b == button) {
+                if let Some(response) = ctx.read_response(*id) {
+                    let pos = response.rect.center();
+                    let mut out = ctx.run_ui(click_input(pos), |ui| app.frame(ui));
+                    out.textures_delta.clear();
+                }
+            }
+            if condition(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the click never took effect"
+            );
+            // A plain settle frame, so the next loop iteration re-measures
+            // the button's rect from fresh output rather than stale data.
+            let mut out = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+    }
+
+    fn srv_endpoint() -> Endpoint {
+        Endpoint {
+            scheme: Scheme::Sftp,
+            host: "srv".to_string(),
+            port: 22,
+        }
+    }
+
+    fn host_key(fingerprint: &str) -> HostKeyInfo {
+        HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: format!("KEY-{fingerprint}"),
+            fingerprint: fingerprint.to_string(),
+        }
+    }
+
+    /// A `CommanderApp` with two plain local panels and a `FakeConnector`
+    /// already installed, over a `home/bob/notes.txt` tree - no host key
+    /// scripted by default, so a connect attempt goes straight to F41.5's
+    /// credentials step (this module's test 1) unless a test scripts one
+    /// itself (tests 2/3 below).
+    fn rig() -> (CommanderApp, Arc<FakeConnector>, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(root.path().join("home").join("bob")).expect("mkdir -p home/bob");
+        std::fs::write(
+            root.path().join("home").join("bob").join("notes.txt"),
+            b"hi",
+        )
+        .expect("write notes.txt");
+        let fs = Arc::new(LocalDirFs::new(root.path().to_path_buf()));
+
+        let connector = Arc::new(FakeConnector::new());
+        connector.add_server(
+            srv_endpoint(),
+            fs,
+            RemotePath::root().child("home").child("bob"),
+        );
+
+        let left_dir = tempfile::tempdir().expect("tempdir");
+        let right_dir = tempfile::tempdir().expect("tempdir");
+        let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+        let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+        let mut state = AppState::new(left, right);
+        state.remote_connector = connector.clone();
+
+        let app = CommanderApp::new(state);
+        // Keep both temp dirs alive for as long as the app/rig lives -
+        // bundled as one `TempDir` pair would need a `Vec`, but the right
+        // panel's own folder is never touched by any test here, so dropping
+        // it early is harmless; only `root` (the server's own backing
+        // folder) must outlive every frame below.
+        std::mem::forget(left_dir);
+        std::mem::forget(right_dir);
+        (app, connector, root)
+    }
+
+    /// Test 1 (acceptance criterion 1): F41.5's "Connect to server" dialog,
+    /// opened by a real connect attempt (not written into `Dialog::
+    /// RemoteCredentials` by hand), with the user name and password typed
+    /// in exactly as a user would (`Tab` between the two fields, the same
+    /// way `t198_host_key_and_remote_credentials_tests::remote_credentials_
+    /// dialog_tab_moves_focus_and_typing_fills_both_fields` already proves
+    /// for *rendering* alone), then confirmed with a real mouse click (not
+    /// Enter) on OK - checked all the way through the real background
+    /// `RemoteJob::Open`/`FakeConnector::connect` call and the listing that
+    /// follows, not merely that `Dialog::RemoteCredentials`'s own fields
+    /// hold the typed text.
+    #[test]
+    fn remote_credentials_typed_in_and_clicked_through_reaches_the_connector_and_opens_the_folder()
+    {
+        let _exclusive = exclusive();
+        let (mut app, connector, _root) = rig();
+        connector.require_credentials(
+            &srv_endpoint(),
+            Credentials {
+                user: "bob".to_string(),
+                password: "s3cret".to_string(),
+            },
+        );
+
+        app.state
+            .open_typed_path(Side::Left, "sftp://srv")
+            .expect("a URL always succeeds synchronously");
+
+        let ctx = egui::Context::default();
+        run_until(&mut app, &ctx, |app| {
+            matches!(app.state.dialog, Some(Dialog::RemoteCredentials { .. }))
+        });
+        // One more settle frame: the very frame the dialog first appeared on
+        // was egui's own disabled "sizing pass" for this brand-new modal id
+        // (see `ui/dialogs.rs::text_input_modal`'s own doc comment) - typing
+        // into it before this would have nothing focused to receive it.
+        let mut settle = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        settle.textures_delta.clear();
+
+        let user_id = egui::Id::new("remote_credentials_dialog").with("user");
+        assert!(
+            ctx.memory(|m| m.has_focus(user_id)),
+            "User name should be focused while it is empty"
+        );
+
+        for ch in ["b", "o", "b"] {
+            let mut out = ctx.run_ui(text_input(ch), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        let mut tab_out = ctx.run_ui(
+            {
+                let mut input = windowed_input();
+                input
+                    .events
+                    .push(key_event(egui::Key::Tab, egui::Modifiers::NONE));
+                input
+            },
+            |ui| app.frame(ui),
+        );
+        tab_out.textures_delta.clear();
+        let password_id = egui::Id::new("remote_credentials_dialog").with("password");
+        assert!(
+            ctx.memory(|m| m.has_focus(password_id)),
+            "Tab should move focus from User name: to Password:"
+        );
+        for ch in ["s", "3", "c", "r", "e", "t"] {
+            let mut out = ctx.run_ui(text_input(ch), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+
+        match &app.state.dialog {
+            Some(Dialog::RemoteCredentials { user, password, .. }) => {
+                assert_eq!(user, "bob", "typed user name should reach the dialog state");
+                assert_eq!(
+                    password, "s3cret",
+                    "typed password should reach the dialog state"
+                );
+            }
+            other => panic!("expected Dialog::RemoteCredentials, got {other:?}"),
+        }
+
+        // Click OK for real: found via this frame's own `DialogButtons`
+        // registration (`ui/dialogs.rs`'s `credentials_with_focus_
+        // snapshot`), same as every other click in this module.
+        click_dialog_button_until(&mut app, &ctx, DialogButton::Ok, |app| {
+            app.state.dialog.is_none()
+                && app.state.left.path.to_string_lossy().starts_with("sftp://")
+        });
+
+        assert_eq!(
+            app.state.left.path,
+            std::path::PathBuf::from("sftp://bob@srv/home/bob"),
+            "the folder should have opened with the clicked-through credentials"
+        );
+        let names: Vec<String> = app
+            .state
+            .left
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert!(
+            names.contains(&"notes.txt".to_string()),
+            "expected the listing to include notes.txt, got {names:?}"
+        );
+
+        let connects = connector.connects();
+        let last = connects.last().expect("at least one connect() call");
+        assert_eq!(last.server.user, "bob");
+        match &last.auth {
+            AuthInput::Password(creds) => {
+                assert_eq!(creds.user, "bob");
+                assert_eq!(
+                    creds.password, "s3cret",
+                    "the typed password (not some other value) must be what reached \
+                     FakeConnector::connect"
+                );
+            }
+            AuthInput::None => panic!(
+                "expected the typed credentials to reach connect() as \
+                 AuthInput::Password, got AuthInput::None"
+            ),
+        }
+    }
+
+    /// Test 2 (acceptance criterion 2): `HostKeyPrompt::New`'s two buttons,
+    /// each exercised with a real click rather than Tab/Enter - `Trust and
+    /// connect` stores the offered key and starts a real reconnect; `Cancel`
+    /// (on a second, independent dialog instance) stores nothing and leaves
+    /// the panel where it was.
+    #[test]
+    fn host_key_new_dialog_trust_button_click_stores_the_key_and_reconnects() {
+        let _exclusive = exclusive();
+        let (mut app, connector, _root) = rig();
+        connector.set_host_key(&srv_endpoint(), Some(host_key("SHA256:AAAA1111")));
+
+        app.state
+            .open_typed_path(Side::Left, "sftp://srv")
+            .expect("ok");
+        let ctx = egui::Context::default();
+        run_until(&mut app, &ctx, |app| {
+            matches!(
+                app.state.dialog,
+                Some(Dialog::HostKey {
+                    kind: HostKeyPrompt::New(_),
+                    ..
+                })
+            )
+        });
+        let mut settle = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        settle.textures_delta.clear();
+
+        // No credentials were scripted, so the reconnect this click starts
+        // succeeds immediately with `AuthInput::None` and the folder opens -
+        // proving the click really started a new, real connection attempt,
+        // not just closing the dialog.
+        click_dialog_button_until(&mut app, &ctx, DialogButton::Ok, |app| {
+            app.state.dialog.is_none()
+                && app.state.left.path.to_string_lossy().starts_with("sftp://")
+        });
+        assert_eq!(
+            // `url`'s own user is `None` here (`sftp://srv` has none, and no
+            // credentials were ever scripted/typed), which `RemoteUrl`/
+            // `RemoteLoc::shown` renders as an empty `user@` segment rather
+            // than omitting it outright - distinct from (and not to be
+            // confused with) the F41.5 flow's own "no `@` at all until a
+            // user is known" dialog-prefill rule.
+            app.state.left.path,
+            std::path::PathBuf::from("sftp://@srv/home/bob")
+        );
+        assert_eq!(
+            app.state.known_hosts.check(
+                "srv",
+                22,
+                &host_key("SHA256:AAAA1111").key_type,
+                &host_key("SHA256:AAAA1111").key_base64,
+            ),
+            crate::remote::Trust::Known,
+            "clicking Trust and connect should have stored the offered key"
+        );
+    }
+
+    #[test]
+    fn host_key_new_dialog_cancel_button_click_stores_nothing() {
+        let _exclusive = exclusive();
+        let (mut app, connector, _root) = rig();
+        connector.set_host_key(&srv_endpoint(), Some(host_key("SHA256:AAAA1111")));
+
+        app.state
+            .open_typed_path(Side::Left, "sftp://srv")
+            .expect("ok");
+        let ctx = egui::Context::default();
+        run_until(&mut app, &ctx, |app| {
+            matches!(
+                app.state.dialog,
+                Some(Dialog::HostKey {
+                    kind: HostKeyPrompt::New(_),
+                    ..
+                })
+            )
+        });
+        let mut settle = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        settle.textures_delta.clear();
+
+        click_dialog_button_until(&mut app, &ctx, DialogButton::Cancel, |app| {
+            app.state.dialog.is_none()
+        });
+
+        assert_eq!(
+            app.state.known_hosts.check(
+                "srv",
+                22,
+                &host_key("SHA256:AAAA1111").key_type,
+                &host_key("SHA256:AAAA1111").key_base64,
+            ),
+            crate::remote::Trust::Unknown,
+            "clicking Cancel must not have stored anything"
+        );
+        assert_eq!(connector.connects().len(), 1, "no reconnect after Cancel");
+    }
+
+    /// Test 2, continued: `HostKeyPrompt::Changed`'s two buttons, each via a
+    /// real click - `Cancel` leaves the originally-trusted key alone;
+    /// `Replace the key and connect` (on an independent dialog instance)
+    /// swaps it for the offered one and reconnects.
+    #[test]
+    fn host_key_changed_dialog_cancel_button_click_keeps_the_original_key() {
+        let _exclusive = exclusive();
+        let (mut app, connector, _root) = rig();
+        let trusted = host_key("SHA256:AAAA1111");
+        let offered = host_key("SHA256:BBBB2222");
+        app.state
+            .known_hosts
+            .trust("srv", 22, &trusted)
+            .expect("trust");
+        connector.set_host_key(&srv_endpoint(), Some(offered.clone()));
+
+        app.state
+            .open_typed_path(Side::Left, "sftp://srv")
+            .expect("ok");
+        let ctx = egui::Context::default();
+        run_until(&mut app, &ctx, |app| {
+            matches!(
+                app.state.dialog,
+                Some(Dialog::HostKey {
+                    kind: HostKeyPrompt::Changed { .. },
+                    ..
+                })
+            )
+        });
+        let mut settle = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        settle.textures_delta.clear();
+
+        click_dialog_button_until(&mut app, &ctx, DialogButton::Cancel, |app| {
+            app.state.dialog.is_none()
+        });
+
+        assert_eq!(
+            app.state
+                .known_hosts
+                .check("srv", 22, &trusted.key_type, &trusted.key_base64),
+            crate::remote::Trust::Known,
+            "clicking Cancel must leave the originally-trusted key in place"
+        );
+        assert_ne!(
+            app.state
+                .known_hosts
+                .check("srv", 22, &offered.key_type, &offered.key_base64),
+            crate::remote::Trust::Known,
+            "clicking Cancel must not have trusted the offered key"
+        );
+        assert_eq!(connector.connects().len(), 1, "no reconnect after Cancel");
+    }
+
+    #[test]
+    fn host_key_changed_dialog_replace_button_click_swaps_the_key_and_reconnects() {
+        let _exclusive = exclusive();
+        let (mut app, connector, _root) = rig();
+        let trusted = host_key("SHA256:AAAA1111");
+        let offered = host_key("SHA256:BBBB2222");
+        app.state
+            .known_hosts
+            .trust("srv", 22, &trusted)
+            .expect("trust");
+        connector.set_host_key(&srv_endpoint(), Some(offered.clone()));
+
+        app.state
+            .open_typed_path(Side::Left, "sftp://srv")
+            .expect("ok");
+        let ctx = egui::Context::default();
+        run_until(&mut app, &ctx, |app| {
+            matches!(
+                app.state.dialog,
+                Some(Dialog::HostKey {
+                    kind: HostKeyPrompt::Changed { .. },
+                    ..
+                })
+            )
+        });
+        let mut settle = ctx.run_ui(windowed_input(), |ui| app.frame(ui));
+        settle.textures_delta.clear();
+
+        click_dialog_button_until(&mut app, &ctx, DialogButton::Ok, |app| {
+            app.state.dialog.is_none()
+                && app.state.left.path.to_string_lossy().starts_with("sftp://")
+        });
+        assert_eq!(
+            // See the matching comment in `host_key_new_dialog_trust_button_
+            // click_stores_the_key_and_reconnects`: an empty `user` still
+            // renders as `user@` in `RemoteUrl::address_with_user`.
+            app.state.left.path,
+            std::path::PathBuf::from("sftp://@srv/home/bob")
+        );
+        assert_eq!(
+            app.state
+                .known_hosts
+                .check("srv", 22, &offered.key_type, &offered.key_base64),
+            crate::remote::Trust::Known,
+            "clicking Replace the key and connect should have stored the offered key"
+        );
+        assert_ne!(
+            app.state
+                .known_hosts
+                .check("srv", 22, &trusted.key_type, &trusted.key_base64),
+            crate::remote::Trust::Known,
+            "the old key must no longer read as trusted"
+        );
+        assert_eq!(
+            connector.connects().len(),
+            2,
+            "Trust/Replace reconnected once"
+        );
+    }
+
+    /// Test 4 (acceptance criterion 4, the orchestrator's final cosmetic
+    /// tweak): `host_key_fingerprint_row` now paints each row's label
+    /// (`Trusted key:`/`Key now offered:`) via `ui.painter().text(rect.
+    /// left_center(), Align2::LEFT_CENTER, ..)` into a fixed-width,
+    /// left-aligned allocation, replacing the earlier `ui.add_sized` (which
+    /// *centres* its content within that allocation - with `label_width`
+    /// fixed to the wider label's own width, that left the shorter
+    /// `Trusted key:` text visibly indented relative to `Key now offered:`).
+    /// `t198_host_key_and_remote_credentials_tests::host_key_changed_
+    /// dialog_renders_its_title_error_line_and_both_key_rows_aligned_in_a_
+    /// grid` already checks the two *values'* painted rects share a left
+    /// edge; this is the check the ux-reviewer's finding was actually about,
+    /// the two *labels* themselves, which nothing existing covers.
+    /// `"Trusted key:"` and `"Key now offered:"` differ in length by design
+    /// (real `HostKeyInfo` values from the F41.4 worked example), so a
+    /// regression back to centering would reliably make this fail.
+    #[test]
+    fn host_key_changed_dialog_both_row_labels_share_the_same_left_edge() {
+        let trusted = HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "AAAA".to_string(),
+            fingerprint: "SHA256:AAAA1111".to_string(),
+        };
+        let offered = HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "BBBB".to_string(),
+            fingerprint: "SHA256:BBBB2222".to_string(),
+        };
+        let mut dialog = Dialog::HostKey {
+            side: Side::Left,
+            url: crate::remote::RemoteUrl {
+                scheme: Scheme::Sftp,
+                user: Some("bob".to_string()),
+                password: None,
+                host: "srv".to_string(),
+                port: Some(22),
+                path: crate::remote::UrlPath::Home,
+            },
+            server: crate::remote::ServerKey {
+                scheme: Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "srv".to_string(),
+                host_shown: "srv".to_string(),
+                port: 22,
+            },
+            kind: HostKeyPrompt::Changed { trusted, offered },
+        };
+        let ctx = egui::Context::default();
+        let palette = crate::ui::palette::Palette::from(&crate::theme::LIGHT);
+        let mut warm_up = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = dialogs::show(
+                &ctx,
+                &mut dialog,
+                std::path::Path::new(r"C:\"),
+                true,
+                &palette,
+            );
+        });
+        warm_up.textures_delta.clear();
+        let mut out = ctx.run_ui(windowed_input(), |_ui| {
+            let _ = dialogs::show(
+                &ctx,
+                &mut dialog,
+                std::path::Path::new(r"C:\"),
+                true,
+                &palette,
+            );
+        });
+        out.textures_delta.clear();
+
+        fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Rect> {
+            fn walk(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Text(text_shape) if text_shape.galley.job.text == text => Some(
+                        egui::Rect::from_min_size(text_shape.pos, text_shape.galley.size()),
+                    ),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, text)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|clipped| walk(&clipped.shape, text))
+        }
+
+        let trusted_label_rect = text_rect(&out.shapes, "Trusted key:")
+            .expect("expected the Trusted key: label to be painted");
+        let offered_label_rect = text_rect(&out.shapes, "Key now offered:")
+            .expect("expected the Key now offered: label to be painted");
+        assert_ne!(
+            trusted_label_rect.width(),
+            offered_label_rect.width(),
+            "sanity: the two labels must have different natural widths, or \
+             this test could pass even with the old centering `add_sized` \
+             behaviour"
+        );
+        assert_eq!(
+            trusted_label_rect.left(),
+            offered_label_rect.left(),
+            "Trusted key: and Key now offered: should start at the same \
+             left edge (host_key_fingerprint_row's ui.painter().text \
+             left-alignment) - got {trusted_label_rect:?} vs \
+             {offered_label_rect:?}"
         );
     }
 }

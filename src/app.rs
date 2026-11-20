@@ -178,8 +178,8 @@ pub enum Dialog {
     /// or by `open_url`/`open_typed_path` directly when no user name or
     /// password can be found at all without contacting the server
     /// (`Credentials`'s own F23.5 parallel, built on the same
-    /// `show_credentials`/`credentials_ok_enabled` machinery - T198 wires
-    /// up its rendering). `url` is the parsed target, kept so `confirm_dialog`
+    /// `show_credentials`/`credentials_ok_enabled` machinery, rendered by
+    /// `ui/dialogs.rs`, T198). `url` is the parsed target, kept so `confirm_dialog`
     /// can rebuild a fresh `ServerKey`/`RemoteJob::Open` from the typed user
     /// name, and so a Cancel truly loses nothing (F41.5: "the panel stays
     /// where it was, and no error is shown"). `server_addr` is F41.5's own
@@ -198,8 +198,9 @@ pub enum Dialog {
     },
     /// F41.4's two "Unknown server"/"Warning: server key changed" dialogs,
     /// opened by `apply_remote_result` on `ConnectError::HostKeyUnknown`/
-    /// `HostKeyChanged` (T198 wires up its rendering). `url`/`server` are
-    /// what `confirm_dialog`'s Trust/Replace button reconnects with, once
+    /// `HostKeyChanged`, and rendered by `ui/dialogs.rs::show_host_key`
+    /// (T198). `url`/`server` are what `confirm_dialog`'s Trust/Replace
+    /// button reconnects with, once
     /// `known_hosts.trust` has stored the offered key.
     HostKey {
         side: Side,
@@ -1733,6 +1734,80 @@ fn remote_server_addr_text(url: &RemoteUrl) -> String {
     } else {
         format!("{}://{}:{}", url.scheme.as_str(), url.host, port)
     }
+}
+
+/// `Dialog::RemoteCredentials`'s own message line (T198, F41.5): "It is
+/// F23.5's `Connect to server` dialog, with the same fields, buttons, keys,
+/// focus rules, OK-disabled-while-blank rule and Tab order. Its text is `The
+/// server "sftp://srv" needs a user name and password.`" - `server_addr` is
+/// [`remote_server_addr_text`]'s own text, already carrying the "plus the
+/// port when it is not the default" rule, so this just wraps it in the fixed
+/// surrounding words.
+pub fn remote_credentials_message(server_addr: &str) -> String {
+    format!("The server \"{server_addr}\" needs a user name and password.")
+}
+
+/// F41.4's `Unknown server` dialog text (T198), split into the three pieces
+/// `ui/dialogs.rs::show_host_key` needs to paint the fingerprint itself in a
+/// monospace font within the one sentence (ux-review round 1 MAJOR: a
+/// proportional font renders lowercase `l` and capital `I` almost
+/// identically, which a base64-derived fingerprint uses freely - a misread
+/// here could mean accepting a MITM'd key): the text up to and including
+/// "fingerprint is ", the fingerprint itself, and everything from the
+/// following "." on. Concatenating all three in order gives exactly
+/// [`host_key_unknown_message`]'s own text - the port is always shown, even
+/// when it is the scheme's default (unlike every other F41 text that
+/// mentions a server's address), because this dialog is about the raw SSH
+/// handshake, which has no notion of a "default" port of its own.
+pub fn host_key_unknown_message_parts(
+    server: &ServerKey,
+    info: &HostKeyInfo,
+) -> (String, String, String) {
+    (
+        format!(
+            "This is the first connection to \"{}\" (port {}). Its {} key fingerprint is ",
+            server.host_shown, server.port, info.key_type
+        ),
+        info.fingerprint.clone(),
+        ". Trust this server and connect?".to_string(),
+    )
+}
+
+/// F41.4's `Unknown server` dialog text, as one plain string: `This is the
+/// first connection to "srv" (port 22). Its ED25519 key fingerprint is
+/// SHA256:AAAA1111. Trust this server and connect?` - built from
+/// [`host_key_unknown_message_parts`]'s own three pieces, so the plain-string
+/// and split-for-rendering versions can never drift apart from each other.
+pub fn host_key_unknown_message(server: &ServerKey, info: &HostKeyInfo) -> String {
+    let (prefix, fingerprint, suffix) = host_key_unknown_message_parts(server, info);
+    format!("{prefix}{fingerprint}{suffix}")
+}
+
+/// F41.4's `Warning: server key changed` dialog's first line (T198), shown
+/// in `palette.error_text`: `The key of "srv" (port 22) has CHANGED since
+/// you last connected. Someone may be intercepting the connection (a
+/// man-in-the-middle attack), or the server's key may have been replaced by
+/// its administrator.`
+pub fn host_key_changed_error_text(server: &ServerKey) -> String {
+    format!(
+        "The key of \"{}\" (port {}) has CHANGED since you last connected. Someone may be \
+intercepting the connection (a man-in-the-middle attack), or the server's key may have been \
+replaced by its administrator.",
+        server.host_shown, server.port
+    )
+}
+
+/// F41.4's `Warning: server key changed` dialog's `ED25519 SHA256:AAAA1111`
+/// value - shared by its `Trusted key:` and `Key now offered:` rows (T198,
+/// ux-review round 1 MAJOR), which `ui/dialogs.rs::show_host_key` lays out
+/// as a two-column `egui::Grid` (label in column 1, this value - in a
+/// monospace font, so `l`/`I`/`1`/`0`/`O` stay visually distinct - in column
+/// 2) rather than one combined line per key: a proportional font at two
+/// different horizontal offsets (the two labels' own widths differ) made the
+/// two fingerprints hard to compare character-by-character, which matters
+/// because a misread here could mean accepting a MITM'd key.
+pub fn host_key_fingerprint_value(info: &HostKeyInfo) -> String {
+    format!("{} {}", info.key_type, info.fingerprint)
 }
 
 /// Rebuilds a [`RemoteUrl`] equivalent to the one a `RemoteOpen`/
@@ -7111,6 +7186,83 @@ mod tests {
         assert_eq!(
             confirm_exit_message(false),
             "Do you really want to close Commander?"
+        );
+    }
+
+    // ---- T198 (F41.4/F41.5): the host-key/remote-credentials dialog
+    // message helpers' exact texts -------------------------------------
+
+    fn host_key_test_server(port: u16) -> ServerKey {
+        ServerKey {
+            scheme: crate::remote::Scheme::Sftp,
+            user: "bob".to_string(),
+            host: "srv".to_string(),
+            host_shown: "srv".to_string(),
+            port,
+        }
+    }
+
+    fn host_key_test_info(fingerprint: &str) -> HostKeyInfo {
+        HostKeyInfo {
+            key_type: "ED25519".to_string(),
+            key_base64: "AAAA".to_string(),
+            fingerprint: fingerprint.to_string(),
+        }
+    }
+
+    #[test]
+    fn remote_credentials_message_exact_f41_5_wording() {
+        assert_eq!(
+            remote_credentials_message("sftp://srv"),
+            "The server \"sftp://srv\" needs a user name and password."
+        );
+    }
+
+    #[test]
+    fn host_key_unknown_message_exact_f41_4_wording() {
+        let server = host_key_test_server(22);
+        let info = host_key_test_info("SHA256:AAAA1111");
+        assert_eq!(
+            host_key_unknown_message(&server, &info),
+            "This is the first connection to \"srv\" (port 22). Its ED25519 key fingerprint is \
+SHA256:AAAA1111. Trust this server and connect?"
+        );
+    }
+
+    /// [`host_key_unknown_message_parts`]'s three pieces must concatenate
+    /// back into exactly [`host_key_unknown_message`]'s own text -
+    /// `ui/dialogs.rs::show_host_key` relies on that to paint the
+    /// fingerprint in monospace without changing the sentence itself.
+    #[test]
+    fn host_key_unknown_message_parts_concatenate_back_to_the_plain_message() {
+        let server = host_key_test_server(22);
+        let info = host_key_test_info("SHA256:AAAA1111");
+        let (prefix, fingerprint, suffix) = host_key_unknown_message_parts(&server, &info);
+        assert_eq!(fingerprint, info.fingerprint);
+        assert_eq!(
+            format!("{prefix}{fingerprint}{suffix}"),
+            host_key_unknown_message(&server, &info)
+        );
+    }
+
+    #[test]
+    fn host_key_changed_texts_exact_f41_4_wording() {
+        let server = host_key_test_server(22);
+        let trusted = host_key_test_info("SHA256:AAAA1111");
+        let offered = host_key_test_info("SHA256:BBBB2222");
+        assert_eq!(
+            host_key_changed_error_text(&server),
+            "The key of \"srv\" (port 22) has CHANGED since you last connected. Someone may be \
+intercepting the connection (a man-in-the-middle attack), or the server's key may have been \
+replaced by its administrator."
+        );
+        assert_eq!(
+            host_key_fingerprint_value(&trusted),
+            "ED25519 SHA256:AAAA1111"
+        );
+        assert_eq!(
+            host_key_fingerprint_value(&offered),
+            "ED25519 SHA256:BBBB2222"
         );
     }
 

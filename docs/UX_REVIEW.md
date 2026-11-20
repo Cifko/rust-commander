@@ -2778,3 +2778,41 @@ matches their visible default button. T206 should not start until T198 is done.
   `Dialog::RemoteCredentials` and `Dialog::HostKey` only does what a visible, enabled button
   does. This is an ordering and acceptance check, not new UI: make T206 depend on T198 if it
   does not already. Deps: T198.
+
+### 78. T198's host-key dialogs: the trusted/offered fingerprints are hard to compare, and the Changed dialog's wording gives no next step (found during T198's UX review)
+
+**How this was checked:** rendered headlessly via `egui::Context::run_ui` with synthetic
+`RawInput` on the real `CommanderApp::frame`, CPU software-rasterized to PNG, at 1200x800, 640x480
+and 400x600, with real-length SHA256 fingerprints (including a pair differing only in the last
+character) and a long hostname. See T198's review notes for the probe's scratchpad location.
+
+**Why it matters:** the "Trusted key"/"Key now offered" lines are plain proportional-font labels
+at different horizontal offsets (their prefix text differs in width), so comparing the two
+fingerprints means re-finding your place on every glance; the proportional UI font also renders
+lowercase `l` and capital `I` almost identically, which base64 fingerprints use freely. This is the
+dialog a user relies on to tell "admin rotated the key" apart from "someone is doing a
+man-in-the-middle attack" - a misread here has real consequences. Separately, F41.4's Changed text
+explains the risk but never tells a non-expert user what to actually do about it, and the two
+fingerprint lines read as "old" vs "new" only via their order, not their wording, which is easy to
+miss under stress.
+
+**Proposed fix (layout/rendering, no spec-text change - covered by T198's own fix round, not
+filed as a separate task):** lay the trusted/offered lines out in a 2-column grid with the
+fingerprint value in a monospace font, and cap the host-key dialogs' width to a comfortable
+reading width instead of letting the longest line stretch the modal to the full window.
+
+**Proposed fix (spec wording, for the designer - filed below as T230):** add a plain
+"what to do" sentence to F41.4's Changed text (e.g. telling the user to Cancel and check with
+the server's administrator if they weren't told the key changed), and consider relabeling the two
+lines so old/new is explicit in the words themselves (e.g. "Previously trusted key:" /
+"New key offered now:") rather than only by position. Also consider letting the user copy the
+offered fingerprint (labels are currently not selectable, `main.rs:289`), so it can be checked
+against one the administrator sent separately.
+
+- [ ] T230 (F41): Designer: revise F41.4's `Changed` host-key text to add a plain next-step
+  sentence for a non-expert user (e.g. "If you were not told that this server's key changed,
+  click Cancel and ask the server's administrator."), and decide whether to relabel the trusted/
+  offered lines so old-vs-new is explicit in the wording itself, not just their order. Optional:
+  specify making the fingerprint value selectable/copyable. Programmer then updates the message
+  helpers and dialog text in `src/ui/dialogs.rs`/`src/app.rs` to match, with ux-reviewer APPROVE
+  again since it's a `src/ui/**` change. Deps: T198.
