@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::launch::DEFAULT_TERMINAL_ARGUMENTS;
+use crate::remote::{looks_like_url, parse_url, RemotePath, ServerKey, UrlPath};
 use crate::theme::ThemeSettings;
 
 /// F8's quick-search match mode (F8.12). The default is `Prefix` (F6.10).
@@ -133,14 +134,15 @@ pub struct BookmarkSettings {
 }
 
 impl BookmarkSettings {
-    /// The index of the first entry that is `same_folder` (F6.14) with
-    /// `path` (F24.2, F24.5): case-insensitive, and ignoring one trailing `\`
-    /// on either side - so `d:\x\` finds `D:\X`, and `\\SRV\share\` finds
-    /// `\\srv\share`.
+    /// The index of the first entry that is the same folder as `path`
+    /// (F24.2, F24.5): `same_url_folder` (F41.17, Q232) when either side
+    /// looks like an F41.1 URL, otherwise `same_folder` (F6.14) -
+    /// case-insensitive, and ignoring one trailing `\` on either side - so
+    /// `d:\x\` finds `D:\X`, and `\\SRV\share\` finds `\\srv\share`.
     pub fn position(&self, path: &str) -> Option<usize> {
         self.paths
             .iter()
-            .position(|p| same_folder(Path::new(p), Path::new(path)))
+            .position(|p| same_bookmark_folder(p, path))
     }
 
     /// F24.5: appends `path` unless `position(path)` already finds it in the
@@ -185,6 +187,64 @@ impl BookmarkSettings {
         self.paths.swap(index, other);
         Some(other)
     }
+}
+
+/// `BookmarkSettings::{position, add}`'s own entry-equality rule (F24.5,
+/// F41.17): `same_url_folder` when either `a` or `b` looks like an F41.1 URL
+/// (a remote bookmark never collides with a local/UNC one, and checking
+/// either side catches a URL entry compared against plain text too),
+/// otherwise `same_folder`.
+fn same_bookmark_folder(a: &str, b: &str) -> bool {
+    if looks_like_url(a) || looks_like_url(b) {
+        same_url_folder(a, b)
+    } else {
+        same_folder(Path::new(a), Path::new(b))
+    }
+}
+
+/// F41.17's duplicate rule for a remote bookmark entry (Q232): parses `a`
+/// and `b` as F41.1 URLs and compares the resulting `ServerKey`s (scheme,
+/// user and host compared case-sensitively except `host`, which is folded
+/// to ASCII lower case first with `to_ascii_lowercase` - the same folding
+/// `AppState::server_key_for_url` uses for session identity, never
+/// `to_lowercase`'s full-Unicode folding, so a non-ASCII host can never
+/// compare differently here than it does for an actual connection - plus
+/// the port) and their absolute paths exactly, case-sensitively - the same
+/// comparison F41.9's "same server, same path" onto/into-itself check uses.
+/// `false` whenever either side fails to parse as a URL, or its path is not
+/// already absolute (F41.3's shown text - the only text a bookmark ever
+/// stores for a remote folder, via Insert, F24.5/F41.17 - is always
+/// absolute, never `~`-relative or the bare-home form).
+pub fn same_url_folder(a: &str, b: &str) -> bool {
+    let (server_a, path_a) = match url_server_and_path(a) {
+        Some(parsed) => parsed,
+        None => return false,
+    };
+    let (server_b, path_b) = match url_server_and_path(b) {
+        Some(parsed) => parsed,
+        None => return false,
+    };
+    server_a == server_b && path_a == path_b
+}
+
+/// `same_url_folder`'s own parse step: `text` as a `ServerKey` (an absent
+/// user becomes the empty string, consistent on both sides of the
+/// comparison) and its absolute `RemotePath`, or `None` when `text` does not
+/// parse as a URL at all, or parses with a `Home`/`HomeRelative` path (never
+/// a bookmark's own stored text, see `same_url_folder`'s doc comment).
+fn url_server_and_path(text: &str) -> Option<(ServerKey, RemotePath)> {
+    let url = parse_url(text).ok()?;
+    let UrlPath::Absolute(path) = url.path else {
+        return None;
+    };
+    let server = ServerKey {
+        scheme: url.scheme,
+        user: url.user.unwrap_or_default(),
+        host: url.host.to_ascii_lowercase(),
+        host_shown: url.host,
+        port: url.port.unwrap_or_else(|| url.scheme.default_port()),
+    };
+    Some((server, path))
 }
 
 /// F30.1's cap on the number of history entries (Q150): "At most 200
@@ -1118,6 +1178,182 @@ mod tests {
         assert_eq!(bookmarks.add(r"\\SRV\share\docs"), (0, false));
         assert_eq!(bookmarks.add(r"\\srv\share\docs\"), (0, false));
         assert_eq!(bookmarks.paths, vec![r"\\srv\share\docs".to_string()]);
+    }
+
+    // ---- T202 (F41.17): BookmarkSettings's URL entries, via same_url_folder
+
+    /// F41.17: a second Insert of the exact same remote folder is a
+    /// duplicate, like any other bookmark.
+    #[test]
+    fn add_a_duplicate_remote_url_returns_existing_index_unchanged() {
+        let mut bookmarks = BookmarkSettings {
+            paths: vec!["sftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.add("sftp://bob@srv/home/bob/docs"), (0, false));
+        assert_eq!(
+            bookmarks.paths,
+            vec!["sftp://bob@srv/home/bob/docs".to_string()]
+        );
+    }
+
+    /// F41.17/Q232: unlike a local path, a remote URL's path is compared
+    /// case-SENSITIVELY, so `/home/bob/Docs` is a different bookmark from
+    /// `/home/bob/docs`.
+    #[test]
+    fn position_compares_a_remote_urls_path_case_sensitively() {
+        let bookmarks = BookmarkSettings {
+            paths: vec!["sftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.position("sftp://bob@srv/home/bob/Docs"), None);
+    }
+
+    /// F41.17/Q232: the server part of a remote URL (here, the host) is
+    /// still compared the way `ServerKey` always does - case-insensitively -
+    /// even though the path is case-sensitive.
+    #[test]
+    fn position_compares_a_remote_urls_host_case_insensitively() {
+        let bookmarks = BookmarkSettings {
+            paths: vec!["sftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.position("sftp://bob@SRV/home/bob/docs"), Some(0));
+    }
+
+    /// A different user, port or scheme on an otherwise identical URL is a
+    /// different server, so never a duplicate.
+    #[test]
+    fn position_treats_a_different_user_port_or_scheme_as_a_different_server() {
+        let bookmarks = BookmarkSettings {
+            paths: vec!["sftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.position("sftp://alice@srv/home/bob/docs"), None);
+        assert_eq!(
+            bookmarks.position("sftp://bob@srv:2222/home/bob/docs"),
+            None
+        );
+        assert_eq!(bookmarks.position("scp://bob@srv/home/bob/docs"), None);
+    }
+
+    /// A remote URL entry never collides with a local or UNC entry, however
+    /// their text happens to compare byte-for-byte.
+    #[test]
+    fn a_remote_url_and_a_local_path_never_match() {
+        let bookmarks = BookmarkSettings {
+            paths: vec![r"D:\home\bob\docs".to_string()],
+        };
+        assert_eq!(bookmarks.position("sftp://bob@srv/home/bob/docs"), None);
+
+        let bookmarks = BookmarkSettings {
+            paths: vec!["sftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.position(r"D:\home\bob\docs"), None);
+    }
+
+    /// Two different, independently typed URLs that fail to parse (e.g. a
+    /// rejected scheme) are never considered the same folder just because
+    /// they are equal as text after `same_folder`'s own case-folding -
+    /// `same_bookmark_folder` routes to `same_url_folder` whenever either
+    /// side merely *looks like* a URL, and `same_url_folder` itself returns
+    /// `false` on a parse failure, never falling back to `same_folder`.
+    #[test]
+    fn an_unparseable_url_like_entry_never_matches_via_same_folder_fallback() {
+        let bookmarks = BookmarkSettings {
+            paths: vec!["ftp://bob@srv/home/bob/docs".to_string()],
+        };
+        assert_eq!(bookmarks.position("ftp://bob@srv/home/bob/docs"), None);
+    }
+
+    /// F41.17: Insert's own duplicate rule end to end through `add`, mirroring
+    /// `repeated_adds_of_case_and_slash_variants_keep_the_first_entrys_spelling`
+    /// for a remote URL: repeated "duplicate" adds never replace the first
+    /// entry's own spelling.
+    #[test]
+    fn repeated_adds_of_a_remote_url_case_variant_keep_the_first_entrys_spelling() {
+        let mut bookmarks = BookmarkSettings::default();
+        assert_eq!(bookmarks.add("sftp://bob@srv/home/bob/docs"), (0, true));
+        assert_eq!(bookmarks.add("sftp://bob@SRV/home/bob/docs"), (0, false));
+        assert_eq!(
+            bookmarks.paths,
+            vec!["sftp://bob@srv/home/bob/docs".to_string()]
+        );
+    }
+
+    // ---- T202 independent tester pass: same_url_folder edge cases beyond --
+    // ---- the programmer's own round (same server/path, scheme, port, ------
+    // ---- trailing slash and local-path-never-matches cases) ---------------
+
+    /// Two otherwise identical URLs that differ ONLY by port (both explicit,
+    /// neither the scheme's default) are a different server, never a
+    /// duplicate - `ServerKey`'s own `Eq` includes `port`.
+    #[test]
+    fn same_url_folder_rejects_two_urls_differing_only_by_port() {
+        assert!(!same_url_folder(
+            "sftp://bob@srv:2222/home/bob/docs",
+            "sftp://bob@srv:2223/home/bob/docs",
+        ));
+    }
+
+    /// Two otherwise identical URLs that differ ONLY by scheme - `sftp://`
+    /// vs `ftps://`, not the `scp://`/`sftp://` pair the programmer's own
+    /// test already covers - are a different server too (F41.17/Q232: the
+    /// `ServerKey` comparison includes `scheme`).
+    #[test]
+    fn same_url_folder_rejects_sftp_vs_ftps_on_an_otherwise_identical_url() {
+        assert!(!same_url_folder(
+            "sftp://bob@srv/home/bob/docs",
+            "ftps://bob@srv/home/bob/docs",
+        ));
+    }
+
+    /// The same server and path, but one URL has a trailing `/` and the
+    /// other does not, ARE the same folder - F41.1's own grammar drops a
+    /// trailing slash except at the root (`parse_url_trailing_slash_dropped_
+    /// except_root` in `remote/mod.rs`), so `same_url_folder`'s path
+    /// comparison, which runs on the already-parsed `RemotePath`s rather than
+    /// the raw text, never sees a difference here.
+    #[test]
+    fn same_url_folder_matches_despite_a_trailing_slash_on_one_side() {
+        assert!(same_url_folder(
+            "sftp://bob@srv/home/bob/docs",
+            "sftp://bob@srv/home/bob/docs/",
+        ));
+    }
+
+    /// The same, the other way round (trailing slash on the first argument,
+    /// not the second) - `same_url_folder` must not be order-sensitive about
+    /// which side carries the slash.
+    #[test]
+    fn same_url_folder_matches_despite_a_trailing_slash_on_the_other_side() {
+        assert!(same_url_folder(
+            "sftp://bob@srv/home/bob/docs/",
+            "sftp://bob@srv/home/bob/docs",
+        ));
+    }
+
+    /// A remote URL entry compared against a plain Windows local path must
+    /// never match, never panic, and never have the local path misread as a
+    /// malformed URL - even when the local path's text contains a scheme
+    /// word as a plain substring (not as its own `scheme://` prefix, so
+    /// `looks_like_url` must not be fooled into treating it as one).
+    #[test]
+    fn same_url_folder_never_matches_or_panics_on_a_windows_path_containing_a_scheme_word() {
+        assert!(!same_url_folder(
+            "sftp://bob@srv/home/bob/docs",
+            r"C:\Users\bob\sftp\docs",
+        ));
+        assert!(!same_bookmark_folder(
+            "sftp://bob@srv/home/bob/docs",
+            r"C:\Users\bob\sftp\docs",
+        ));
+        // And the reverse argument order, and a UNC-shaped local path too -
+        // none of these panic, and none of them match.
+        assert!(!same_url_folder(
+            r"\\srv\sftp\bob\docs",
+            "sftp://bob@srv/home/bob/docs",
+        ));
+        assert!(!same_bookmark_folder(
+            r"\\srv\sftp\bob\docs",
+            "sftp://bob@srv/home/bob/docs",
+        ));
     }
 
     // ---- T100 (F30): CommandHistorySettings's record/enforce_cap/matches -

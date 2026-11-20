@@ -59,7 +59,7 @@ use crate::remote::{
     not_open_message, parse_url, redact_urls, remote_archive_message, resolve_typed, to_entries,
     AuthInput, ConnectError, Endpoint, HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector,
     RemoteError, RemoteKind, RemoteLoc, RemoteMeta, RemotePath, RemoteUrl, ServerKey, Sessions,
-    Typed, UrlPath,
+    Typed, UrlPath, COMPARE_REMOTE_ERROR,
 };
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -2916,30 +2916,66 @@ impl AppState {
             // `ix.file`). `archive_path(&ix.file, &[])` is used instead in
             // that case, to carry the trailing `\` the same way the panel's
             // own `path` would show it.
+            //
+            // F41.15/T202: a remote panel's own `..` goes through
+            // `remote_parent`, the same helper `Command::GoUp`/`enter_row`
+            // already use (5.21 "Order of checks") - `PanelState::plan_up`'s
+            // generic `Path::parent()` has no concept of a remote URL's own
+            // authority/root boundary (it would, for example, wrongly find
+            // a "parent" above a remote panel already at its own `/` root,
+            // where `remote_parent` correctly gives `None`, like `plan_up`
+            // does at a real drive root).
             Command::CopyCurrentPath => {
                 let panel = self.active_panel();
                 let path = match panel.entries.get(panel.cursor) {
                     Some(entry) => match entry.kind {
                         EntryKind::Dir | EntryKind::File => panel.child_path(&entry.name),
-                        EntryKind::Parent => {
-                            let parent = panel
-                                .plan_up()
-                                .map(|(parent, _)| parent)
-                                .unwrap_or_else(|| panel.path.clone());
-                            match &panel.archive {
-                                Some(ix)
-                                    if is_same_or_within(&parent, &ix.file)
-                                        && parent.components().count()
-                                            == ix.file.components().count() =>
-                                {
-                                    archive_path(&ix.file, &[])
+                        EntryKind::Parent => match panel.remote.clone() {
+                            Some(loc) => match Self::remote_parent(&loc) {
+                                Some((parent, _)) => PathBuf::from(
+                                    RemoteLoc {
+                                        server: loc.server,
+                                        path: parent,
+                                    }
+                                    .shown(),
+                                ),
+                                None => panel.path.clone(),
+                            },
+                            None => {
+                                let parent = panel
+                                    .plan_up()
+                                    .map(|(parent, _)| parent)
+                                    .unwrap_or_else(|| panel.path.clone());
+                                match &panel.archive {
+                                    Some(ix)
+                                        if is_same_or_within(&parent, &ix.file)
+                                            && parent.components().count()
+                                                == ix.file.components().count() =>
+                                    {
+                                        archive_path(&ix.file, &[])
+                                    }
+                                    _ => parent,
                                 }
-                                _ => parent,
                             }
-                        }
+                        },
                     },
                     None => panel.path.clone(),
                 };
+                // T202 review MINOR 2: kept as the original T126 text
+                // (`path.display()`, native separators), not `display_path`
+                // - the two are provably identical for every path this arm
+                // can ever build (a remote panel's own URL text is never
+                // inside a `Mounts` entry, so `display_path` would just be
+                // `path.display()` again, per its own doc comment), but
+                // `display_path` would also silently reinterpret a
+                // *local* share-mounted path whose `Mount::local_root`
+                // isn't itself UNC text - never true for a real mount today
+                // (every one of those is already UNC text, see
+                // `display_path`'s own doc comment), but true for the
+                // `mounts_with_fake_share` test seam - so this stays the
+                // plain `Display`, exactly as T126 specified, rather than
+                // risk changing F34's local-path behavior as a side effect
+                // of this remote-only task.
                 self.pending_clipboard_text = Some(path.display().to_string());
             }
             // F35 (T127): `dest` is the panel whose path changes; `source` is
@@ -2979,6 +3015,18 @@ impl AppState {
                             }
                         }
                         None => self.open_server(dest, server),
+                    }
+                    return;
+                }
+                // F41.15 (5.21 "Other commands"): a remote `source` sends
+                // `dest` through `open_typed_path` with the shown URL text,
+                // never through `navigate` below - `source.path` is a
+                // display-only URL for a remote panel (F41, Q218), never a
+                // real filesystem path `navigate` could read.
+                if let Some(loc) = self.side_panel(source).remote.clone() {
+                    let text = self.remote_sync_text(source, &loc);
+                    if let Err(message) = self.open_typed_path(dest, &text) {
+                        self.show_error(message);
                     }
                     return;
                 }
@@ -4280,6 +4328,42 @@ impl AppState {
             .map(|name| Landing::Focus(name.to_string()))
             .unwrap_or(Landing::Top);
         Some((parent, landing))
+    }
+
+    /// F41.15/F35/T202: the shown URL text `Command::SyncPanelPath`'s
+    /// dispatch arm sends `dest` through `open_typed_path` when `source`'s
+    /// panel is remote - mirrors `plan_enter`'s own `Dir`/`Parent`/`File`
+    /// cases (used for a local `source`) with their remote equivalents
+    /// (`loc.path.child`/`remote_parent`), but only while `source` is also
+    /// the active panel (Q243's "the source pane is also the active one, so
+    /// its cursor is meaningful" rule T127 already follows); otherwise, or
+    /// on a `File` cursor, or at `/` with no parent, this falls back to
+    /// `loc`'s own current folder unchanged - the same fallback the local
+    /// branch uses (`side_panel(source).path.clone()`).
+    fn remote_sync_text(&self, source: Side, loc: &RemoteLoc) -> String {
+        if self.active == source {
+            let panel = self.side_panel(source);
+            match panel.entries.get(panel.cursor) {
+                Some(entry) if entry.kind == EntryKind::Dir => {
+                    return RemoteLoc {
+                        server: loc.server.clone(),
+                        path: loc.path.child(&entry.name),
+                    }
+                    .shown();
+                }
+                Some(entry) if entry.kind == EntryKind::Parent => {
+                    if let Some((parent, _)) = Self::remote_parent(loc) {
+                        return RemoteLoc {
+                            server: loc.server.clone(),
+                            path: parent,
+                        }
+                        .shown();
+                    }
+                }
+                _ => {}
+            }
+        }
+        loc.shown()
     }
 
     /// F41.9's background stat of a transfer target. `pub` so this task's
@@ -6341,6 +6425,11 @@ impl AppState {
                 // does for `cd` (F21.5).
                 let cwd = match self.share_list_server(side) {
                     Some(_) => windows_folder(),
+                    // F41.15/T202: a remote panel's `path` is a display-only
+                    // URL (`loc.shown()`), never a real folder - the command
+                    // runs in the Windows folder instead, like a share list
+                    // above (5.21 "Other commands (F41.15)").
+                    None if self.panel(side).remote.is_some() => windows_folder(),
                     // F40.10 (T184): inside an archive, the command runs in
                     // the real folder that holds the archive, not inside the
                     // (virtual) archive path itself.
@@ -7626,11 +7715,12 @@ session only."
     /// F43.1/T216: `Command::Compare`'s dispatch arm. First computes the
     /// active panel's marked files (`PanelState::marked_files`, Q243/Q244);
     /// with 2 or more, it runs **marked mode** (F43.1-F43.2): the active
-    /// panel's archive refusal, then `open_compare_pair` on the first two -
-    /// the inactive panel is never read. Otherwise (0 or 1 marked files,
-    /// Q245) it runs today's F37.1/F37.2 **cursor mode** unchanged: the left
-    /// panel's cursor file against the right panel's, in that order,
-    /// whichever panel is active (Q180), then `open_compare_pair`.
+    /// panel's archive refusal, then its remote refusal (F41.15/T202), then
+    /// `open_compare_pair` on the first two - the inactive panel is never
+    /// read. Otherwise (0 or 1 marked files, Q245) it runs today's
+    /// F37.1/F37.2 **cursor mode** unchanged: the left panel's cursor file
+    /// against the right panel's, in that order, whichever panel is active
+    /// (Q180), then `open_compare_pair`.
     fn open_compare(&mut self) {
         let marked = self.active_panel().marked_files();
         if marked.len() >= 2 {
@@ -7640,10 +7730,13 @@ session only."
                 self.show_error(COMPARE_IN_ARCHIVE_ERROR.to_string());
                 return;
             }
-            // TODO(T202): F43.2 step 2 - once F41's `open_compare` remote
-            // refusal exists, add the active panel's remote check here
-            // (`COMPARE_REMOTE_ERROR`, F41.15), before the existence checks
-            // below.
+            // F41.15/T202 (F43.2 step 2): the active panel being remote is
+            // refused the same way, next to the archive check above - the
+            // inactive panel is never consulted in marked mode (Q243).
+            if self.active_panel().remote.is_some() {
+                self.show_error(COMPARE_REMOTE_ERROR.to_string());
+                return;
+            }
             let mut marked = marked.into_iter();
             if let (Some(first), Some(second)) = (marked.next(), marked.next()) {
                 self.open_compare_pair(first, second);
@@ -7675,6 +7768,14 @@ session only."
             || self.side_panel(Side::Right).archive.is_some()
         {
             self.show_error(COMPARE_IN_ARCHIVE_ERROR.to_string());
+            return;
+        }
+        // F41.15/T202: "a cursor file in a remote panel on either side" is
+        // refused the same way, next to the archive check above.
+        if self.side_panel(Side::Left).remote.is_some()
+            || self.side_panel(Side::Right).remote.is_some()
+        {
+            self.show_error(COMPARE_REMOTE_ERROR.to_string());
             return;
         }
         self.open_compare_pair(left_path, right_path);

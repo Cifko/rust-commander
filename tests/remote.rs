@@ -23,14 +23,14 @@ use commander::archive::temp::TempFiles;
 use commander::command::Command;
 use commander::fs::{Entry, EntryKind};
 use commander::jobs::ConflictChoice;
-use commander::launch::{LaunchArgs, LaunchRequest, Launcher};
+use commander::launch::{comspec, LaunchArgs, LaunchRequest, Launcher};
 use commander::net::{timeout_message, Credentials};
 use commander::ops::OpKind;
 use commander::panel::PanelState;
 use commander::remote::localdir::{Call, FakeConnector, LocalDirFs};
 use commander::remote::{
     connect_error_message, not_open_message, parse_url, ConnectError, Endpoint, HostKeyInfo,
-    KnownHosts, RemoteError, RemotePath, Scheme, ServerKey, Trust,
+    KnownHosts, RemoteError, RemotePath, Scheme, ServerKey, Trust, COMPARE_REMOTE_ERROR,
 };
 
 /// `srv`'s `Endpoint` (SFTP, the default port 22) - F41.24's own example
@@ -1571,6 +1571,16 @@ fn focus_row(panel: &mut PanelState, name: &str) {
         .position(|e| e.name == name)
         .unwrap_or_else(|| panic!("{name} not listed"));
     panel.cursor = idx;
+}
+
+/// Toggles the mark on `name`'s row. Panics if `name` isn't listed.
+fn mark_row(panel: &mut PanelState, name: &str) {
+    let idx = panel
+        .entries
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} not listed"));
+    panel.toggle_mark_at(idx);
 }
 
 /// F41.24: "F5 on `b.txt` (local, active) with the right panel at
@@ -3765,4 +3775,595 @@ fn an_editor_that_rewrites_the_file_the_instant_it_launches_is_still_caught() {
         b"normalized by the editor on open",
         "the editor's own instant rewrite is uploaded, never missed"
     );
+}
+
+// ---- F41.15's other commands and F41.17's Insert/duplicate rule (T202) ----
+
+/// F41.15 "F37 compare": a cursor file in a remote panel on either side
+/// (here, the left) is refused with the exact `COMPARE_REMOTE_ERROR` text,
+/// next to the archive check, before any real-filesystem existence check
+/// would misread the remote `shown()` text as a local path.
+#[test]
+fn f41_15_compare_refuses_a_remote_cursor_file_on_the_left() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(right_dir.path().join("b.txt"), b"x").expect("write b.txt");
+    rig.state.right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    focus_row(&mut rig.state.right, "b.txt");
+
+    rig.state.dispatch(Command::Compare);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_REMOTE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.compares.is_empty());
+}
+
+/// The same, with the remote cursor file on the right side instead - F41.15
+/// says "on either side".
+#[test]
+fn f41_15_compare_refuses_a_remote_cursor_file_on_the_right() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Right);
+    focus_row(&mut rig.state.right, "notes.txt");
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(left_dir.path().join("a.txt"), b"x").expect("write a.txt");
+    rig.state.left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    focus_row(&mut rig.state.left, "a.txt");
+
+    rig.state.dispatch(Command::Compare);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_REMOTE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.compares.is_empty());
+}
+
+/// F43.2 step 2/F41.15: marked mode's own remote refusal - the *active*
+/// panel being remote, with 2+ marked files, is refused the same way,
+/// before the two marked paths are even looked at.
+#[test]
+fn f41_15_compare_marked_mode_refuses_a_remote_active_panel() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    mark_row(&mut rig.state.left, "notes.txt");
+    mark_row(&mut rig.state.left, "photo.jpg");
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::Compare);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_REMOTE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.compares.is_empty());
+}
+
+/// F41.15 "F21 command line": a command typed while the active panel is
+/// remote starts in the Windows folder (the F23.14 share-list rule), never
+/// in the remote panel's own display-only URL text.
+#[test]
+fn f41_15_terminal_folder_is_the_windows_folder_for_a_remote_panel() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    rig.state.command_line = "dir".to_string();
+    rig.state.run_command_line(Side::Left);
+
+    let expected_cwd = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir".to_string()),
+            cwd: expected_cwd,
+        }],
+        "F41.15: a remote panel's own display-only URL must never be used as cwd"
+    );
+    assert_eq!(
+        rig.state.command_line, "",
+        "a successful start clears the field"
+    );
+}
+
+/// F41.15 "F34" (review MAJOR 2, T202 round 1): `Command::CopyCurrentPath`
+/// (Ctrl+Shift+Enter) on a remote panel's file row copies its shown URL -
+/// this is also the regression test for the bug this task's own
+/// `CopyCurrentPath` fix closed (see the next two tests for the actual
+/// regression case, `[..]` at a remote panel's root).
+#[test]
+fn f41_15_copy_current_path_on_a_remote_file_row() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        rig.state.pending_clipboard_text,
+        Some("sftp://bob@srv/home/bob/notes.txt".to_string())
+    );
+}
+
+/// The same, on a directory row - the shown URL of the child folder, not
+/// the file.
+#[test]
+fn f41_15_copy_current_path_on_a_remote_directory_row() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        rig.state.pending_clipboard_text,
+        Some("sftp://bob@srv/home/bob/docs".to_string())
+    );
+}
+
+/// Review MAJOR 2 (T202 round 1)'s own regression test: `[..]` one level
+/// below a remote panel's root resolves through `remote_parent` to the
+/// correct parent URL - `sftp://bob@srv/home`, not whatever
+/// `PanelState::plan_up`'s generic `Path::parent()` would have produced
+/// before this task's fix.
+#[test]
+fn f41_15_copy_current_path_on_dotdot_one_level_below_remote_root() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "..");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        rig.state.pending_clipboard_text,
+        Some("sftp://bob@srv/home".to_string())
+    );
+}
+
+/// The actual bug this task fixed: `[..]` one level *above* that, so its
+/// own parent is the remote root itself - `sftp://bob@srv/`, WITH the
+/// trailing `/` `RemoteLoc::shown` always gives the root (F41.3). The old,
+/// buggy `plan_up`-based code path (`PanelState::plan_up`'s generic
+/// `Path::parent()`, which has no concept of a remote URL's own authority/
+/// root boundary) would have produced something else entirely - never this
+/// exact, correctly-rooted text.
+#[test]
+fn f41_15_copy_current_path_on_dotdot_at_the_remote_root_keeps_the_trailing_slash() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home"),
+        "sanity"
+    );
+    focus_row(&mut rig.state.left, "..");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+
+    assert_eq!(
+        rig.state.pending_clipboard_text,
+        Some("sftp://bob@srv/".to_string())
+    );
+}
+
+/// F41.15 "F35": with the remote source panel active and the cursor on a
+/// subfolder, `Command::SyncPanelPath` sends the other panel to that
+/// subfolder's own shown URL, through `open_typed_path` - never `navigate`,
+/// which could not read a display-only URL as a real path.
+#[test]
+fn f41_15_sync_panel_path_sends_a_remote_sources_subfolder() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.active = Side::Left;
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob/docs")
+    );
+    assert_eq!(
+        rig.state.right.remote.as_ref().map(|loc| loc.shown()),
+        Some("sftp://bob@srv/home/bob/docs".to_string())
+    );
+}
+
+/// The same command, with the active remote source's cursor on `..` -
+/// `remote_parent` resolves it to the actual parent folder, mirroring
+/// `Command::GoUp`'s own remote branch.
+#[test]
+fn f41_15_sync_panel_path_resolves_a_remote_sources_parent_row() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.open_typed_path(Side::Left, "docs").expect("ok");
+    await_next(&mut rig);
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob/docs"),
+        "sanity"
+    );
+    rig.state.active = Side::Left;
+    focus_row(&mut rig.state.left, "..");
+
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob")
+    );
+}
+
+/// With the active remote source's cursor on a file, there is no subfolder
+/// to resolve, so the destination gets the source's own current folder
+/// unchanged - the same fallback the local F35 branch already uses.
+#[test]
+fn f41_15_sync_panel_path_falls_back_to_the_current_folder_on_a_remote_file_cursor() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.active = Side::Left;
+    focus_row(&mut rig.state.left, "notes.txt");
+
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob")
+    );
+}
+
+/// When the remote source panel is not the active one, its cursor is never
+/// consulted at all (Q243's "the source pane is also the active one, so its
+/// cursor is meaningful" exception does not apply) - the destination always
+/// gets the source's own current folder, even though the cursor sits on a
+/// subfolder that *would* otherwise be used.
+#[test]
+fn f41_15_sync_panel_path_ignores_the_cursor_when_the_remote_source_is_not_active() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+    rig.state.active = Side::Right;
+
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "source not active: cursor must be ignored, current folder used"
+    );
+}
+
+/// F41.17 "Insert": the bookmark popup's Insert on a remote panel adds the
+/// panel's shown URL, with no password (the URL only ever carries a user,
+/// never a password - F41.3/`RemoteLoc::shown`).
+#[test]
+fn f41_17_insert_in_a_remote_panel_adds_the_shown_url_without_a_password() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::BookmarkMenu);
+    rig.state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        rig.state.settings.bookmarks.paths,
+        vec!["sftp://bob@srv/home/bob".to_string()]
+    );
+}
+
+/// F41.17 "Insert"'s own duplicate rule: inserting the same remote folder
+/// twice adds nothing a second time - `BookmarkSettings::add`'s
+/// `same_url_folder` comparison (T202) recognises it as the same bookmark.
+#[test]
+fn f41_17_insert_in_a_remote_panel_twice_adds_only_one_bookmark() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::BookmarkMenu);
+    rig.state.dispatch(Command::BookmarkAdd);
+    rig.state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        rig.state.settings.bookmarks.paths,
+        vec!["sftp://bob@srv/home/bob".to_string()]
+    );
+}
+
+// ---- T202 independent tester pass: new scenarios beyond the programmer's -
+// ---- and the two code-review rounds' own tests ----------------------------
+
+/// F43.2 step 2/F41.15: marked mode's remote refusal reads only the ACTIVE
+/// panel (Q243) - the INACTIVE panel being remote must never trigger
+/// `COMPARE_REMOTE_ERROR`. This is the mirror image of
+/// `f41_15_compare_marked_mode_refuses_a_remote_active_panel` above (which
+/// pins the active-remote case): here the right panel is remote and
+/// inactive, the left panel is local and active with 2 marked files, and the
+/// compare must proceed normally, right through to a real `Compare` window.
+#[test]
+fn f41_15_compare_marked_mode_with_an_inactive_remote_panel_does_not_refuse() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Right);
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(left_dir.path().join("a.txt"), b"same bytes").expect("write a.txt");
+    std::fs::write(left_dir.path().join("b.txt"), b"same bytes").expect("write b.txt");
+    rig.state.left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    mark_row(&mut rig.state.left, "a.txt");
+    mark_row(&mut rig.state.left, "b.txt");
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::Compare);
+
+    assert_eq!(
+        rig.state.dialog, None,
+        "the inactive (right) panel's remote-ness must never refuse a \
+         marked-mode compare whose active panel is local"
+    );
+    assert_eq!(
+        rig.state.compares.len(),
+        1,
+        "the compare must actually open, not just avoid the error"
+    );
+}
+
+/// The same point from the opposite side: the active panel is remote and the
+/// INACTIVE one is local - marked mode must still refuse, because it is the
+/// active panel's own remoteness that matters, not "is either panel remote"
+/// (cursor mode's own rule, which `f41_15_compare_refuses_a_remote_cursor_
+/// file_on_the_left/right` above already covers). This nails down the
+/// asymmetry the task calls out: marked mode checks ONLY the active side.
+#[test]
+fn f41_15_compare_marked_mode_with_an_inactive_local_panel_still_refuses_a_remote_active_one() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    mark_row(&mut rig.state.left, "notes.txt");
+    mark_row(&mut rig.state.left, "photo.jpg");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(right_dir.path().join("c.txt"), b"x").expect("write c.txt");
+    rig.state.right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::Compare);
+
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => assert_eq!(message, COMPARE_REMOTE_ERROR),
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(rig.state.compares.is_empty());
+}
+
+/// F41.15 "F35"/Q243: with the remote source panel NOT active, the fallback
+/// to `loc.shown()` must be a pure text read - it must never itself open a
+/// background connection check or reconnect. `remote_sync_text` only reads
+/// `self.active`/`loc.shown()` when the source isn't active, so the already-
+/// open session for `bob@srv` must be reused with zero extra `connect`
+/// calls, both for the first dispatch and for a second, repeated one (the
+/// fallback text must also be stable/idempotent, not drift on repeat calls).
+#[test]
+fn f41_15_sync_panel_path_inactive_source_fallback_never_reconnects_and_is_idempotent() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    assert_eq!(rig.connector.connects().len(), 1, "sanity");
+    // A cursor on a subfolder, which an ACTIVE source would resolve into -
+    // since left is not active here, this must be ignored.
+    focus_row(&mut rig.state.left, "docs");
+    rig.state.active = Side::Right;
+
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the source's own current folder, not its cursor's subfolder"
+    );
+    assert_eq!(
+        rig.connector.connects().len(),
+        1,
+        "the fallback's `loc.shown()` text must never open a fresh \
+         connection - the already-open session is reused"
+    );
+
+    // Repeating the exact same command must give the exact same, stable
+    // text, and still no extra connect.
+    rig.state.dispatch(Command::SyncPanelPath(Side::Right));
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob")
+    );
+    assert_eq!(
+        rig.connector.connects().len(),
+        1,
+        "a second, repeated SyncPanelPath must not reconnect either"
+    );
+}
+
+/// F41.17 "Insert"'s duplicate rule exercised through the real Insert flow
+/// twice, with the SECOND comparison hitting a trailing-slash difference
+/// specifically (the task's own scenario 4): the first Insert stores the
+/// canonical, slash-less shown URL; the bookmark entry is then rewritten (as
+/// if it had been saved with a trailing slash, e.g. by an older format or a
+/// manual edit of the settings file) to carry one, and a second Insert for
+/// the exact same folder must still be recognised as the same bookmark -
+/// `BookmarkSettings::add`'s `same_url_folder` comparison folds the trailing
+/// slash away (F41.1's own grammar), so no second entry is created and the
+/// stored (slashed) spelling is left untouched (F24.5/Q101's "the list keeps
+/// only the first entry's own spelling").
+#[test]
+fn f41_17_insert_recognises_a_trailing_slash_variant_as_the_same_bookmark() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.active = Side::Left;
+
+    rig.state.dispatch(Command::BookmarkMenu);
+    rig.state.dispatch(Command::BookmarkAdd);
+    assert_eq!(
+        rig.state.settings.bookmarks.paths,
+        vec!["sftp://bob@srv/home/bob".to_string()],
+        "sanity: the first Insert stores the canonical, slash-less URL"
+    );
+
+    // Simulate the stored entry having a trailing slash - never produced by
+    // Insert itself for a non-root folder, but a legitimate same-folder
+    // spelling per F41.1's grammar.
+    rig.state.settings.bookmarks.paths[0] = "sftp://bob@srv/home/bob/".to_string();
+
+    rig.state.dispatch(Command::BookmarkAdd);
+
+    assert_eq!(
+        rig.state.settings.bookmarks.paths,
+        vec!["sftp://bob@srv/home/bob/".to_string()],
+        "the second Insert must be recognised as the same folder (trailing \
+         slash ignored) and must not add a second entry or rewrite the \
+         stored spelling"
+    );
+}
+
+/// F41.15 "F21 command line", the symmetric case: the RIGHT panel is remote
+/// and active (the programmer's own test, `f41_15_terminal_folder_is_the_
+/// windows_folder_for_a_remote_panel`, only ever exercises the left side) -
+/// `windows_folder()` must be used for the right side too, with the exact
+/// same cwd value, not something derived from which side is remote.
+#[test]
+fn f41_15_terminal_folder_is_the_windows_folder_for_a_remote_panel_on_the_right() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Right);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    rig.state.command_line = "dir".to_string();
+    rig.state.run_command_line(Side::Right);
+
+    let expected_cwd = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir".to_string()),
+            cwd: expected_cwd,
+        }]
+    );
+}
+
+/// F41.15 "F21 command line", with BOTH panels remote: the left panel's own
+/// remoteness must decide the left command's cwd, regardless of the right
+/// panel also being remote - `run_command_line`'s `windows_folder()` branch
+/// is keyed on `self.panel(side).remote`, never on "any panel is remote".
+#[test]
+fn f41_15_terminal_folder_is_the_windows_folder_with_both_panels_remote() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    connected(&mut rig, Side::Right);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    rig.state.command_line = "dir".to_string();
+    rig.state.run_command_line(Side::Left);
+
+    let expected_cwd = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    assert_eq!(
+        *requests.borrow(),
+        vec![LaunchRequest::Program {
+            program: comspec(),
+            args: LaunchArgs::Raw("/K dir".to_string()),
+            cwd: expected_cwd,
+        }]
+    );
+}
+
+/// The task's own regression scenario (review MAJOR 2, T202 round 1)
+/// combined with a trailing-slash-sensitive consumer: `CopyCurrentPath` on
+/// `[..]` at the remote root copies `sftp://bob@srv/` WITH its trailing `/`
+/// (already pinned by `f41_15_copy_current_path_on_dotdot_at_the_remote_
+/// root_keeps_the_trailing_slash` above); this test feeds that exact copied
+/// text back into `open_typed_path` as if pasted into the other panel's path
+/// field, and checks it round-trips to the real root - no `[..]` row, and
+/// not a double-slash or home-relative misparse a careless consumer could
+/// produce from a trailing slash.
+#[test]
+fn f41_15_copy_current_path_root_text_round_trips_through_open_typed_path() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    focus_row(&mut rig.state.left, "..");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+    let copied = rig
+        .state
+        .pending_clipboard_text
+        .clone()
+        .expect("CopyCurrentPath must set the clipboard text");
+    assert_eq!(copied, "sftp://bob@srv/");
+
+    rig.state
+        .open_typed_path(Side::Right, &copied)
+        .expect("the copied root URL must still parse as a valid target");
+    await_next(&mut rig);
+
+    assert_eq!(rig.state.right.path, PathBuf::from("sftp://bob@srv/"));
+    assert_eq!(
+        names_of(&rig.state, Side::Right),
+        vec!["etc", "home"],
+        "the real root listing, with no `[..]` row"
+    );
+}
+
+/// The same round-trip, for a plain (non-root) directory row's copied URL -
+/// `CopyCurrentPath` on `docs` copies `sftp://bob@srv/home/bob/docs` (no
+/// trailing slash), and pasting that back in must land on the exact same
+/// folder, not its parent or some re-resolved relative path.
+#[test]
+fn f41_15_copy_current_path_directory_text_round_trips_through_open_typed_path() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    focus_row(&mut rig.state.left, "docs");
+
+    rig.state.dispatch(Command::CopyCurrentPath);
+    let copied = rig
+        .state
+        .pending_clipboard_text
+        .clone()
+        .expect("CopyCurrentPath must set the clipboard text");
+    assert_eq!(copied, "sftp://bob@srv/home/bob/docs");
+
+    rig.state
+        .open_typed_path(Side::Right, &copied)
+        .expect("the copied URL must still parse as a valid target");
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.right.path,
+        PathBuf::from("sftp://bob@srv/home/bob/docs")
+    );
+    assert_eq!(names_of(&rig.state, Side::Right), vec!["..", "a.txt"]);
 }

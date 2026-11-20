@@ -18308,7 +18308,7 @@ verifier). Each one must be noted and justified in that task's report.
   - Note for the orchestrator (confirmed by both review rounds): T206's `Deps` line was missing
     T201, even though T206's `disconnect_all` drops `edit_watches`, which T201 introduces - added
     below.
-- [ ] T202 (F41): Other commands and bookmarks without saved passwords (F41.15, F41.17's Insert
+- [x] T202 (F41): Other commands and bookmarks without saved passwords (F41.15, F41.17's Insert
   and duplicate rule).
   - `open_compare`'s refusal, the terminal folder, non-draggable remote rows, and F34/F35 with
     URLs.
@@ -18317,6 +18317,33 @@ verifier). Each one must be noted and justified in that task's report.
   - No `src/ui/**` change except the drag-start guard in `ui/mod.rs`. If the guard lands there,
     it needs ux-reviewer APPROVE.
   Deps: T197.
+  - Done: the drag-start guard landed in `src/dnd/mod.rs`, not `ui/mod.rs`, so no ux-reviewer
+    pass was needed - code review only. Also resolved T216's `TODO(T202)` for `open_compare`'s
+    marked-mode refusal. Review found 2 MAJORs, both test gaps rather than production bugs: a
+    `remote_row_is_not_draggable` test whose row index was computed before `entries` was replaced,
+    so it passed even without the new guard (fixed by computing the row after replacement, plus a
+    sanity assert that it returns `Some` before `panel.remote` is set); and `Command::CopyCurrentPath`
+    (Ctrl+Shift+Enter) in a remote panel had no test at all, despite the task's own
+    "tests for each F41.15 bullet" requirement and this being the one bullet whose behavior
+    changed - the review also caught a genuine pre-existing latent bug here: the `[..]` branch used
+    the generic `PanelState::plan_up` (`Path::parent`), which has no concept of a remote URL's root
+    boundary and would silently drop the trailing `/` at the server root; fixed by routing through
+    `Self::remote_parent` (the same helper `GoUp`/`enter_row` already use), with 4 new regression
+    tests including the root-trailing-slash case. Plus 2 MINORs: `same_url_folder`'s host-folding
+    used `.to_lowercase()` instead of the rest of the codebase's `.to_ascii_lowercase()` (fixed);
+    and an unnecessary `display_path` swap in `CopyCurrentPath` that would have changed T126's
+    original local-path behavior in the test seam's mount folders (reverted). Independent tester
+    pass added 9 more tests: `open_compare`'s marked-mode asymmetry pinned both ways (inactive
+    remote panel never refuses; inactive local panel with an active remote one still does);
+    `same_url_folder` rejecting port-only and scheme-only (sftp vs ftps) differences while still
+    matching across a trailing-slash difference on either side, and never matching or panicking on
+    a Windows path that merely contains a scheme-like substring; `SyncPanelPath` with an inactive
+    source confirmed idempotent and never reconnecting; Insert recognizing a trailing-slash variant
+    of an already-bookmarked folder as a duplicate; the terminal-folder fallback pinned for a
+    remote right panel and for both panels remote at once; and the root `[..]` copy's text
+    round-tripping correctly through `open_typed_path` with no double-slash or home-relative
+    misparse. cargo build/test (2058+ lib tests plus all integration tests)/clippy/fmt all clean
+    throughout.
 - [ ] T203 (F41): The SSH connector and SFTP (`remote/ssh.rs`).
   - **Before adding the crates,** run a checklist in the Q210/Q211 style and report the results:
     - `cargo info russh` and `cargo info russh-sftp` show 0.65.2 and 3.0.1, recent releases,

@@ -47,8 +47,16 @@ pub struct DragOut {
 /// build the complete archive-drag-and-drop behavior; this early exclusion
 /// already satisfies that task's own planned "`drag_out_items` returns
 /// `None` for a panel inside an archive" requirement.
+///
+/// `panel.remote.is_some()` (F41.15/T202) is excluded for a simpler reason:
+/// `panel.path` for a remote panel is a display-only URL (F41, Q218), never
+/// a real folder `ShellDragSource::prepare` could resolve `folder.join(name)`
+/// against, and F41 has no local temporary copy of a remote file to offer
+/// the shell instead (F41.13's download-on-open only ever runs for Enter/F3/
+/// F4, never for a drag). "Rows of a remote panel are not draggable" is
+/// F41.15's own wording for this, mirroring the archive rule above.
 pub fn drag_out_items(panel: &PanelState, row: usize, is_share_list: bool) -> Option<DragOut> {
-    if is_share_list || panel.archive.is_some() {
+    if is_share_list || panel.archive.is_some() || panel.remote.is_some() {
         return None;
     }
     let entry = panel.entries.get(row)?;
@@ -354,6 +362,122 @@ mod tests {
         assert_eq!(drag_out_items(&panel, z, false), None);
         // Pressing a marked row itself must also still be None.
         assert_eq!(drag_out_items(&panel, x, false), None);
+    }
+
+    /// F41.15/T202: a row of a remote panel must never be draggable, the
+    /// same rule `archive_row_is_not_draggable` above already pins for an
+    /// archive panel - `panel.path` for a remote panel is a display-only
+    /// URL, not a real folder `ShellDragSource::prepare` could resolve
+    /// `folder.join(name)` against.
+    ///
+    /// Review MAJOR 1 (T202 round 1): `row` is looked up by name *after*
+    /// `panel.entries` is replaced with the remote listing, not before -
+    /// `open_panel_with_files`'s own listing has a `[..]` row first (this
+    /// isn't the root), so the original "look up `x.txt`'s row, then
+    /// overwrite `entries`" order left `row` pointing one past the new,
+    /// single-entry listing's only row. `drag_out_items` already returns
+    /// `None` for any out-of-range `row` (`out_of_range_row_is_not_
+    /// draggable` above), which made the old version of this test pass
+    /// for the wrong reason - never actually exercising the `panel.remote`
+    /// guard at all. The `assert!(.is_some())` below, taken *before*
+    /// `panel.remote` is set, pins that `row` is in range and would
+    /// otherwise drag, so the final assertion is actually attributable to
+    /// the remote guard alone.
+    #[test]
+    fn remote_row_is_not_draggable() {
+        let (_dir, mut panel) = open_panel_with_files(&["x.txt"]);
+        panel.entries = vec![crate::fs::Entry {
+            name: "notes.txt".to_string(),
+            kind: EntryKind::File,
+            size: 1,
+            modified: None,
+            hidden: false,
+        }];
+        let row = row_of(&panel, "notes.txt");
+        assert!(
+            drag_out_items(&panel, row, false).is_some(),
+            "sanity: this row must be draggable before `panel.remote` is set"
+        );
+
+        let loc = crate::remote::RemoteLoc {
+            server: crate::remote::ServerKey {
+                scheme: crate::remote::Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "srv".to_string(),
+                host_shown: "srv".to_string(),
+                port: 22,
+            },
+            path: crate::remote::RemotePath::root().child("home"),
+        };
+        panel.path = PathBuf::from(loc.shown());
+        panel.remote = Some(loc);
+
+        assert_eq!(drag_out_items(&panel, row, false), None);
+    }
+
+    /// T202 independent tester pass: mirrors `marked_selection_in_an_archive_
+    /// panel_is_not_draggable` above, for a remote panel instead of an
+    /// archive one - a genuine marked *selection* (more than one row), with
+    /// an unmarked row pressed, must still come back `None`, not just a
+    /// single pressed-and-marked row (which `remote_row_is_not_draggable`
+    /// above already covers). This pins that the `panel.remote.is_some()`
+    /// guard sits ahead of the mark-set collection in `drag_out_items`,
+    /// exactly like the archive guard.
+    #[test]
+    fn remote_marked_selection_is_not_draggable() {
+        let (_dir, mut panel) = open_panel_with_files(&["x.txt", "y.txt", "z.txt"]);
+        panel.entries = vec![
+            crate::fs::Entry {
+                name: "notes.txt".to_string(),
+                kind: EntryKind::File,
+                size: 1,
+                modified: None,
+                hidden: false,
+            },
+            crate::fs::Entry {
+                name: "photo.jpg".to_string(),
+                kind: EntryKind::File,
+                size: 2,
+                modified: None,
+                hidden: false,
+            },
+            crate::fs::Entry {
+                name: "docs".to_string(),
+                kind: EntryKind::Dir,
+                size: 0,
+                modified: None,
+                hidden: false,
+            },
+        ];
+        let notes = row_of(&panel, "notes.txt");
+        let photo = row_of(&panel, "photo.jpg");
+        let docs = row_of(&panel, "docs");
+        panel.toggle_mark_at(notes);
+        panel.toggle_mark_at(photo);
+        assert!(
+            drag_out_items(&panel, docs, false).is_some(),
+            "sanity: this marked selection must be draggable before \
+             `panel.remote` is set"
+        );
+
+        let loc = crate::remote::RemoteLoc {
+            server: crate::remote::ServerKey {
+                scheme: crate::remote::Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "srv".to_string(),
+                host_shown: "srv".to_string(),
+                port: 22,
+            },
+            path: crate::remote::RemotePath::root().child("home"),
+        };
+        panel.path = PathBuf::from(loc.shown());
+        panel.remote = Some(loc);
+
+        // Pressing the unmarked docs row, which outside a remote panel would
+        // drag the marked selection (notes.txt and photo.jpg).
+        assert_eq!(drag_out_items(&panel, docs, false), None);
+        // Pressing a marked row itself must also still be None.
+        assert_eq!(drag_out_items(&panel, notes, false), None);
     }
 
     /// F39.6's "These are not draggable" list names `[..]`, empty space, the
