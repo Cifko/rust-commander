@@ -18344,7 +18344,7 @@ verifier). Each one must be noted and justified in that task's report.
     round-tripping correctly through `open_typed_path` with no double-slash or home-relative
     misparse. cargo build/test (2058+ lib tests plus all integration tests)/clippy/fmt all clean
     throughout.
-- [ ] T203 (F41): The SSH connector and SFTP (`remote/ssh.rs`).
+- [x] T203 (F41): The SSH connector and SFTP (`remote/ssh.rs`).
   - **Before adding the crates,** run a checklist in the Q210/Q211 style and report the results:
     - `cargo info russh` and `cargo info russh-sftp` show 0.65.2 and 3.0.1, recent releases,
       permissive licences, and an MSRV the stable toolchain meets;
@@ -18370,6 +18370,51 @@ verifier). Each one must be noted and justified in that task's report.
     - unit tests for the status-code mapping.
   - `main.rs` is not changed yet (T206).
   Deps: T195, T196.
+  Done: implemented `SystemRemoteConnector` (a lock-free `OnceLock<Handle>` for every call, the
+  owned `Runtime` kept separately in a `Mutex` only for `shutdown`), the SSH connect with the
+  host-key capture slot, F41.5's sign-in order, the empty-user ordering, `SftpFs` over every
+  `RemoteFs` method, and `shutdown(budget)`. Checklist: `russh` 0.65.2 and `russh-sftp` 3.0.1,
+  both Apache-2.0, MSRV met by the stable toolchain here (1.100.0); the real crypto feature name
+  is `ring`; `tokio` 1.54.1 direct with only `rt-multi-thread`/`net`/`time`/`io-util`/`sync` (no
+  `macros` - both `Handler` traits use native `async fn`/`impl Future`, confirmed by reading their
+  source); `cargo tree -i aws-lc-sys`/`-i cmake` empty. Review round 1 found 2 MAJORs and 6 MINORs,
+  all fixed: (MAJOR) a real RSA-only host key failed with a misleading `Handshake("Wrong server
+  signature")` instead of a host-key dialog, because `default-features = false` also drops
+  russh's default `rsa` feature while `Preferred::DEFAULT` still negotiates it - fixed by adding
+  `"rsa"` to russh's own feature list (a deliberate, orchestrator-approved choice, not an
+  oversight: the `rsa` crate is pure Rust, re-confirmed `aws-lc-sys`/`cmake` still empty after
+  adding it; RUSTSEC-2023-0071 is about RSA *signing* timing, and this client only ever verifies a
+  server's signature, never holds an RSA private key); (MAJOR) the keyboard-interactive loop never
+  read the reply to its own last round, so a server accepting on round 3 was still reported as a
+  refusal - fixed, with a 3-round loopback regression test; (MINOR) a key-encoding failure no
+  longer becomes a spurious empty-key capture; (MINOR) an empty `authenticate_none` method list
+  (a mid-sign-in dropped connection, not a real "no methods" server) no longer reports
+  `NoPasswordMethods([])`; (MINOR) `SftpError::Limited` now maps to `Io`, not `ConnectionLost`, so
+  a packet-size limit does not make `remote/worker.rs` drop and endlessly reconnect the session;
+  (MINOR) every `SftpFs`/adapter call now checks a shared shutdown flag before touching the
+  connector's runtime, so a call reaching this after `shutdown()` fails cleanly instead of
+  panicking the calling thread; (MINOR) a pre-1970 or post-2106 modification time is now left
+  alone (server's own time stays) instead of being silently clamped to 0 or wrapped via `as u32`.
+  `tests/remote_ssh.rs` grew to 17 tests (host key unknown/known/changed, password and
+  keyboard-interactive sign-in including the 3-round case and the password-rejected-but-
+  keyboard-interactive-accepted fallback, refused credentials, the empty-user ordering, listing, a
+  3 MiB round trip, an mtime round trip, rename, delete, a dropped connection asserting the exact
+  `ConnectionLost` variant, `publickey`-only giving `NoPasswordMethods`, and calls after
+  `shutdown()` failing cleanly); `src/remote/ssh.rs` grew unit tests for the `Limited` mapping and
+  the `mtime_seconds` boundary. `cargo build`/`cargo test` (2074 lib tests plus every integration
+  test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` all clean. Independent
+  tester pass drove the REAL connector (not `FakeConnector`) through 7 more loopback scenarios:
+  the full trust-on-first-use lifecycle including a genuine host-key swap correctly reported
+  against the originally-trusted key; an RSA-only host key (MAJOR 1's exact regression path,
+  previously untested since the existing suite was Ed25519-only) connecting and listing
+  successfully; calls after `shutdown()` failing cleanly for `stat`/`list`/an already-open
+  reader's `read`/an already-open writer's `write`/`finish`, not just one method; pre-1970 and
+  post-2106 modification times confirmed skipped rather than clamped or wrapped, read back via a
+  real `stat`; the keyboard-interactive 3-round accept confirmed to leave a genuinely usable
+  session (a real `list` and file read afterward, not just a successful sign-in in isolation); and
+  `NotFound`/`PermissionDenied` mapping confirmed through the live SFTP client against a missing
+  path and a server-scripted refusal. `tests/remote_ssh.rs` grew to 24 tests. No production code
+  changed in this pass.
 - [ ] T204 (F41): SCP in `remote/scp.rs`.
   - `posix_quote`, `parse_ls` (GNU `--full-time`, POSIX, BusyBox, and the macOS/BSD sample lines
     from the 5.21 rules), `scp_codec`, `ExecTransport`, and `ScpFs` over it.

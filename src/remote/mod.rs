@@ -32,6 +32,7 @@
 pub mod edit;
 pub mod known_hosts;
 pub mod localdir;
+pub mod ssh;
 pub mod transfer;
 pub mod worker;
 
