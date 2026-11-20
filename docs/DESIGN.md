@@ -18160,7 +18160,7 @@ verifier). Each one must be noted and justified in that task's report.
   path, a double host-key-rotation scenario confirming the second Changed dialog compares against
   the just-stored key not the original, and a regression test for the two labels' shared left
   edge. cargo build/test (1994+ tests)/clippy/fmt all clean.
-- [ ] T199 (F41): The transfer engine in `remote/transfer.rs` (F41.9-F41.11 jobs and F41.14's
+- [x] T199 (F41): The transfer engine in `remote/transfer.rs` (F41.9-F41.11 jobs and F41.14's
   `upload_job`), egui-free.
   - `EndpointRef`, `TransferDest`, the planner with the 64-level guard, and `copy_job`,
     `move_job`, `delete_job` and `upload_job` returning `JobRun`.
@@ -18177,6 +18177,28 @@ verifier). Each one must be noted and justified in that task's report.
     - progress totals are correct.
   - No `src/ui/**` changes.
   Deps: T195.
+  - Done: reviewer found 1 BLOCKER (a cross-server move could delete files inside a followed
+    symlink's target - fixed via `PlanEntry::is_link` tracking so `remove_plan_source` skips
+    everything strictly inside a link entry) plus 2 MAJORs (planning was unbounded/uncancellable
+    against symlink loops - fixed via `JobContext` cancellation checks plus a local
+    ancestor-cycle guard that detects a loop immediately rather than waiting for the 64-level cap;
+    multi-item move progress reset per item - fixed via a `ProgressBase`/`JobProgress`
+    accumulator shared across the whole move) and several MINORs (a fatal remote commit failure
+    mis-reported as a warning; forked sessions not closed on a partial-forking failure; a
+    `remove_dir`-vs-`remove_file` platform split for folder-kind links on non-Windows), all fixed
+    and re-reviewed to APPROVE. Independent tester pass added new acceptance tests for: a
+    multi-item cross-server move combining symlink protection with a conflict on another item;
+    prompt (not just capped) symlink-loop detection at varying depths; cancellation during the
+    EXECUTE phase (not just planning) of a cross-server move; forked sessions closed in every
+    outcome (success, error, cancel - error was a missing leg, now covered); and `upload_job`'s
+    `FinishOutcome` fix (failed commit leaves no corrupt file, retry then succeeds). The tester
+    also found and fixed a genuine test-only bug: a gated fake's `close()` call routed through the
+    same token gate as its scripted planning calls, so a cancelled job's cleanup `close()` blocked
+    forever waiting for a token that was never sent, and unwinding into `JobQueue::drop()`'s
+    thread-join then hung the whole process instead of just failing the test (this is what turned
+    an earlier run into an 11-hour stuck background task, which had to be killed and restarted) -
+    fixed by sending enough spare gate tokens after cancelling. cargo build/test (2028+ lib tests
+    plus all integration tests)/clippy/fmt all clean.
 - [ ] T200 (F41): App wiring for F5, F6, F7 and F8 with remote panels (F41.9-F41.12, F41.15's drop
   rule).
   - The URL-aware `transfer_prefill`, the target mapping, `not_open_message`, and
