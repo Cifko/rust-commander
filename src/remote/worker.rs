@@ -8,9 +8,13 @@
 //! folder, T197), `CheckTarget` (F41.9's background stat of a transfer
 //! target, T197/T200 - see `AppState::begin_transfer_check`'s own doc
 //! comment for why its result travels on a separate channel from the other
-//! three) and `Mkdir` (F41.12, T200) are here. `Download`
-//! (F41.13/F41.14) is a later task's own job.
+//! three), `Mkdir` (F41.12, T200) and `Download` (F41.13/F41.14, T201) are
+//! here.
 
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -68,6 +72,22 @@ pub enum RemoteJob {
         name: String,
         auth: AuthInput,
     },
+    /// F41.13/F41.14 (T201): downloads `loc`'s file to a fresh temporary
+    /// `dest` (F40.8's own `TempFiles` mechanism), for F3's `View`,
+    /// Enter/F38's `Open` or F4's `Edit`. `cancel` is set the moment the
+    /// owning `PendingNav` is dropped (a new navigation, or another F3/F4/
+    /// Enter on the same panel - the `UnpackCancelGuard` pattern). `auth` is
+    /// the session credentials remembered for this server, if any
+    /// (`AppState::remote_auth_for`), used only if a reconnect is actually
+    /// needed - like `List`/`Mkdir` (not `CheckTarget`): a job never opens
+    /// a dialog (F41.16), so a reconnect that would need one instead fails
+    /// with `RemoteError::NeedsSignIn`.
+    Download {
+        loc: RemoteLoc,
+        dest: PathBuf,
+        cancel: Arc<AtomicBool>,
+        auth: AuthInput,
+    },
 }
 
 /// What a request finished with.
@@ -104,6 +124,12 @@ pub enum RemoteOutcome {
         path: Option<RemotePath>,
         result: Result<Option<RemoteMeta>, RemoteError>,
     },
+    /// `Download`'s result (F41.13/F41.14, T201): the temporary file's own
+    /// path on success. A stale result (the issuing panel moved on, or
+    /// another F3/F4/Enter replaced it) is always dropped before this is
+    /// even looked at (`AppState::apply_remote_result`'s usual id check), so
+    /// a cancelled download's own `Err` here is never actually shown.
+    Downloaded(Result<PathBuf, RemoteError>),
 }
 
 /// What the worker sends back for one request.
@@ -450,6 +476,134 @@ fn mkdir(
     }
 }
 
+/// F41.13's own chunk size ("writes through a 1 MiB buffer"), the same
+/// constant `archive::extract`'s `write_chunked` uses for the identical rule.
+const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// The real work behind one `Download` request (F41.13/F41.14, T201):
+/// `path`'s bytes, from `fs.open_read`, written to a brand new local file at
+/// `dest` in [`CHUNK_SIZE`] chunks, checking `cancel` between chunks -
+/// mirrors `archive::extract::write_chunked`/`unpack_member`'s own shape,
+/// adapted for a remote source into a local destination rather than an
+/// archive member. On cancel or any I/O error the partial file is removed,
+/// best effort, and the triggering error (or, for a cancellation, an
+/// internal `RemoteError::Io` marker that is never actually shown - see
+/// [`RemoteOutcome::Downloaded`]'s own doc comment) is returned. On success,
+/// `dest`'s modification time is set from the remote file's own (F41.13:
+/// "it sets the local modification time from the remote one").
+fn download_to_file(
+    fs: &dyn RemoteFs,
+    path: &RemotePath,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), RemoteError> {
+    let meta = fs.stat(path)?.ok_or(RemoteError::NotFound)?;
+    if meta.kind == RemoteKind::Dir {
+        return Err(RemoteError::NotDir);
+    }
+    let mut reader = fs.open_read(path)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| RemoteError::Io(e.to_string()))?;
+    }
+    let mut file = File::create(dest).map_err(|e| RemoteError::Io(e.to_string()))?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let result: Result<(), RemoteError> = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Err(RemoteError::Io("cancelled".to_string()));
+        }
+        let read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => break Err(RemoteError::Io(e.to_string())),
+        };
+        if read == 0 {
+            break Ok(());
+        }
+        if let Err(e) = file.write_all(&buf[..read]) {
+            break Err(RemoteError::Io(e.to_string()));
+        }
+    };
+    drop(file);
+    match result {
+        Ok(()) => {
+            if let Some(modified) = meta.modified {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(dest) {
+                    let _ = f.set_modified(modified);
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(dest);
+            Err(e)
+        }
+    }
+}
+
+/// Does one `Download` request (F41.13/F41.14, T201). Runs on the worker
+/// thread: reuses an already-open session (`sessions.get`), or reconnects
+/// with `auth` exactly like `List`/`Mkdir` do (review MAJOR 1, round 2 -
+/// the session dropping between a panel's own `List` and a later F3/F4/
+/// Enter on it is a real, reachable case, not merely hypothetical: an idle
+/// SSH session timing out is exactly what F41.16's own "a session that
+/// fails, closes or times out is dropped" already describes). A reconnect
+/// that would need a dialog (host key or credentials) never opens one here
+/// (F41.16: "a job never opens a dialog") - it fails at once with
+/// `RemoteError::NeedsSignIn` instead; anything else keeps its own reason
+/// via `connect_error_message`, wrapped as `ConnectionLost` so the error
+/// text still names what actually went wrong, the same mapping
+/// `check_target` already uses for its own never-dialog reconnect.
+fn download(
+    id: u64,
+    side: Side,
+    loc: RemoteLoc,
+    dest: PathBuf,
+    cancel: Arc<AtomicBool>,
+    auth: AuthInput,
+    ctx: &WorkerContext,
+) -> RemoteResult {
+    let (fs, is_new) = match get_or_connect(&loc.server, &auth, ctx) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let error = match e {
+                ConnectError::HostKeyUnknown(_)
+                | ConnectError::HostKeyChanged { .. }
+                | ConnectError::NeedsCredentials
+                | ConnectError::AuthFailed => RemoteError::NeedsSignIn,
+                other => RemoteError::ConnectionLost(connect_error_message(&other, &loc.server)),
+            };
+            return RemoteResult {
+                id,
+                side,
+                session: None,
+                outcome: RemoteOutcome::Downloaded(Err(error)),
+            };
+        }
+    };
+    // MINOR m4's reasoning (also used by `open`/`list_or_check`): only a
+    // *freshly* connected session is worth reporting back for
+    // `Sessions::insert` - a reused one is already there.
+    let session = if is_new {
+        Some((loc.server.clone(), fs.clone()))
+    } else {
+        None
+    };
+    let result = download_to_file(fs.as_ref(), &loc.path, &dest, &cancel);
+    // F41.16: a session that turns out to have been dropped by the server
+    // reconnects on the *next* request - never dropped here if it was
+    // freshly connected moments ago (nothing cached to drop yet; that only
+    // happens once `apply_remote_result` stores `session` above), only when
+    // a *reused* one just proved dead.
+    if !is_new && matches!(result, Err(RemoteError::ConnectionLost(_))) {
+        ctx.sessions.drop_session(&loc.server);
+    }
+    RemoteResult {
+        id,
+        side,
+        session,
+        outcome: RemoteOutcome::Downloaded(result.map(|()| dest)),
+    }
+}
+
 /// Does one request. Runs on the worker thread.
 fn run(id: u64, side: Side, job: RemoteJob, ctx: &WorkerContext) -> RemoteResult {
     match job {
@@ -465,6 +619,12 @@ fn run(id: u64, side: Side, job: RemoteJob, ctx: &WorkerContext) -> RemoteResult
             auth,
         } => check_target(id, side, server, url_path, auth, ctx),
         RemoteJob::Mkdir { loc, name, auth } => mkdir(id, side, loc, name, auth, ctx),
+        RemoteJob::Download {
+            loc,
+            dest,
+            cancel,
+            auth,
+        } => download(id, side, loc, dest, cancel, auth, ctx),
     }
 }
 
@@ -777,6 +937,241 @@ mod tests {
             panic!("expected Checked");
         };
         assert!(matches!(result, Err(RemoteError::NeedsSignIn)));
+    }
+
+    // ---- Download (F41.13/F41.14, T201) --------------------------------
+
+    #[test]
+    fn download_reuses_an_already_open_session_and_writes_the_bytes() {
+        let (_root, local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(
+            server_key("srv", "bob"),
+            local_fs.clone() as Arc<dyn RemoteFs>,
+        );
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("sub").join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest: dest.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        let RemoteOutcome::Downloaded(outcome) = result.outcome else {
+            panic!("expected Downloaded");
+        };
+        let file = outcome.expect("Ok");
+        assert_eq!(file, dest);
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"hello");
+        assert!(
+            result.session.is_none(),
+            "a reused session is already stored, so nothing new is reported"
+        );
+        assert_eq!(
+            connector.connects().len(),
+            0,
+            "must not reconnect an already-open session"
+        );
+    }
+
+    #[test]
+    fn download_already_cancelled_leaves_no_partial_file() {
+        let (_root, local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(server_key("srv", "bob"), local_fs as Arc<dyn RemoteFs>);
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest: dest.clone(),
+                // Already cancelled before the worker even starts - the same
+                // state a genuinely cancelled download reaches once its
+                // first post-cancel chunk check runs.
+                cancel: Arc::new(AtomicBool::new(true)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        assert!(matches!(result.outcome, RemoteOutcome::Downloaded(Err(_))));
+        assert!(!dest.exists(), "no partial file is left behind");
+    }
+
+    #[test]
+    fn download_connection_lost_mid_copy_drops_the_session() {
+        let (_root, local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        sessions.insert(
+            server_key("srv", "bob"),
+            local_fs.clone() as Arc<dyn RemoteFs>,
+        );
+        local_fs.fail(
+            Call::OpenRead(RemotePath::root().child("notes.txt")),
+            RemoteError::ConnectionLost("gone".to_string()),
+        );
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest: dest.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        assert!(matches!(
+            result.outcome,
+            RemoteOutcome::Downloaded(Err(RemoteError::ConnectionLost(_)))
+        ));
+        assert!(
+            !sessions.is_open(&server_key("srv", "bob")),
+            "the dead session is dropped"
+        );
+        assert!(!dest.exists());
+    }
+
+    /// Review MAJOR 1 (round 2): a session dropped since the panel's own
+    /// `List` (an idle SSH session timing out, F41.16) must not strand F3/
+    /// F4/Enter behind a `NeedsSignIn` error when the session credentials
+    /// would actually let it reconnect - `Download` follows exactly
+    /// `List`/`Mkdir`'s own "no open session -> reconnect with `auth`"
+    /// rule, never a dialog, and reports the freshly connected session back
+    /// so `Sessions` picks it up again.
+    #[test]
+    fn download_reconnects_when_no_session_is_open_and_reports_the_fresh_session() {
+        let (_root, _local_fs, connector) = setup();
+        let sessions = Arc::new(Sessions::new());
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest: dest.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        let RemoteOutcome::Downloaded(outcome) = result.outcome else {
+            panic!("expected Downloaded");
+        };
+        assert_eq!(outcome.expect("Ok"), dest);
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"hello");
+        assert_eq!(connector.connects().len(), 1, "reconnected once");
+        assert!(
+            result.session.is_some(),
+            "the freshly connected session is reported back"
+        );
+    }
+
+    /// Review MAJOR 1 (round 2): a reconnect that would need a dialog (here,
+    /// credentials) never opens one from a job (F41.16) - it fails at once
+    /// with the exact per-file `NeedsSignIn` text instead, the same mapping
+    /// `check_target` already uses.
+    #[test]
+    fn download_reconnect_needing_credentials_fails_with_needs_sign_in() {
+        let (_root, _local_fs, connector) = setup();
+        connector.require_credentials(
+            &endpoint("srv"),
+            Credentials {
+                user: "bob".to_string(),
+                password: "pw".to_string(),
+            },
+        );
+        let sessions = Arc::new(Sessions::new());
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest,
+                cancel: Arc::new(AtomicBool::new(false)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        assert!(matches!(
+            result.outcome,
+            RemoteOutcome::Downloaded(Err(RemoteError::NeedsSignIn))
+        ));
+        assert!(result.session.is_none());
+        assert!(!sessions.is_open(&server_key("srv", "bob")));
+    }
+
+    /// Review MAJOR 1 (round 2): a reconnect failure that is not
+    /// dialog-shaped keeps its own reason, wrapped as `ConnectionLost`
+    /// (never a silent generic text) - the same mapping `check_target`
+    /// already uses for an identical case.
+    #[test]
+    fn download_reconnect_other_error_becomes_connection_lost() {
+        let (_root, _local_fs, connector) = setup();
+        connector.script_error(&endpoint("srv"), Some(ConnectError::Timeout));
+        let sessions = Arc::new(Sessions::new());
+        let dest_dir = tempfile::tempdir().expect("tempdir");
+        let dest = dest_dir.path().join("notes.txt");
+
+        let result = run(
+            1,
+            Side::Left,
+            RemoteJob::Download {
+                loc: RemoteLoc {
+                    server: server_key("srv", "bob"),
+                    path: RemotePath::root().child("notes.txt"),
+                },
+                dest,
+                cancel: Arc::new(AtomicBool::new(false)),
+                auth: AuthInput::None,
+            },
+            &ctx(&sessions, &connector),
+        );
+
+        let RemoteOutcome::Downloaded(Err(RemoteError::ConnectionLost(reason))) = result.outcome
+        else {
+            panic!("expected Downloaded(Err(ConnectionLost(_)))");
+        };
+        assert_eq!(
+            reason,
+            connect_error_message(&ConnectError::Timeout, &server_key("srv", "bob"))
+        );
     }
 
     #[test]

@@ -18259,7 +18259,7 @@ verifier). Each one must be noted and justified in that task's report.
     OK/Enter/field-disable and focus-restoration behavior driven through the real frame pipeline
     (synthetic click/key events, not just state assertions) - all passed with no new bugs found.
     cargo build/test (2033+ lib tests plus all integration tests)/clippy/fmt all clean throughout.
-- [ ] T201 (F41): F3, F4 and Enter in remote panels (F41.13, F41.14).
+- [x] T201 (F41): F3, F4 and Enter in remote panels (F41.13, F41.14).
   - `RemoteJob::Download`, `PendingKind::RemoteDownload` with its cancel guard, and
     `start_remote_download`.
   - The View, Open and Edit outcomes, `remote/edit.rs` with `start_watch`, `edit_rx`, and the
@@ -18274,6 +18274,40 @@ verifier). Each one must be noted and justified in that task's report.
     - a navigation during a blocked download cancels it and leaves no partial file;
     - F22.3's program check comes before any download for F4 on `setup.exe`.
   Deps: T197, T199.
+  - Done: no `src/ui/**` changes, so code review only. Round 1 found 2 MAJORs, both about F41.16
+    reconnects the literal Key Interfaces struct text had omitted: `RemoteJob::Download` didn't
+    reconnect a dropped session (fixed by giving it an `auth: AuthInput` field and using
+    `get_or_connect`, same pattern as `open`/`list_or_check`/`check_target`), and the edit-upload
+    path failed outright with `NeedsSignIn` on any missing session instead of reconnecting first
+    (fixed via `reconnect_then_upload_job`, which connects on the job's own worker thread, never
+    the UI thread). Plus 3 MINORs: a transient missing-file poll during a write-temp-then-rename
+    save could falsely count as "settled" and queue a doomed upload (fixed by skipping any poll
+    where the file can't currently be read); the edit watch started after the editor launched,
+    so an editor that rewrites the file on open could have that first change missed entirely
+    (fixed by starting the watch before `launcher.launch`, removing it again if launch fails); and
+    unrelated working-tree noise (confirmed non-issue). Also fixed a pre-existing flaky test from
+    T200 (`a_stale_checks_late_result_...`) whose race the reviewer tracked down to an unguaranteed
+    assumption about which of two worker threads would win a shared gate's lock first - rewritten
+    so only one thread ever contends for the gate at a time; 60/60 clean reruns afterward.
+    Independent tester pass added 8 new tests probing exactly the reconnect/race risk areas this
+    review cycle surfaced: mid-session reconnect for a different file (not just the one that just
+    failed); F22.3's program check firing before any reconnect attempt, not just before the
+    download; cancelling a download while its own reconnect is still settling (no partial file, no
+    wasted session); two sequential saves across two separate session drops both genuinely
+    reconnecting in order; two queued edit uploads proven via the job queue never interleaving
+    even when the first is stalled mid-reconnect; an editor that rewrites its file from inside
+    `launch()` itself still being caught by the watch-before-launch ordering; and a real
+    write-tmp/delete-original/rename-into-place save never uploading a missing file. The tester
+    also recorded a real (harmless) behavior worth knowing: `upload_job` reads the temp file's
+    *current* bytes only when the job actually executes, with no snapshot at detection time, so a
+    save that lands while an earlier upload is still stalled can end up uploading the later
+    content under the earlier job - the final server content is always the latest save's and the
+    job queue's FIFO single-worker-thread design still prevents any interleaved/corrupted write,
+    but per-job payload identity can't be assumed in future tests. cargo build/test (2044+ lib
+    tests plus all integration tests)/clippy/fmt all clean throughout.
+  - Note for the orchestrator (confirmed by both review rounds): T206's `Deps` line was missing
+    T201, even though T206's `disconnect_all` drops `edit_watches`, which T201 introduces - added
+    below.
 - [ ] T202 (F41): Other commands and bookmarks without saved passwords (F41.15, F41.17's Insert
   and duplicate rule).
   - `open_compare`'s refusal, the terminal folder, non-draggable remote rows, and F34/F35 with
@@ -18357,7 +18391,7 @@ verifier). Each one must be noted and justified in that task's report.
       returns within the budget even when the fake's `close` blocks;
     - `AppState::new` uses `NoRemoteConnector`, whose error text is shown.
   - Needs ux-reviewer APPROVE if `ui/mod.rs` changes.
-  Deps: T197, T198, T203, T205.
+  Deps: T197, T198, T201, T203, T205.
 - [ ] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
   - The `//` combo label, and no highlighted drive in the combo list or among the drive buttons.
   - The status-line suffixes of F41.19 and F41.20 (`· N name(s) ...`).

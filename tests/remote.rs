@@ -10,16 +10,20 @@
 //! transfer/view/edit flows) and F41.16's exit-time session close are later
 //! tasks' own scope (T199-T201, and the exit wiring), so they are not here.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use commander::app::{confirm_permanent_delete_message, AppState, Dialog, HostKeyPrompt, Side};
+use commander::archive::temp::TempFiles;
 use commander::command::Command;
 use commander::fs::{Entry, EntryKind};
 use commander::jobs::ConflictChoice;
+use commander::launch::{LaunchArgs, LaunchRequest, Launcher};
 use commander::net::{timeout_message, Credentials};
 use commander::ops::OpKind;
 use commander::panel::PanelState;
@@ -2629,16 +2633,41 @@ fn a_stale_checks_late_result_never_touches_a_second_dialogs_own_still_running_c
         other => panic!("expected a checking Dialog::Transfer, got {other:?}"),
     };
 
-    // Esc: dialog A and its own in-flight (gated, genuinely blocked) check
-    // are both abandoned - but the worker thread it already started keeps
-    // running regardless (fire-and-forget), queued on the very same gate
-    // mutex dialog B's own check is about to need too.
+    // Reviewer fix (round 2): the previous version of this test sent one
+    // token *after* both A's and B's own `stat` calls were already blocked
+    // on the very same gate mutex, assuming A's call - started first - was
+    // "already first in line" to receive it. A plain `Mutex` makes no such
+    // FIFO guarantee between contending threads, so B's call could win the
+    // race instead, consuming the token meant for A and making B's own
+    // check resolve immediately - exactly the `got None` flake the
+    // reviewer reproduced (roughly 2 of 30 standalone runs). Fixed by never
+    // letting two worker threads contend for the gate at the same time at
+    // all: the token is sent (and A's own single `stat` call let through)
+    // *before* dialog B's check ever starts, so there is nothing left to
+    // race against. A's result is computed right away but deliberately
+    // left undrained (no `poll_net` yet) until after B's own check has
+    // started below, which is what makes it "late" relative to B.
+    gate_tx.send(()).expect("send");
+    let repaint_target = rig.repaints.load(Ordering::SeqCst) + 1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.repaints.load(Ordering::SeqCst) < repaint_target {
+        assert!(
+            Instant::now() < deadline,
+            "A's own (now ungated) check never finished"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Esc: dialog A and its own already-finished (but still undrained)
+    // check are both abandoned.
     rig.state.cancel_dialog();
     assert_eq!(rig.state.dialog, None);
 
     // Dialog B: F5 on `b.txt`, target `a.txt` - a different source and
     // target from A's, resolved the same F41.7 way, so it needs its own
-    // background check too.
+    // background check too. The gate has no tokens left at all now, so
+    // B's own `stat` call genuinely blocks - it is the only worker thread
+    // contending for the gate at this point.
     focus_row(&mut rig.state.left, "b.txt");
     rig.state.dispatch(Command::Copy);
     if let Some(Dialog::Transfer { text, .. }) = &mut rig.state.dialog {
@@ -2653,11 +2682,10 @@ fn a_stale_checks_late_result_never_touches_a_second_dialogs_own_still_running_c
     };
     assert_ne!(check_a_id, check_b_id);
 
-    // One token: A's own blocked `stat` call (already first in line for
-    // the gate) returns, and its late `Checked` result lands - it must
-    // change nothing about dialog B, which is still checking.
-    gate_tx.send(()).expect("send");
-    await_next(&mut rig);
+    // Now drain: A's already-finished, late `Checked` result lands (B's
+    // own is still gate-blocked, so only A's is actually in the channel) -
+    // it must change nothing about dialog B, which is still checking.
+    rig.state.poll_net(Instant::now());
     match &rig.state.dialog {
         Some(Dialog::Transfer {
             checking,
@@ -2676,10 +2704,10 @@ fn a_stale_checks_late_result_never_touches_a_second_dialogs_own_still_running_c
         "no job was ever submitted for the abandoned check A"
     );
 
-    // Dropping the gate (rather than sending one more token) both lets B's
-    // own check finish normally *and* lets the job it then submits run to
-    // completion afterwards - a job forks its own session (`Call::Fork`),
-    // which would otherwise queue behind this same gate too.
+    // Dropping the gate lets B's own check finish normally *and* lets the
+    // job it then submits run to completion afterwards - a job forks its
+    // own session (`Call::Fork`), which would otherwise queue behind this
+    // same gate too.
     drop(gate_tx);
     await_next(&mut rig);
     assert_eq!(
@@ -2697,4 +2725,1044 @@ fn a_stale_checks_late_result_never_touches_a_second_dialogs_own_still_running_c
     );
     let finished = rig.state.ops.finished.as_ref().expect("a finished summary");
     assert!(finished.outcome.errors.is_empty(), "{:?}", finished.outcome);
+}
+
+// ---- F3, F4 and Enter in remote panels (F41.13, F41.14, task T201) --------
+
+/// Records every `LaunchRequest` it is given, succeeding (or not) as
+/// scripted - `tests/app.rs`'s own `RecordingLauncher`, repeated here since
+/// integration test binaries don't share code.
+struct RecordingLauncher {
+    requests: Rc<RefCell<Vec<LaunchRequest>>>,
+    result: Result<(), String>,
+}
+
+impl Launcher for RecordingLauncher {
+    fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+        self.requests.borrow_mut().push(request.clone());
+        self.result.clone()
+    }
+}
+
+/// Installs a fresh tempdir `TempFiles` root on `rig.state` (T186/T201),
+/// mirroring `tests/app.rs`'s own `install_test_temp_files` - the real
+/// default (`archive::temp::session_dir()`) would otherwise write into the
+/// real OS temp directory under `%TEMP%\Commander\<pid>`.
+fn install_test_temp_files(rig: &mut Rig) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("tempdir");
+    rig.state.temp_files = TempFiles::new(root.path().to_path_buf());
+    root
+}
+
+/// The number of `Call::Create(path)` calls `rig.srv_fs` has recorded for
+/// `path` so far - the edit watch's own upload, each one, since nothing
+/// else ever calls `create` on `path` in these tests.
+fn create_count(rig: &Rig, path: &RemotePath) -> usize {
+    rig.srv_fs
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Create(p) if p == path))
+        .count()
+}
+
+/// Waits (10s deadline by the caller) until `rig.srv_fs` has recorded at
+/// least `count` `Call::Create(path)` calls, draining `poll_net` and
+/// `jobs`/`on_job_events` along the way so the edit watch's own settled-save
+/// event is picked up and its upload actually runs (`JobQueue`'s worker
+/// thread does the real work independently of polling, but `poll_net` is
+/// what submits the job in the first place).
+fn wait_for_create_count(rig: &mut Rig, path: &RemotePath, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        rig.state.poll_net(Instant::now());
+        let events = rig.state.jobs.poll();
+        rig.state.on_job_events(events);
+        if create_count(rig, path) >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} Create call(s) on {path:?}, got {}",
+            create_count(rig, path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// F41.13: F3 downloads the cursor file to a temporary copy, then opens the
+/// built-in viewer titled with the remote path - `shown_path` is the URL,
+/// never the real temporary location, and the viewer's own bytes are
+/// exactly what the server had.
+#[test]
+fn f3_on_a_remote_file_downloads_then_opens_the_builtin_viewer_with_the_url_as_shown_path() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::View);
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        Some("Downloading notes.txt...")
+    );
+    await_next(&mut rig);
+
+    assert_eq!(rig.state.viewers.len(), 1);
+    let viewer = &rig.state.viewers[0];
+    assert_eq!(
+        viewer.shown_path,
+        PathBuf::from("sftp://bob@srv/home/bob/notes.txt")
+    );
+    assert_eq!(
+        std::fs::read(&viewer.path).expect("read the viewer's own temp file"),
+        vec![0u8; 100],
+        "the viewer holds the exact downloaded bytes"
+    );
+}
+
+/// F41.13: Enter downloads the cursor file, then opens it with its Windows
+/// file association (F38.1) - the recording launcher gets `Associated` for
+/// the real temporary file, never the virtual remote path.
+#[test]
+fn enter_on_a_remote_file_downloads_then_opens_its_association() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Enter);
+    await_next(&mut rig);
+
+    let reqs = requests.borrow();
+    assert_eq!(reqs.len(), 1);
+    match &reqs[0] {
+        LaunchRequest::Associated { file, .. } => {
+            assert_eq!(
+                std::fs::read(file).expect("read the temp file"),
+                vec![0u8; 100]
+            );
+        }
+        other => panic!("expected Associated, got {other:?}"),
+    }
+}
+
+/// F41.14: F4 downloads the cursor file, then starts the `Editor` setting
+/// with it (F22.4) - the recording launcher gets `Program` naming the
+/// editor and the real temporary file as its one argument.
+#[test]
+fn f4_on_a_remote_file_downloads_then_gives_the_editor_request() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.settings.programs.editor = "notepad.exe".to_string();
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        Some("Downloading notes.txt...")
+    );
+    await_next(&mut rig);
+
+    let reqs = requests.borrow();
+    assert_eq!(reqs.len(), 1);
+    match &reqs[0] {
+        LaunchRequest::Program { program, args, .. } => {
+            assert_eq!(program, &PathBuf::from("notepad.exe"));
+            match args {
+                LaunchArgs::File(file) => {
+                    assert_eq!(
+                        std::fs::read(file).expect("read the temp file"),
+                        vec![0u8; 100]
+                    );
+                }
+                other => panic!("expected LaunchArgs::File, got {other:?}"),
+            }
+        }
+        other => panic!("expected Program, got {other:?}"),
+    }
+}
+
+/// F41.14: each settled save on the temporary file queues exactly one
+/// upload back to the remote file - never zero (missed), never more than
+/// one per save (double-fired) - and a second, later save queues a second,
+/// independent one.
+#[test]
+fn editing_a_downloaded_remote_file_uploads_once_per_settled_save() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.edit_poll = Duration::from_millis(15);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+
+    let temp_file = {
+        let reqs = requests.borrow();
+        let LaunchRequest::Associated { file, .. } = &reqs[0] else {
+            panic!("expected Associated (no Editor setting)");
+        };
+        file.clone()
+    };
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    let server_file = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("notes.txt");
+
+    // First save: settles into exactly one queued upload.
+    std::fs::write(&temp_file, b"first edit").expect("write temp file");
+    wait_for_create_count(&mut rig, &notes_path, 1, Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read(&server_file).expect("read server file"),
+        b"first edit"
+    );
+    // A settled save that is never repeated must never fire a second time.
+    std::thread::sleep(Duration::from_millis(150));
+    rig.state.poll_net(Instant::now());
+    assert_eq!(
+        create_count(&rig, &notes_path),
+        1,
+        "exactly one upload for one settled save"
+    );
+
+    // A second, later save queues a second, independent upload.
+    std::fs::write(&temp_file, b"second edit, longer").expect("write temp file");
+    wait_for_create_count(&mut rig, &notes_path, 2, Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read(&server_file).expect("read server file"),
+        b"second edit, longer"
+    );
+}
+
+/// Review MAJOR 2 (round 2): a session dropped since the file was
+/// downloaded for Edit (an idle timeout, F41.16) must not strand a later
+/// save - the upload reconnects with the remembered session credentials,
+/// never opening a dialog, exactly as F41.14 describes.
+#[test]
+fn editing_a_downloaded_remote_file_reconnects_a_dropped_session_to_upload() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+    rig.state.edit_poll = Duration::from_millis(15);
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+
+    let temp_file = {
+        let reqs = requests.borrow();
+        let LaunchRequest::Associated { file, .. } = &reqs[0] else {
+            panic!("expected Associated (no Editor setting)");
+        };
+        file.clone()
+    };
+
+    // Drop the session the same way the other reconnect tests do: script a
+    // `ConnectionLost` failure on an unrelated navigation and trigger it.
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the failed navigation never applied"
+    );
+
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    std::fs::write(&temp_file, b"edited after reconnect").expect("write temp file");
+    wait_for_create_count(&mut rig, &notes_path, 1, Duration::from_secs(10));
+
+    assert_eq!(
+        rig.state.dialog, None,
+        "the upload's own reconnect never opens a dialog"
+    );
+    assert_eq!(
+        std::fs::read(
+            rig._dirs[0]
+                .path()
+                .join("home")
+                .join("bob")
+                .join("notes.txt")
+        )
+        .expect("read server file"),
+        b"edited after reconnect"
+    );
+}
+
+/// Review MINOR 2 (round 2): a launcher failure means the editor never
+/// actually opened the file, so the edit watch `finish_remote_download`
+/// just started is dropped again right away - a later write to the
+/// temporary file (e.g. the user editing it some other way) must never
+/// queue an upload for a watch that was never really live.
+#[test]
+fn a_failed_editor_launch_drops_the_edit_watch_so_a_later_write_never_uploads() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.edit_poll = Duration::from_millis(15);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Err("boom".to_string()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.dialog,
+        Some(Dialog::Error {
+            message: "boom".to_string()
+        })
+    );
+    let temp_file = {
+        let reqs = requests.borrow();
+        let LaunchRequest::Associated { file, .. } = &reqs[0] else {
+            panic!("expected Associated");
+        };
+        file.clone()
+    };
+    rig.state.cancel_dialog();
+
+    std::fs::write(&temp_file, b"should never upload").expect("write temp file");
+    std::thread::sleep(Duration::from_millis(100));
+    rig.state.poll_net(Instant::now());
+
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    assert_eq!(
+        create_count(&rig, &notes_path),
+        0,
+        "the watch was dropped when the launch failed, so no upload is ever queued"
+    );
+}
+
+/// F41.13: a navigation (here, GoUp) started while a download is still
+/// blocked (a gated `stat` call that never returns on its own) cancels it
+/// at once and leaves no partial temporary file behind, however the
+/// in-flight worker thread eventually unblocks.
+#[test]
+fn a_navigation_during_a_blocked_download_cancels_it_and_leaves_no_partial_file() {
+    let mut rig = rig();
+    rig.state
+        .known_hosts
+        .trust("srv", 22, &host_key("SHA256:AAAA1111"))
+        .expect("trust");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("home").join("bob")).expect("mkdir -p");
+    std::fs::write(
+        root.path().join("home").join("bob").join("notes.txt"),
+        vec![0u8; 100],
+    )
+    .expect("write notes.txt");
+    let (gate_tx, gate_rx) = mpsc::channel();
+    // 3 tokens: `home`/`stat`/`list`, for the initial `sftp://bob:pw@srv`
+    // Open - the same count `rig_with_gate` already spends on its own
+    // initial connect.
+    for _ in 0..3 {
+        gate_tx.send(()).expect("send");
+    }
+    let gated = Arc::new(LocalDirFs::new(root.path().to_path_buf()).with_gate(gate_rx));
+    rig.connector
+        .add_server(srv(), gated, RemotePath::root().child("home").child("bob"));
+    rig._dirs.push(root);
+
+    rig.state
+        .open_typed_path(Side::Left, "sftp://bob:pw@srv")
+        .expect("ok");
+    await_result(&mut rig, 1);
+    assert_eq!(rig.state.dialog, None, "the session is open with no dialog");
+
+    let temp_root = tempfile::tempdir().expect("tempdir");
+    rig.state.temp_files = TempFiles::new(temp_root.path().to_path_buf());
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::View);
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        Some("Downloading notes.txt..."),
+        "blocked on the gated `stat` call"
+    );
+
+    // A navigation cancels the still-blocked download (F41.13).
+    rig.state.dispatch(Command::GoUp);
+
+    // Release the gate: both the abandoned download's own blocked `stat`
+    // call and GoUp's own newly-started (also gated) request finally go
+    // through - the cancellation has already happened by now (it is set
+    // synchronously, on this same thread, by the `dispatch(GoUp)` call
+    // above), so the worker that notices it removes its own partial file
+    // before ever sending a result back.
+    drop(gate_tx);
+    await_result(&mut rig, 3);
+
+    let dest = temp_root.path().join("0").join("notes.txt");
+    assert!(!dest.exists(), "no partial file is left behind");
+}
+
+/// F41.14/F22.3 (T201's own "Order of checks"): the program-file refusal
+/// runs before any download even starts for F4 on a program file - no
+/// status line, no dialog's-worth of network activity, and nothing ever
+/// reaches the remote `RemoteFs` at all.
+#[test]
+fn f4_on_a_remote_program_file_refuses_before_any_download() {
+    let mut rig = rig();
+    std::fs::write(
+        rig._dirs[0]
+            .path()
+            .join("home")
+            .join("bob")
+            .join("setup.exe"),
+        b"MZ-fake-binary",
+    )
+    .expect("write setup.exe");
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+
+    focus_row(&mut rig.state.left, "setup.exe");
+    rig.state.dispatch(Command::Edit);
+
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        None,
+        "F22.3's program check must refuse before any download starts"
+    );
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                "\"setup.exe\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert!(
+        rig.srv_fs
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, Call::OpenRead(_) | Call::Create(_))),
+        "no download or upload call ever reached the remote fs"
+    );
+}
+
+/// Review MAJOR 1 (round 2): a session dropped since the panel's own
+/// listing (an idle SSH session timing out, F41.16) must not strand F3 - it
+/// reconnects with the remembered session credentials, exactly like
+/// `GoUp`'s own reconnect already does, never opening a dialog of its own.
+/// Mirrors `connection_lost_drops_the_session_and_the_next_navigation_reconnects`'s
+/// own "script a `ConnectionLost` failure, then watch the *next* request
+/// reconnect" technique, since `AppState::sessions` has no direct test
+/// accessor (by design - every other F41 test drives this through real
+/// requests too).
+#[test]
+fn f3_on_a_remote_file_reconnects_a_dropped_session_with_no_dialog() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    assert_eq!(rig.connector.connects().len(), 1);
+
+    // Drop the session the same way the existing reconnect tests do: script
+    // one call to fail with `ConnectionLost`, trigger it, then undo the
+    // script before the real request this test cares about.
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the failed navigation never applied - notes.txt is still listed"
+    );
+    // The scripted failure above was only ever for `Call::List(/home)` -
+    // F3's own `stat`/`open_read` calls on `notes.txt` are a different
+    // `Call` key, so nothing further needs undoing here.
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::View);
+    await_next(&mut rig);
+
+    assert_eq!(
+        rig.state.dialog, None,
+        "the reconnect uses the remembered session credentials, never a dialog"
+    );
+    assert_eq!(
+        rig.connector.connects().len(),
+        2,
+        "F3 reconnected the dropped session itself"
+    );
+    assert_eq!(rig.state.viewers.len(), 1);
+    assert_eq!(
+        std::fs::read(&rig.state.viewers[0].path).expect("read the viewer's own temp file"),
+        vec![0u8; 100]
+    );
+}
+
+// ---- Independent acceptance pass (T201): interactions between fixes ------
+
+/// Point 1 of the independent pass: unlike
+/// `f3_on_a_remote_file_reconnects_a_dropped_session_with_no_dialog` (which
+/// reconnects then re-views the very same file), this does one ordinary,
+/// no-reconnect F3 first, THEN the session idles out mid-session, THEN a
+/// second F3 on a DIFFERENT file in the same panel - the realistic
+/// "connect once, work for a while, then one particular request happens to
+/// hit the dropped session" sequencing, not just "the very first call after
+/// the drop".
+#[test]
+fn f3_reconnects_mid_session_for_a_different_file_after_an_earlier_successful_view() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::View);
+    await_next(&mut rig);
+    assert_eq!(rig.state.viewers.len(), 1);
+    assert_eq!(
+        rig.connector.connects().len(),
+        1,
+        "no reconnect needed for the first, live-session F3"
+    );
+
+    // The session idles out mid-session (F41.16), scripted the same way
+    // every other reconnect test in this file triggers it.
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob"),
+        "the failed navigation never applied - notes.txt is still listed"
+    );
+
+    // A second F3, on a DIFFERENT file in the same panel, after the drop:
+    // it must reconnect silently, with the remembered session credentials,
+    // never a dialog.
+    focus_row(&mut rig.state.left, "photo.jpg");
+    rig.state.dispatch(Command::View);
+    await_next(&mut rig);
+
+    assert_eq!(rig.state.dialog, None, "must reconnect silently, no dialog");
+    assert_eq!(
+        rig.connector.connects().len(),
+        2,
+        "the second file's own F3 is what reconnects the dropped session"
+    );
+    assert_eq!(rig.state.viewers.len(), 2);
+    assert_eq!(
+        std::fs::read(&rig.state.viewers[1].path).expect("read the viewer's own temp file"),
+        vec![0u8; 2000],
+        "photo.jpg's own bytes, downloaded after the reconnect"
+    );
+}
+
+/// Point 5 of the independent pass: F22.3's program-file check must run
+/// before any connect attempt at all - not merely "before the download" in
+/// the easy case where a session is already open (that's
+/// `f4_on_a_remote_program_file_refuses_before_any_download`'s own scope).
+/// Here the session is dropped first, so a download would need to
+/// reconnect - the check must still refuse before the worker is ever asked
+/// to do that.
+#[test]
+fn f4_on_a_remote_program_file_refuses_before_any_reconnect_attempt() {
+    let mut rig = rig();
+    std::fs::write(
+        rig._dirs[0]
+            .path()
+            .join("home")
+            .join("bob")
+            .join("setup.exe"),
+        b"MZ-fake-binary",
+    )
+    .expect("write setup.exe");
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    let connects_before = rig.connector.connects().len();
+
+    focus_row(&mut rig.state.left, "setup.exe");
+    rig.state.dispatch(Command::Edit);
+
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        None,
+        "F22.3's program check must refuse before any download (or reconnect) starts"
+    );
+    match &rig.state.dialog {
+        Some(Dialog::Error { message }) => {
+            assert_eq!(
+                message,
+                "\"setup.exe\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
+            );
+        }
+        other => panic!("expected Dialog::Error, got {other:?}"),
+    }
+    assert_eq!(
+        rig.connector.connects().len(),
+        connects_before,
+        "not even a reconnect attempt is made - the check runs before get_or_connect"
+    );
+    assert!(
+        rig.srv_fs
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, Call::OpenRead(_) | Call::Create(_))),
+        "no download or upload call ever reached the remote fs"
+    );
+}
+
+/// Point 4 of the independent pass: a download that needs to reconnect (no
+/// session open) is cancelled by navigating away while it is still blocked
+/// right after the reconnect, before any byte is transferred - no partial
+/// file, no dialog for the (never shown) cancellation error, and the
+/// freshly reconnected session is still kept for reuse, not wasted.
+///
+/// There is no way, with this fake, to block the fake connector's own
+/// (synchronous) `connect` call itself - so this blocks the gated fs's
+/// first real call instead (`stat`, inside `download_to_file`, before
+/// `open_read` is ever reached): the earliest point observable here that
+/// is still strictly before "the actual byte transfer starts".
+#[test]
+fn cancelling_a_download_while_its_reconnect_is_still_settling_leaves_no_partial_file_and_keeps_the_session(
+) {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let temp_root = install_test_temp_files(&mut rig);
+
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    assert!(matches!(rig.state.dialog, Some(Dialog::Error { .. })));
+    rig.state.cancel_dialog();
+    assert_eq!(
+        rig.connector.connects().len(),
+        1,
+        "still just the one, original connect - the drop alone never reconnects"
+    );
+
+    // The server is reachable again, but every call to it now blocks until
+    // released.
+    let fresh_root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(fresh_root.path().join("home").join("bob")).expect("mkdir -p");
+    std::fs::write(
+        fresh_root.path().join("home").join("bob").join("notes.txt"),
+        vec![0u8; 100],
+    )
+    .expect("write notes.txt");
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gated = Arc::new(LocalDirFs::new(fresh_root.path().to_path_buf()).with_gate(gate_rx));
+    rig.connector
+        .add_server(srv(), gated, RemotePath::root().child("home").child("bob"));
+    rig._dirs.push(fresh_root);
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::View);
+    assert_eq!(
+        rig.state.pending_status(Side::Left),
+        Some("Downloading notes.txt..."),
+        "blocked right after the reconnect, before any byte is read"
+    );
+
+    // Cancel by navigating away to a local folder - never issuing a second
+    // remote request of its own, so nothing else touches the gated fake
+    // while this runs (F41.13: "a new navigation ... cancels the
+    // download").
+    let local_dir = tempfile::tempdir().expect("tempdir");
+    let text = local_dir.path().to_string_lossy().into_owned();
+    rig.state.open_typed_path(Side::Left, &text).expect("ok");
+    assert!(
+        rig.state.left.remote.is_none(),
+        "left the server for a local folder"
+    );
+
+    // Release the gate for good: the abandoned download's own blocked
+    // calls finally go through - the cancellation already happened
+    // (set synchronously by the navigation above), so the worker's own
+    // chunk loop sees it at its very first check and removes its partial
+    // file before ever sending a result back.
+    drop(gate_tx);
+    await_next(&mut rig);
+
+    let dest = temp_root.path().join("0").join("notes.txt");
+    assert!(!dest.exists(), "no partial file is left behind");
+    assert_eq!(
+        rig.state.dialog, None,
+        "a cancelled download's own error is never shown"
+    );
+
+    // The freshly reconnected session must not be wasted: reopening the
+    // server now reuses it rather than reconnecting a third time.
+    rig.state
+        .open_typed_path(Side::Left, "sftp://srv")
+        .expect("ok");
+    await_next(&mut rig);
+    assert_eq!(rig.state.dialog, None);
+    assert_eq!(
+        rig.state.left.path,
+        PathBuf::from("sftp://bob@srv/home/bob")
+    );
+    assert_eq!(
+        rig.connector.connects().len(),
+        2,
+        "one reconnect for the cancelled download, then reused - never a third connect"
+    );
+    rig._dirs.push(local_dir);
+}
+
+/// Point 2 of the independent pass: unlike
+/// `editing_a_downloaded_remote_file_reconnects_a_dropped_session_to_upload`
+/// (one dropped session, one save), this drops the session a SECOND time,
+/// independently, and saves again - both saves must reconnect and upload,
+/// never just the first, and the final content must be the second save's,
+/// never the first's or some mix.
+#[test]
+fn two_sequential_saves_while_the_session_stays_dropped_each_reconnect_and_upload_in_order() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.edit_poll = Duration::from_millis(15);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+    let temp_file = {
+        let reqs = requests.borrow();
+        let LaunchRequest::Associated { file, .. } = &reqs[0] else {
+            panic!("expected Associated (no Editor setting)");
+        };
+        file.clone()
+    };
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    let server_file = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("notes.txt");
+
+    // Drop #1, save #1: reconnects and uploads.
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    rig.state.cancel_dialog();
+
+    std::fs::write(&temp_file, b"first edit after drop").expect("write temp file");
+    wait_for_create_count(&mut rig, &notes_path, 1, Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read(&server_file).expect("read server file"),
+        b"first edit after drop"
+    );
+    assert_eq!(
+        rig.state.dialog, None,
+        "the first reconnect never opened a dialog"
+    );
+
+    // Drop #2, save #2: must reconnect and upload too, not just the first.
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    rig.state.cancel_dialog();
+
+    std::fs::write(&temp_file, b"second edit, after a second drop, much longer")
+        .expect("write temp file");
+    wait_for_create_count(&mut rig, &notes_path, 2, Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read(&server_file).expect("read server file"),
+        b"second edit, after a second drop, much longer",
+        "the final content is the second save's, never the first's or a scrambled mix"
+    );
+    assert_eq!(
+        rig.state.dialog, None,
+        "the second reconnect never opened a dialog either"
+    );
+    assert_eq!(
+        rig.connector.connects().len(),
+        3,
+        "one initial connect, then one reconnect per dropped save - both saves reconnected"
+    );
+}
+
+/// `fresh`'s own `Call::Create(path)` count so far - `create_count`'s
+/// generalization for a `LocalDirFs` that isn't `rig.srv_fs` itself (the
+/// gate-based concurrency test below swaps in a fresh, gated one once the
+/// session is dropped).
+fn count_creates(fresh: &LocalDirFs, path: &RemotePath) -> usize {
+    fresh
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, Call::Create(p) if p == path))
+        .count()
+}
+
+/// Point 2 of the independent pass, the stronger shape: two saves queue two
+/// upload jobs while the session stays dropped - `JobQueue`'s own FIFO,
+/// one-worker-thread guarantee (`jobs.rs`) is what must keep them from
+/// interleaving, even when the second is genuinely queued (not merely
+/// "finished a moment ago") while the first is still stalled deep inside
+/// its own reconnect-and-upload closure. A gate on the reconnect target's
+/// own fs holds the first upload's own remote calls open on purpose, so the
+/// second really is sitting in the queue while the first has not written a
+/// single byte yet - proven directly via `AppState::ops`, not inferred from
+/// timing.
+#[test]
+fn two_queued_edit_uploads_never_interleave_even_when_the_first_is_still_running() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.edit_poll = Duration::from_millis(15);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    rig.state.launcher = Box::new(RecordingLauncher {
+        requests: Rc::clone(&requests),
+        result: Ok(()),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+    let temp_file = {
+        let reqs = requests.borrow();
+        let LaunchRequest::Associated { file, .. } = &reqs[0] else {
+            panic!("expected Associated (no Editor setting)");
+        };
+        file.clone()
+    };
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+
+    rig.srv_fs.fail(
+        Call::List(RemotePath::root().child("home")),
+        RemoteError::ConnectionLost("gone".to_string()),
+    );
+    rig.state.dispatch(Command::GoUp);
+    await_next(&mut rig);
+    rig.state.cancel_dialog();
+
+    let fresh_root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(fresh_root.path().join("home").join("bob")).expect("mkdir -p");
+    let server_file = fresh_root.path().join("home").join("bob").join("notes.txt");
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gated_fs = Arc::new(LocalDirFs::new(fresh_root.path().to_path_buf()).with_gate(gate_rx));
+    rig.connector.add_server(
+        srv(),
+        gated_fs.clone(),
+        RemotePath::root().child("home").child("bob"),
+    );
+    rig._dirs.push(fresh_root);
+
+    // First save: its settle event is drained, no session is cached, so the
+    // queued job reconnects and immediately reaches the gated fs - which
+    // stalls it right away, before a single remote call has gone through.
+    std::fs::write(&temp_file, b"first edit").expect("write temp file");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rig.state.poll_net(Instant::now());
+        let events = rig.state.jobs.poll();
+        rig.state.on_job_events(events);
+        if rig.state.ops.running.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first upload job never started running"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        count_creates(&gated_fs, &notes_path),
+        0,
+        "the first upload is stalled before it ever writes"
+    );
+
+    // Second save, while the first upload is still stalled: its own Changed
+    // event is drained and a second job is queued right behind the first.
+    std::fs::write(&temp_file, b"second edit, much longer than the first").expect("write");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rig.state.poll_net(Instant::now());
+        let events = rig.state.jobs.poll();
+        rig.state.on_job_events(events);
+        if !rig.state.ops.queued.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second upload was never queued behind the first"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        count_creates(&gated_fs, &notes_path),
+        0,
+        "still stalled - the second save queued, but nothing written yet"
+    );
+
+    // `upload_job` reads the temp file's CURRENT bytes only once it
+    // actually runs (there is no snapshot taken back when the watch first
+    // noticed the change) - so now that the second save has already
+    // overwritten it, whichever of the two jobs reads it first, both will
+    // in fact upload the same, latest bytes. That is harmless (the final
+    // server content is still exactly the latest save's, never stale), but
+    // it does mean this test cannot tell the two jobs' own payloads apart
+    // by content - what it CAN, and must, still prove is that their two
+    // `create` calls never interleave: the server is never left holding a
+    // half-first/half-second mix, only ever one complete, uncorrupted
+    // write at a time. Release the gate for good and let both run; FIFO,
+    // single-worker-thread `JobQueue` (`jobs.rs`) is what guarantees that,
+    // not any pacing on this test's part.
+    drop(gate_tx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rig.state.poll_net(Instant::now());
+        let events = rig.state.jobs.poll();
+        rig.state.on_job_events(events);
+        if count_creates(&gated_fs, &notes_path) >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the two queued uploads never both finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        count_creates(&gated_fs, &notes_path),
+        2,
+        "exactly one create per save - no duplicate or retried write beyond that"
+    );
+    assert_eq!(
+        std::fs::read(&server_file).expect("read"),
+        b"second edit, much longer than the first",
+        "a single, complete, uncorrupted write - never a mix of both payloads"
+    );
+}
+
+/// A [`Launcher`] that rewrites the file it is handed the INSTANT `launch`
+/// is called - standing in for an editor that normalizes line endings or
+/// autosaves immediately on open. Used by the next test to prove the watch
+/// watches from before that happens, not after.
+struct WriteOnLaunchLauncher {
+    bytes: Vec<u8>,
+}
+
+impl Launcher for WriteOnLaunchLauncher {
+    fn launch(&self, request: &LaunchRequest) -> Result<(), String> {
+        let LaunchRequest::Associated { file, .. } = request else {
+            panic!("expected Associated (no Editor setting), got {request:?}");
+        };
+        std::fs::write(file, &self.bytes).expect("simulate the editor's own instant rewrite");
+        Ok(())
+    }
+}
+
+/// Point 3 of the independent pass: the watch-before-launch ordering fix
+/// (review MINOR 2, round 2) - a save that happens the instant the editor
+/// is considered "launched" (here, literally inside `Launcher::launch`
+/// itself, before `finish_remote_download`'s call to it even returns) must
+/// never be missed. This only passes because `start_edit_watch` runs before
+/// `self.launcher.launch(&request)` in `finish_remote_download` - if the
+/// order were reversed, the watch's own baseline would already include this
+/// rewrite, and the very save this test writes would vanish into "no change
+/// from the baseline" instead of queuing an upload.
+#[test]
+fn an_editor_that_rewrites_the_file_the_instant_it_launches_is_still_caught() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    let _temp_root = install_test_temp_files(&mut rig);
+    rig.state.edit_poll = Duration::from_millis(15);
+    rig.state.launcher = Box::new(WriteOnLaunchLauncher {
+        bytes: b"normalized by the editor on open".to_vec(),
+    });
+
+    focus_row(&mut rig.state.left, "notes.txt");
+    rig.state.dispatch(Command::Edit);
+    await_next(&mut rig);
+
+    let notes_path = RemotePath::root()
+        .child("home")
+        .child("bob")
+        .child("notes.txt");
+    let server_file = rig._dirs[0]
+        .path()
+        .join("home")
+        .join("bob")
+        .join("notes.txt");
+
+    wait_for_create_count(&mut rig, &notes_path, 1, Duration::from_secs(10));
+    assert_eq!(
+        std::fs::read(&server_file).expect("read server file"),
+        b"normalized by the editor on open",
+        "the editor's own instant rewrite is uploaded, never missed"
+    );
 }

@@ -46,18 +46,20 @@ use crate::ops::{
     validate, Destination, OpError, OpKind,
 };
 use crate::panel::{Landing, PanelState};
+use crate::remote::edit::{self as remote_edit, EditEvent, EditWatch};
 use crate::remote::transfer::{
     copy_job as remote_copy_job, delete_job as remote_delete_job, move_job as remote_move_job,
-    EndpointRef, TransferDest,
+    upload_job as remote_upload_job, EndpointRef, TransferDest,
 };
 use crate::remote::worker::{
     self as remote_worker, RemoteJob, RemoteOutcome, RemoteResult, WorkerContext,
 };
 use crate::remote::{
     connect_error_message, folder_error_message as remote_folder_error_message, looks_like_url,
-    not_open_message, parse_url, redact_urls, resolve_typed, to_entries, AuthInput, ConnectError,
-    Endpoint, HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector, RemoteError, RemoteKind,
-    RemoteLoc, RemoteMeta, RemotePath, RemoteUrl, ServerKey, Sessions, Typed, UrlPath,
+    not_open_message, parse_url, redact_urls, remote_archive_message, resolve_typed, to_entries,
+    AuthInput, ConnectError, Endpoint, HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector,
+    RemoteError, RemoteKind, RemoteLoc, RemoteMeta, RemotePath, RemoteUrl, ServerKey, Sessions,
+    Typed, UrlPath,
 };
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -1467,6 +1469,24 @@ pub struct AppState {
     /// logged (F23.5) - only `poll_net`'s success arm writes to this, and
     /// only when the read that just landed actually used credentials.
     session_credentials: HashMap<String, Credentials>,
+    /// F41.14 (T201): every edit watch started this session, one per
+    /// remote file opened for Edit (F4), running for the rest of the
+    /// session (5.21 "Edit watches": "The watch stops when the app
+    /// exits"). Never removed early - a later save on the same file just
+    /// uploads again through the same watch, and nothing in F41.14 ever
+    /// stops one before exit.
+    edit_watches: Vec<EditWatchEntry>,
+    /// The id the next `start_watch` call gets (`EditEvent::Changed`'s own
+    /// `watch` field), never reused.
+    next_edit_watch_id: u64,
+    /// Where every edit watch thread sends its settled-save events
+    /// (`poll_edit_watches` receives them).
+    edit_tx: Sender<EditEvent>,
+    edit_rx: Receiver<EditEvent>,
+    /// F41.14's poll interval ("every `poll` interval (1 second)"), settable
+    /// directly for a test the same way `net_timeout` already is, so a test
+    /// can shorten it instead of waiting a full second per save.
+    pub edit_poll: Duration,
     /// Wakes the UI when a worker has sent a result. Shared with `JobQueue`.
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1555,6 +1575,22 @@ enum PendingKind {
         parent: RemoteLoc,
         attempted: RemoteLoc,
     },
+    /// F41.13/F41.14 (task T201): downloading `loc`'s file to a temporary
+    /// copy for F3's `View`, Enter/F38's `Open` or F4's `Edit` (`for_`).
+    /// `shown` is the file's own F41.3 display text (`loc.shown()`),
+    /// precomputed here the same way `Unpack`'s own `shown` is - read back
+    /// by both the status text (indirectly, via `PendingNav::status`) and
+    /// the `Cannot open "<shown>": <reason>` error on failure. Exempt from
+    /// the F23.9 timeout and `net_repaint_after`, same reason as
+    /// `RemoteMkdir` (Q233): there is no fixed bound on a download either.
+    /// The actual cancellation flag lives on the owning `PendingNav`'s own
+    /// `unpack_cancel` guard, not here (the same split `Unpack` already
+    /// has), so this variant stays plain data.
+    RemoteDownload {
+        for_: For,
+        loc: RemoteLoc,
+        shown: String,
+    },
 }
 
 impl PendingKind {
@@ -1581,6 +1617,11 @@ impl PendingKind {
             PendingKind::Unpack { .. } => {
                 unreachable!("an Unpack pending never reaches a call to server()")
             }
+            // Exempt from the F23.9 timeout loop for the same reason as
+            // `RemoteMkdir` (Q233) - never actually reached either.
+            PendingKind::RemoteDownload { .. } => {
+                unreachable!("a RemoteDownload pending never reaches a call to server()")
+            }
         }
     }
 }
@@ -1593,6 +1634,21 @@ impl PendingKind {
 enum UnpackFor {
     View,
     Open,
+}
+
+/// Which of F41.13/F41.14's three triggers a `PendingKind::RemoteDownload`'s
+/// result goes on to do with the freshly downloaded temporary file
+/// (`AppState::finish_remote_download`, T201): F3's `View` (the built-in
+/// viewer, or F22's launcher, the F40.8 rules), Enter/F38's `Open`
+/// (`open_entered_file`), or F4's `Edit` (F22's editor request, then
+/// `start_watch`). The remote parallel of [`UnpackFor`], with the one extra
+/// case `Unpack` has no use for (an archive member is never opened for
+/// Edit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum For {
+    View,
+    Open,
+    Edit,
 }
 
 /// T186's cancel-on-drop guard for a background `Unpack` (F40.8, 5.20
@@ -1691,6 +1747,78 @@ impl PendingNav {
 struct TransferCheck {
     pending: PendingNav,
     ends_with_sep: bool,
+}
+
+/// `AppState::edit_watches`' own entry (F41.14, T201): the watch's id
+/// (matched against `EditEvent::Changed::watch`), the running [`EditWatch`]
+/// guard itself (never read directly - `_watch` only so dropping the whole
+/// `Vec` at exit, or on an early removal, would stop the thread; neither
+/// ever happens today, see `edit_watches`' own field doc, but keeping the
+/// guard alive here is still what lets the thread keep running at all), the
+/// remote file's own location (what `poll_edit_watches` uploads back to)
+/// and the temporary file being watched.
+struct EditWatchEntry {
+    id: u64,
+    _watch: EditWatch,
+    loc: RemoteLoc,
+    temp: PathBuf,
+}
+
+/// F41.14's default poll interval ("every `poll` interval (1 second)").
+const EDIT_POLL: Duration = Duration::from_secs(1);
+
+/// Review MAJOR 2 (round 2): `poll_edit_watches`' own fallback when the
+/// watch's own server has no open session (F41.16: lost since the file was
+/// downloaded, e.g. an idle timeout) - reconnects with `auth` on the job's
+/// own worker thread (never the UI thread), exactly as F41.14/F41.16
+/// describe for the upload step specifically ("If the session has been
+/// lost, the upload reconnects... If that needs a dialog, the upload fails
+/// with the per-file error"): on success, the fresh session is stored back
+/// into `sessions` and the upload itself runs through the ordinary
+/// `upload_job`; on a reconnect failure that would need a dialog (host key
+/// or credentials), this fails with the exact `RemoteError::NeedsSignIn`
+/// text instead - never a dialog, since a job never opens one - and
+/// anything else keeps its own reason via `connect_error_message`, the same
+/// mapping `remote::worker::download`'s own reconnect uses.
+/// Bundles everything `reconnect_then_upload_job` needs about the session
+/// side of its own reconnect - the `remote::worker::WorkerContext` shape
+/// (`sessions`/`connector`/`trust`), reused here rather than a one-off
+/// struct, so this stays under `clippy::too_many_arguments` without
+/// flattening `server`/`auth` into it too (those vary per call; this
+/// doesn't).
+fn reconnect_then_upload_job(
+    worker_ctx: WorkerContext,
+    server: ServerKey,
+    auth: AuthInput,
+    local: PathBuf,
+    path: RemotePath,
+    shown: String,
+) -> JobRun {
+    Box::new(move |ctx| {
+        match worker_ctx
+            .connector
+            .connect(&server, &auth, &worker_ctx.trust)
+        {
+            Ok(fs) => {
+                worker_ctx.sessions.insert(server, fs.clone());
+                remote_upload_job(local, fs, path, shown)(ctx)
+            }
+            Err(e) => {
+                let reason = match e {
+                    ConnectError::HostKeyUnknown(_)
+                    | ConnectError::HostKeyChanged { .. }
+                    | ConnectError::NeedsCredentials
+                    | ConnectError::AuthFailed => RemoteError::NeedsSignIn.reason(),
+                    other => connect_error_message(&other, &server),
+                };
+                JobOutcome {
+                    cancelled: false,
+                    errors: vec![(PathBuf::from(shown), reason)],
+                    completed: Vec::new(),
+                }
+            }
+        }
+    })
 }
 
 /// The index of `side`'s pending read in `AppState::net_pending`.
@@ -2045,6 +2173,7 @@ impl AppState {
         let (archive_tx, archive_rx) = mpsc::channel();
         let (remote_tx, remote_rx) = mpsc::channel();
         let (remote_check_tx, remote_check_rx) = mpsc::channel();
+        let (edit_tx, edit_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
         Self {
             left,
@@ -2113,6 +2242,11 @@ impl AppState {
             sessions: Arc::new(Sessions::new()),
             remote_credentials: HashMap::new(),
             session_credentials: HashMap::new(),
+            edit_watches: Vec::new(),
+            next_edit_watch_id: 1,
+            edit_tx,
+            edit_rx,
+            edit_poll: EDIT_POLL,
             repaint,
         }
     }
@@ -2577,15 +2711,27 @@ impl AppState {
             // Unpack for `UnpackFor::View` instead - F4 needs no such split,
             // since `Edit` is already one of `is_blocked_in_archive`'s
             // commands and never reaches here from inside an archive at all.
+            // 5.21 "Order of checks" (F41, T201): the remote check comes
+            // before the archive one (a panel is never both at once, but
+            // this keeps the same order every other dispatch arm uses).
             Command::View => {
                 let side = self.active;
-                if self.active_panel().archive.is_some() {
+                if self.active_panel().remote.is_some() {
+                    self.start_remote_download(side, For::View);
+                } else if self.active_panel().archive.is_some() {
                     self.start_unpack(side, UnpackFor::View);
                 } else {
                     self.open_cursor_file(OpenKey::View);
                 }
             }
-            Command::Edit => self.open_cursor_file(OpenKey::Edit),
+            Command::Edit => {
+                let side = self.active;
+                if self.active_panel().remote.is_some() {
+                    self.start_remote_download(side, For::Edit);
+                } else {
+                    self.open_cursor_file(OpenKey::Edit);
+                }
+            }
             // F24.1: Ctrl+D's toggle (5.10 "Dispatch").
             Command::BookmarkMenu => self.toggle_bookmark_menu(),
             // F24.3: the highlight moves stop at the first/last entry (no
@@ -3587,12 +3733,12 @@ impl AppState {
     fn enter_row(&mut self, side: Side) {
         // 5.21 "Order of checks" (F41): remote comes before the share-list/
         // archive checks below. A folder row opens its child; `[..]` goes
-        // to the parent (F1.3's "nothing at `/`"). A file row's F41.13
-        // download/view/open, and F38's remote-archive message, are T201's
-        // own task - until then this is a no-op there, never the local
-        // `open_entered_file` path at the bottom of this function, which
-        // would misread `panel.path`'s display text as a real filesystem
-        // path.
+        // to the parent (F1.3's "nothing at `/`"). A file row downloads and
+        // opens it (F41.13, T201) - except an F40.1 archive name, which gets
+        // F38's own remote-archive message instead (F40 is not extended to
+        // remote archives, Q231) - never the local `open_entered_file` path
+        // at the bottom of this function, which would misread `panel.path`'s
+        // display text as a real filesystem path.
         if let Some(loc) = self.side_panel(side).remote.clone() {
             let panel = self.side_panel(side);
             match panel.entries.get(panel.cursor) {
@@ -3603,6 +3749,18 @@ impl AppState {
                 Some(entry) if entry.kind == EntryKind::Parent => {
                     if let Some((parent, landing)) = Self::remote_parent(&loc) {
                         self.navigate_remote(side, loc.server, parent, landing);
+                    }
+                }
+                Some(entry) if entry.kind == EntryKind::File => {
+                    let name = entry.name.clone();
+                    if format_of_name(&name).is_some() {
+                        // The same "another F3/Enter there cancels it" rule
+                        // applies even to this no-op press (mirrors the
+                        // nested-archive branch further down).
+                        self.cancel_stale_remote_download(side);
+                        self.show_error(remote_archive_message(&name));
+                    } else {
+                        self.start_remote_download(side, For::Open);
                     }
                 }
                 _ => {}
@@ -4473,6 +4631,147 @@ impl AppState {
                 // given (`begin_transfer_check` hands it `remote_check_tx`).
                 unreachable!("a CheckTarget result arrives via remote_check_rx, not remote_rx");
             }
+            RemoteOutcome::Downloaded(result) => {
+                let PendingKind::RemoteDownload { for_, loc, shown } = pending.kind else {
+                    unreachable!(
+                        "apply_remote_result only ever handles a RemoteDownload pending here"
+                    )
+                };
+                match result {
+                    Ok(file) => self.finish_remote_download(for_, file, loc, shown),
+                    Err(error) => {
+                        self.show_error(format!("Cannot open \"{shown}\": {}", error.reason()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// F41.13/F41.14's own success path (T201, `finish_unpack`'s remote
+    /// parallel): what happens with the freshly downloaded temporary `file`
+    /// once a `RemoteDownload` succeeds, depending on which of F3/Enter/F4
+    /// started it (`for_`). `shown` is the file's own F41.3 display text
+    /// (the URL), used as the built-in viewer's title path (`For::View`).
+    /// - `View`: the built-in viewer when the `Viewer` setting is empty
+    ///   (`Viewer::open_shown`, keeping `shown` - not `file` - as the
+    ///   title's path), otherwise F22's own launcher-request mechanism with
+    ///   `file` and its own parent folder as `cwd` - exactly `finish_unpack`'s
+    ///   own `View` arm, just fed the downloaded file's path instead of an
+    ///   extracted member's.
+    /// - `Open`: F38's own `open_entered_file(file, <file's own folder>)`.
+    /// - `Edit`: `start_edit_watch` (F41.14) runs *before* the launcher is
+    ///   even asked to start the editor (review MINOR 2, round 2) - some
+    ///   editors rewrite the file themselves on open (line-ending
+    ///   normalization, an autosave), and starting the watch only
+    ///   afterwards would capture that rewrite as the baseline instead of
+    ///   as a real save, silently missing it. Then F22's editor request
+    ///   with `file` (the `Editor` setting, or the association, same as
+    ///   `open_cursor_file`'s own tail) - a launch failure drops the watch
+    ///   again (it never actually opened, so there is nothing to watch for)
+    ///   on top of the usual error.
+    fn finish_remote_download(&mut self, for_: For, file: PathBuf, loc: RemoteLoc, shown: String) {
+        let cwd = file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| file.clone());
+        match for_ {
+            For::View => {
+                let setting = self.settings.programs.viewer.clone();
+                if launch::program_text(&setting).is_none() {
+                    self.open_internal_viewer_shown(file, PathBuf::from(shown));
+                } else {
+                    let request = launch::file_request(&setting, &file, &cwd);
+                    if let Err(message) = self.launcher.launch(&request) {
+                        self.show_error(message);
+                    }
+                }
+            }
+            For::Open => self.open_entered_file(file, cwd),
+            For::Edit => {
+                let setting = self.settings.programs.editor.clone();
+                let request = launch::file_request(&setting, &file, &cwd);
+                let watch_id = self.start_edit_watch(file, loc);
+                if let Err(message) = self.launcher.launch(&request) {
+                    self.show_error(message);
+                    self.edit_watches.retain(|entry| entry.id != watch_id);
+                }
+            }
+        }
+    }
+
+    /// F41.14 (T201): starts watching `file` (the temporary copy of `loc`
+    /// just downloaded for Edit) via `remote_edit::start_watch`, and
+    /// remembers `loc` so `poll_edit_watches` knows where to upload a later
+    /// settled save back to. The watch keeps running for the rest of the
+    /// session (`edit_watches`' own field doc) - this is never called twice
+    /// for the exact same `(id, file)` pair, since each F4 download always
+    /// allocates a brand new temporary file. Returns the watch's own id, so
+    /// `finish_remote_download` can remove it again if the launcher then
+    /// fails to actually start the editor (review MINOR 2, round 2).
+    fn start_edit_watch(&mut self, file: PathBuf, loc: RemoteLoc) -> u64 {
+        let id = self.next_edit_watch_id;
+        self.next_edit_watch_id += 1;
+        let watch = remote_edit::start_watch(
+            id,
+            file.clone(),
+            self.edit_tx.clone(),
+            self.repaint.clone(),
+            self.edit_poll,
+        );
+        self.edit_watches.push(EditWatchEntry {
+            id,
+            _watch: watch,
+            loc,
+            temp: file,
+        });
+        id
+    }
+
+    /// F41.14: drains `edit_rx` - every settled save reported by an open
+    /// edit watch (`EditEvent::Changed`) - and queues exactly one upload per
+    /// event: `upload_job(temp, fs, path, shown)` when the watch's own
+    /// server already has an open session (`sessions.get`), or
+    /// `reconnect_then_upload_job` otherwise (review MAJOR 2, round 2) -
+    /// which reconnects with the remembered session credentials on the
+    /// job's own worker thread, only failing with the per-file
+    /// `NeedsSignIn` text if *that* would need a dialog (F41.14: "If the
+    /// session has been lost, the upload reconnects... If that needs a
+    /// dialog, the upload fails with the per-file error"). A `watch` id
+    /// with no matching entry (the watch was somehow dropped without
+    /// removing its own event - never actually happens today, since nothing
+    /// removes an entry early) is silently ignored. Called by `poll_net`,
+    /// unconditionally - unlike `net_pending`'s own reads, an edit watch has
+    /// nothing to do with panel navigation or F23.9, so a dialog being open
+    /// elsewhere must never hold its uploads back.
+    fn poll_edit_watches(&mut self) {
+        while let Ok(EditEvent::Changed { watch }) = self.edit_rx.try_recv() {
+            let Some(entry) = self.edit_watches.iter().find(|e| e.id == watch) else {
+                continue;
+            };
+            let loc = entry.loc.clone();
+            let temp = entry.temp.clone();
+            let shown = loc.shown();
+            let run = match self.sessions.get(&loc.server) {
+                Some(fs) => remote_upload_job(temp.clone(), fs, loc.path.clone(), shown.clone()),
+                None => reconnect_then_upload_job(
+                    WorkerContext {
+                        sessions: self.sessions.clone(),
+                        connector: self.remote_connector.clone(),
+                        trust: self.known_hosts.clone(),
+                    },
+                    loc.server.clone(),
+                    self.remote_auth_for(&loc.server),
+                    temp.clone(),
+                    loc.path.clone(),
+                    shown.clone(),
+                ),
+            };
+            let meta = JobMeta {
+                kind: OpKind::Copy,
+                sources: vec![temp],
+                destination: Some(PathBuf::from(shown)),
+            };
+            self.submit_job(meta, run);
         }
     }
 
@@ -4872,6 +5171,104 @@ impl AppState {
         self.start_archive_read(side, job, pending);
     }
 
+    /// `cancel_stale_unpack`'s own remote parallel (F41.13, T201): drops
+    /// `side`'s pending slot only when what is actually sitting there is a
+    /// stale `PendingKind::RemoteDownload` - never an unrelated in-flight
+    /// navigation that merely happens to be pending on the same side (the
+    /// same reasoning as `cancel_stale_unpack`'s own doc comment).
+    fn cancel_stale_remote_download(&mut self, side: Side) {
+        let is_download = matches!(
+            self.net_pending[net_slot(side)].as_ref().map(|p| &p.kind),
+            Some(PendingKind::RemoteDownload { .. })
+        );
+        if is_download {
+            self.net_pending[net_slot(side)] = None;
+        }
+    }
+
+    /// F41.13/F41.14 (T201): `start_unpack`'s remote parallel - starts
+    /// downloading `side`'s cursor file (a remote panel's file row) to a
+    /// fresh temporary file (F40.8's `TempFiles` mechanism), in the panel's
+    /// pending slot, for F3's `View`, Enter/F38's `Open` or F4's `Edit`
+    /// (`for_`). Clears a stale `RemoteDownload` pending up front (the same
+    /// "another F3/F4/Enter there cancels the download" rule `start_unpack`
+    /// already applies even for one of its own no-op early returns), so a
+    /// new navigation or another F3/F4/Enter on this panel always drops an
+    /// already-pending download promptly. Marks are ignored, as for F3/F4/
+    /// F38 generally: this always acts on the cursor row. A folder row,
+    /// `[..]` or an empty panel does nothing beyond that cancellation
+    /// (F22.1/F41.13).
+    ///
+    /// F22.3's program-file check (F41.14: "runs first, as for a local
+    /// file") happens here, before the download ever starts - `for_ ==
+    /// For::Edit` only, exactly `open_cursor_file`'s own `OpenKey::Edit`
+    /// check, since F3/Enter never run that check either (F36.1/F38.1).
+    fn start_remote_download(&mut self, side: Side, for_: For) {
+        self.cancel_stale_remote_download(side);
+        let panel = self.side_panel(side);
+        let Some(loc) = panel.remote.clone() else {
+            return;
+        };
+        let Some(entry) = panel.entries.get(panel.cursor) else {
+            return;
+        };
+        if entry.kind != EntryKind::File {
+            return;
+        }
+        let name = entry.name.clone();
+
+        if for_ == For::Edit {
+            let setting = self.settings.programs.editor.clone();
+            let pathext = std::env::var("PATHEXT").ok();
+            if launch::program_text(&setting).is_none()
+                && launch::is_program_file(&name, pathext.as_deref())
+            {
+                self.show_error(format!(
+                    "\"{name}\" is a program and F4 does not run programs. To edit it, set an editor program in Settings > Programs."
+                ));
+                return;
+            }
+        }
+
+        let file_loc = RemoteLoc {
+            server: loc.server.clone(),
+            path: loc.path.child(&name),
+        };
+        let shown = file_loc.shown();
+        let dest = self.temp_files.alloc(&name);
+        let status = format!("Downloading {name}...");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Review MAJOR 1 (round 2): the session credentials remembered for
+        // this server (F41.16), passed to the worker so it can reconnect
+        // exactly like `List`/`Mkdir` do if the session has since been
+        // dropped (an idle timeout, say) - never a dialog from here either
+        // way (F41.16: "a job never opens a dialog").
+        let auth = self.remote_auth_for(&file_loc.server);
+        let mut pending = PendingNav::new(
+            PendingKind::RemoteDownload {
+                for_,
+                loc: file_loc.clone(),
+                shown: shown.clone(),
+            },
+            shown,
+            Landing::Top,
+            None,
+            status,
+        );
+        pending.unpack_cancel = Some(UnpackCancelGuard(cancel.clone()));
+        pending.creds = auth_creds(&auth);
+        self.start_remote_read(
+            side,
+            RemoteJob::Download {
+                loc: file_loc,
+                dest,
+                cancel,
+                auth,
+            },
+            pending,
+        );
+    }
+
     /// The share that `path` is in: its open mount's share, or the share its
     /// UNC text names (F23.1). `Err` is the F23.1 text for a path that names no
     /// share.
@@ -5010,8 +5407,14 @@ impl AppState {
     /// F23.8 error is shown (nothing for a silent refresh). After that, a
     /// pending read older than `net_timeout` gets the timeout error, and is
     /// dropped, so a later result is ignored.
+    ///
+    /// `poll_edit_watches` (F41.14, T201) also runs unconditionally, right
+    /// alongside `poll_transfer_check`: an edit watch's settled-save upload
+    /// has nothing to do with panel navigation or any open dialog, so it
+    /// must never wait for one to close.
     pub fn poll_net(&mut self, now: Instant) {
         self.poll_transfer_check(now);
+        self.poll_edit_watches();
 
         if self.dialog.is_some() {
             return;
@@ -5091,7 +5494,8 @@ impl AppState {
                         PendingKind::RemoteOpen { .. }
                         | PendingKind::RemoteList(_)
                         | PendingKind::RemoteCheck { .. }
-                        | PendingKind::RemoteMkdir { .. } => unreachable!(
+                        | PendingKind::RemoteMkdir { .. }
+                        | PendingKind::RemoteDownload { .. } => unreachable!(
                             "a Remote* pending's result arrives via remote_rx, not net_rx"
                         ),
                     }
@@ -5212,7 +5616,8 @@ impl AppState {
                         PendingKind::RemoteOpen { .. }
                         | PendingKind::RemoteList(_)
                         | PendingKind::RemoteCheck { .. }
-                        | PendingKind::RemoteMkdir { .. } => unreachable!(
+                        | PendingKind::RemoteMkdir { .. }
+                        | PendingKind::RemoteDownload { .. } => unreachable!(
                             "a Remote* pending's result arrives via remote_rx, not net_rx"
                         ),
                     }
@@ -5240,15 +5645,16 @@ impl AppState {
             // (Q209): a large local 7z header, a 100,000-entry zip central
             // directory, or a huge member's own extraction can legitimately
             // take a while, and there is no server to time out against
-            // anyway. `RemoteMkdir` is exempt too (Q233, F41.12/F41.13):
-            // creating a folder (or, for `RemoteDownload`, a later task's
-            // own job) has no fixed bound either.
+            // anyway. `RemoteMkdir` and `RemoteDownload` are exempt too
+            // (Q233, F41.12/F41.13): creating a folder, or downloading a
+            // large file, has no fixed bound either.
             let expired = self.net_pending[slot].as_ref().is_some_and(|pending| {
                 !matches!(
                     pending.kind,
                     PendingKind::Archive(_)
                         | PendingKind::Unpack { .. }
                         | PendingKind::RemoteMkdir { .. }
+                        | PendingKind::RemoteDownload { .. }
                 ) && now.saturating_duration_since(pending.started) >= self.net_timeout
             });
             if !expired {
@@ -5434,15 +5840,16 @@ impl AppState {
             .net_pending
             .iter()
             .flatten()
-            // Q209/Q233: an `Archive`/`Unpack`/`RemoteMkdir` pending never
-            // times out, so none of them must force a repaint scheduled
-            // against `net_timeout`.
+            // Q209/Q233: an `Archive`/`Unpack`/`RemoteMkdir`/`RemoteDownload`
+            // pending never times out, so none of them must force a repaint
+            // scheduled against `net_timeout`.
             .filter(|pending| {
                 !matches!(
                     pending.kind,
                     PendingKind::Archive(_)
                         | PendingKind::Unpack { .. }
                         | PendingKind::RemoteMkdir { .. }
+                        | PendingKind::RemoteDownload { .. }
                 )
             })
             .map(|pending| (pending.started + self.net_timeout).saturating_duration_since(now))

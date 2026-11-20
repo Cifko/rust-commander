@@ -29,6 +29,7 @@
 //! that `FakeConnector::connect` now calls too, instead of its own earlier
 //! scripted stand-in.
 
+pub mod edit;
 pub mod known_hosts;
 pub mod localdir;
 pub mod transfer;
