@@ -1752,11 +1752,12 @@ struct TransferCheck {
 /// `AppState::edit_watches`' own entry (F41.14, T201): the watch's id
 /// (matched against `EditEvent::Changed::watch`), the running [`EditWatch`]
 /// guard itself (never read directly - `_watch` only so dropping the whole
-/// `Vec` at exit, or on an early removal, would stop the thread; neither
-/// ever happens today, see `edit_watches`' own field doc, but keeping the
-/// guard alive here is still what lets the thread keep running at all), the
-/// remote file's own location (what `poll_edit_watches` uploads back to)
-/// and the temporary file being watched.
+/// `Vec` stops the thread; `disconnect_all` does exactly that at exit,
+/// T206/5.21 "Exit" - an early removal never happens today, see
+/// `edit_watches`' own field doc, but keeping the guard alive here is still
+/// what lets the thread keep running at all until then), the remote file's
+/// own location (what `poll_edit_watches` uploads back to) and the
+/// temporary file being watched.
 struct EditWatchEntry {
     id: u64,
     _watch: EditWatch,
@@ -6021,24 +6022,34 @@ impl AppState {
         self.path_edit = None;
     }
 
-    /// F23.10: closes every share the app itself opened, best effort, when
-    /// the app is about to exit. `ui/mod.rs` calls this on the frame
-    /// `exit_approved` becomes `true`, before it sends
-    /// `ViewportCommand::Close` (5.9 "Exit").
+    /// F23.10/F41.16: closes every share and remote session the app itself
+    /// opened, best effort, when the app is about to exit. `ui/mod.rs` calls
+    /// this on the frame `exit_approved` becomes `true`, before it sends
+    /// `ViewportCommand::Close` (5.9 "Exit", 5.21 "Exit").
     ///
     /// The result channel is drained first (any mount a background read just
     /// finished is recorded, so an owned mount is never forgotten even if its
     /// result landed after the close was already approved), then every
     /// pending request is dropped and `session_credentials` is cleared
-    /// (F23.5/Q87: nothing survives past the session). `take_owned` removes
-    /// the mounts the app made (Q87: a mount that already existed before the
-    /// app started is left alone) and a single thread calls
-    /// `net_backend.disconnect` on each of them in turn, then signals a
-    /// channel. This method waits for that with `recv_timeout(budget)` and
-    /// returns either way, so a `disconnect` stuck in the OS cannot delay the
-    /// close past `budget` - a connection a still-blocked worker thread is
-    /// itself in the middle of opening cannot be closed by the app at all
-    /// (Q87).
+    /// (F23.5/Q87: nothing survives past the session). `edit_watches` is
+    /// dropped next (F41.14/T201: each `EditWatch`'s own `Drop` stops its
+    /// thread), and `remote_credentials` is cleared the same way
+    /// `session_credentials` just was (F41.5/F41.16).
+    ///
+    /// `take_owned` removes the SMB mounts the app made (Q87: a mount that
+    /// already existed before the app started is left alone) and
+    /// `sessions.close_all()` takes every open remote session; a single
+    /// helper thread calls `net_backend.disconnect` on each mount and then
+    /// `close` on each session in turn, then signals a channel. This method
+    /// waits for that with `recv_timeout(budget)` and returns either way, so
+    /// a `disconnect`/`close` stuck in the OS cannot delay the close past
+    /// `budget` - a connection a still-blocked worker thread is itself in the
+    /// middle of opening cannot be closed by the app at all (Q87). Finally,
+    /// `remote_connector.shutdown` runs with whatever is left of `budget`
+    /// after that wait (never more than `budget` in total), closing whatever
+    /// process-wide resource the real connector owns (Q219's
+    /// `tokio::runtime::Runtime`) - called unconditionally, even when there
+    /// was nothing to close, so the runtime is never left running past exit.
     pub fn disconnect_all(&mut self, budget: Duration) {
         while let Ok(result) = self.net_rx.try_recv() {
             if let Some(mount) = result.mount {
@@ -6047,21 +6058,29 @@ impl AppState {
         }
         self.net_pending = [None, None];
         self.session_credentials.clear();
+        self.edit_watches.clear();
+        self.remote_credentials.clear();
 
         let owned = self.mounts.take_owned();
-        if owned.is_empty() {
-            return;
+        let sessions = self.sessions.close_all();
+        let start = Instant::now();
+        if !owned.is_empty() || !sessions.is_empty() {
+            let backend = self.net_backend.clone();
+            let (tx, rx) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                for mount in &owned {
+                    backend.disconnect(mount);
+                }
+                for fs in &sessions {
+                    fs.close();
+                }
+                // A send error only means the caller stopped waiting already.
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(budget);
         }
-        let backend = self.net_backend.clone();
-        let (tx, rx) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            for mount in &owned {
-                backend.disconnect(mount);
-            }
-            // A send error only means the caller stopped waiting already.
-            let _ = tx.send(());
-        });
-        let _ = rx.recv_timeout(budget);
+        self.remote_connector
+            .shutdown(budget.saturating_sub(start.elapsed()));
     }
 
     /// F18.5: re-probes the drive list into `self.drives` via `list_drives_fn`
@@ -8709,6 +8728,22 @@ pub fn combine_startup_errors(messages: &[String]) -> Option<String> {
     }
 }
 
+/// F6.6/F41.4/F41.18/T206's startup-load error wording for a `known_hosts`
+/// file (`<app folder>\known_hosts`) that could not be read
+/// (`KnownHosts::load`'s own `Option<String>` reason): `"Trusted server keys
+/// \"<path>\" could not be read (<reason>). No server is trusted until you
+/// accept it again."`. Free function for the same reason as
+/// [`settings_load_error_message`]/[`location_load_error_message`] -
+/// `main.rs` is the only caller of `KnownHosts::load`, and this keeps the
+/// exact wording unit-testable without running the binary.
+pub fn known_hosts_load_error_message(path: &Path, reason: &str) -> String {
+    format!(
+        "Trusted server keys \"{}\" could not be read ({reason}). No server is trusted \
+         until you accept it again.",
+        path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8796,6 +8831,19 @@ mod tests {
         assert_eq!(
             combine_startup_errors(&["a".to_string(), "b".to_string()]),
             Some("a\n\nb".to_string())
+        );
+    }
+
+    /// T206's exact F6.6 wording for a `known_hosts` file that could not be
+    /// read.
+    #[test]
+    fn known_hosts_load_error_message_exact_wording() {
+        let path = std::path::Path::new(r"C:\Users\me\AppData\Roaming\Commander\known_hosts");
+        assert_eq!(
+            known_hosts_load_error_message(path, "access is denied"),
+            "Trusted server keys \"C:\\Users\\me\\AppData\\Roaming\\Commander\\known_hosts\" \
+             could not be read (access is denied). No server is trusted until you accept it \
+             again."
         );
     }
 

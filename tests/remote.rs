@@ -7,8 +7,10 @@
 //! credentials dialogs (asserted as `AppState::dialog` values, never
 //! rendered), the F23.9 timeout and supersession rules, a lost session's
 //! lazy reconnect, and F41.17's command-history redaction. F5-F8/F3/F4 (the
-//! transfer/view/edit flows) and F41.16's exit-time session close are later
-//! tasks' own scope (T199-T201, and the exit wiring), so they are not here.
+//! transfer/view/edit flows) are later tasks' own scope (T199-T201), so they
+//! are not here. F41.16's exit-time session close (`AppState::
+//! disconnect_all`'s own 5.21 "Exit" additions) is T206's own scope, at the
+//! bottom of this file.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -4366,4 +4368,219 @@ fn f41_15_copy_current_path_directory_text_round_trips_through_open_typed_path()
         PathBuf::from("sftp://bob@srv/home/bob/docs")
     );
     assert_eq!(names_of(&rig.state, Side::Right), vec!["..", "a.txt"]);
+}
+
+// ---- T206 (5.21 "Exit"): disconnect_all also closes remote sessions ------
+
+/// T206: `disconnect_all` closes every open remote session once
+/// (`Sessions::close_all` plus `RemoteFs::close` on each, on the same
+/// helper thread as the SMB disconnects) and shuts the connector down.
+/// `rig()`'s own `srv_fs`/`connector`, reached through the ordinary
+/// `connected` helper, are reused here - nothing in this test needs to
+/// control exactly how many calls happen before the close, unlike the
+/// blocking test below.
+#[test]
+fn disconnect_all_closes_every_open_remote_session_once_and_shuts_the_connector_down() {
+    let mut rig = rig();
+    connected(&mut rig, Side::Left);
+    assert_eq!(
+        rig.srv_fs
+            .calls()
+            .iter()
+            .filter(|c| **c == Call::Close)
+            .count(),
+        0,
+        "nothing has closed the session yet"
+    );
+
+    rig.state.disconnect_all(Duration::from_secs(2));
+
+    assert_eq!(
+        rig.srv_fs
+            .calls()
+            .iter()
+            .filter(|c| **c == Call::Close)
+            .count(),
+        1,
+        "disconnect_all must close the session exactly once"
+    );
+    assert_eq!(
+        rig.connector.shutdowns().len(),
+        1,
+        "disconnect_all must shut the connector down exactly once"
+    );
+
+    // The session is really gone, not merely `close`d while still cached:
+    // the very next open reconnects instead of reusing it.
+    let connects_before = rig.connector.connects().len();
+    rig.state
+        .open_typed_path(Side::Right, "sftp://bob:pw@srv")
+        .expect("ok");
+    await_next(&mut rig);
+    assert_eq!(
+        rig.connector.connects().len(),
+        connects_before + 1,
+        "a session disconnect_all closed must be reconnected, not reused"
+    );
+}
+
+/// T206: "returns within the budget plus 200 ms" even when a remote
+/// session's own `close` blocks - mirrors `tests/app.rs`'s identical rule
+/// for `net_backend.disconnect` (F23.10/T72,
+/// `disconnect_all_returns_within_the_budget_even_when_disconnect_blocks`).
+/// A bespoke, gated server (not `rig()`'s) is used so this test can be sure
+/// of exactly how many calls happen before the close it then lets block
+/// forever: a plain `Home` open makes exactly three
+/// (`remote::worker::open`/`resolve_listing`: `fs.home`, `fs.stat`,
+/// `fs.list`), so exactly three gate tokens are sent up front; `tx` is then
+/// kept alive (never sent to again, never dropped, until the test function
+/// itself returns) so the next gated call - `close`, from `disconnect_all`
+/// below - blocks on its own `recv` for as long as this test keeps running
+/// (`LocalDirFs::with_gate`'s own "shared gate" idiom, also used by
+/// `ui/mod.rs`'s `FakeNet` and `fs/volume.rs`'s own fakes).
+#[test]
+fn disconnect_all_returns_within_the_budget_even_when_a_remote_sessions_close_blocks() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (tx, rx) = mpsc::channel::<()>();
+    tx.send(()).expect("send");
+    tx.send(()).expect("send");
+    tx.send(()).expect("send");
+    let fs = Arc::new(LocalDirFs::new(root.path().to_path_buf()).with_gate(rx));
+
+    let connector = Arc::new(FakeConnector::new());
+    let key = Endpoint {
+        scheme: Scheme::Sftp,
+        host: "blocky".to_string(),
+        port: 22,
+    };
+    connector.add_server(key, fs.clone(), RemotePath::root());
+
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let counter = repaints.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    state.remote_connector = connector.clone();
+    state.known_hosts = KnownHosts::default();
+
+    state
+        .open_typed_path(Side::Left, "sftp://blocky")
+        .expect("ok");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while repaints.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker did not send a result"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    state.poll_net(Instant::now());
+    assert_eq!(
+        state.dialog, None,
+        "the open should have succeeded with no dialog"
+    );
+    // The three pre-loaded tokens must be exactly spent by the open above -
+    // otherwise a spare one would let `close` through below without
+    // actually proving anything (reviewer finding 1).
+    assert_eq!(
+        fs.calls().len(),
+        3,
+        "the open must have consumed exactly the three pre-loaded gate tokens"
+    );
+
+    let budget = Duration::from_millis(200);
+    let start = Instant::now();
+    state.disconnect_all(budget);
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < budget + Duration::from_millis(200),
+        "disconnect_all must return within the budget plus 200ms even when a \
+         remote session's close blocks, took {elapsed:?}"
+    );
+    // `close` must have actually been reached and then genuinely stuck
+    // behind the now-empty gate - never recorded - rather than this test
+    // passing merely because nothing tried to close the session at all
+    // (reviewer finding 1).
+    assert!(
+        !fs.calls().contains(&Call::Close),
+        "close must still be blocked on the gate, not have completed"
+    );
+    // `remote_connector.shutdown` must still run, with whatever budget is
+    // left after the (timed-out) wait above - here, almost none, since the
+    // helper thread never signalled completion (reviewer finding 2).
+    let shutdowns = connector.shutdowns();
+    assert_eq!(
+        shutdowns.len(),
+        1,
+        "disconnect_all must shut the connector down exactly once, even when \
+         the session-closing thread it waited for never finished"
+    );
+    assert!(
+        shutdowns[0] <= budget,
+        "the connector's shutdown budget must never exceed the original budget, \
+         got {:?}",
+        shutdowns[0]
+    );
+    drop(tx);
+}
+
+/// T206: `AppState::new`/`new_with_repaint` default `remote_connector` to
+/// `NoRemoteConnector` - only `main.rs` installs the real
+/// `SystemRemoteConnector` - so an app with no override at all refuses
+/// every server, and that refusal's exact text reaches the ordinary F41.8
+/// Error dialog (`connect_error_message`'s `other` arm,
+/// `AppState::apply_remote_result`).
+#[test]
+fn new_with_repaint_defaults_to_no_remote_connector_whose_error_text_is_shown() {
+    let left_dir = tempfile::tempdir().expect("tempdir");
+    let right_dir = tempfile::tempdir().expect("tempdir");
+    let left = PanelState::open(left_dir.path().to_path_buf()).expect("open left");
+    let right = PanelState::open(right_dir.path().to_path_buf()).expect("open right");
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let counter = repaints.clone();
+    let mut state = AppState::new_with_repaint(
+        left,
+        right,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    state
+        .open_typed_path(Side::Left, "sftp://srv")
+        .expect("a URL always succeeds synchronously (it only ever starts a job)");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while repaints.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the worker did not send a result"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    state.poll_net(Instant::now());
+
+    let server = ServerKey {
+        scheme: Scheme::Sftp,
+        user: String::new(),
+        host: "srv".to_string(),
+        host_shown: "srv".to_string(),
+        port: 22,
+    };
+    let expected = connect_error_message(
+        &ConnectError::Other(
+            "Remote servers are disabled in this build (no remote connector configured)."
+                .to_string(),
+        ),
+        &server,
+    );
+    assert_eq!(state.dialog, Some(Dialog::Error { message: expected }));
 }

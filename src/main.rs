@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
     // is loaded (defaults are used silently)".
     let app_dir = default_app_dir();
     let mut startup_errors: Vec<String> = Vec::new();
-    let settings_location = app_dir.map(|app_dir| {
+    let settings_location = app_dir.clone().map(|app_dir| {
         // The location file is read first, to find the settings folder,
         // before `settings.toml` is loaded from it (F6.6).
         match read_location_file(&app_dir) {
@@ -81,6 +81,28 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // F41.4/F41.18/T206 (5.21 "The real connector"): `known_hosts` always
+    // lives in the fixed app folder (`default_app_dir`), never the -
+    // possibly moved (F6.15) - settings folder (`remote::known_hosts`'s own
+    // module doc: "never the settings folder"). `app_dir` is `None` only
+    // when `APPDATA` is unset (F6.9, the same case `settings_location`
+    // above leaves at `None`); `KnownHosts::load(None)` already handles
+    // that silently (in-memory only, nothing trusted persists).
+    let known_hosts_path = app_dir.map(|dir| dir.join("known_hosts"));
+    let (known_hosts, known_hosts_error) =
+        commander::remote::KnownHosts::load(known_hosts_path.clone());
+    if let Some(reason) = known_hosts_error {
+        // `load` only ever reports an error when it was given a path to try
+        // (its `None` branch never does), so `known_hosts_path` is always
+        // `Some` here - F6.6's single startup Error dialog collects it
+        // alongside the settings/location errors above.
+        if let Some(path) = &known_hosts_path {
+            startup_errors.push(commander::app::known_hosts_load_error_message(
+                path, &reason,
+            ));
+        }
+    }
+
     // F6.6: "If more than one of these errors happens, a single Error dialog
     // shows all the messages, one paragraph each."
     let startup_error = combine_startup_errors(&startup_errors);
@@ -316,6 +338,7 @@ fn main() -> anyhow::Result<()> {
                 AppState::new_with_repaint(left, right, Arc::new(move || ctx.request_repaint()));
             state.settings = settings;
             state.settings_location = settings_location;
+            state.known_hosts = known_hosts;
             if let Some(message) = startup_error {
                 state.dialog = Some(Dialog::Error { message });
             }
@@ -343,6 +366,14 @@ fn main() -> anyhow::Result<()> {
             {
                 state.net_backend = Arc::new(commander::net::windows::SystemNetBackend);
             }
+            // F41 (5.21 "The real connector", T206): the only place that
+            // installs the real remote connector. `AppState`'s default is a
+            // refusing `NoRemoteConnector`, so no test can ever open a real
+            // network connection to an SFTP/SCP/FTPS server. Not Windows-only
+            // (unlike the SMB backend just above): `SystemRemoteConnector`
+            // builds its own `tokio` runtime on first use and has no Win32
+            // dependency of its own.
+            state.remote_connector = Arc::new(commander::remote::ssh::SystemRemoteConnector::new());
             // MINOR 3 (code reviewer): mutated only inside the
             // `#[cfg(windows)]` blocks below.
             #[cfg_attr(not(windows), allow(unused_mut))]
