@@ -12492,8 +12492,11 @@ pub struct AppState { /* ...existing... */
   - Everything else is unchanged.
 - **`open_url(side, url)`.**
   1. Build the `ServerKey`:
-     - `user` comes from the URL, else the session credentials for the `Endpoint`, else none;
-     - with no user anywhere, open `Dialog::RemoteCredentials` with an empty user name at once.
+     - `user` comes from the URL, else the session credentials for the `Endpoint`, else none
+       (an empty user does not by itself open a dialog here - F41.24's `cd sftp://srv` with no
+       user anywhere still proceeds to step 3 and attempts the connection, so the host-key check
+       runs first; only step 3's own "none of those" case, which requires a *known* user with no
+       password anywhere, skips the job synchronously).
   2. If `sessions.is_open(&key)` and the path is `Absolute(p)`, call `navigate_remote(side, key,
      p, landing)`.
   3. Otherwise start `RemoteJob::Open`.
@@ -18083,7 +18086,7 @@ verifier). Each one must be noted and justified in that task's report.
   save-failure-preserves-in-memory-trust via the public API only, and an end-to-end connect flow
   through FakeConnector+LocalDirFs). New deps: `base64` (direct), `sha2` (already transitive, now
   pinned) for the OpenSSH `SHA256:` fingerprint. cargo build/test (1972 tests)/clippy/fmt all clean.
-- [ ] T197 (F41): The worker and the app wiring for opening, listing and navigating (F41.1-F41.3,
+- [x] T197 (F41): The worker and the app wiring for opening, listing and navigating (F41.1-F41.3,
   F41.6-F41.8, F41.16's reconnect, F41.17's history redaction), egui-free.
   - `remote/worker.rs` with the `Open`, `List` and `CheckTarget` jobs.
   - `PanelState::remote`.
@@ -18102,6 +18105,23 @@ verifier). Each one must be noted and justified in that task's report.
   - The new `Dialog` variants come with their `confirm_dialog` and `cancel_dialog` arms, and the
     debug-redaction test is here too.
   Deps: T195, T196.
+  Done: implemented remote/worker.rs (RemoteJob::{Open,List,CheckTarget}), PanelState::remote,
+  the 5.21 routing rules, the new PendingKind/Dialog variants (with a minimal compile-forcing
+  dialog placeholder in ui/dialogs.rs, since real rendering is T198's job), and history
+  redaction. Two reviewer rounds (code + ux, both required since the diff touches src/ui/**)
+  found and fixed a BLOCKER (`PanelState::remote` never cleared on leaving a remote folder,
+  so a later Backspace/refresh wrongly still targeted the old server) plus 2 MAJORs (trusting a
+  host key or navigating `cd ~` after a lost session both dropped the user's typed/remembered
+  credentials and re-prompted unnecessarily) and several smaller fixes, including making Enter on
+  the placeholder's `HostKey{Changed}` case cancel rather than trust, per F41.4. Also fixed a real
+  contradiction found in 5.21 ("`open_url` step 1") against F41.24's own worked example (a missing
+  user alone must not skip straight to the credentials dialog), and added notes to T203 (empty-user
+  host-key-check ordering) and T200 (RemoteCheck currently shares the panel's ordinary pending slot
+  and is never drained while a dialog is open - by design for now, needs resolving when T200 wires
+  it into the Transfer dialog). An independent tester pass added 6 more acceptance tests, including
+  a full multi-step lost-connection-then-local-then-reconnect story, a two-independent-remote-panels
+  non-interference test, and tests that lock in the exact current (expected, T199/T200-owned)
+  RemoteCheck/dialog-open interaction. cargo build/test (3132+ tests)/clippy/fmt all clean.
 - [ ] T198 (F41): Render the two dialogs in `ui/dialogs.rs`.
   - `RemoteCredentials` reuses `show_credentials` with F41.5's text.
   - `HostKey` is new:
@@ -18137,6 +18157,12 @@ verifier). Each one must be noted and justified in that task's report.
   rule).
   - The URL-aware `transfer_prefill`, the target mapping, `not_open_message`, and
     `Dialog::Transfer.checking` with `RemoteJob::CheckTarget`.
+  - T197's `RemoteCheck` currently shares the issuing side's ordinary pending slot (so starting a
+    check would silently cancel a navigation already pending on that side) and `poll_net` returns
+    early whenever any dialog is open (so a check started from the already-open Transfer dialog
+    would never be drained or time out). Both need resolving as part of wiring `CheckTarget` in
+    here - e.g. a dedicated pending slot for the in-dialog check, and letting `poll_net` keep
+    draining the net channel while the Transfer dialog itself is open.
   - Submitting T199's jobs.
   - The permanent-delete confirmation for remote panels.
   - `RemoteJob::Mkdir`, `PendingKind::RemoteMkdir`, and F41.12's texts and refreshes.
@@ -18187,6 +18213,9 @@ verifier). Each one must be noted and justified in that task's report.
     - the SSH connect with the host-key capture slot;
     - sign-in in F41.5's order, mapping `authenticate_none`'s method list to
       `NoPasswordMethods`;
+    - an empty `ServerKey::user` (T197's `open_url` lets a URL with no user through to a real
+      connect attempt, per F41.24) must still run the host-key check first and only then report
+      `ConnectError::NeedsCredentials`, the same ordering as a URL that does have a user;
     - `SftpFs` with every `RemoteFs` method and its error mapping;
     - `shutdown(budget)`.
   - Tests:
@@ -18244,7 +18273,7 @@ verifier). Each one must be noted and justified in that task's report.
       returns within the budget even when the fake's `close` blocks;
     - `AppState::new` uses `NoRemoteConnector`, whose error text is shown.
   - Needs ux-reviewer APPROVE if `ui/mod.rs` changes.
-  Deps: T197, T203, T205.
+  Deps: T197, T198, T203, T205.
 - [ ] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
   - The `//` combo label, and no highlighted drive in the combo list or among the drive buttons.
   - The status-line suffixes of F41.19 and F41.20 (`· N name(s) ...`).

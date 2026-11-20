@@ -427,6 +427,11 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
             let base = egui::Id::new("credentials_dialog");
             id == base.with("user") || id == base.with("password")
         }
+        // T198 gives `RemoteCredentials` its real rendering (reusing
+        // `show_credentials`'s own shape, per F41.5); until then
+        // `show_remote_placeholder` below has no text field at all, so
+        // this can never be true for either new variant yet.
+        Dialog::RemoteCredentials { .. } | Dialog::HostKey { .. } => false,
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -450,6 +455,9 @@ pub(crate) fn is_live_text_field(dialog: &Dialog, id: egui::Id) -> bool {
 pub(crate) fn has_live_text_field(dialog: &Dialog) -> bool {
     match dialog {
         Dialog::MkDir { .. } | Dialog::Transfer { .. } | Dialog::Credentials { .. } => true,
+        // See `is_live_text_field`'s matching arm above: no live field
+        // until T198's real rendering replaces `show_remote_placeholder`.
+        Dialog::RemoteCredentials { .. } | Dialog::HostKey { .. } => false,
         Dialog::Error { .. } | Dialog::ConfirmDelete { .. } | Dialog::ConfirmExit { .. } => false,
     }
 }
@@ -537,7 +545,92 @@ pub fn show(
             just_opened,
             palette,
         ),
+        // T198 (F41.4/F41.5) gives these their real, reviewed rendering -
+        // `RemoteCredentials` reuses `show_credentials`'s own shape, and
+        // `HostKey` is new UI work; both need the ux-reviewer's own
+        // `VERDICT: APPROVE` CLAUDE.md requires for a `src/ui/**` change.
+        // This task (T197) only adds the `Dialog` variants/data and
+        // `AppState`'s own wiring (`egui`-free, per its own task text), so
+        // until T198 lands this is a minimal, Cancel-only stand-in - see
+        // `show_remote_placeholder`'s own doc comment.
+        Dialog::RemoteCredentials {
+            server_addr, error, ..
+        } => {
+            let message = error.clone().unwrap_or_else(|| {
+                format!("The server \"{server_addr}\" needs a user name and password.")
+            });
+            show_remote_placeholder(
+                ctx,
+                "remote_credentials_dialog_placeholder",
+                "Connect to server",
+                &message,
+                palette,
+            )
+        }
+        Dialog::HostKey { .. } => show_remote_placeholder(
+            ctx,
+            "host_key_dialog_placeholder",
+            "Server key",
+            "This server's identity needs to be confirmed (T198 implements this dialog).",
+            palette,
+        ),
     }
+}
+
+/// A minimal stand-in for `Dialog::RemoteCredentials`/`Dialog::HostKey`'s
+/// real rendering (F41.4/F41.5, task T197): T198 replaces this with the
+/// reviewed design once it lands - `RemoteCredentials` reusing `show_
+/// credentials`'s own shape (its own task bullet says so verbatim), and
+/// `HostKey` as new UI work, both through the ux-reviewer's own `VERDICT:
+/// APPROVE`. Until then, this only shows `message` with a single Cancel
+/// button that can always dismiss the dialog by clicking it - matching
+/// F41.4's/F41.5's own "Cancel: nothing changes, and nothing is stored"
+/// rule for *that* path.
+///
+/// T197 review round 1 (ux-reviewer Finding 77) found an earlier version of
+/// this doc comment wrongly claimed Enter could never reach a real
+/// confirm/trust decision through this stand-in at all. That is not true:
+/// this function never requests focus for its one Cancel button, so
+/// `ui/mod.rs::resolve_dialog_enter`'s own "nothing is focused" fallback is
+/// always the one that answers an Enter press here, not a button this file
+/// drew - and that fallback's default is Confirm (`AppState::confirm_dialog`,
+/// F41.4's own "Trust and connect (default; Enter)" for `HostKey::New`,
+/// and the ordinary default for `RemoteCredentials`, same as `Credentials`),
+/// except for `HostKey::Changed`, which `resolve_dialog_enter` special-cases
+/// to Cancel (F41.4: "Cancel (the default: Enter and Esc both cancel)").
+/// That routing lives in `ui/mod.rs`, not here, and is unaffected by
+/// whatever T198 ends up actually drawing for either dialog's buttons.
+/// Not reachable through a real connection today (`main.rs` only installs
+/// `NoRemoteConnector`; a later task installs the real one) and never
+/// exercised by T197's own tests, which are `egui`-free per its task text.
+fn show_remote_placeholder(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: &str,
+    palette: &Palette,
+) -> Option<DialogOutcome> {
+    let id = egui::Id::new(id);
+    let forced_resize = modal_needs_resize(ctx, id);
+    let focused_before = forced_resize.then(|| ctx.memory(|m| m.focused())).flatten();
+    let mut outcome = None;
+    let mut buttons = DialogButtons::default();
+    modal(id, ctx, forced_resize).show(ctx, |ui| {
+        set_modal_width_bounds(ui, 320.0);
+        ui.heading(title);
+        ui.separator();
+        ui.colored_label(palette.error_text, message);
+        dialog_button_row(ui, |ui| {
+            let cancel_response = ui.button("Cancel");
+            buttons.push(&cancel_response, DialogButton::Cancel);
+            if cancel_response.clicked() {
+                outcome = Some(DialogOutcome::Cancel);
+            }
+        });
+    });
+    restore_focus_lost_to_forced_resize(ctx, forced_resize, focused_before, &buttons, &[]);
+    buttons.store(ctx, main_dialog_scope());
+    outcome
 }
 
 /// The F1.11 error dialog: a centered, blocking modal with the message text

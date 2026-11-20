@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::archive::ArchiveIndex;
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
+use crate::remote::RemoteLoc;
 
 /// Where the cursor goes after a listing is applied (F1.10, F1.16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,15 @@ pub struct PanelState {
     /// `go_to` below, which clears it for every local navigation the same
     /// way it clears `floor`.
     pub archive: Option<Arc<ArchiveIndex>>,
+    /// `Some` exactly while this panel shows a remote (SFTP/SCP/FTPS)
+    /// folder (F41, Q218, the parallel of `archive` above): a remote
+    /// listing sets this to `Some(loc)`, every other listing sets it back
+    /// to `None`. While it is `Some`, `path` holds `PathBuf::from(loc.
+    /// shown())` - a display value only; no remote branch ever reads it
+    /// back, every remote branch uses `loc` instead (5.21 "Where \"remote\"
+    /// lives"). Set by the app, except for `go_to` below, which clears it
+    /// for every local navigation the same way it clears `floor`/`archive`.
+    pub remote: Option<RemoteLoc>,
     /// This panel's own sort order (F28.1): a column and a direction, kept
     /// for the rest of the session and never read from or written to the
     /// settings file (Q135). `apply_listing` sorts every incoming listing by
@@ -64,6 +74,7 @@ impl PanelState {
             marked: BTreeSet::new(),
             floor: None,
             archive: None,
+            remote: None,
             sort_order: SortOrder::default(),
         })
     }
@@ -220,10 +231,11 @@ impl PanelState {
     /// is left untouched.
     fn go_to(&mut self, path: PathBuf, landing: Landing) -> Result<(), ListError> {
         let entries = read_dir(&path)?;
-        // A local folder has no share root (F23.4) and is never inside an
-        // archive (F40, 5.20).
+        // A local folder has no share root (F23.4), is never inside an
+        // archive (F40, 5.20), and is never remote (F41, Q218).
         self.floor = None;
         self.archive = None;
+        self.remote = None;
         self.apply_listing(path, entries, landing);
         Ok(())
     }

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::app::{AppState, CloseDecision, Dialog, Side};
+use crate::app::{AppState, CloseDecision, Dialog, HostKeyPrompt, Side};
 use crate::command::Command;
 use crate::fs::SortOrder;
 use crate::icons::{IconProvider, IconProviderFactory};
@@ -5679,11 +5679,23 @@ fn is_text_field_edit_event(event: &egui::Event) -> bool {
 /// previous frame. Only while nothing registered there is focused (a text
 /// field, the checkbox, or nothing at all) does the old rule still apply
 /// unchanged: 5.4 "Keyboard (F10-F12)" step 2/"Close handling" step 4
-/// (F17.5), `Dialog::ConfirmExit { in_progress: true, .. }` is the one
-/// dialog whose default button is No, not Yes. Shared by `handle_keyboard`'s
-/// dialog-open branch between the ordinary, immediate case and the Finding
-/// 21/T112 deferred case (a pending Enter from an earlier frame, resolved at
-/// the top of this one), so the two can never drift apart.
+/// (F17.5), `Dialog::ConfirmExit { in_progress: true, .. }` and
+/// `Dialog::HostKey`'s `Changed` case (F41.4: "Cancel (the default: Enter
+/// and Esc both cancel)") are the two dialogs whose default button is not
+/// the first/"OK-shaped" one. `HostKey`'s other case (`New`) keeps the
+/// final `else` branch's ordinary default (F41.4: "Trust and connect
+/// (default; Enter)"), same as every other dialog. T197 review round 1
+/// (ux-reviewer Finding 77): `show_remote_placeholder` (`ui/dialogs.rs`,
+/// T197's own stand-in for this dialog's real rendering, T198) never
+/// requests focus for its one Cancel button, so - until T198 replaces it -
+/// `dialogs::focused_button` is always `None` for `Dialog::HostKey` and
+/// this `else if` is the only thing that can ever make an unfocused Enter
+/// land correctly for the `Changed` case; this is kept exactly the same
+/// way once T198's real buttons exist, since nothing here depends on the
+/// placeholder.  Shared by `handle_keyboard`'s dialog-open branch between
+/// the ordinary, immediate case and the Finding 21/T112 deferred case (a
+/// pending Enter from an earlier frame, resolved at the top of this one),
+/// so the two can never drift apart.
 fn resolve_dialog_enter(ctx: &egui::Context, state: &mut AppState) {
     if let Some(button) = dialogs::focused_button(ctx, dialogs::main_dialog_scope()) {
         match button.outcome() {
@@ -5694,6 +5706,9 @@ fn resolve_dialog_enter(ctx: &egui::Context, state: &mut AppState) {
         state.dialog,
         Some(Dialog::ConfirmExit {
             in_progress: true,
+            ..
+        }) | Some(Dialog::HostKey {
+            kind: HostKeyPrompt::Changed { .. },
             ..
         })
     ) {

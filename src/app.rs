@@ -46,6 +46,15 @@ use crate::ops::{
     validate, Destination, OpKind,
 };
 use crate::panel::{Landing, PanelState};
+use crate::remote::worker::{
+    self as remote_worker, RemoteJob, RemoteOutcome, RemoteResult, WorkerContext,
+};
+use crate::remote::{
+    connect_error_message, folder_error_message as remote_folder_error_message, looks_like_url,
+    parse_url, redact_urls, resolve_typed, to_entries, AuthInput, ConnectError, Endpoint,
+    HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector, RemoteLoc, RemotePath, RemoteUrl,
+    ServerKey, Sessions, Typed, UrlPath,
+};
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
     self, same_folder, Settings, SettingsError, SettingsLocation, WindowSettings,
@@ -163,6 +172,52 @@ pub enum Dialog {
         password: String,
         error: Option<String>,
     },
+    /// F41.5's "Connect to server" dialog, opened by `apply_remote_result`
+    /// when a non-silent `RemoteOpen`/`RemoteList` request's connect (or
+    /// reconnect) fails with `ConnectError::NeedsCredentials`/`AuthFailed`,
+    /// or by `open_url`/`open_typed_path` directly when no user name or
+    /// password can be found at all without contacting the server
+    /// (`Credentials`'s own F23.5 parallel, built on the same
+    /// `show_credentials`/`credentials_ok_enabled` machinery - T198 wires
+    /// up its rendering). `url` is the parsed target, kept so `confirm_dialog`
+    /// can rebuild a fresh `ServerKey`/`RemoteJob::Open` from the typed user
+    /// name, and so a Cancel truly loses nothing (F41.5: "the panel stays
+    /// where it was, and no error is shown"). `server_addr` is F41.5's own
+    /// text - the scheme and host, plus the port when it is not the
+    /// default, never the user. `user`/`password` are live-bound to their
+    /// fields exactly like `Credentials` above; `error` is F41.5's "The user
+    /// name or password was not accepted" line, `Some` only after a retry
+    /// that used credentials was refused again.
+    RemoteCredentials {
+        side: Side,
+        url: RemoteUrl,
+        server_addr: String,
+        user: String,
+        password: String,
+        error: Option<String>,
+    },
+    /// F41.4's two "Unknown server"/"Warning: server key changed" dialogs,
+    /// opened by `apply_remote_result` on `ConnectError::HostKeyUnknown`/
+    /// `HostKeyChanged` (T198 wires up its rendering). `url`/`server` are
+    /// what `confirm_dialog`'s Trust/Replace button reconnects with, once
+    /// `known_hosts.trust` has stored the offered key.
+    HostKey {
+        side: Side,
+        url: RemoteUrl,
+        server: ServerKey,
+        kind: HostKeyPrompt,
+    },
+}
+
+/// [`Dialog::HostKey`]'s two cases (F41.4): a server never seen before, or
+/// one whose key no longer matches what was trusted last time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyPrompt {
+    New(HostKeyInfo),
+    Changed {
+        trusted: HostKeyInfo,
+        offered: HostKeyInfo,
+    },
 }
 
 impl std::fmt::Debug for Dialog {
@@ -217,6 +272,38 @@ impl std::fmt::Debug for Dialog {
                 .field("user", user)
                 .field("password", &"***")
                 .field("error", error)
+                .finish(),
+            // F41.23: a password must never appear in a `Debug` output -
+            // `url`'s own `Debug` already redacts its (if any), so only this
+            // dialog's own `password` field needs the same `"***"`
+            // treatment `Credentials` gets above.
+            Dialog::RemoteCredentials {
+                side,
+                url,
+                server_addr,
+                user,
+                password: _,
+                error,
+            } => f
+                .debug_struct("RemoteCredentials")
+                .field("side", side)
+                .field("url", url)
+                .field("server_addr", server_addr)
+                .field("user", user)
+                .field("password", &"***")
+                .field("error", error)
+                .finish(),
+            Dialog::HostKey {
+                side,
+                url,
+                server,
+                kind,
+            } => f
+                .debug_struct("HostKey")
+                .field("side", side)
+                .field("url", url)
+                .field("server", server)
+                .field("kind", kind)
                 .finish(),
         }
     }
@@ -1286,6 +1373,37 @@ pub struct AppState {
     /// `poll_net` just also drains this channel for it.
     archive_tx: Sender<ArchiveResult>,
     archive_rx: Receiver<ArchiveResult>,
+    /// Where the remote worker thread sends its results (F41, 5.21
+    /// "Worker", task T197): a third channel, on the same shared
+    /// `net_pending`/`net_next_id` slot and id sequence as `net_tx`/`archive_tx`
+    /// above - a `PendingKind::RemoteOpen`/`RemoteList`/`RemoteCheck`
+    /// request lives in that same array, `poll_net` just also drains this
+    /// channel for it.
+    remote_tx: Sender<RemoteResult>,
+    remote_rx: Receiver<RemoteResult>,
+    /// F41, Q218/Q219: connects to SFTP/SCP/FTPS servers for the background
+    /// reads (5.21 "Test seam"). `new`/`new_with_repaint` install a
+    /// `NoRemoteConnector` that refuses every server, so a test can never
+    /// touch the network. Only `main.rs` installs the real one (a later
+    /// task - T197 does not touch `main.rs`).
+    pub remote_connector: Arc<dyn RemoteConnector>,
+    /// F41.4/F41.18: the trusted SSH host keys for this run. `new`/
+    /// `new_with_repaint` start with an in-memory-only store (no app
+    /// folder, F41.18); only `main.rs` points it at `known_hosts` in the
+    /// app folder (a later task).
+    pub known_hosts: KnownHosts,
+    /// F41.16: the remote sessions open this run, shared by both panels and
+    /// every job that uses that server.
+    sessions: Arc<Sessions>,
+    /// F41.5/F41.16: the credentials a session on this server actually
+    /// connected or reconnected with, keyed by [`Endpoint`] (no user, F41.5
+    /// step 2: "the session credentials for that scheme, host and port, if
+    /// the user name matches or the URL has no user"). Never saved to disk,
+    /// never logged (F41.5's "session-only" rule) - only `apply_remote_result`'s
+    /// `Listed` arm writes to this, and only when the request that just
+    /// landed actually used credentials (`PendingNav::creds`, reused here
+    /// exactly as `session_credentials` above reuses it for shares).
+    remote_credentials: HashMap<Endpoint, Credentials>,
     /// F23.5/F23.10: the credentials accepted for a server this session,
     /// keyed by the server name lowercased (`ShareName`'s own case-
     /// insensitive comparison, done explicitly here since a `HashMap` key
@@ -1337,16 +1455,44 @@ enum PendingKind {
     /// variant stays plain data and `PendingKind` keeps deriving `Clone`/
     /// `PartialEq`/`Eq` like every other variant.
     Unpack { for_: UnpackFor, shown: PathBuf },
+    /// F41.2 (task T197): connecting to `server` (or reusing its already-open
+    /// session, F41.16) then reading `url_path`'s target folder
+    /// (`AppState::open_url`/`open_typed_path`'s step 0b). Unlike `Open`
+    /// above, the retry data (the parsed [`RemoteUrl`]) lives on the dialog
+    /// itself (`Dialog::RemoteCredentials`/`Dialog::HostKey`), not here -
+    /// this is only ever read back for the F41.2/F41.8 texts and for
+    /// rebuilding one when a dialog is needed (`rebuild_remote_url`).
+    RemoteOpen {
+        server: ServerKey,
+        url_path: UrlPath,
+    },
+    /// F41.7 (task T197): reading an already-open (or lazily reconnected)
+    /// session's folder (`AppState::navigate_remote`). The resolved
+    /// location, for F41.3's display text and F41.8's error texts.
+    RemoteList(RemoteLoc),
+    /// F41.9's background stat of a transfer target (task T197 adds only
+    /// the job/pending plumbing and `AppState::start_remote_check`; wiring
+    /// it up to `Dialog::Transfer`'s `Checking the target...` step is
+    /// T199/T200's job). Always a silent entry (`Landing::Keep`): there is
+    /// no panel status text for this, and - until a later task gives it
+    /// somewhere else to go - a timeout or failure here is dropped rather
+    /// than shown as a generic Error dialog, matching F41.16's "a job never
+    /// opens a dialog" rule this job already follows in `remote/worker.rs`.
+    RemoteCheck(RemoteLoc),
 }
 
 impl PendingKind {
     /// The server name, for the F23.8/F23.14 timeout text and
-    /// `session_credentials` (5.11 "start_share_list").
+    /// `session_credentials` (5.11 "start_share_list"), or F41.2/F41.8's
+    /// equivalent remote texts (`server.host_shown`, F41.3).
     fn server(&self) -> &str {
         match self {
             PendingKind::List(share) => &share.server,
             PendingKind::Open(unc) => &unc.share.server,
             PendingKind::Shares(server) => server,
+            PendingKind::RemoteOpen { server, .. } => &server.host_shown,
+            PendingKind::RemoteList(loc) => &loc.server.host_shown,
+            PendingKind::RemoteCheck(loc) => &loc.server.host_shown,
             // Never actually reached: an `Archive`/`Unpack` pending is
             // excluded from the F23.9 timeout loop (the only caller that is
             // not itself guarded by `pending.creds.is_some()`, which is
@@ -1533,6 +1679,112 @@ fn cd_landing(current: &Path, target: &Path) -> Landing {
     }
 }
 
+/// F41.7/Q232's landing rule for `open_typed_path`'s step 0b (`AppState::
+/// open_typed_path`'s `Typed::Path` case): the row the panel left behind
+/// when `target` is `current`'s parent on the same server, row 0 otherwise -
+/// `cd_landing`'s remote parallel, working on [`RemotePath`] rather than a
+/// real Windows path.
+fn remote_cd_landing(current: &RemotePath, target: &RemotePath) -> Landing {
+    match (current.parent(), current.file_name()) {
+        (Some(parent), Some(name)) if &parent == target => Landing::Focus(name.to_string()),
+        _ => Landing::Top,
+    }
+}
+
+/// [`AuthInput`]'s own credentials, if any - the shared extraction
+/// `start_remote_open`/`navigate_remote`/`start_remote_check` each use to
+/// fill in `PendingNav::creds` (reusing that field exactly as the share
+/// navigations above already do, 5.9 "Credentials").
+fn auth_creds(auth: &AuthInput) -> Option<Credentials> {
+    match auth {
+        AuthInput::Password(creds) => Some(creds.clone()),
+        AuthInput::None => None,
+    }
+}
+
+/// `start_remote_open`'s `PendingNav::shown`/F41.8 error text: the exact
+/// F41.3 display text when `url_path` is already a concrete
+/// [`RemotePath`] (`Absolute`), or just the server's own address
+/// (`ServerKey::address_with_user`, no path) for `Home`/`HomeRelative`,
+/// whose real target is not known until the request completes.
+fn remote_open_shown(server: &ServerKey, url_path: &UrlPath) -> String {
+    match url_path {
+        UrlPath::Absolute(path) => RemoteLoc {
+            server: server.clone(),
+            path: path.clone(),
+        }
+        .shown(),
+        // No user known yet (`open_url`'s own placeholder, never shown to
+        // the user as a real address with an empty `user@`): falls back to
+        // `address()` instead.
+        _ if server.user.is_empty() => server.address(),
+        _ => server.address_with_user(),
+    }
+}
+
+/// F41.5's "Connect to server" dialog text: the scheme and host, plus the
+/// port when it is not the scheme's default - never the user
+/// (`ServerKey::address`'s own rule, worked out here directly from the
+/// parsed [`RemoteUrl`] since a user may not be known yet).
+fn remote_server_addr_text(url: &RemoteUrl) -> String {
+    let port = url.port.unwrap_or_else(|| url.scheme.default_port());
+    if port == url.scheme.default_port() {
+        format!("{}://{}", url.scheme.as_str(), url.host)
+    } else {
+        format!("{}://{}:{}", url.scheme.as_str(), url.host, port)
+    }
+}
+
+/// Rebuilds a [`RemoteUrl`] equivalent to the one a `RemoteOpen`/
+/// `RemoteList` pending was started from, for `apply_remote_result`'s
+/// `OpenFailed` arm to hand to a fresh `Dialog::RemoteCredentials`/
+/// `Dialog::HostKey`. `creds` is the pending's own `PendingNav::creds` -
+/// the credentials that attempt actually used, if any.
+///
+/// `Dialog::RemoteCredentials`'s own retry (`confirm_dialog`) only ever
+/// reads `url.scheme`/`host`/`port`/`path` back out of this (never `user`/
+/// `password`, which that dialog's own live fields supply instead). But
+/// `Dialog::HostKey`'s Trust/Replace button restarts the connection by
+/// calling `open_url(side, url)` again with this same `url` - MAJOR M1,
+/// code review round 1: a `user: None, password: None` url there would
+/// silently throw away a typed `sftp://bob:pw@srv` and reconnect (or, with
+/// no session/saved credentials either, open the credentials dialog)
+/// asking for a user name again, even though F41.4's own text ("the
+/// connection starts again from the beginning") and 5.21's ("start `Open`
+/// again with the same `url`") both mean *the same credentials too*. `user`
+/// comes from `server.user` (empty exactly when none was ever known, F41.2/
+/// F41.5's own placeholder - see `open_url`), and `password` from `creds`;
+/// `RemoteUrl`'s own `Debug` already redacts it.
+fn rebuild_remote_url(
+    server: &ServerKey,
+    url_path: &UrlPath,
+    creds: Option<&Credentials>,
+) -> RemoteUrl {
+    RemoteUrl {
+        scheme: server.scheme,
+        user: (!server.user.is_empty()).then(|| server.user.clone()),
+        password: creds.map(|c| c.password.clone()),
+        host: server.host_shown.clone(),
+        port: Some(server.port),
+        path: url_path.clone(),
+    }
+}
+
+/// The `(ServerKey, UrlPath)` a `RemoteOpen`/`RemoteList` pending was
+/// started from, for `rebuild_remote_url` above. A `RemoteList`'s own
+/// `RemoteLoc` already carries a concrete, absolute path, so it is given
+/// back as `UrlPath::Absolute` unchanged.
+fn pending_remote_identity(kind: &PendingKind) -> (ServerKey, UrlPath) {
+    match kind {
+        PendingKind::RemoteOpen { server, url_path } => (server.clone(), url_path.clone()),
+        PendingKind::RemoteList(loc) => (loc.server.clone(), UrlPath::Absolute(loc.path.clone())),
+        _ => unreachable!(
+            "OpenFailed only ever arrives for a RemoteOpen/RemoteList pending (CheckTarget maps \
+a reconnect failure to Checked(Err(NeedsSignIn)) in remote/worker.rs instead)"
+        ),
+    }
+}
+
 /// `Dialog::Credentials`'s error line (5.9/5.11 "Credentials"): `Some` only
 /// once credentials were actually tried and refused again
 /// (`creds.is_some()`, the `AppState::poll_net` call's own `pending.creds`),
@@ -1616,6 +1868,7 @@ impl AppState {
     ) -> Self {
         let (net_tx, net_rx) = mpsc::channel();
         let (archive_tx, archive_rx) = mpsc::channel();
+        let (remote_tx, remote_rx) = mpsc::channel();
         let job_repaint = repaint.clone();
         Self {
             left,
@@ -1674,6 +1927,12 @@ impl AppState {
             net_rx,
             archive_tx,
             archive_rx,
+            remote_tx,
+            remote_rx,
+            remote_connector: Arc::new(NoRemoteConnector),
+            known_hosts: KnownHosts::default(),
+            sessions: Arc::new(Sessions::new()),
+            remote_credentials: HashMap::new(),
             session_credentials: HashMap::new(),
             repaint,
         }
@@ -1856,9 +2115,16 @@ impl AppState {
             // (`share_root_server`). Everywhere else `plan_up` is also
             // `None` - a drive root, a share list's own root - and this is
             // a no-op, as before.
+            // 5.21 "Order of checks" (F41): a remote panel's own parent
+            // (nothing at `/`, F1.3) is checked before the local/share
+            // rules below.
             Command::GoUp => {
                 let side = self.active;
-                if let Some(plan) = self.active_panel().plan_up() {
+                if let Some(loc) = self.active_panel().remote.clone() {
+                    if let Some((parent, landing)) = Self::remote_parent(&loc) {
+                        self.navigate_remote(side, loc.server, parent, landing);
+                    }
+                } else if let Some(plan) = self.active_panel().plan_up() {
                     self.navigate_plan(side, Some(plan));
                 } else if let Some(server) = self.share_root_server(side) {
                     self.open_server(side, server);
@@ -1866,10 +2132,19 @@ impl AppState {
             }
             // F11.6: `Command::Enter` (reused for Ctrl+PageDown) already
             // covers F11.5, so this is the only new dispatch arm T33 adds.
+            // F41: a remote panel's own root (Ctrl+\, "does nothing when
+            // the panel is already there") is checked first, same order as
+            // `Command::GoUp` above.
             Command::GoRoot => {
                 let side = self.active;
-                let plan = self.active_panel().plan_root();
-                self.navigate_plan(side, plan);
+                if let Some(loc) = self.active_panel().remote.clone() {
+                    if !loc.path.is_root() {
+                        self.navigate_remote(side, loc.server, RemotePath::root(), Landing::Top);
+                    }
+                } else {
+                    let plan = self.active_panel().plan_root();
+                    self.navigate_plan(side, plan);
+                }
             }
             Command::ToggleMark => self.active_panel_mut().toggle_mark(),
             Command::ToggleMarkAndDown => {
@@ -3113,6 +3388,30 @@ impl AppState {
     /// `open_server` path `Command::GoUp`'s dispatch arm already uses for
     /// Backspace/Ctrl+PageUp there, landing the same way.
     fn enter_row(&mut self, side: Side) {
+        // 5.21 "Order of checks" (F41): remote comes before the share-list/
+        // archive checks below. A folder row opens its child; `[..]` goes
+        // to the parent (F1.3's "nothing at `/`"). A file row's F41.13
+        // download/view/open, and F38's remote-archive message, are T201's
+        // own task - until then this is a no-op there, never the local
+        // `open_entered_file` path at the bottom of this function, which
+        // would misread `panel.path`'s display text as a real filesystem
+        // path.
+        if let Some(loc) = self.side_panel(side).remote.clone() {
+            let panel = self.side_panel(side);
+            match panel.entries.get(panel.cursor) {
+                Some(entry) if entry.kind == EntryKind::Dir => {
+                    let target = loc.path.child(&entry.name);
+                    self.navigate_remote(side, loc.server, target, Landing::Top);
+                }
+                Some(entry) if entry.kind == EntryKind::Parent => {
+                    if let Some((parent, landing)) = Self::remote_parent(&loc) {
+                        self.navigate_remote(side, loc.server, parent, landing);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(server) = self.share_list_server(side) {
             let panel = self.side_panel(side);
             let dir_name = panel
@@ -3293,6 +3592,7 @@ impl AppState {
                     let panel = self.panel_mut(side);
                     panel.floor = floor;
                     panel.archive = Some(ix);
+                    panel.remote = None;
                     panel.apply_listing(path, entries, landing);
                     Ok(())
                 }
@@ -3329,7 +3629,15 @@ impl AppState {
             let panel = self.panel_mut(side);
             panel.floor = None;
             panel.archive = None;
+            panel.remote = None;
             panel.apply_listing(target, entries, landing);
+            // 5.21 "Order of checks": a remote panel's `path` is a display
+            // value only (`loc.shown()`), never a real filesystem path -
+            // this backstops that invariant directly on the local branch,
+            // rather than relying only on every call site above (and every
+            // other listing site in this file) remembering to clear
+            // `remote` first.
+            debug_assert!(!panel.path.to_string_lossy().contains("://"));
             return Ok(());
         }
         let share = self.share_of(&target)?;
@@ -3467,6 +3775,393 @@ impl AppState {
         archive_worker::spawn(id, side, job, self.archive_tx.clone(), self.repaint.clone());
     }
 
+    /// Starts `job` for `side` on the remote worker thread, as the panel's
+    /// pending read (F41, 5.21 "Worker", task T197) - `start_read`'s/
+    /// `start_archive_read`'s own pattern, on the separate `remote_tx`/
+    /// `remote_rx` channel, but sharing the same `net_pending` slot and
+    /// `net_next_id` sequence, so `pending_status`/`poll_net`'s id check
+    /// work for a `RemoteOpen`/`RemoteList`/`RemoteCheck` pending exactly as
+    /// they do for a `List`/`Open`/`Shares`/`Archive` one.
+    fn start_remote_read(&mut self, side: Side, job: RemoteJob, mut pending: PendingNav) {
+        let id = self.net_next_id;
+        self.net_next_id += 1;
+        pending.id = id;
+        pending.started = Instant::now();
+        self.net_pending[net_slot(side)] = Some(pending);
+        let ctx = WorkerContext {
+            sessions: self.sessions.clone(),
+            connector: self.remote_connector.clone(),
+            trust: self.known_hosts.clone(),
+        };
+        remote_worker::spawn(
+            id,
+            side,
+            job,
+            ctx,
+            self.remote_tx.clone(),
+            self.repaint.clone(),
+        );
+    }
+
+    /// F41.5's step 2 ("the session credentials for that scheme, host and
+    /// port, if the user name matches or the URL has no user"), for a
+    /// panel navigation that needs to reconnect without asking (F41.16):
+    /// `server`'s own user is always already known by the time this runs
+    /// (`ServerKey::user` is never empty for a request that actually
+    /// starts), so this never needs the "URL has no user" half of F41.5's
+    /// wording - it only ever has to check that the remembered user, if
+    /// any, matches. `AuthInput::None` is still a well-formed result here:
+    /// it is only ever reached for an already-open session's own
+    /// navigation (`navigate_remote`), which does not need it at all
+    /// unless the session has since been dropped (F41.16).
+    fn remote_auth_for(&self, server: &ServerKey) -> AuthInput {
+        let endpoint = Endpoint {
+            scheme: server.scheme,
+            host: server.host.clone(),
+            port: server.port,
+        };
+        match self.remote_credentials.get(&endpoint) {
+            Some(creds) if creds.user == server.user => AuthInput::Password(creds.clone()),
+            _ => AuthInput::None,
+        }
+    }
+
+    /// F41.2 (`open_typed_path`'s step 0/`open_url`, and step 0b's
+    /// `Typed::Home` case): starts connecting to `server` (or reusing its
+    /// already-open session, F41.16) and reading `url_path`'s target
+    /// folder, in `side`'s pending slot.
+    fn start_remote_open(
+        &mut self,
+        side: Side,
+        server: ServerKey,
+        url_path: UrlPath,
+        auth: AuthInput,
+    ) {
+        self.net_pending[net_slot(side)] = None;
+        let status = format!("Connecting to {}...", server.address());
+        let shown = remote_open_shown(&server, &url_path);
+        let landing = self.remote_open_landing(side, &server, &url_path);
+        let mut pending = PendingNav::new(
+            PendingKind::RemoteOpen {
+                server: server.clone(),
+                url_path: url_path.clone(),
+            },
+            shown,
+            landing,
+            None,
+            status,
+        );
+        pending.creds = auth_creds(&auth);
+        self.start_remote_read(
+            side,
+            RemoteJob::Open {
+                url_path,
+                server,
+                auth,
+            },
+            pending,
+        );
+    }
+
+    /// F12.7's landing rule (`cd_landing`'s remote parallel), for
+    /// `start_remote_open`: `Focus(<name just left>)` when `url_path` is
+    /// `Absolute` and names `side`'s *current* remote folder's own parent
+    /// on the *same* server, `Top` otherwise - including every
+    /// `Home`/`HomeRelative` open, since the resolved absolute path is not
+    /// known until the request completes.
+    fn remote_open_landing(&self, side: Side, server: &ServerKey, url_path: &UrlPath) -> Landing {
+        let UrlPath::Absolute(path) = url_path else {
+            return Landing::Top;
+        };
+        let Some(loc) = &self.side_panel(side).remote else {
+            return Landing::Top;
+        };
+        if &loc.server != server || loc.path.parent().as_ref() != Some(path) {
+            return Landing::Top;
+        }
+        loc.path
+            .file_name()
+            .map(|name| Landing::Focus(name.to_string()))
+            .unwrap_or(Landing::Top)
+    }
+
+    /// F41.7: starts reading `server`'s `path` folder - an already-open
+    /// session, or one that reconnects lazily (F41.16) - in `side`'s
+    /// pending slot. The remote parallel of `navigate` for a local/share/
+    /// archive target: unlike that function, this never runs synchronously,
+    /// since even an already-open session's listing is a network round
+    /// trip (F41.21, Q227).
+    pub fn navigate_remote(
+        &mut self,
+        side: Side,
+        server: ServerKey,
+        path: RemotePath,
+        landing: Landing,
+    ) {
+        self.net_pending[net_slot(side)] = None;
+        let loc = RemoteLoc { server, path };
+        let auth = self.remote_auth_for(&loc.server);
+        let shown = loc.shown();
+        let status = format!("Reading {shown}...");
+        let mut pending = PendingNav::new(
+            PendingKind::RemoteList(loc.clone()),
+            shown,
+            landing,
+            None,
+            status,
+        );
+        pending.creds = auth_creds(&auth);
+        self.start_remote_read(side, RemoteJob::List { loc, auth }, pending);
+    }
+
+    /// `loc`'s parent, with F1.10's "cursor on the folder just left" landing
+    /// (`[..]`, Backspace, Ctrl+PageUp and `Command::GoUp` in a remote
+    /// panel, F41.7). `None` at `/`, where there is no parent (F1.3).
+    fn remote_parent(loc: &RemoteLoc) -> Option<(RemotePath, Landing)> {
+        let parent = loc.path.parent()?;
+        let landing = loc
+            .path
+            .file_name()
+            .map(|name| Landing::Focus(name.to_string()))
+            .unwrap_or(Landing::Top);
+        Some((parent, landing))
+    }
+
+    /// F41.9's background stat of a transfer target - the job/pending
+    /// plumbing this task adds; wiring it up to `Dialog::Transfer`'s
+    /// `Checking the target...` step is T199/T200's own job. `pub` so this
+    /// task's own tests (`tests/remote.rs`) can drive it directly, the same
+    /// way `start_open`/`start_share_list` are `pub` for `tests/app.rs`.
+    pub fn start_remote_check(&mut self, side: Side, loc: RemoteLoc) {
+        self.net_pending[net_slot(side)] = None;
+        let auth = self.remote_auth_for(&loc.server);
+        let mut pending = PendingNav::new(
+            PendingKind::RemoteCheck(loc.clone()),
+            loc.shown(),
+            Landing::Keep,
+            None,
+            String::new(),
+        );
+        pending.creds = auth_creds(&auth);
+        self.start_remote_read(side, RemoteJob::CheckTarget { loc, auth }, pending);
+    }
+
+    /// F41.2 (`open_typed_path`'s step 0): opens `url`, the parsed F41.1
+    /// target. Builds the `ServerKey` per 5.21's "open_url" step 1: the
+    /// URL's own user, else this session's remembered user for that
+    /// `Endpoint`, else an empty placeholder. Unlike a missing *password*
+    /// (below), a missing *user* does not skip the connection attempt:
+    /// F41.24's own `cd sftp://srv` example (no user anywhere) still
+    /// reaches the `Unknown server` host-key dialog before anything asks
+    /// for a user name - SSH's host-key check needs no user at all, and a
+    /// real connect attempt (with `AuthInput::None`) is what eventually
+    /// turns an empty user into the F41.5 dialog, once the worker reports
+    /// back `ConnectError::NeedsCredentials`.
+    ///
+    /// An already-open session (F41.16) is reused without ever resolving
+    /// auth at all: an `Absolute` path goes straight to `navigate_remote`
+    /// (skipping `RemoteJob::Open` entirely, 5.21 step 2), and a
+    /// `Home`/`HomeRelative` one still needs the job (to learn `home()`),
+    /// but with `AuthInput::None` - the worker reuses the open session
+    /// before `auth` is ever consulted (`remote/worker.rs::get_or_connect`).
+    ///
+    /// Otherwise (no open session), `auth` is resolved per F41.5's order -
+    /// the URL's own password, then this session's remembered password for
+    /// that user. F41.5's one explicit shortcut applies here: "a URL with a
+    /// user but no password, and no session or saved password for that
+    /// user, opens the dialog with the user name filled in. Nothing is sent
+    /// to the server first" - but only when a user *is* already known; with
+    /// none at all, the job still starts (see above).
+    pub fn open_url(&mut self, side: Side, url: RemoteUrl) {
+        let host = url.host.to_ascii_lowercase();
+        let port = url.port.unwrap_or_else(|| url.scheme.default_port());
+        let endpoint = Endpoint {
+            scheme: url.scheme,
+            host: host.clone(),
+            port,
+        };
+
+        let user = url
+            .user
+            .clone()
+            .or_else(|| {
+                self.remote_credentials
+                    .get(&endpoint)
+                    .map(|c| c.user.clone())
+            })
+            .unwrap_or_default();
+        let server = ServerKey {
+            scheme: url.scheme,
+            user,
+            host,
+            host_shown: url.host.clone(),
+            port,
+        };
+
+        if self.sessions.is_open(&server) {
+            match &url.path {
+                UrlPath::Absolute(path) => {
+                    let landing = self.remote_open_landing(side, &server, &url.path);
+                    self.navigate_remote(side, server, path.clone(), landing);
+                }
+                // F41.16: normally reused with no auth needed at all (the
+                // session the `is_open` check above just saw is still
+                // there by the time the worker runs) - but MAJOR M2 (code
+                // review round 1): a session can be found to have been
+                // dropped (`ConnectionLost`) by the time this specific
+                // request's own `home()` call runs, in which case the
+                // worker must reconnect it right there, and must do so
+                // "using the session credentials without asking" (F41.16),
+                // not with nothing.
+                _ => {
+                    let auth = self.remote_auth_for(&server);
+                    self.start_remote_open(side, server, url.path, auth);
+                }
+            }
+            return;
+        }
+
+        let auth = url
+            .password
+            .clone()
+            .map(|password| {
+                AuthInput::Password(Credentials {
+                    user: server.user.clone(),
+                    password,
+                })
+            })
+            .or_else(|| {
+                self.remote_credentials
+                    .get(&endpoint)
+                    .filter(|creds| creds.user == server.user)
+                    .map(|creds| AuthInput::Password(creds.clone()))
+            })
+            // F41.17's saved-password store (F41.5 step 3) is T208's own
+            // task; there is nothing to add here until `remote/secrets.rs`
+            // exists.
+            .unwrap_or(AuthInput::None);
+
+        if matches!(auth, AuthInput::None) && !server.user.is_empty() {
+            self.open_remote_credentials_dialog(side, url, server.user, None);
+            return;
+        }
+        self.start_remote_open(side, server, url.path, auth);
+    }
+
+    /// Opens F41.5's "Connect to server" dialog for `url`, with `user`/
+    /// `error` prefilled as the caller already worked out.
+    fn open_remote_credentials_dialog(
+        &mut self,
+        side: Side,
+        url: RemoteUrl,
+        user: String,
+        error: Option<String>,
+    ) {
+        let server_addr = remote_server_addr_text(&url);
+        self.replace_dialog(Dialog::RemoteCredentials {
+            side,
+            url,
+            server_addr,
+            user,
+            password: String::new(),
+            error,
+        });
+    }
+
+    /// Applies one `remote_rx` result (F41, 5.21 "Worker"/"poll_net", task
+    /// T197), under the same rules `poll_net`'s own `net_rx`/`archive_rx`
+    /// draining already follow: a result whose id is not the panel's
+    /// current pending one is dropped, and a session the result carries is
+    /// always stored first, even for a stale result (F41.16).
+    fn apply_remote_result(&mut self, result: RemoteResult) {
+        let side = result.side;
+        if let Some((server, fs)) = result.session {
+            self.sessions.insert(server, fs);
+        }
+        let slot = net_slot(side);
+        let is_current = self.net_pending[slot]
+            .as_ref()
+            .is_some_and(|pending| pending.id == result.id);
+        if !is_current {
+            return;
+        }
+        let Some(pending) = self.net_pending[slot].take() else {
+            return;
+        };
+        match result.outcome {
+            RemoteOutcome::Listed { loc, listing } => {
+                if let Some(creds) = &pending.creds {
+                    let endpoint = Endpoint {
+                        scheme: loc.server.scheme,
+                        host: loc.server.host.clone(),
+                        port: loc.server.port,
+                    };
+                    self.remote_credentials.insert(endpoint, creds.clone());
+                }
+                let entries = to_entries(listing.entries, !loc.path.is_root());
+                let panel = self.panel_mut(side);
+                panel.floor = None;
+                panel.archive = None;
+                panel.remote = Some(loc.clone());
+                panel.apply_listing(PathBuf::from(loc.shown()), entries, pending.landing);
+                if let Some(name) = &pending.focus {
+                    panel.focus_name(name);
+                }
+            }
+            RemoteOutcome::OpenFailed(err) => {
+                if pending.silent() {
+                    return;
+                }
+                let (server, url_path) = pending_remote_identity(&pending.kind);
+                let url = rebuild_remote_url(&server, &url_path, pending.creds.as_ref());
+                match err {
+                    ConnectError::HostKeyUnknown(info) => {
+                        self.replace_dialog(Dialog::HostKey {
+                            side,
+                            url,
+                            server,
+                            kind: HostKeyPrompt::New(*info),
+                        });
+                    }
+                    ConnectError::HostKeyChanged { trusted, offered } => {
+                        self.replace_dialog(Dialog::HostKey {
+                            side,
+                            url,
+                            server,
+                            kind: HostKeyPrompt::Changed {
+                                trusted: *trusted,
+                                offered: *offered,
+                            },
+                        });
+                    }
+                    ConnectError::NeedsCredentials => {
+                        self.open_remote_credentials_dialog(side, url, server.user.clone(), None);
+                    }
+                    ConnectError::AuthFailed => {
+                        self.open_remote_credentials_dialog(
+                            side,
+                            url,
+                            server.user.clone(),
+                            Some(connect_error_message(&ConnectError::AuthFailed, &server)),
+                        );
+                    }
+                    other => self.show_error(connect_error_message(&other, &server)),
+                }
+            }
+            RemoteOutcome::Failed(err) => {
+                if pending.silent() {
+                    return;
+                }
+                self.show_error(remote_folder_error_message(&err, &pending.shown));
+            }
+            RemoteOutcome::Checked(_) => {
+                // T199/T200 wires this into `Dialog::Transfer`'s `Checking
+                // the target...` step; nothing listens to a `RemoteCheck`
+                // result yet.
+            }
+        }
+    }
+
     /// Review MINOR 1 (round 3): drops `side`'s pending slot only when what
     /// is actually sitting there is a stale `PendingKind::Unpack` - never an
     /// unrelated in-flight `List`/`Open`/`Shares`/`Archive` navigation that
@@ -3598,6 +4293,31 @@ impl AppState {
     /// silent read with this call's own `focus`, the same way `navigate`
     /// supersedes whatever was pending before it.
     fn refresh_side(&mut self, side: Side, focus: Option<String>) -> Result<(), String> {
+        // 5.21 "Order of checks" (F41): a remote panel is checked before
+        // the archive check below. Every remote listing runs in the
+        // background (F41.7), so this starts a silent `List` (`Landing::
+        // Keep`) exactly like a share's own refresh below, and does
+        // nothing while a *navigation* is already pending there (F23.9) -
+        // same `blocked` guard, checked first.
+        if let Some(loc) = self.side_panel(side).remote.clone() {
+            let blocked = self.net_pending[net_slot(side)]
+                .as_ref()
+                .is_some_and(|pending| !pending.silent());
+            if blocked {
+                return Ok(());
+            }
+            let auth = self.remote_auth_for(&loc.server);
+            let mut pending = PendingNav::new(
+                PendingKind::RemoteList(loc.clone()),
+                loc.shown(),
+                Landing::Keep,
+                focus,
+                String::new(),
+            );
+            pending.creds = auth_creds(&auth);
+            self.start_remote_read(side, RemoteJob::List { loc, auth }, pending);
+            return Ok(());
+        }
         // T184, 5.20 "refresh_side": an archive panel is re-applied from the
         // index already in memory, synchronously, before every other check
         // below (the "Order of checks" rule) and never through the pending
@@ -3718,6 +4438,7 @@ impl AppState {
                             let panel = self.panel_mut(result.side);
                             panel.floor = Some(path.clone());
                             panel.archive = None;
+                            panel.remote = None;
                             panel.apply_listing(path, entries, pending.landing);
                         }
                         PendingKind::List(_) | PendingKind::Open(_) => {
@@ -3725,6 +4446,7 @@ impl AppState {
                             let panel = self.panel_mut(result.side);
                             panel.floor = floor;
                             panel.archive = None;
+                            panel.remote = None;
                             panel.apply_listing(path, entries, pending.landing);
                             if let Some(name) = &pending.focus {
                                 panel.focus_name(name);
@@ -3739,6 +4461,15 @@ impl AppState {
                         ),
                         PendingKind::Unpack { .. } => unreachable!(
                             "an Unpack pending's result arrives via archive_rx, not net_rx"
+                        ),
+                        // A `RemoteOpen`/`RemoteList`/`RemoteCheck` pending's
+                        // result always arrives on `remote_rx`, not here
+                        // (see `apply_remote_result` below) - kept so this
+                        // match stays exhaustive.
+                        PendingKind::RemoteOpen { .. }
+                        | PendingKind::RemoteList(_)
+                        | PendingKind::RemoteCheck(_) => unreachable!(
+                            "a Remote* pending's result arrives via remote_rx, not net_rx"
                         ),
                     }
                 }
@@ -3855,6 +4586,11 @@ impl AppState {
                         PendingKind::Unpack { .. } => unreachable!(
                             "an Unpack pending's result arrives via archive_rx, not net_rx"
                         ),
+                        PendingKind::RemoteOpen { .. }
+                        | PendingKind::RemoteList(_)
+                        | PendingKind::RemoteCheck(_) => unreachable!(
+                            "a Remote* pending's result arrives via remote_rx, not net_rx"
+                        ),
                     }
                 }
             }
@@ -3865,6 +4601,13 @@ impl AppState {
                 break;
             };
             self.apply_archive_result(result);
+        }
+
+        while self.dialog.is_none() {
+            let Ok(result) = self.remote_rx.try_recv() else {
+                break;
+            };
+            self.apply_remote_result(result);
         }
 
         for side in [Side::Left, Side::Right] {
@@ -3930,6 +4673,7 @@ impl AppState {
                     let panel = self.panel_mut(result.side);
                     panel.floor = floor;
                     panel.archive = Some(index);
+                    panel.remote = None;
                     panel.apply_listing(path, entries, pending.landing);
                 }
                 Err(InnerError::NotFound) => {
@@ -3948,6 +4692,7 @@ impl AppState {
                     let panel = self.panel_mut(result.side);
                     panel.floor = floor;
                     panel.archive = None;
+                    panel.remote = None;
                     panel.apply_listing(path, entries, pending.landing);
                 }
                 Err(failure) => {
@@ -4265,6 +5010,17 @@ impl AppState {
             return Ok(());
         }
 
+        // F41.1 (5.21 "open_typed_path" step 0): a URL always routes here
+        // first, before the existing UNC check below - `looks_like_url`
+        // recognises `sftp://`/`scp://`/`ftps://`/`ftp://`, which an F23
+        // UNC path (`\\server\share`) never starts with, so this can never
+        // shadow F23's own routing.
+        if looks_like_url(text) {
+            let url = parse_url(text)?;
+            self.open_url(side, url);
+            return Ok(());
+        }
+
         let current = self.side_panel(side).path.clone();
 
         if looks_like_unc(text) {
@@ -4275,6 +5031,50 @@ impl AppState {
                     Ok(())
                 }
             };
+        }
+
+        // F41.7/Q232 (5.21 "open_typed_path" step 0b): while `side`'s panel
+        // is remote and the text is not drive-letter text (a URL and a UNC
+        // path are already excluded above), it resolves against that
+        // panel's own remote folder, never reaching `cmdline::
+        // resolve_cd_target` below, which only understands a real Windows
+        // path - `current` above is only ever this panel's display text
+        // while it is remote, and must never reach that function either
+        // (5.21 "Order of checks").
+        if let Some(loc) = self.side_panel(side).remote.clone() {
+            if drive_letter(Path::new(trimmed)).is_none() {
+                return match resolve_typed(&loc.path, trimmed) {
+                    Typed::Path(path) => {
+                        // MINOR m2 (code review round 1): F41.7's "`cd ..`
+                        // at `/` does nothing" - a *relative* text (not
+                        // starting with `/`, the only way `resolve_typed`
+                        // ever folds `..` against `current` rather than
+                        // reading it as absolute) that resolves to the
+                        // folder already shown is a no-op, exactly like a
+                        // local `[..]`/Backspace at a drive root (F1.3) -
+                        // never starting a `Reading ...` request for it.
+                        let relative = !trimmed.replace('\\', "/").starts_with('/');
+                        if relative && path == loc.path {
+                            return Ok(());
+                        }
+                        let landing = remote_cd_landing(&loc.path, &path);
+                        self.navigate_remote(side, loc.server, path, landing);
+                        Ok(())
+                    }
+                    Typed::Home(rest) => {
+                        // F41.16 (MAJOR M2, code review round 1): reconnects
+                        // "using the session credentials without asking"
+                        // when the session has been lost, exactly as
+                        // `navigate_remote`/`refresh_side` already do -
+                        // never with nothing, which would wrongly re-prompt
+                        // even though the right credentials are already
+                        // remembered.
+                        let auth = self.remote_auth_for(&loc.server);
+                        self.start_remote_open(side, loc.server, UrlPath::HomeRelative(rest), auth);
+                        Ok(())
+                    }
+                };
+            }
         }
 
         if let Some(server) = self.share_list_server(side) {
@@ -4465,8 +5265,15 @@ impl AppState {
         // recorded before the command is handled - this covers `cd` and
         // terminal commands alike, and successes and failures alike, since
         // the handling below hasn't run yet. `record` itself ignores an
-        // empty or whitespace-only field.
-        if self.settings.command_history.record(&self.command_line) {
+        // empty or whitespace-only field. F41.17: the stored text is
+        // `redact_urls`'s own two-tier redaction, never the raw typed
+        // text - the command itself is still parsed from `self.command_line`
+        // below, so a typed password is still used, just never recorded.
+        if self
+            .settings
+            .command_history
+            .record(&redact_urls(&self.command_line))
+        {
             self.save_history();
         }
 
@@ -4951,6 +5758,83 @@ impl AppState {
                         let landing = self.share_list_landing(&current, &server);
                         self.start_share_list(side, server, Some(creds), landing)
                     }
+                }
+            }
+            // F41.5's own "Connect to server" dialog (`Dialog::Credentials`'s
+            // remote parallel): the typed user name (trimmed) and password
+            // are moved into a fresh `Credentials`, the dialog closes, and
+            // a new `Open` starts with `AuthInput::Password` and a
+            // `ServerKey` whose `user` is the typed one - never the dialog's
+            // own, possibly stale, prefilled text.
+            Some(Dialog::RemoteCredentials { .. }) => {
+                let Some(Dialog::RemoteCredentials {
+                    side,
+                    url,
+                    server_addr,
+                    user,
+                    password,
+                    error,
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                if !credentials_ok_enabled(&user) {
+                    self.replace_dialog(Dialog::RemoteCredentials {
+                        side,
+                        url,
+                        server_addr,
+                        user,
+                        password,
+                        error,
+                    });
+                    return;
+                }
+                let server = ServerKey {
+                    scheme: url.scheme,
+                    user: user.trim().to_string(),
+                    host: url.host.to_ascii_lowercase(),
+                    host_shown: url.host.clone(),
+                    port: url.port.unwrap_or_else(|| url.scheme.default_port()),
+                };
+                let auth = AuthInput::Password(Credentials {
+                    user: server.user.clone(),
+                    password,
+                });
+                self.start_remote_open(side, server, url.path.clone(), auth);
+            }
+            // F41.4's Trust/Replace button: stores (or replaces) the
+            // offered key (F41.18), then starts `Open` again with the same
+            // `url` - a new 20-second request (F41.2). A save failure
+            // (`known_hosts.trust`'s own `Err`) is queued/shown *after* that
+            // reconnect has already started, so the connection still goes
+            // ahead (F41.18's "the connection still continues") - `show_error`
+            // itself decides whether that lands at once or waits behind
+            // whatever dialog `open_url` just opened.
+            Some(Dialog::HostKey { .. }) => {
+                let Some(Dialog::HostKey {
+                    side,
+                    url,
+                    server,
+                    kind,
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                let offered = match &kind {
+                    HostKeyPrompt::New(info) => info,
+                    HostKeyPrompt::Changed { offered, .. } => offered,
+                }
+                .clone();
+                let save_error = self
+                    .known_hosts
+                    .trust(&server.host, server.port, &offered)
+                    .err();
+                self.open_url(side, url);
+                if let Some(message) = save_error {
+                    self.show_error(format!(
+                        "The server key could not be saved: {message}. It is trusted for this \
+session only."
+                    ));
                 }
             }
             None => {}

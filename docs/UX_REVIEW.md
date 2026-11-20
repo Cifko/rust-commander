@@ -2731,3 +2731,50 @@ on that section's title and then clears. Keyboard scrolling (F44.6) is unchanged
   `Queue window`, `Viewer (F3)`, `Compare (Shift+F2)`) to the top of the list. F1 from the main
   window keeps today's top-of-list behaviour. The section set and order (F44.4) are unchanged.
   Needs ux-reviewer APPROVE. Deps: T220.
+
+### 77. T197's stand-in "Connect to server" dialog can already be opened from the command line. It has no fields, and Enter does what its missing OK button would do (Low, temporary; found during T197's UX review)
+
+**How this was checked:** I built a scratch binary against the `commander` lib and drove
+`CommanderApp::frame` through `egui::Context::run_ui` with synthetic `RawInput` (1100x700, no
+window). `AppState::new` installs `NoRemoteConnector`, as `main.rs` does today.
+`open_typed_path(Left, "sftp://bob@example.invalid/")` returned `Ok(())` and set
+`state.dialog = Some(Dialog::RemoteCredentials { .. })`. The rendered frame showed
+`Connect to server`, then `The server "sftp://example.invalid" needs a user name and password.`
+in `error_text` red, then one `Cancel` button. Pressing Enter with nothing focused replaced it
+with `Cannot reach the server "example.invalid": Remote servers are disabled in this build (no
+remote connector configured).` and an OK button.
+
+**What's wrong:** the placeholder is not unreachable. `open_url` (src/app.rs:4007-4009) opens
+`Dialog::RemoteCredentials` before any connector runs whenever the URL names a user and no
+password is known. So typing `cd sftp://user@host` in the command line or the path editor
+reaches it today. The dialog then:
+- asks for a user name and password but has no field to type them in;
+- shows only Cancel, but `resolve_dialog_enter` (src/ui/mod.rs:5701-5702) still runs
+  `confirm_dialog` on Enter when no button is focused. That starts a connect with the prefilled
+  user and an empty password. Today this only produces the "disabled" error above. Nothing is
+  sent anywhere, because `NoRemoteConnector` refuses every server.
+- gives a different answer than `cd sftp://host` (no user) for the same "remote is off" state.
+  That path goes straight to the "Remote servers are disabled" error.
+
+`Dialog::HostKey` cannot be reached today. Only a connector's `HostKeyUnknown`/`HostKeyChanged`
+error opens it, and `NoRemoteConnector` never returns either. After T197's review fix round,
+`resolve_dialog_enter` sends an unfocused Enter on `HostKeyPrompt::Changed` to Cancel, as F41.4
+requires. On `HostKeyPrompt::New`, Enter still confirms (Trust), which is F41.4's own default.
+But the placeholder never shows the fingerprint, so under a real connector that Enter would
+trust a key the user was never shown.
+
+**Why it matters:** right now this is only a confusing dead end. Cancel and Escape close it,
+nothing is stored or sent, and it lasts only until T198. It turns into a real trust and
+credentials problem only if a real connector is installed (T206) while either placeholder is
+still in place. The task order already puts T198 before T206. I am recording this so that order
+does not get changed by accident.
+
+**Proposed fix:** none for the placeholder itself, because T198 replaces it. T198's review should
+confirm that `show_remote_placeholder` is fully gone and that Enter in both real dialogs
+matches their visible default button. T206 should not start until T198 is done.
+
+- [ ] T229 (F41): Before T206 installs a real `RemoteConnector`, confirm that T198 has fully
+  removed `show_remote_placeholder` from `src/ui/dialogs.rs`. Confirm too that Enter in
+  `Dialog::RemoteCredentials` and `Dialog::HostKey` only does what a visible, enabled button
+  does. This is an ordering and acceptance check, not new UI: make T206 depend on T198 if it
+  does not already. Deps: T198.

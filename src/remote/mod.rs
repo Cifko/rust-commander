@@ -31,6 +31,7 @@
 
 pub mod known_hosts;
 pub mod localdir;
+pub mod worker;
 
 pub use known_hosts::{KnownHosts, Trust};
 
