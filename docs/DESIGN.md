@@ -18643,7 +18643,7 @@ verifier). Each one must be noted and justified in that task's report.
     task's own content was unaffected (reviewed and tested as usual after the fact), but future
     programmer dispatches are being told explicitly not to commit; only the orchestrator commits,
     once review and testing have both passed.
-- [ ] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
+- [x] T207 (F41): The panel UI for remote panels in `ui/panel_view.rs`.
   - The `//` combo label, and no highlighted drive in the combo list or among the drive buttons.
   - The status-line suffixes of F41.19 and F41.20 (`· N name(s) ...`).
   - Headless UI tests:
@@ -18653,6 +18653,39 @@ verifier). Each one must be noted and justified in that task's report.
     - no rect changes compared to a local panel (F19.7).
   - Needs ux-reviewer APPROVE.
   Deps: T197.
+  - Done: both reviewers found the same MAJOR independently - the F41.19/F41.20 skipped-entries
+    status-line suffix could wrap to a second line and overflow the status band's fixed height,
+    not just at the extreme minimum window width but at the app's own default 1000px width with
+    a large folder. Fixed by truncating the whole status line with an ellipsis
+    (`egui::Label::new(status).truncate()`) instead of letting it wrap - a deliberate choice to
+    match how the rest of the app (the path header, narrow columns) already handles text that
+    doesn't fit, rather than inventing a bespoke elision scheme that keeps the count visible; at
+    extreme narrow widths the suffix's own count can now be hidden behind the ellipsis, an
+    accepted tradeoff. The required plumbing turned out to need `PanelState::remote_skipped:
+    (usize, SkipKind)` beyond just `ui/panel_view.rs` itself (the listing's skipped-count data was
+    being discarded entirely before this task), reset alongside every other `remote = None`/`Some`
+    assignment; review confirmed every reset site was covered. Also fixed: 2 test-coverage gaps
+    where the real UI wiring could have been deleted without failing any test; a misplaced doc
+    comment; and a pending-status test using invented text that didn't match the real format
+    string. The ux-reviewer separately found a real but out-of-scope bug (front-elision in
+    `src/format.rs` hard-coding a `\` separator, producing a mixed-separator result for a remote
+    URL's `/`-separated path) - spun off as its own follow-up task rather than fixed here, since
+    it's pre-existing code T207 merely surfaced on screen for the first time, not something this
+    diff introduced. Independent tester pass added 14 tests: the exact digit-count boundary where
+    truncation first kicks in at a normal (non-minimum) width; a long front-elided header path and
+    a long truncated status suffix together at a narrow width, confirmed not to corrupt each
+    other; every `remote_skipped` reset site the review enumerated, including ones the original
+    two reset tests didn't reach (the constructor, both `go_to` wrappers, the in-memory archive-
+    entry navigate branch, both `net_rx` match arms, both `archive_rx` match arms); drive-highlight
+    correctness across share -> remote -> local transitions on the *same* panel object, not just
+    fresh states; `SkipKind::None` painting no suffix at all, plus confirmation that a zero-count
+    paired with a non-`None` kind is unreachable through any real listing (only pinned as a direct
+    field write, documenting today's behavior in case that invariant ever breaks); and `//`
+    confirmed to never paint in Buttons mode, which has no combo box at all. One reviewer flagged a
+    separate, unrelated intermittent test failure seen twice during review (in T201/T206's
+    edit-watch reconnect test, `tests/remote.rs`) - not caused by this diff, spun off as its own
+    investigation task. `cargo build`/`cargo test` (2218+ lib tests plus every integration
+    test)/`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` all clean.
 - [ ] T208 (F41): Saved passwords in the bookmark popup (F41.17).
   - The `SecretStore` trait with `NoSecretStore` and `MemorySecretStore`, plus the backend Q229
     decided (Windows Credential Manager: a module-private `extern "system"` Credential Manager

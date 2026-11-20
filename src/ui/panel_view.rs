@@ -26,6 +26,7 @@ use crate::fs::{list_drives, Entry, EntryKind, SortColumn, SortDirection};
 use crate::icons::{drive_icon_key, icon_key};
 use crate::net::server_of_path;
 use crate::panel::PanelState;
+use crate::remote::SkipKind;
 use crate::settings::{DriveSelector, MatchMode};
 use crate::ui::icons::{IconCache, ICON_SIZE};
 use crate::ui::palette::{
@@ -76,6 +77,12 @@ const SORT_MARK_HEIGHT: f32 = 4.0;
 /// F23.6: the drive combo's own selected text while the panel is in an open
 /// share, in place of a drive letter.
 const UNC_COMBO_LABEL: &str = r"\\";
+
+/// F41 (T207, 5.21 "Spacing invariant"): the drive combo's own selected text
+/// while the panel shows a remote (SFTP/SCP/FTPS) folder, in place of a
+/// drive letter - the parallel of [`UNC_COMBO_LABEL`] above, chosen to fit
+/// the combo's fixed width the same way `\\` does.
+const REMOTE_COMBO_LABEL: &str = "//";
 
 /// F39.6/Q199 (5.19 "Drag out", T177): the distance, in points, the pointer
 /// must travel from the press origin before a press-and-drag on a row starts
@@ -929,7 +936,27 @@ pub fn show(
                         ui.label(egui::RichText::new(text).color(palette.muted_text));
                     }
                     (None, None) => {
-                        ui.label(format_status(&panel.summary()));
+                        let (skipped, skipped_kind) = panel.remote_skipped;
+                        let status = append_remote_skipped_suffix(
+                            format_status(&panel.summary()),
+                            skipped,
+                            skipped_kind,
+                        );
+                        // F41.19/F41.20 (T207 review MAJOR): the F41.19/
+                        // F41.20 suffix can be long enough, at a narrow
+                        // panel width, to wrap onto a second line under the
+                        // ordinary `ui.label` this band otherwise uses -
+                        // which both overflows the band's fixed
+                        // `Size::exact(status_h)` height (F19.7) and gives
+                        // the wrapped first line's justified layout a
+                        // stretched, uneven word-spacing look. `.truncate()`
+                        // keeps this to one row with a trailing `…`, the
+                        // same pattern already used for text that doesn't
+                        // fit elsewhere in this app (the path header,
+                        // narrow columns) - a deliberate consistency choice
+                        // over a custom elision scheme that tried to keep
+                        // the count visible.
+                        ui.add(egui::Label::new(status).truncate());
                     }
                 });
             });
@@ -1439,11 +1466,15 @@ fn path_header(
 /// those three are `floor`'s only writers) - never highlighting a drive, in
 /// the combo list or the buttons row, and showing `\\` as the combo's own
 /// selected text, while the panel is in a share (F23.6: "The drive combo
-/// shows `\\`... No drive is highlighted"). `show` is the only production
-/// caller, and always passes a real `shown_path`/relies on `in_share`;
+/// shows `\\`... No drive is highlighted"). `panel.remote.is_some()` (F41,
+/// T207) is the exact parallel for a remote (SFTP/SCP/FTPS) folder: `//` in
+/// place of `\\`, and the same "never highlighted" rule, via `in_remote`/
+/// `no_drive_highlight` below. `show` is the only production caller, and
+/// always passes a real `shown_path`/relies on `in_share`/`in_remote`;
 /// [`path_header`] above is only a test-only convenience wrapper that every
-/// pre-T70 test still calls (`in_share` is always `false` there, matching a
-/// local, non-share panel's behaviour exactly).
+/// pre-T70 test still calls (`in_share` and `in_remote` are both always
+/// `false` there, matching a local, non-share, non-remote panel's behaviour
+/// exactly).
 ///
 /// 10 plain parameters (three over clippy's default limit): kept this way
 /// rather than bundled into a chrome-style struct (as `PanelChrome` is for
@@ -1476,6 +1507,19 @@ fn path_header_shown(
     };
     let current_drive = drive_root(&panel.path);
     let in_share = panel.floor.is_some();
+    // F41 (T207, the parallel of `in_share` above): `true` exactly while
+    // this panel shows a remote (SFTP/SCP/FTPS) folder (`panel.remote.
+    // is_some()`) - never highlighting a drive, in the combo list or the
+    // buttons row, and showing `//` as the combo's own selected text, the
+    // same way `in_share` already does for a share's `\\`.
+    let in_remote = panel.remote.is_some();
+    // Neither a share nor a remote folder sits on a local drive, so no
+    // drive is ever drawn selected/highlighted while either is true -
+    // passed to `drive_buttons_row` below under its own `in_share`
+    // parameter (shared with the combo list's own `is_selected` check
+    // further down), which only cares that *some* non-drive location is
+    // active, not which kind.
+    let no_drive_highlight = in_share || in_remote;
 
     // F18.2/F18.4: the buttons row is its own line, above the combo/path
     // line below - drawn first so it ends up visually on top.
@@ -1489,7 +1533,7 @@ fn path_header_shown(
             current_drive.as_deref(),
             drives,
             palette,
-            in_share,
+            no_drive_highlight,
             icons.as_deref_mut(),
         )
     } else {
@@ -1514,7 +1558,9 @@ fn path_header_shown(
             let was_open = ui
                 .data(|d| d.get_temp::<bool>(was_open_key))
                 .unwrap_or(false);
-            let label = if in_share {
+            let label = if in_remote {
+                REMOTE_COMBO_LABEL.to_string()
+            } else if in_share {
                 UNC_COMBO_LABEL.to_string()
             } else {
                 drive_combo_label(current_drive.as_deref())
@@ -1583,11 +1629,12 @@ fn path_header_shown(
                     fresh
                 };
                 for drive in drives {
-                    // F23.6/F23.11: never highlighted while in a share, even
+                    // F23.6/F23.11 (and F41's own parallel, T207): never
+                    // highlighted while in a share or a remote folder, even
                     // if a fake backend's local mount folder happens to sit
                     // on one of these very drives.
                     let is_selected =
-                        !in_share && current_drive.as_deref() == Some(drive.as_path());
+                        !no_drive_highlight && current_drive.as_deref() == Some(drive.as_path());
                     let text = drive_combo_label(Some(&drive));
                     // Report the click whenever it would change the panel's
                     // folder, including a click on the panel's *current* drive
@@ -1613,7 +1660,8 @@ fn path_header_shown(
             // the combo button's own click covers its whole rect, so a
             // click on the icon still opens the list (F26.7). An empty
             // slot, with nothing looked up, while the panel is in a share
-            // (`\\`, Q127) or has no drive root at all (`?`).
+            // (`\\`, Q127), a remote folder (`//`, T207), or has no drive
+            // root at all (`?`).
             if let Some(side) = slot_side {
                 let r = selector_rect;
                 let pad = ui.spacing().button_padding;
@@ -1621,7 +1669,7 @@ fn path_header_shown(
                     egui::pos2(r.left() + pad.x, r.center().y - side / 2.0),
                     egui::Vec2::splat(side),
                 );
-                let key = if in_share {
+                let key = if no_drive_highlight {
                     None
                 } else {
                     current_drive.as_deref().and_then(drive_icon_key)
@@ -2052,12 +2100,13 @@ fn drive_entry(
 /// every frame no dialog is open, the same generic mechanism that already
 /// covers the menu bar's `Settings` button.
 ///
-/// `in_share` (F23.6/F23.11, T70) is `true` only while the panel is inside an
-/// open share (`panel.floor.is_some()`, checked by the caller,
-/// [`path_header_shown`]): no button is drawn selected then, regardless of
-/// `current_drive` - which otherwise could spuriously match a local drive a
-/// fake backend's mount folder (tests) or a stale `current_drive` happens to
-/// sit on.
+/// `no_drive_highlight` (F23.6/F23.11, T70; F41's own parallel, T207) is
+/// `true` while the panel is inside an open share (`panel.floor.is_some()`)
+/// or shows a remote folder (`panel.remote.is_some()`), checked by the
+/// caller, [`path_header_shown`]: no button is drawn selected then,
+/// regardless of `current_drive` - which otherwise could spuriously match a
+/// local drive a fake backend's mount folder (tests) or a stale
+/// `current_drive` happens to sit on.
 ///
 /// F26.1/F26.8: `icons` is reborrowed (`as_deref_mut`) into [`drive_entry`]
 /// for each button, which draws the plain pre-F26 `selectable_label` (no
@@ -2068,7 +2117,7 @@ fn drive_buttons_row(
     current_drive: Option<&Path>,
     drives: &[PathBuf],
     palette: &Palette,
-    in_share: bool,
+    no_drive_highlight: bool,
     mut icons: Option<&mut IconCache>,
 ) -> (Option<PathBuf>, egui::Rect) {
     let mut drive_selected = None;
@@ -2082,7 +2131,7 @@ fn drive_buttons_row(
         // (5.5 "Not global").
         ui.visuals_mut().selection.stroke.color = palette.on_accent;
         for drive in drives {
-            let is_selected = !in_share && current_drive == Some(drive.as_path());
+            let is_selected = !no_drive_highlight && current_drive == Some(drive.as_path());
             let text = drive_combo_label(Some(drive));
             let resp = drive_entry(ui, is_selected, Some(drive), text, icons.as_deref_mut());
             if resp.clicked() && panel.path != *drive {
@@ -2130,6 +2179,29 @@ fn drive_menu_text(letter: &str, label: Option<&str>) -> String {
     match label {
         Some(label) => format!("{letter} {label}"),
         None => letter.to_string(),
+    }
+}
+
+/// F41.19/F41.20's own suffix (T207), appended to F1.14's status line text
+/// (`format_status`'s own `status`) whenever the active remote listing left
+/// rows out (`PanelState::remote_skipped`): SCP's
+/// `<status> · <N> name(s) with line breaks not shown` for
+/// `SkipKind::LineBreaks`, or FTPS's
+/// `<status> · <N> line(s) the server sent could not be read` for
+/// `SkipKind::UnparsableLines`. Returns `status` unchanged for
+/// `SkipKind::None` (`skipped` is always `0` then, by
+/// `RemoteListing::skipped_kind`'s own contract) - every local, share and
+/// archive panel, since their `remote_skipped` is always `(0, SkipKind::
+/// None)` (see that field's own doc comment).
+fn append_remote_skipped_suffix(status: String, skipped: usize, kind: SkipKind) -> String {
+    match kind {
+        SkipKind::None => status,
+        SkipKind::LineBreaks => {
+            format!("{status} · {skipped} name(s) with line breaks not shown")
+        }
+        SkipKind::UnparsableLines => {
+            format!("{status} · {skipped} line(s) the server sent could not be read")
+        }
     }
 }
 
@@ -2645,6 +2717,21 @@ mod tests {
             size: 0,
             modified: None,
             hidden: false,
+        }
+    }
+
+    /// A fixed `RemoteLoc` for the tests below (T207): `sftp://bob@srv/home/
+    /// bob`, matching F41.24's own worked example.
+    fn remote_loc_fixture() -> crate::remote::RemoteLoc {
+        crate::remote::RemoteLoc {
+            server: crate::remote::ServerKey {
+                scheme: crate::remote::Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "srv".to_string(),
+                host_shown: "srv".to_string(),
+                port: crate::remote::Scheme::Sftp.default_port(),
+            },
+            path: crate::remote::RemotePath::root().child("home").child("bob"),
         }
     }
 
@@ -11196,6 +11283,1197 @@ mod tests {
             rendered.len() < full_date.len(),
             "the truncated Date text ({rendered:?}) should be shorter than \
              the full text ({full_date:?})"
+        );
+    }
+
+    // T207/F41: the panel UI for remote panels.
+
+    /// F41.3/F41 (T207, the parallel of `UNC_COMBO_LABEL`'s own share
+    /// tests): a remote panel's combo shows `//` (never a drive letter),
+    /// and the header paints `RemoteLoc::shown()`'s own F41.3 display text.
+    #[test]
+    fn remote_panel_combo_shows_double_slash_and_the_header_text() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let loc = remote_loc_fixture();
+        let shown = loc.shown();
+        panel.path = PathBuf::from(&shown);
+        panel.remote = Some(loc);
+        panel.entries = vec![dir("docs"), file("notes.txt", 10, None)];
+
+        let palette = test_palette();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header_shown(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &[],
+                &palette,
+                &shown,
+                None,
+                None,
+            );
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            texts.iter().any(|t| t == REMOTE_COMBO_LABEL),
+            "a remote panel's combo should show {REMOTE_COMBO_LABEL:?}, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == &shown),
+            "a remote panel's header should show its own display text \
+             ({shown:?}), got {texts:?}"
+        );
+    }
+
+    /// Every painted colour (`override_text_color`, falling back to
+    /// `fallback_color`) of a `Shape::Text` whose galley text is exactly
+    /// `text` - used below to tell a highlighted ("on_accent") drive item
+    /// apart from a plain one regardless of the ambient `egui::Context`'s
+    /// own default visuals (which a bare `egui::Context::default()` never
+    /// matches this app's theme), since `is_selected` being forced `false`
+    /// means the real colour painted is the only reliable signal.
+    fn text_colors(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Color32> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => {
+                    Some(t.override_text_color.unwrap_or(t.fallback_color))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// F41/F23.6's parallel (T207, mirroring `share_mounted_on_a_drive_
+    /// root_asks_no_drive_key`'s own stronger shape): no drive is ever drawn
+    /// selected/highlighted in the buttons row while the active panel is
+    /// remote - exercised here by setting `panel.path` to a real local
+    /// drive root while `panel.remote` is `Some`, the only way to make
+    /// `current_drive` actually match one of `drives` and so give the
+    /// `in_remote` guard something real to suppress (a genuine remote
+    /// panel's own `path`, `PathBuf::from(loc.shown())`, never matches a
+    /// drive root on its own, F41, 5.21 "Where \"remote\" lives").
+    #[test]
+    fn remote_panel_highlights_no_drive_in_the_buttons_row() {
+        let (_dir, mut panel) = panel_on_drive_c();
+        panel.path = PathBuf::from(r"C:\");
+        panel.remote = Some(remote_loc_fixture());
+        let drives = vec![PathBuf::from(r"C:\")];
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+            );
+        });
+        output.textures_delta.clear();
+
+        let colors = text_colors(&output.shapes, "C:");
+        assert!(
+            !colors.is_empty(),
+            "expected a \"C:\" button to be painted in buttons mode"
+        );
+        assert!(
+            colors.iter().all(|c| *c != palette.on_accent),
+            "no \"C:\" button should be drawn on_accent (highlighted) while \
+             the panel is remote, got {colors:?}"
+        );
+    }
+
+    /// F41/F23.6's parallel (T207, mirroring `combo_mode_drive_combo_
+    /// highlighted_item_uses_on_accent`'s own open-popup dance): with the
+    /// drive combo's own popup open, its list's real current-drive item
+    /// (`C:`, probed live by `list_drives` the same way that test's own
+    /// comment explains) must not be drawn `on_accent`, exercised here by
+    /// setting `panel.path` to a real local drive root while `panel.remote`
+    /// is `Some` - the only way to make `current_drive` actually match a
+    /// real drive and so give the `in_remote` guard something real to
+    /// suppress (a genuine remote panel's own `path`,
+    /// `PathBuf::from(loc.shown())`, never matches a drive root on its own,
+    /// F41, 5.21 "Where \"remote\" lives").
+    #[test]
+    fn remote_panel_combo_list_highlights_no_drive() {
+        let (_dir, mut panel) = panel_on_drive_c();
+        panel.path = PathBuf::from(r"C:\");
+        panel.remote = Some(remote_loc_fixture());
+        let drives: Vec<PathBuf> = Vec::new(); // ignored by DriveSelector::Combo
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        let mut input = windowed_input();
+        input.time = Some(0.0);
+
+        let mut warm_up = ctx.run_ui(input.clone(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &palette,
+            );
+        });
+        warm_up.textures_delta.clear();
+        let mut layout = ctx.run_ui(input.clone(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &palette,
+            );
+        });
+        layout.textures_delta.clear();
+
+        let button_rect = text_rect(&layout.shapes, REMOTE_COMBO_LABEL)
+            .expect("the closed combo's own \"//\" button should be painted");
+
+        let mut click = click_input(button_rect.center());
+        click.time = Some(0.0);
+        let mut opened = ctx.run_ui(click, |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &palette,
+            );
+        });
+        opened.textures_delta.clear();
+
+        // The popup's own `Area` first-ever appearance is a sizing pass, so
+        // the list is only actually visible from the *next* frame onward
+        // (see `combo_mode_drive_combo_highlighted_item_uses_on_accent`'s
+        // own comment for the same mechanism).
+        let mut first_visible = ctx.run_ui(input, |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &palette,
+            );
+        });
+        first_visible.textures_delta.clear();
+
+        let mut later = windowed_input();
+        later.time = Some(1.0);
+        let mut output = ctx.run_ui(later, |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Combo,
+                &drives,
+                &palette,
+            );
+        });
+        output.textures_delta.clear();
+
+        let colors = text_colors(&output.shapes, "C:");
+        assert!(
+            !colors.is_empty(),
+            "expected the open list's real \"C:\" item to be painted"
+        );
+        assert!(
+            colors.iter().all(|c| *c != palette.on_accent),
+            "no \"C:\" list item should be drawn on_accent (highlighted) \
+             while the panel is remote, got {colors:?}"
+        );
+    }
+
+    /// F41.19 (T207): the SCP wording for a listing that skipped names
+    /// containing a line break, appended to F1.14's own status text.
+    #[test]
+    fn remote_status_line_appends_the_scp_line_break_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (2, SkipKind::LineBreaks);
+
+        let expected = format!(
+            "{} · 2 name(s) with line breaks not shown",
+            format_status(&panel.summary())
+        );
+        let status =
+            append_remote_skipped_suffix(format_status(&panel.summary()), 2, SkipKind::LineBreaks);
+        assert_eq!(status, expected);
+    }
+
+    /// F41.20 (T207): the FTPS wording for a listing that skipped lines the
+    /// client could not parse, appended to F1.14's own status text.
+    #[test]
+    fn remote_status_line_appends_the_ftps_unparsable_line_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+
+        let expected = format!(
+            "{} · 1 line(s) the server sent could not be read",
+            format_status(&panel.summary())
+        );
+        let status = append_remote_skipped_suffix(
+            format_status(&panel.summary()),
+            1,
+            SkipKind::UnparsableLines,
+        );
+        assert_eq!(status, expected);
+    }
+
+    /// T207 review MINOR 1 (code reviewer): the two tests above only call
+    /// `append_remote_skipped_suffix` directly - nothing would fail if
+    /// `show`'s own wiring (`panel.remote_skipped`, matched just above
+    /// `append_remote_skipped_suffix`'s call site) were deleted. Drives the
+    /// real `show` with `remote_skipped` actually set and checks the full,
+    /// suffixed text is what gets painted - wide enough (600px) that the
+    /// suffix is never truncated, so exact string equality is meaningful.
+    #[test]
+    fn remote_panel_status_line_wiring_paints_the_skipped_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (2, SkipKind::LineBreaks);
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+        let expected = format!(
+            "{} · 2 name(s) with line breaks not shown",
+            format_status(&panel.summary())
+        );
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(600.0, 500.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &shown_path,
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            texts.iter().any(|t| t == &expected),
+            "expected the full suffixed F1.14 status text to be painted \
+             via `show` itself, got {texts:?}"
+        );
+    }
+
+    /// F23.3's own pending-status mechanism (`PanelChrome::pending`) is
+    /// generic over what started the read - F41's remote reads reuse it
+    /// unchanged (5.21), so a remote panel's pending text is shown exactly
+    /// like a share's, in place of F1.14's text (T197's own worker wiring,
+    /// confirmed here to still hold for a panel whose `remote` is `Some`).
+    /// `PENDING_TEXT` is `AppState::start_remote_open`'s own real F41.2 text
+    /// (`format!("Connecting to {}...", server.address())`, which - unlike
+    /// `address_with_user` - leaves the user name out), not a hand-typed
+    /// guess at it (review MINOR 3).
+    #[test]
+    fn remote_panel_pending_status_replaces_f1_14_text() {
+        const PENDING_TEXT: &str = "Connecting to sftp://srv...";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.remote = Some(remote_loc_fixture());
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: Some(PENDING_TEXT),
+                        shown_path: &shown_path,
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            texts.iter().any(|t| t == PENDING_TEXT),
+            "the pending status text should replace F1.14's own text, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("file(s)")),
+            "F1.14's own status text should not be painted while a pending \
+             status is shown, got {texts:?}"
+        );
+    }
+
+    /// F19.7 (T207, the same invariant `share_list_does_not_move_the_table_
+    /// or_the_status_band` checks for a share): a remote panel must not move
+    /// the table area or the status band, compared with an ordinary local
+    /// panel that happens to have the same row count - only `path`/`remote`/
+    /// `entries`/`shown_path` differ between the two renders below, nothing
+    /// about the table/status layout itself.
+    #[test]
+    fn remote_panel_does_not_move_the_table_or_the_status_band() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(tempdir.path().join(name), b"x").expect("write");
+        }
+        // Three rows: `..`, `a.txt`, `b.txt` - the same row count as the
+        // two-entry remote listing below (`docs`, `notes.txt`) plus its own
+        // `[..]` row.
+        let local_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let mut remote_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let loc = remote_loc_fixture();
+        let shown = loc.shown();
+        remote_panel.path = PathBuf::from(&shown);
+        remote_panel.remote = Some(loc);
+        remote_panel.entries = vec![parent(), dir("docs"), file("notes.txt", 10, None)];
+        let palette = test_palette();
+
+        fn render(panel: &PanelState, palette: &Palette, shown_path: &str) -> (egui::Rect, f32) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(300.0, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path,
+                            path_edit: None,
+                            palette,
+                            icons: None,
+                            drop_target: false,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom)
+        }
+
+        let local_shown = local_panel.path.display().to_string();
+        let (table_local, bottom_local) = render(&local_panel, &palette, &local_shown);
+        let (table_remote, bottom_remote) = render(&remote_panel, &palette, &shown);
+
+        assert_eq!(
+            table_local, table_remote,
+            "the table area must sit in exactly the same place for a remote \
+             panel as for a local folder with the same row count"
+        );
+        assert_eq!(
+            bottom_local, bottom_remote,
+            "the panel's own bottom edge (the status band's bottom edge) \
+             must not move either"
+        );
+    }
+
+    /// T207 review MAJOR follow-up: the test above never actually sets
+    /// `remote_skipped`, so it could not have caught the wrapping/overflow
+    /// bug both reviewers independently found - re-checks the exact same
+    /// invariant, but at [`measured_min_table_width`]'s own narrow floor and
+    /// with a large `remote_skipped` count set on the remote panel (F41.20's
+    /// FTPS wording). After the `.truncate()` fix, the suffix is cut to one
+    /// row with an ellipsis rather than wrapping onto a second one, so the
+    /// table/status band geometry must still match a local panel's exactly,
+    /// at the narrowest width this app actually renders at.
+    #[test]
+    fn remote_panel_with_a_skipped_suffix_does_not_move_the_table_or_the_status_band_at_a_narrow_width(
+    ) {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(tempdir.path().join(name), b"x").expect("write");
+        }
+        let local_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let mut remote_panel = PanelState::open(tempdir.path().to_path_buf()).expect("open");
+        let loc = remote_loc_fixture();
+        let shown = loc.shown();
+        remote_panel.path = PathBuf::from(&shown);
+        remote_panel.remote = Some(loc);
+        remote_panel.entries = vec![parent(), dir("docs"), file("notes.txt", 10, None)];
+        remote_panel.remote_skipped = (123_456, SkipKind::UnparsableLines);
+        let palette = test_palette();
+        let width = measured_min_table_width(&egui::Context::default());
+
+        fn render(
+            panel: &PanelState,
+            palette: &Palette,
+            shown_path: &str,
+            width: f32,
+        ) -> (egui::Rect, f32) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(width, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path,
+                            path_edit: None,
+                            palette,
+                            icons: None,
+                            drop_target: false,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom)
+        }
+
+        let local_shown = local_panel.path.display().to_string();
+        let (table_local, bottom_local) = render(&local_panel, &palette, &local_shown, width);
+        let (table_remote, bottom_remote) = render(&remote_panel, &palette, &shown, width);
+
+        assert_eq!(
+            table_local, table_remote,
+            "a huge skipped-count suffix at a narrow width must not move \
+             the table area, compared with a local folder with the same \
+             row count"
+        );
+        assert_eq!(
+            bottom_local, bottom_remote,
+            "the panel's own bottom edge (the status band's bottom edge) \
+             must not move either, even with a huge skipped-count suffix"
+        );
+    }
+
+    /// The painted `Shape::Text` whose galley text (`galley.job.text`, the
+    /// full un-elided input, per [`egui::epaint::Galley`]'s own contract)
+    /// *contains* `needle`, together with its painted rect, whether egui
+    /// actually elided it (`Galley::elided`), and how many rows it laid out
+    /// (`Galley::rows.len()`) - the same proof-of-truncation shape
+    /// `ui/ops_strip.rs`'s own `text_shape_containing` uses, extended with
+    /// the row count this module's own MAJOR fix needs (T207 review).
+    ///
+    /// Uses `TextShape::visual_bounding_rect()` for the painted rect, not
+    /// `Rect::from_min_size(text_shape.pos, text_shape.galley.size())`: this
+    /// label's `halign` is `Center` (`centered`'s justified layout, F1.14),
+    /// for which `pos` is the anchor `rect.center_top()`
+    /// (`egui::widgets::Label::layout_in_ui`'s own `match galley.job.halign`),
+    /// not the galley's top-left corner - naively combining it with
+    /// `galley.size()` (itself stretched to the job's full `wrap.max_width`
+    /// by `justify`, regardless of the actual, possibly-elided, glyph
+    /// content) overstates the painted rect by about half the available
+    /// width and shifts it right by the same amount, which is exactly what a
+    /// first, buggy version of this helper did - the real, tight glyph ink
+    /// `visual_bounding_rect()` reports is in fact fully inside the panel,
+    /// confirmed with a throwaway diagnostic test against this exact fixture
+    /// before writing this comment.
+    fn text_shape_containing(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<(egui::Rect, bool, usize)> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<(egui::Rect, bool, usize)> {
+            match shape {
+                egui::Shape::Text(text_shape) if text_shape.galley.job.text.contains(needle) => {
+                    Some((
+                        text_shape.visual_bounding_rect(),
+                        text_shape.galley.elided,
+                        text_shape.galley.rows.len(),
+                    ))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    /// T207 review MAJOR: before this fix, `ui.label` (no explicit wrap
+    /// mode) defaulted to `TextWrapMode::Wrap` under `centered`'s vertical
+    /// `centered_and_justified` layout (`Ui::wrap_mode`'s own
+    /// "layout.is_vertical() -> Wrap" rule, since `centered`'s `main_dir` is
+    /// `Direction::TopDown`), so a long F41.19/F41.20 suffix at a narrow
+    /// panel width wrapped onto a second, visibly justified-and-stretched
+    /// line that spilled past the status band's fixed `Size::exact(status_h)`
+    /// height. With `.truncate()`, a huge skipped count (123456) at
+    /// [`measured_min_table_width`]'s own narrow floor must instead stay
+    /// exactly one row, elided with "…", and sit fully within the status
+    /// band's own y-range (the same band
+    /// `status_band_is_one_text_line_tall_with_even_padding` measures) - no
+    /// different from a local panel's own status row position.
+    #[test]
+    fn remote_status_line_with_a_large_skipped_count_stays_one_line_within_the_status_band() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (123_456, SkipKind::UnparsableLines);
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+
+        let ctx = egui::Context::default();
+        let width = measured_min_table_width(&ctx);
+        let mut strip_gap = 0.0;
+        let mut given_bottom = 0.0;
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            strip_gap = ui.spacing().item_spacing.y;
+            let resp = ui.allocate_ui(egui::vec2(width, 500.0), |ui| {
+                panel_rect = ui.max_rect();
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &shown_path,
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                    },
+                );
+            });
+            given_bottom = resp.response.rect.bottom();
+        });
+        output.textures_delta.clear();
+
+        let table_bottom = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect.bottom()),
+                _ => None,
+            })
+            .expect("the table background must be painted");
+        let band_top = table_bottom + strip_gap;
+
+        let (rect, elided, rows) =
+            text_shape_containing(&output.shapes, "line(s) the server sent could not be read")
+                .expect("the status line's F41.20 suffix should be painted");
+
+        assert_eq!(
+            rows, 1,
+            "a huge skipped count at a narrow width must stay one row, not \
+             wrap onto a second one, got {rows} rows at rect {rect:?}"
+        );
+        assert!(
+            elided,
+            "a huge skipped count at a narrow width should be truncated \
+             with an ellipsis, not silently fit or wrap"
+        );
+        assert!(
+            rect.right() <= panel_rect.right() + 0.5,
+            "the status text must stay within the panel's own width, got \
+             {rect:?} vs panel {panel_rect:?}"
+        );
+        assert!(
+            rect.top() >= band_top - 0.5 && rect.bottom() <= given_bottom + 0.5,
+            "the status text must stay within the status band's own \
+             y-range ({band_top}..{given_bottom}), matching a local panel's \
+             status row position, got {rect:?}"
+        );
+    }
+
+    // ---- T207 independent tester pass: new acceptance coverage ---------
+
+    /// T207 independent acceptance (criterion 1): finds the exact digit-
+    /// count boundary, at a width this app actually uses for an ordinary
+    /// (non-minimum) window - deliberately *not*
+    /// [`measured_min_table_width`]'s own narrow floor, which
+    /// `remote_status_line_with_a_large_skipped_count_stays_one_line_within_
+    /// the_status_band` already covers - where the F41.20 suffix's own text
+    /// first stops fitting on one line. Before the MAJOR fix, this would
+    /// have wrapped onto a visibly justified second line and overflowed the
+    /// status band's fixed height, even at a perfectly ordinary window
+    /// width, not just an extreme minimum one; `.truncate()` must instead
+    /// keep it one row with a trailing ellipsis starting at exactly this
+    /// boundary, and must leave the row just below the boundary completely
+    /// untouched (no ellipsis, no truncation - the common case where the
+    /// suffix simply fits).
+    #[test]
+    fn remote_status_suffix_truncates_right_at_the_digit_count_boundary_at_a_normal_width() {
+        const WIDTH: f32 = 500.0;
+
+        fn repunit(digits: u32) -> usize {
+            (0..digits).fold(0usize, |acc, _| acc * 10 + 1)
+        }
+
+        fn render_at(skipped: usize) -> (bool, usize, String, String) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+            panel.remote = Some(remote_loc_fixture());
+            panel.remote_skipped = (skipped, SkipKind::UnparsableLines);
+            let palette = test_palette();
+            let shown_path = panel.path.display().to_string();
+            let full_status = append_remote_skipped_suffix(
+                format_status(&panel.summary()),
+                skipped,
+                SkipKind::UnparsableLines,
+            );
+
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.allocate_ui(egui::vec2(WIDTH, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        &panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path: &shown_path,
+                            path_edit: None,
+                            palette: &palette,
+                            icons: None,
+                            drop_target: false,
+                        },
+                    );
+                });
+            });
+            output.textures_delta.clear();
+
+            let (_, elided, rows) = text_shape_containing(&output.shapes, &full_status)
+                .expect("the status line should be painted");
+            let rendered = painted_rendered_text(&output.shapes, &full_status)
+                .expect("the status line should be painted");
+            (elided, rows, rendered, full_status)
+        }
+
+        // Sanity: a comfortably small count fits whole at this width - the
+        // common case the MAJOR fix must not regress.
+        let (elided, rows, rendered, full) = render_at(2);
+        assert!(
+            !elided && rows == 1 && rendered == full,
+            "a short suffix should not be elided at a normal width, got \
+             elided={elided}, rows={rows}, rendered={rendered:?} vs {full:?}"
+        );
+
+        // Find the smallest digit count whose suffix no longer fits.
+        let mut boundary_digits = None;
+        for digits in 1..=20u32 {
+            let (elided, rows, _, _) = render_at(repunit(digits));
+            assert_eq!(
+                rows, 1,
+                "the suffix must never wrap onto a second row, even while \
+                 searching for the truncation boundary (digits={digits})"
+            );
+            if elided {
+                boundary_digits = Some(digits);
+                break;
+            }
+        }
+        let boundary_digits = boundary_digits.unwrap_or_else(|| {
+            panic!(
+                "expected some digit count up to 20 (usize's own practical \
+                 ceiling) to overflow a {WIDTH}px status line; none did - \
+                 this test's own WIDTH may need adjusting"
+            )
+        });
+
+        // Just below the boundary: still whole, not elided.
+        if boundary_digits > 1 {
+            let (elided, rows, rendered, full) = render_at(repunit(boundary_digits - 1));
+            assert!(
+                !elided && rows == 1 && rendered == full,
+                "one digit narrower than the boundary should still fit \
+                 whole, got elided={elided}, rows={rows}, rendered={rendered:?}"
+            );
+        }
+
+        // At the boundary: truncated, not wrapped.
+        let (elided, rows, rendered, full) = render_at(repunit(boundary_digits));
+        assert!(
+            elided && rows == 1,
+            "right at the boundary the suffix should be truncated to one \
+             row with an ellipsis, not wrapped, got elided={elided}, rows={rows}"
+        );
+        assert!(
+            rendered.ends_with(ELLIPSIS),
+            "the truncated status line should end with the ellipsis, got {rendered:?}"
+        );
+        assert!(
+            rendered.chars().count() < full.chars().count(),
+            "the truncated text ({rendered:?}) should have fewer characters \
+             than the full text ({full:?}) - comparing character counts, \
+             not byte lengths, since the single multi-byte ellipsis \
+             character can be close in *byte* length to the handful of \
+             ASCII characters it replaces"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 5): a remote listing that
+    /// skipped nothing at all (`SkipKind::None`) must paint exactly F1.14's
+    /// own status text, with no "· 0 ..." suffix of any kind appended -
+    /// `append_remote_skipped_suffix`'s `None` arm returns `status`
+    /// completely unchanged; this proves `show`'s own wiring really reaches
+    /// that arm for a real remote panel, not just the function in isolation
+    /// (`remote_status_line_appends_the_scp_line_break_suffix` and its FTPS
+    /// sibling above only ever call the function directly).
+    #[test]
+    fn remote_panel_with_skipkind_none_paints_f1_14_text_with_no_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (0, SkipKind::None);
+        let palette = test_palette();
+        let shown_path = panel.path.display().to_string();
+        let expected = format_status(&panel.summary());
+        assert!(
+            !expected.contains('·'),
+            "sanity: F1.14's own text for an empty folder has no '·' in it"
+        );
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(egui::vec2(600.0, 500.0), |ui| {
+                let _ = show(
+                    ui,
+                    &panel,
+                    Side::Left,
+                    true,
+                    false,
+                    PanelChrome {
+                        search: None,
+                        mode: MatchMode::Prefix,
+                        drive_selector: DriveSelector::Combo,
+                        drives: &[],
+                        drive_menu: None,
+                        bookmark_menu: None,
+                        bookmarks: &[],
+                        pending: None,
+                        shown_path: &shown_path,
+                        path_edit: None,
+                        palette: &palette,
+                        icons: None,
+                        drop_target: false,
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            texts.iter().any(|t| t == &expected),
+            "expected F1.14's own unmodified status text to be painted, \
+             got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains('·')),
+            "no '· ...' suffix of any kind should be painted for \
+             SkipKind::None, got {texts:?}"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 5, other half): the "skipped
+    /// == 0 paired with a non-None kind" combination that
+    /// `PanelState::remote_skipped`'s own doc comment calls out as
+    /// impossible "by `RemoteListing::skipped_kind`'s own contract" - every
+    /// real listing route (`scp.rs::parse_ls_at`, `ftps.rs::parse_mlsd`/
+    /// `parse_list`) only ever moves `skipped_kind` away from `None` in the
+    /// same branch that increments `skipped`, so this combination is never
+    /// reachable through any real `RemoteListing` - only by setting
+    /// `PanelState::remote_skipped` directly, as this test does (it is a
+    /// `pub` field with no invariant-checking setter). This documents,
+    /// rather than "fixes", what `append_remote_skipped_suffix` actually
+    /// does if this state were ever reached anyway: it matches on `kind`
+    /// alone, so it appends "· 0 ..." regardless of the count being zero.
+    /// There is no reachable path to this today, but pinning the actual
+    /// behaviour means a future change to that contract would show up here
+    /// rather than flowing through silently.
+    #[test]
+    fn append_remote_skipped_suffix_with_zero_skipped_and_a_non_none_kind_still_appends_a_suffix() {
+        let status = "0 k / 0 k in 0 / 0 file(s)".to_string();
+
+        assert_eq!(
+            append_remote_skipped_suffix(status.clone(), 0, SkipKind::LineBreaks),
+            format!("{status} · 0 name(s) with line breaks not shown"),
+            "documenting today's actual (unreachable in practice through any \
+             real listing) behaviour for skipped == 0 with a non-None kind"
+        );
+        assert_eq!(
+            append_remote_skipped_suffix(status.clone(), 0, SkipKind::UnparsableLines),
+            format!("{status} · 0 line(s) the server sent could not be read"),
+            "documenting today's actual (unreachable in practice through any \
+             real listing) behaviour for skipped == 0 with a non-None kind"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 2): a long remote server
+    /// address/path (needing the header's own front elision, F1.9/T44) and a
+    /// large F41.20 skipped-suffix count (needing the status line's own end
+    /// truncation, this task's MAJOR fix) at once, at a narrow panel width -
+    /// neither corrupts or displaces the other, and the status band still
+    /// doesn't overflow (F19.7), exactly as it must with either alone.
+    #[test]
+    fn remote_panel_with_a_long_path_and_a_long_skipped_suffix_do_not_corrupt_each_other_at_a_narrow_width(
+    ) {
+        let loc = crate::remote::RemoteLoc {
+            server: crate::remote::ServerKey {
+                scheme: crate::remote::Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "a-very-long-example-hostname-for-this-fixture.example.corp.internal"
+                    .to_string(),
+                host_shown: "a-very-long-example-hostname-for-this-fixture.example.corp.internal"
+                    .to_string(),
+                port: crate::remote::Scheme::Sftp.default_port(),
+            },
+            path: crate::remote::RemotePath::root()
+                .child("srv")
+                .child("data")
+                .child("projects")
+                .child("2024")
+                .child("quarterly-reports")
+                .child("archive-folder-with-a-fairly-long-name"),
+        };
+        let shown = loc.shown();
+        assert!(
+            shown.len() > 100,
+            "sanity: this fixture's own shown path should be long enough to \
+             actually need front elision, got {shown:?} ({} chars)",
+            shown.len()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        panel.path = PathBuf::from(&shown);
+        panel.remote = Some(loc);
+        panel.remote_skipped = (123_456, SkipKind::UnparsableLines);
+        let palette = test_palette();
+        let width = measured_min_table_width(&egui::Context::default());
+
+        let local_panel = PanelState::open(dir.path().to_path_buf()).expect("open");
+        let local_shown = local_panel.path.display().to_string();
+
+        fn render(
+            panel: &PanelState,
+            palette: &Palette,
+            shown_path: &str,
+            width: f32,
+        ) -> (egui::Rect, f32, Vec<egui::epaint::ClippedShape>) {
+            let ctx = egui::Context::default();
+            let mut given_bottom = 0.0;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_ui(egui::vec2(width, 500.0), |ui| {
+                    let _ = show(
+                        ui,
+                        panel,
+                        Side::Left,
+                        true,
+                        false,
+                        PanelChrome {
+                            search: None,
+                            mode: MatchMode::Prefix,
+                            drive_selector: DriveSelector::Combo,
+                            drives: &[],
+                            drive_menu: None,
+                            bookmark_menu: None,
+                            bookmarks: &[],
+                            pending: None,
+                            shown_path,
+                            path_edit: None,
+                            palette,
+                            icons: None,
+                            drop_target: false,
+                        },
+                    );
+                });
+                given_bottom = resp.response.rect.bottom();
+            });
+            output.textures_delta.clear();
+            let table_rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.fill == palette.list_background => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the table background must be painted");
+            (table_rect, given_bottom, output.shapes)
+        }
+
+        let (table_local, bottom_local, _) = render(&local_panel, &palette, &local_shown, width);
+        let (table_remote, bottom_remote, remote_shapes) = render(&panel, &palette, &shown, width);
+
+        assert_eq!(
+            table_local, table_remote,
+            "a long path plus a long skipped suffix together must not move \
+             the table area, compared with a local folder"
+        );
+        assert_eq!(
+            bottom_local, bottom_remote,
+            "the status band's bottom edge must not move either"
+        );
+
+        // The header shows its own front-elided text (shorter than the full
+        // `shown`, starting with the ellipsis) - never the raw, un-elided
+        // `shown` text verbatim (far too long to fit this narrow a panel).
+        // At this narrow a width, `elide_path_front` drops whole leading
+        // components first and, once even "ellipsis + separator + the last
+        // whole component" no longer fits, falls back to eliding the last
+        // component itself character by character - so only the *tail end*
+        // of it (not necessarily the whole component) is guaranteed to
+        // survive; `"long-name"` is a short, guaranteed-kept suffix of this
+        // fixture's own trailing component
+        // ("archive-folder-with-a-fairly-long-name").
+        let header_texts = collect_texts(&remote_shapes);
+        assert!(
+            !header_texts.iter().any(|t| t == &shown),
+            "the full, un-elided path text should not be painted at this \
+             narrow a width, got {header_texts:?}"
+        );
+        let elided_header = header_texts
+            .iter()
+            .find(|t| t.ends_with("long-name"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a front-elided header text ending in at least \
+                     the tail of the trailing path component, got {header_texts:?}"
+                )
+            });
+        assert!(
+            elided_header.starts_with(ELLIPSIS),
+            "the header's front elision should start with the ellipsis, \
+             got {elided_header:?}"
+        );
+        assert!(
+            elided_header.chars().count() < shown.chars().count(),
+            "the elided header text should be shorter than the full path"
+        );
+
+        // The status line's own suffix is still painted as one truncated
+        // row, not wrapped, and not mixed into the header's own text shape.
+        let (_, elided, rows) =
+            text_shape_containing(&remote_shapes, "line(s) the server sent could not be read")
+                .expect("the status line's F41.20 suffix should be painted");
+        assert_eq!(
+            rows, 1,
+            "the status line must stay one row even alongside a long header path"
+        );
+        assert!(
+            elided,
+            "the huge skipped count should still be truncated with an ellipsis"
+        );
+        assert!(
+            !elided_header.contains("line(s)"),
+            "the header's own text must not have absorbed any of the \
+             status line's suffix text, got {elided_header:?}"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 4): the no-drive-highlight
+    /// rule must keep working correctly as a single panel *transitions*
+    /// between states, not just when freshly constructed in one state - a
+    /// panel that was share-mounted, then becomes remote, then drops back to
+    /// a plain local drive, with `path` deliberately left on a real `C:\`
+    /// drive root throughout (the same trick `remote_panel_highlights_no_
+    /// drive_in_the_buttons_row` above uses) so `current_drive` genuinely
+    /// matches `drives` at every step - the only way any of this is a real
+    /// test of the guard rather than an accident of `current_drive` being
+    /// `None` anyway.
+    #[test]
+    fn drive_highlight_updates_correctly_when_toggling_between_share_remote_and_local_drive_states()
+    {
+        let (_dir, mut panel) = panel_on_drive_c();
+        panel.path = PathBuf::from(r"C:\");
+        let drives = vec![PathBuf::from(r"C:\")];
+        let palette = test_palette();
+
+        fn is_highlighted(panel: &PanelState, drives: &[PathBuf], palette: &Palette) -> bool {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(windowed_input(), |ui| {
+                let _ = path_header(
+                    ui,
+                    panel,
+                    Side::Left,
+                    true,
+                    DriveSelector::Buttons,
+                    drives,
+                    palette,
+                );
+            });
+            output.textures_delta.clear();
+            let colors = text_colors(&output.shapes, "C:");
+            assert!(
+                !colors.is_empty(),
+                "expected a \"C:\" button to be painted in every state of \
+                 this test"
+            );
+            colors.contains(&palette.on_accent)
+        }
+
+        // Step 1: share-mounted (`floor = Some`, `remote = None`).
+        panel.floor = Some(PathBuf::from(r"C:\"));
+        panel.remote = None;
+        assert!(
+            !is_highlighted(&panel, &drives, &palette),
+            "no drive should be highlighted while the panel is share-mounted"
+        );
+
+        // Step 2: remote (`floor = None`, `remote = Some`) - the share state
+        // must not have left any stale `floor` behind that would otherwise
+        // keep suppressing the highlight for the wrong reason.
+        panel.floor = None;
+        panel.remote = Some(remote_loc_fixture());
+        assert!(
+            !is_highlighted(&panel, &drives, &palette),
+            "no drive should be highlighted while the panel is remote"
+        );
+
+        // Step 3: back to a plain local drive (`floor = None`,
+        // `remote = None`) - the highlight must come back; neither the
+        // earlier share nor remote state should leave any stale suppression
+        // behind.
+        panel.remote = None;
+        assert!(
+            is_highlighted(&panel, &drives, &palette),
+            "the current drive should be highlighted again once the panel \
+             is a plain local drive, with no stale suppression left over \
+             from the earlier share/remote states"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 6): `DriveSelector::Buttons`
+    /// has no combo box at all (`path_header_shown`'s own doc comment: "In
+    /// `DriveSelector::Buttons` mode... the combo box is not shown at
+    /// all") - so there is no "//" (or "\\") text to paint there in the
+    /// first place. A remote panel in buttons mode shows only its
+    /// drive-letter buttons (already covered for the no-highlight rule by
+    /// `remote_panel_highlights_no_drive_in_the_buttons_row` above) and
+    /// never paints [`REMOTE_COMBO_LABEL`] anywhere. This is the independent
+    /// check that buttons mode genuinely needs no "//" rendering of its own,
+    /// rather than assuming it from the combo-mode tests above.
+    #[test]
+    fn buttons_mode_remote_panel_never_paints_the_double_slash_combo_label() {
+        let (_dir, mut panel) = panel_on_drive_c();
+        panel.path = PathBuf::from(r"C:\");
+        panel.remote = Some(remote_loc_fixture());
+        let drives = vec![PathBuf::from(r"C:\")];
+        let palette = test_palette();
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(windowed_input(), |ui| {
+            let _ = path_header(
+                ui,
+                &panel,
+                Side::Left,
+                true,
+                DriveSelector::Buttons,
+                &drives,
+                &palette,
+            );
+        });
+        output.textures_delta.clear();
+
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            !texts.iter().any(|t| t == REMOTE_COMBO_LABEL),
+            "DriveSelector::Buttons has no combo box at all, so it should \
+             never paint {REMOTE_COMBO_LABEL:?}, got {texts:?}"
         );
     }
 }

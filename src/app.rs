@@ -59,7 +59,7 @@ use crate::remote::{
     not_open_message, parse_url, redact_urls, remote_archive_message, resolve_typed, to_entries,
     AuthInput, ConnectError, Endpoint, HostKeyInfo, KnownHosts, NoRemoteConnector, RemoteConnector,
     RemoteError, RemoteKind, RemoteLoc, RemoteMeta, RemotePath, RemoteUrl, ServerKey, Sessions,
-    Typed, UrlPath, COMPARE_REMOTE_ERROR,
+    SkipKind, Typed, UrlPath, COMPARE_REMOTE_ERROR,
 };
 use crate::search::{find, Matcher, SearchDir, SearchError};
 use crate::settings::{
@@ -3997,6 +3997,7 @@ impl AppState {
                     panel.floor = floor;
                     panel.archive = Some(ix);
                     panel.remote = None;
+                    panel.remote_skipped = (0, SkipKind::None);
                     panel.apply_listing(path, entries, landing);
                     Ok(())
                 }
@@ -4034,6 +4035,7 @@ impl AppState {
             panel.floor = None;
             panel.archive = None;
             panel.remote = None;
+            panel.remote_skipped = (0, SkipKind::None);
             panel.apply_listing(target, entries, landing);
             // 5.21 "Order of checks": a remote panel's `path` is a display
             // value only (`loc.shown()`), never a real filesystem path -
@@ -4631,12 +4633,14 @@ impl AppState {
                     };
                     self.remote_credentials.insert(endpoint, creds.clone());
                 }
+                let skipped = (listing.skipped, listing.skipped_kind);
                 let entries = to_entries(listing.entries, !loc.path.is_root());
                 let is_mkdir = matches!(pending.kind, PendingKind::RemoteMkdir { .. });
                 let panel = self.panel_mut(side);
                 panel.floor = None;
                 panel.archive = None;
                 panel.remote = Some(loc.clone());
+                panel.remote_skipped = skipped;
                 panel.apply_listing(PathBuf::from(loc.shown()), entries, pending.landing);
                 if let Some(name) = &pending.focus {
                     panel.focus_name(name);
@@ -5549,6 +5553,7 @@ impl AppState {
                             panel.floor = Some(path.clone());
                             panel.archive = None;
                             panel.remote = None;
+                            panel.remote_skipped = (0, SkipKind::None);
                             panel.apply_listing(path, entries, pending.landing);
                         }
                         PendingKind::List(_) | PendingKind::Open(_) => {
@@ -5557,6 +5562,7 @@ impl AppState {
                             panel.floor = floor;
                             panel.archive = None;
                             panel.remote = None;
+                            panel.remote_skipped = (0, SkipKind::None);
                             panel.apply_listing(path, entries, pending.landing);
                             if let Some(name) = &pending.focus {
                                 panel.focus_name(name);
@@ -5793,6 +5799,7 @@ impl AppState {
                     panel.floor = floor;
                     panel.archive = Some(index);
                     panel.remote = None;
+                    panel.remote_skipped = (0, SkipKind::None);
                     panel.apply_listing(path, entries, pending.landing);
                 }
                 Err(InnerError::NotFound) => {
@@ -5812,6 +5819,7 @@ impl AppState {
                     panel.floor = floor;
                     panel.archive = None;
                     panel.remote = None;
+                    panel.remote_skipped = (0, SkipKind::None);
                     panel.apply_listing(path, entries, pending.landing);
                 }
                 Err(failure) => {
@@ -8749,6 +8757,7 @@ mod tests {
     use super::*;
     use crate::fs::Entry;
     use crate::net::Mount;
+    use crate::remote::RemoteListing;
     use crate::theme::{DARK, LIGHT};
 
     /// Review MINOR (round 2): `display_file_name` must give back a
@@ -9942,6 +9951,352 @@ replaced by its administrator."
             Some(Dialog::Error { message: expected }),
             "a `List`'s AccessDenied (pending.kind is PendingKind::List) must \
              never open Dialog::Credentials"
+        );
+    }
+
+    // ---- T207 review MINOR 1: `PanelState::remote_skipped` wiring -------
+
+    /// T207 review MINOR 1 (code reviewer): without this, nothing would
+    /// fail if `apply_remote_result`'s `panel.remote_skipped = skipped;`
+    /// line (or the whole F41.19/F41.20 plumbing it feeds) were deleted -
+    /// `ui/panel_view.rs`'s own tests only ever call
+    /// `append_remote_skipped_suffix` directly, never through a real
+    /// `Listed` outcome. Hand-builds a `RemoteResult` exactly as the
+    /// existing `poll_net_*` tests above do for `net_rx`, sends it on
+    /// `remote_tx`, and drives it through the real `poll_net`/
+    /// `apply_remote_result` path.
+    #[test]
+    fn apply_remote_result_listed_sets_remote_skipped_from_the_listing() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let loc = RemoteLoc {
+            server: host_key_test_server(22),
+            path: RemotePath::root(),
+        };
+        let pending = PendingNav::new(
+            PendingKind::RemoteList(loc.clone()),
+            loc.shown(),
+            Landing::Top,
+            None,
+            "Connecting to sftp://srv...".to_string(),
+        );
+        let mut pending = pending;
+        pending.id = 1;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        state
+            .remote_tx
+            .send(RemoteResult {
+                id: 1,
+                side: Side::Left,
+                session: None,
+                outcome: RemoteOutcome::Listed {
+                    loc: loc.clone(),
+                    listing: RemoteListing {
+                        entries: Vec::new(),
+                        skipped: 5,
+                        skipped_kind: SkipKind::UnparsableLines,
+                    },
+                },
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert_eq!(
+            state.side_panel(Side::Left).remote,
+            Some(loc),
+            "sanity: the Listed outcome should have been applied at all"
+        );
+        assert_eq!(
+            state.side_panel(Side::Left).remote_skipped,
+            (5, SkipKind::UnparsableLines),
+            "a Listed outcome's own skipped count/kind must be recorded on \
+             the panel (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 review MINOR 1's other half: a later navigation away from the
+    /// remote panel - to a local folder, a share, or back into an archive -
+    /// must clear `remote_skipped` back to `(0, SkipKind::None)`, the same
+    /// way it already clears `remote` itself. Only the local-folder route
+    /// (`navigate`'s own local branch) is driven directly here; the
+    /// share/archive routes share the exact same `remote_skipped = (0,
+    /// SkipKind::None)` line at every one of their own `remote = None`
+    /// sites (see `panel.rs::go_to` and this file's `poll_net`/
+    /// `apply_archive_result`), so this one route already proves the
+    /// pattern is wired, not special-cased for `navigate` alone.
+    #[test]
+    fn navigating_away_from_a_remote_panel_clears_remote_skipped() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        let loc = RemoteLoc {
+            server: host_key_test_server(22),
+            path: RemotePath::root(),
+        };
+        state.left.remote = Some(loc);
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        let local_dir = tempfile::tempdir().expect("tempdir");
+        state
+            .navigate(Side::Left, local_dir.path().to_path_buf(), Landing::Top)
+            .expect("navigate to a local folder");
+
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) \
+             alongside remote itself (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3): a fixed `RemoteLoc`,
+    /// matching `ui/panel_view.rs`'s own `remote_loc_fixture`.
+    fn remote_skipped_test_loc() -> RemoteLoc {
+        RemoteLoc {
+            server: host_key_test_server(22),
+            path: RemotePath::root(),
+        }
+    }
+
+    /// T207 independent acceptance (criterion 3): `navigate`'s own
+    /// synchronous "inside an already-open archive" branch (`archive_
+    /// target`'s own fast path, no worker thread involved) is a distinct
+    /// `remote = None; remote_skipped = (0, SkipKind::None);` site from the
+    /// plain-local-folder branch the existing
+    /// `navigating_away_from_a_remote_panel_clears_remote_skipped` test
+    /// above already drives - this exercises that one specifically. The
+    /// open archive lives on the *right* panel while the reset is checked
+    /// on the *left* one, since `archive_target` searches both panels (T184,
+    /// "5.20 Where \"inside an archive\" lives"), matching F41's own
+    /// "any panel, not just this one" shape for `floor`/`archive`.
+    #[test]
+    fn navigate_into_an_already_open_archive_resets_remote_skipped() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        state.right.archive = Some(index.clone());
+        state.left.remote = Some(remote_skipped_test_loc());
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        state
+            .navigate(Side::Left, index.file.clone(), Landing::Top)
+            .expect("navigate into an already-open archive's own root");
+
+        assert!(
+            matches!(&state.left.archive, Some(ix) if Arc::ptr_eq(ix, &index)),
+            "sanity: the synchronous archive branch should have actually \
+             been taken"
+        );
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             navigate's own synchronous archive-entry branch too \
+             (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3): `poll_net`'s own
+    /// `PendingKind::Shares` success arm (F23.14, a server's own share
+    /// list) - a distinct `net_rx` match arm from the `List`/`Open` one
+    /// below, with its own `remote = None; remote_skipped = (0,
+    /// SkipKind::None);` line.
+    #[test]
+    fn poll_net_shares_arm_resets_remote_skipped_when_listing_servers_shares() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.left.remote = Some(remote_skipped_test_loc());
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        let mut pending = PendingNav::new(
+            PendingKind::Shares("srv".to_string()),
+            r"\\srv".to_string(),
+            Landing::Top,
+            None,
+            String::new(),
+        );
+        pending.id = 42;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        state
+            .net_tx
+            .send(NetResult {
+                id: 42,
+                side: Side::Left,
+                mount: None,
+                outcome: Ok((
+                    PathBuf::from(r"\\srv"),
+                    vec![Entry {
+                        name: "share".to_string(),
+                        kind: EntryKind::Dir,
+                        size: 0,
+                        modified: None,
+                        hidden: false,
+                    }],
+                )),
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert_eq!(
+            state.left.floor,
+            Some(PathBuf::from(r"\\srv")),
+            "sanity: the Shares arm should have actually been taken"
+        );
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             poll_net's own Shares arm too (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3): `poll_net`'s own
+    /// `PendingKind::List | PendingKind::Open` success arm (connecting to,
+    /// or reading a folder inside, an already-open share) - a distinct
+    /// `net_rx` match arm from the `Shares` one above, with its own
+    /// `remote = None; remote_skipped = (0, SkipKind::None);` line. Drives
+    /// `Open` specifically (connecting to a share not open yet), the half
+    /// of this shared arm no existing test reaches.
+    #[test]
+    fn poll_net_open_arm_resets_remote_skipped_when_connecting_to_a_share() {
+        let (_left_dir, _right_dir, mut state) = two_panel_state();
+        state.left.remote = Some(remote_skipped_test_loc());
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        let unc = UncPath {
+            share: ShareName {
+                server: "srv".to_string(),
+                share: "share".to_string(),
+            },
+            rest: Vec::new(),
+        };
+        let mut pending = pending_for_test(unc.share.clone(), 43, Some(unc.clone()));
+        pending.id = 43;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        let mount = Mount {
+            share: unc.share.clone(),
+            local_root: PathBuf::from(r"\\srv\share\"),
+            owned: false,
+        };
+        state
+            .net_tx
+            .send(NetResult {
+                id: 43,
+                side: Side::Left,
+                mount: Some(mount),
+                outcome: Ok((PathBuf::from(r"\\srv\share\"), Vec::new())),
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             poll_net's own List|Open arm too (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3): `apply_archive_result`'s
+    /// own `ArchiveOutcome::Opened` success arm (a background archive-open
+    /// read finishing, T184) - its own `remote = None; remote_skipped = (0,
+    /// SkipKind::None);` site, distinct from `navigate`'s synchronous
+    /// archive-entry branch tested above (this one runs on `archive_rx`,
+    /// after a real worker-thread read).
+    #[test]
+    fn apply_archive_result_opened_arm_resets_remote_skipped() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        let index = one_file_archive_index(left_dir.path(), "readme.txt");
+        state.left.remote = Some(remote_skipped_test_loc());
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        let mut pending = PendingNav::new(
+            PendingKind::Archive(index.file.clone()),
+            index.file.display().to_string(),
+            Landing::Top,
+            None,
+            String::new(),
+        );
+        pending.id = 44;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        let entries = index.list(&[]).expect("root must resolve");
+        state
+            .archive_tx
+            .send(ArchiveResult {
+                id: 44,
+                side: Side::Left,
+                outcome: ArchiveOutcome::Opened {
+                    index: index.clone(),
+                    inner: Vec::new(),
+                    listing: Ok(entries),
+                },
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert!(
+            matches!(&state.left.archive, Some(ix) if Arc::ptr_eq(ix, &index)),
+            "sanity: the Opened arm should have actually been taken"
+        );
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             apply_archive_result's own Opened arm too (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3): `apply_archive_result`'s
+    /// own `ArchiveOutcome::Plain` success arm (`target` turned out not to
+    /// be inside any archive after all, so it is applied exactly like an
+    /// ordinary `NetJob::List` result) - its own, third
+    /// `remote = None; remote_skipped = (0, SkipKind::None);` site.
+    #[test]
+    fn apply_archive_result_plain_arm_resets_remote_skipped() {
+        let (left_dir, _right_dir, mut state) = two_panel_state();
+        state.left.remote = Some(remote_skipped_test_loc());
+        state.left.remote_skipped = (5, SkipKind::UnparsableLines);
+
+        let target = left_dir.path().to_path_buf();
+        let mut pending = PendingNav::new(
+            PendingKind::Archive(target.clone()),
+            target.display().to_string(),
+            Landing::Top,
+            None,
+            String::new(),
+        );
+        pending.id = 45;
+        state.net_pending[net_slot(Side::Left)] = Some(pending);
+
+        state
+            .archive_tx
+            .send(ArchiveResult {
+                id: 45,
+                side: Side::Left,
+                outcome: ArchiveOutcome::Plain(Ok((target, Vec::new()))),
+            })
+            .expect("send");
+
+        state.poll_net(Instant::now());
+
+        assert!(
+            state.left.archive.is_none(),
+            "sanity: the Plain arm should have actually been taken"
+        );
+        assert_eq!(state.left.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            state.left.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             apply_archive_result's own Plain arm too (F41.19/F41.20, T207)"
         );
     }
 

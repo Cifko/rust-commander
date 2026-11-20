@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::archive::ArchiveIndex;
 use crate::format::PanelSummary;
 use crate::fs::{read_dir, sort_entries_by, Entry, EntryKind, ListError, SortOrder};
-use crate::remote::RemoteLoc;
+use crate::remote::{RemoteLoc, SkipKind};
 
 /// Where the cursor goes after a listing is applied (F1.10, F1.16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +55,17 @@ pub struct PanelState {
     /// lives"). Set by the app, except for `go_to` below, which clears it
     /// for every local navigation the same way it clears `floor`/`archive`.
     pub remote: Option<RemoteLoc>,
+    /// F41.19/F41.20 (T207): how many rows the current remote listing left
+    /// out, and why - mirrored from `RemoteListing::skipped`/`skipped_kind`
+    /// whenever a remote listing is applied (the same moment `remote` above
+    /// is set to `Some`). `(0, SkipKind::None)` for a local, share or
+    /// archive panel, or for a remote listing that left nothing out; the
+    /// app resets it alongside every `remote = None` assignment, and `go_to`
+    /// below resets it for every local navigation the same way it resets
+    /// `floor`/`archive`/`remote`. `ui::panel_view::show` appends the
+    /// matching F41.19/F41.20 suffix to F1.14's status line while this is
+    /// nonzero.
+    pub remote_skipped: (usize, SkipKind),
     /// This panel's own sort order (F28.1): a column and a direction, kept
     /// for the rest of the session and never read from or written to the
     /// settings file (Q135). `apply_listing` sorts every incoming listing by
@@ -75,6 +86,7 @@ impl PanelState {
             floor: None,
             archive: None,
             remote: None,
+            remote_skipped: (0, SkipKind::None),
             sort_order: SortOrder::default(),
         })
     }
@@ -252,6 +264,7 @@ impl PanelState {
         self.floor = None;
         self.archive = None;
         self.remote = None;
+        self.remote_skipped = (0, SkipKind::None);
         self.apply_listing(path, entries, landing);
         Ok(())
     }
@@ -624,6 +637,87 @@ mod tests {
         assert_eq!(
             panel.target_names(),
             vec!["m.txt".to_string(), "z.txt".to_string()]
+        );
+    }
+
+    // ---- T207 independent tester pass: `remote_skipped` reset sites ----
+
+    /// A fixed [`RemoteLoc`] for the tests below (T207), matching
+    /// `ui/panel_view.rs`'s own `remote_loc_fixture`.
+    fn remote_loc_fixture() -> RemoteLoc {
+        RemoteLoc {
+            server: crate::remote::ServerKey {
+                scheme: crate::remote::Scheme::Sftp,
+                user: "bob".to_string(),
+                host: "srv".to_string(),
+                host_shown: "srv".to_string(),
+                port: crate::remote::Scheme::Sftp.default_port(),
+            },
+            path: crate::remote::RemotePath::root().child("home").child("bob"),
+        }
+    }
+
+    /// T207 independent acceptance (criterion 3, the `PanelState::open`
+    /// constructor reset site): a freshly opened panel always starts with
+    /// no skipped entries at all, regardless of any earlier state of
+    /// whatever `PanelState` value it happens to replace (a plain
+    /// regression guard against the `(0, SkipKind::None)` literal in
+    /// `open`'s own struct literal ever drifting from `go_to`'s own reset).
+    #[test]
+    fn fresh_panel_state_open_starts_with_no_skipped_entries_and_no_remote() {
+        let (_dir, panel) = open_empty();
+        assert_eq!(panel.remote, None);
+        assert_eq!(panel.remote_skipped, (0, SkipKind::None));
+    }
+
+    /// T207 independent acceptance (criterion 3, the `go_to` reset site, via
+    /// its `change_dir` wrapper): a remote panel that is then pointed at a
+    /// real local folder through `change_dir` (the path field/`cd`'s own
+    /// route, F23.2/F12.6) must drop `remote` *and* `remote_skipped`
+    /// together - mirroring `app.rs`'s own
+    /// `navigating_away_from_a_remote_panel_clears_remote_skipped`, but
+    /// exercised directly against `PanelState::change_dir` rather than
+    /// `AppState::navigate`'s local branch, which is a distinct call path
+    /// into the very same `go_to` method.
+    #[test]
+    fn change_dir_away_from_a_remote_panel_clears_remote_skipped() {
+        let (_dir, mut panel) = open_empty();
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (7, SkipKind::LineBreaks);
+
+        let target = tempfile::tempdir().expect("tempdir");
+        panel
+            .change_dir(target.path().to_path_buf())
+            .expect("change_dir to a real local folder");
+
+        assert_eq!(panel.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            panel.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) \
+             alongside remote itself (F41.19/F41.20, T207)"
+        );
+    }
+
+    /// T207 independent acceptance (criterion 3, the `go_to` reset site, via
+    /// its `refresh` wrapper): a panel refresh (F1.16, F5's own re-read of
+    /// the same folder) must reset `remote`/`remote_skipped` just the same,
+    /// even though the panel ends up back on the very same path it started
+    /// on - the reset must not be conditioned on the path actually changing.
+    #[test]
+    fn refresh_on_a_remote_panel_clears_remote_skipped() {
+        let (_dir, mut panel) = open_empty();
+        panel.remote = Some(remote_loc_fixture());
+        panel.remote_skipped = (3, SkipKind::UnparsableLines);
+
+        panel.refresh().expect("refresh");
+
+        assert_eq!(panel.remote, None, "sanity: remote itself is cleared");
+        assert_eq!(
+            panel.remote_skipped,
+            (0, SkipKind::None),
+            "remote_skipped must be cleared back to (0, SkipKind::None) by \
+             a refresh too, not only by a path change (F41.19/F41.20, T207)"
         );
     }
 }
